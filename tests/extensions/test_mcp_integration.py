@@ -259,14 +259,10 @@ async def test_stdio_crash_is_followed_by_a_restart_and_close_leaves_no_process(
 
     assert now(manager.connections["test"]) is S.CLOSED
     await wait_until(lambda: not process_alive(second_pid))
-    if sys.platform == "win32":
-        # The whole Job Object goes. On POSIX the SDK ends the process group only
-        # when the server ignores its closed stdin; a server that exits on its own
-        # is trusted to have cleaned up after itself.
-        await wait_until(lambda: not process_alive(child_pid))
-    else:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(child_pid, 9)
+    # The server exited by itself when its stdin closed and left its child behind:
+    # the child is ended with the rest of the Job Object (Windows) or process
+    # group (POSIX).
+    await wait_until(lambda: not process_alive(child_pid))
 
 
 async def test_stdio_command_that_does_not_exist() -> None:

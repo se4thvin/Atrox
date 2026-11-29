@@ -17,8 +17,11 @@ What the SDK does for us, so that this module does not:
   set here. Sampling and roots callbacks are not set, so those capabilities are
   not advertised and such requests are refused.
 * **stdio shutdown.** Leaving the transport closes the child's stdin, waits, then
-  ends the whole process tree (process group on POSIX, Job Object on Windows),
-  shielded from cancellation and with every wait bounded.
+  ends the process tree, shielded from cancellation and with every wait bounded.
+  On Windows the tree is a Job Object and always goes as a whole. On POSIX the SDK
+  signals the process group only if the server ignores its closed stdin, so this
+  module adds a sweep of the group after the SDK's shutdown (``_in_swept_group``):
+  no grandchild outlives a closed connection on either platform.
 * **OAuth.** ``OAuthClientProvider`` runs discovery, registration, PKCE and
   refresh; ``auth.py`` supplies the storage and the browser step.
 
@@ -27,10 +30,15 @@ The child process of a stdio server gets only the SDK's small default environmen
 secrets in ATROX's own environment (API keys) are not handed to every server.
 """
 
+import asyncio
 import base64
 import binascii
 import contextlib
 import os
+import shutil
+import signal
+import sys
+import tempfile
 from collections.abc import Awaitable, Mapping
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
@@ -80,6 +88,13 @@ T = TypeVar("T")
 _MAX_PAGES: Final[int] = 100
 """Pages read from one list before giving up on a server whose cursor never ends."""
 _STDERR_DIR: Final[tuple[str, ...]] = ("mcp", "logs")
+_SHELL: Final[str] = "/bin/sh"
+# `$0` is the pid file, `$@` the server's command line. `exec` keeps the pid.
+_RECORD_PID_AND_EXEC: Final[str] = 'echo $$ > "$0" && exec "$@"'
+_GROUP_GRACE_S: Final[float] = 2.0
+"""Time a leftover process group gets between SIGTERM and SIGKILL."""
+_GROUP_REAP_S: Final[float] = 2.0
+_GROUP_POLL_S: Final[float] = 0.05
 _ANNOTATION_NAMES: Final[Mapping[str, str]] = {
     "title": "title",
     "read_only_hint": "readOnlyHint",
@@ -179,9 +194,12 @@ class _SdkSessionManager:
         config = self._config
         context = self._context
         if isinstance(config, StdioServerConfig):
+            command, arguments = config.command, list(config.args)
+            if sys.platform != "win32":
+                command, arguments = self._in_swept_group(config)
             parameters = StdioServerParameters(
-                command=config.command,
-                args=list(config.args),
+                command=command,
+                args=arguments,
                 env=dict(config.env) or None,
                 cwd=config.cwd,
             )
@@ -211,6 +229,27 @@ class _SdkSessionManager:
         )
         await self._stack.enter_async_context(client)
         return client
+
+    def _in_swept_group(self, config: StdioServerConfig) -> tuple[str, list[str]]:
+        """POSIX: wrap the command so that its whole process group is ended on close.
+
+        The SDK starts the server as the leader of a new session and process group,
+        but signals the group only when the server ignores its closed stdin. A
+        server that exits by itself and leaves children behind would leave them
+        running. So the server is started through ``sh``, which records its process
+        id (the group's id; ``exec`` keeps it) in a private file, and a callback
+        that runs after the SDK's own shutdown ends whatever is left of the group.
+        """
+        if shutil.which(config.command, path=config.env.get("PATH")) is None:
+            # `sh` would report this on stderr only; say it where the user looks.
+            raise McpUnavailable(
+                f"cannot connect to MCP server `{config.name}`: "
+                f"command `{config.command}` was not found"
+            )
+        descriptor, name = tempfile.mkstemp(prefix="atrox-mcp-", suffix=".pid")
+        os.close(descriptor)
+        self._stack.push_async_callback(_end_process_group, Path(name))
+        return _SHELL, ["-c", _RECORD_PID_AND_EXEC, name, config.command, *config.args]
 
     def _stderr_log(self) -> TextIO:
         """Open where the child's stderr goes: a per-server log file, or nowhere."""
@@ -428,6 +467,52 @@ class _SdkSession:
             # anyio, exception groups). The request failed; the connection's health
             # is judged by what follows.
             raise McpCallError(f"MCP server `{self._server}`: {_describe(exc)}") from exc
+
+
+def _recorded_group(pid_file: Path) -> int | None:
+    """Read (and remove) the pid file; ``None`` when the shell never got to write it."""
+    try:
+        group = int(pid_file.read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            pid_file.unlink()
+    return group if group > 1 else None
+
+
+if sys.platform == "win32":
+
+    async def _end_process_group(pid_file: Path) -> None:
+        """Do nothing: on Windows the SDK's Job Object already ends the whole tree."""
+        del pid_file
+
+else:
+
+    async def _end_process_group(pid_file: Path) -> None:
+        """End the process group recorded in ``pid_file``: SIGTERM, a grace period, SIGKILL.
+
+        Returns at once when the group is already empty (the usual case).
+        """
+        group = _recorded_group(pid_file)
+        if group is None:
+            return
+        for signal_number, wait_s in (
+            (signal.SIGTERM, _GROUP_GRACE_S),
+            (signal.SIGKILL, _GROUP_REAP_S),
+        ):
+            try:
+                os.killpg(group, signal_number)
+            except (ProcessLookupError, PermissionError):
+                return
+            waited = 0.0
+            while waited < wait_s:
+                await asyncio.sleep(_GROUP_POLL_S)
+                waited += _GROUP_POLL_S
+                try:
+                    os.killpg(group, 0)
+                except (ProcessLookupError, PermissionError):
+                    return
 
 
 # --- translation --------------------------------------------------------------------

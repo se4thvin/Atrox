@@ -7,7 +7,6 @@ from typing import get_args
 
 import pytest
 
-from atrox.extensions._miniyaml import parse_yaml
 from atrox.extensions.mcp import IMPORT_SOURCES, ImportSource, import_servers, parse_mcp_servers
 from atrox.extensions.mcp.importers import (
     default_import_paths,
@@ -185,10 +184,15 @@ def test_goose() -> None:
 
 
 def test_goose_with_unreadable_yaml() -> None:
-    result = from_goose("extensions: &anchor\n  a: 1\n")
+    result = from_goose("extensions: [unclosed\n")
     assert result.servers == {}
     assert "cannot read the YAML" in result.skipped[0].reason
     assert from_goose("").servers == {}
+    assert from_goose("- just\n- a list\n").servers == {}
+    # Only safe loading: a tag that would construct a Python object is refused.
+    unsafe = from_goose("extensions: !!python/object/apply:os.getcwd []\n")
+    assert unsafe.servers == {}
+    assert "cannot read the YAML" in unsafe.skipped[0].reason
 
 
 # --- reading the default files ------------------------------------------------------
@@ -259,80 +263,3 @@ def test_import_servers_reports_an_unreadable_file(tmp_path: Path) -> None:
     target.write_bytes(b"\xff\xfe\x00")
     result = import_servers("lmstudio", home=tmp_path)
     assert "cannot read mcp.json" in result.skipped[0].reason
-
-
-# --- the YAML subset ----------------------------------------------------------------
-
-
-def test_yaml_subset() -> None:
-    text = """\
----
-# comment
-name: demo            # trailing
-"quoted key": 'it''s'
-url: http://host:8080/path#frag
-empty:
-nothing: ~
-flags: [true, false, null]
-numbers: {int: -3, float: 2.5, text: "7"}
-nested:
-  list:
-  - one
-  - "two: 2"
-  - key: value
-    other: 2
-  -
-    deep: yes
-  indented:
-    - a
-    - b
-tail: 'x # not a comment'
-escaped: "tab\\there"
-"""
-    assert parse_yaml(text) == {
-        "name": "demo",
-        "quoted key": "it's",
-        "url": "http://host:8080/path#frag",
-        "empty": None,
-        "nothing": None,
-        "flags": [True, False, None],
-        "numbers": {"int": -3, "float": 2.5, "text": "7"},
-        "nested": {
-            "list": ["one", "two: 2", {"key": "value", "other": 2}, {"deep": "yes"}],
-            "indented": ["a", "b"],
-        },
-        "tail": "x # not a comment",
-        "escaped": "tab\there",
-    }
-
-
-def test_yaml_top_level_shapes() -> None:
-    assert parse_yaml("") is None
-    assert parse_yaml("# only a comment\n") is None
-    assert parse_yaml("- a\n- b\n") == ["a", "b"]
-    assert parse_yaml("a: []\nb: {}\n") == {"a": [], "b": {}}
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "a: &anchor 1\n",
-        "a: *alias\n",
-        "a: |\n  block\n",
-        "a: >\n  folded\n",
-        "a: !tag x\n",
-        "a: [1, [2]]\n",
-        "a: [1,\n  2]\n",
-        "a: 'unterminated\n",
-        "a: 1\n---\nb: 2\n",
-        "a:\n\tb: 1\n",
-        "just a scalar line\n",
-        "a: 1\na: 2\n",
-        "a: 1\n   b: 2\n",
-        "a: [1,, 2]\n",
-        "a: 'x' y\n",
-    ],
-)
-def test_yaml_outside_the_subset_is_refused(text: str) -> None:
-    with pytest.raises(ValueError, match="line"):
-        parse_yaml(text)

@@ -31,7 +31,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Literal, get_args
 
-from atrox.extensions._miniyaml import parse_yaml
+import yaml
+
 from atrox.extensions.mcp.config import (
     PROJECT_MCP_FILE_NAME,
     parse_mcp_servers,
@@ -141,8 +142,8 @@ def from_goose(text: str) -> ImportResult:
     Built-in and platform extensions are Goose's own and are skipped.
     """
     try:
-        data = parse_yaml(text)
-    except ValueError as exc:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
         return ImportResult(skipped=(SkippedServer("", f"cannot read the YAML: {exc}"),))
     return _finish(_mapping(_mapping(data).get("extensions")), _goose_entry)
 
