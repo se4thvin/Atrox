@@ -1,77 +1,172 @@
 # ATROX
 
-A local-first agent harness for the terminal. ATROX drives a model on your own GPU — or any OpenAI-compatible or Anthropic API — through long, multi-step tasks in a sandbox, with context that doesn't run out, memory kept in plain markdown, and support for the MCP, Agent Skills, AGENTS.md, hooks and plugin ecosystems.
-
-> **Status: under construction.** Follow progress on the [board](https://github.com/users/se4thvin/projects/2).
-
-## Highlights (planned)
-
-- **Built for local models.** Tuned for ~30B models on a single 24 GB GPU: append-only history that keeps llama.cpp's prompt cache warm, tool-call repair, small core toolset.
-- **Context that survives.** Tool output is capped and spilled to files, old output is masked in batches, and a structured handoff summary takes over near the limit.
-- **Markdown memory with guard rails.** One fact per file, a small index, an append-only action log, and an inbox for anything learned from untrusted content.
-- **Standards, not lock-in.** MCP client, Agent Skills, AGENTS.md, Claude/Codex-compatible hooks and plugins.
-- **Safety in code, not in the model.** Deterministic permission engine, sandboxed execution, snapshots and undo, audit log — and a single switch to turn guardrails off when you want full autonomy.
-- **Goals.** Hand ATROX a long-horizon objective; it works across sessions, sleeps while jobs run, and finishes only when a verifier passes.
-
-## Try it
-
-Needs [uv](https://docs.astral.sh/uv/), Docker, and a model server that speaks the OpenAI Chat Completions API. The default is LM Studio on `http://localhost:1234/v1`.
-
-```bash
-uv sync
-uv run atrox doctor          # checks Docker, the sandbox image, the model server, the GPU, disk space
-uv run atrox -p "create hello.py that prints hello, run it, and tell me the output"
-```
-
-The first run builds the sandbox image (a few minutes, once). `-p` runs one task to completion without a UI:
-
-```bash
-atrox -p "fix the failing test" --format text     # a transcript for people (the default on a terminal)
-atrox -p "fix the failing test" > run.jsonl       # the event stream as JSONL (the default when piped)
-atrox --continue -p "now add a test for it"       # carry on with this directory's last session
-atrox --resume <session> [-p "..."]               # continue any stored session
-atrox sessions list | show <id> | fork <id>       # stored sessions (~/.atrox/sessions)
-atrox config show --sources                       # the effective configuration and where each value comes from
-atrox sandbox up | down | status | shell          # the per-project sandbox container
-atrox trust [DIR] | --list | --revoke [DIR]       # trust a project's .atrox/config.toml (and its skills)
-atrox undo | rewind N                             # take back the agent's last (N) write steps
-atrox snapshots list | diff <id> [<id>]           # the snapshots taken before each write step
-atrox audit verify                                # check the hash chain of ~/.atrox/audit
-atrox mcp list [--probe] | import <tool> | trust [NAME] | login NAME   # MCP servers (~/.atrox/mcp.json)
-atrox memory show | garden [--apply]              # the workspace's memory in .agent/
-atrox skills list                                 # Agent Skills a session here would have
-atrox plugin install <./dir|https/ssh git-url|name@market> | list | update | remove | enable | disable NAME
-atrox plugin marketplace add <dir|git-url> | list | remove NAME   # plugin catalogues
-```
-
-Sessions use memory (`.agent/`), the project's `AGENTS.md`, Agent Skills (`~/.atrox/skills`, `~/.agents/skills`, `~/.claude/skills`; a project's own only once it is trusted), and the MCP servers of `~/.atrox/mcp.json` (a project's `.mcp.json` servers only after `atrox mcp trust` approves their exact definition), and installed plugins: Agent Plugins 1.0, Claude Code (`.claude-plugin/`) and Codex (`.codex-plugin/`) packages whose skills, MCP servers, hooks, slash commands and subagents are namespaced `plugin:component`. Installing shows every component and asks; a plugin whose files change afterwards stays off until `atrox plugin update` is approved, and nothing updates on its own. A plugin's slash commands complete in the TUI (`/plugin:command`) and send the command's prompt, fenced as the plugin's text (it taints the session); its read-only subagents run through the deferred `agent` tool like `explore`. Git fetches are bounded by `[plugins] clone_timeout_s`, `clone_max_mb` and `clone_max_files`. MCP tools are found with `tool_search` and run through `call_tool`, so the tool list never changes during a session.
-
-Useful options: `--model`, `--base-url`, `--provider chat_completions|anthropic`, `--sandbox docker|host`, `--workspace DIR`, `--max-steps N`, and `--no-guardrails`. Exit codes of `-p`: `0` done, `1` failed, `2` usage or startup error, `3` stopped at a limit (resumable), `130` interrupted. Ctrl+C once stops the turn cleanly; twice quits. Either way the session can be resumed.
-
-Settings live in `~/.atrox/config.toml` and `<project>/.atrox/config.toml`, can be overridden with `ATROX_<SECTION>__<KEY>` environment variables, and then by flags. A project file is not trusted by default: settings that could weaken safety or redirect traffic are ignored (and reported) until you run `atrox trust` in the project (remembered under `~/.atrox/trust`, and asked for again when the file changes) or pass `--trust-project` for a single run. ATROX never trusts a project on its own. The events of `--format jsonl` are documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
-
-### The terminal UI
-
-`atrox` with nothing to run opens the terminal UI in the current directory (`atrox --continue` / `atrox --resume <session>` open it on a stored session):
+ATROX is a terminal coding agent built for local models. It drives a model on your own
+GPU (through LM Studio, llama-server or any OpenAI-compatible server) or a hosted API
+(Anthropic, OpenAI-compatible) through multi-step tasks in a Docker sandbox, with a
+terminal UI, a headless mode for scripts, and support for MCP, Agent Skills,
+AGENTS.md, hooks and Claude Code / Codex plugins.
 
 ![The ATROX terminal UI](docs/images/tui.svg)
 
-| Key | Idle | While the agent works |
+## What it is, honestly
+
+- **Built around one consumer GPU.** The reference setup is a Qwen3.x 27B model at Q4
+  on a 24 GB card with a 49K-token context. The harness is shaped by that: history is
+  append-only so the server's prompt cache stays warm, tool output is capped and
+  spilled to files, old output is masked in batches, and a structured handoff
+  summary replaces the history near the limit. MCP tools are found through
+  `tool_search` so the prompt prefix never changes.
+- **Safety in code, not in the model.** A deterministic permission engine, a hardened
+  sandbox container (open network by default; an allowlist proxy is opt-in), taint
+  tracking for untrusted content, snapshots before every write step with undo, and a
+  hash-chained audit log. One switch turns the guardrails
+  off when you want full autonomy; undo and the audit log stay on.
+- **Goals.** Hand it an objective and a `verify.sh`; a supervisor runs fresh sessions,
+  sleeps through long jobs, and completes the goal only when the verifier passes.
+- **Measured.** The numbers below come from the eval suites in this repository, with
+  their caveats.
+
+### Measured so far
+
+Qwen3.8 27B (abliterated, Q4) in LM Studio on one 24 GB GPU, default configuration,
+Docker sandbox:
+
+| Benchmark | Result | 95% CI (Wilson) |
 |---|---|---|
-| Enter | send | steer: the agent reads it before its next step |
-| Tab | complete (in a menu) | queue: sent as the next turn |
-| Esc | close the menu | interrupt the turn; again: cancel at once |
-| Ctrl+C | clear the prompt; on an empty one, exit | as Esc |
-| Ctrl+J, Alt+Enter, `\` Enter | new line | new line |
-| Up / Down | input history | input history |
-| Ctrl+O | open or close tool output and reasoning | same |
-| Ctrl+D | exit (the session is saved) | |
+| `protocol` + `coding-small` suites (15 tasks × 3 runs) | 45/45 | 92–100% |
+| `long-horizon` suite (5 tasks × 2 runs, each sized past one 49K window) | 8/10 | 49–94% |
+| Terminal-Bench 2.1, first 5 tasks of the weekly subset, default timeouts | 2/5 | 12–77% |
 
-Approvals appear as a card above the prompt showing exactly what will run: the command with all its arguments, the diff, the address or the payload. Control and invisible characters are written out (`\x1b`, `<U+202E>`), and nothing is cut without saying so; `v` opens the whole action. Answer with `1` allow once, `2` then `y` allow for the session, `3` deny, `4` deny and tell the agent why. An answer key counts only after a short pause in typing; anything typed while the card is up goes to the prompt. `/help` lists the slash commands; `@path` completes files of the workspace. The status line shows the model, the context used (with the compaction mark), cache and speed figures, the sandbox and the permission mode, and a **GUARDRAILS OFF** badge whenever the master switch is off. `ATROX_TUI_THEME=light` (or `/theme`) picks the light theme; `NO_COLOR` is honoured.
+Caveats: the 45/45 combines two context sizes: 39 runs at a 32,768-token context, and
+6 re-runs at 49,152 for two tasks changed after review. The first two suites pass
+every time at this size, so they are a regression net, not a score. The
+Terminal-Bench run had n = 5 (interval 12–77%) on a single-slot model server that was
+shared with another agent's eval runs at the time; four of the five trials hit the
+task's time limit at about 36 tokens/s, and one of the two passes got its reward
+although it had run into the agent timeout. Details and how to reproduce:
+[Evals](docs/guide/evals.md).
 
-## Docs
+## Quickstart
 
-- [Design](docs/DESIGN.md) · [Architecture](docs/ARCHITECTURE.md) · [Permissions](docs/PERMISSIONS.md) · [Contributing](CONTRIBUTING.md)
+You need Python 3.11+, Docker, and a model server. Install:
+
+```bash
+uv tool install atrox        # or: pipx install atrox
+```
+
+(Before the first PyPI release: `uv tool install` a wheel from the
+[releases](https://github.com/se4thvin/Atrox/releases), or run from a checkout with
+`uv sync` and `uv run atrox`. See [Install](docs/guide/install.md).)
+
+### With LM Studio
+
+1. Load a model that is good at tool calls (a Qwen3.x model, for example) with a
+   context length of **49152** (at least 32768), Flash Attention on, K/V cache
+   quantisation `Q8_0`, and one parallel request.
+2. Start the local server (port 1234, the default ATROX uses).
+3. In your project:
+
+   ```bash
+   atrox doctor      # checks Docker, the sandbox image, the model server, the GPU, disk space
+   atrox -p "create hello.py that prints hello, run it, and tell me the output"
+   atrox             # the terminal UI
+   ```
+
+The first run builds the sandbox image (a few minutes, once).
+
+### With llama-server
+
+```bash
+llama-server -m model.gguf --jinja -fa on -c 49152 \
+  -ctk q8_0 -ctv q8_0 --parallel 1 --cache-reuse 0 -ngl 99 --port 8080
+atrox --base-url http://localhost:8080/v1 doctor
+atrox --base-url http://localhost:8080/v1
+```
+
+or set `base_url` once in `~/.atrox/config.toml` under `[provider]`. Why these
+settings: [Local models](docs/guide/local-models.md).
+
+### With a hosted model
+
+```bash
+export ANTHROPIC_API_KEY=...
+atrox --provider anthropic --model claude-haiku-5-5
+```
+
+Any OpenAI-compatible service works with `provider.base_url`,
+`provider.api_key_env` (the name of the variable holding the key) and
+`provider.model`.
+
+### Your own project
+
+ATROX treats every directory as someone else's until you say otherwise: its config,
+skills, hooks and MCP servers are held back, and sessions start *tainted*. For your
+own project:
+
+```bash
+atrox trust
+```
+
+## Features
+
+- **Terminal UI**: streaming, steer (Enter) / queue (Tab) / interrupt (Esc) while the
+  agent works, approval cards showing the exact command or diff, slash commands,
+  `@file` completion, resume and fork. [Guide](docs/guide/tui.md)
+- **Headless**: `atrox -p TASK` with a text transcript or a versioned JSONL event
+  stream, documented exit codes, resumable sessions. [Guide](docs/guide/headless.md)
+- **Context management**: tier-0 output capping and spill files, batched masking,
+  handoff-summary compaction, cache metrics. [Design](docs/DESIGN.md#6-context-management-02-06)
+- **Memory** in plain Markdown under `.agent/`: one fact per note, a generated
+  index, a handoff file, an append-only action log, an inbox for notes from tainted
+  sessions. [Guide](docs/guide/memory.md)
+- **Ecosystem**: [MCP](docs/guide/mcp.md) client (stdio and Streamable HTTP, OAuth),
+  [Agent Skills and AGENTS.md](docs/guide/skills.md), Claude Code-compatible
+  [hooks](docs/guide/hooks.md), [plugins](docs/guide/plugins.md) in Agent Plugins,
+  Claude Code and Codex layouts, config importers for Claude, Codex, Cursor, Goose
+  and LM Studio.
+- **Goals**: long-horizon objectives with budgets, sleep and background jobs, and
+  verified completion. [Guide](docs/guide/goals.md)
+- **Evals**: `atrox eval` suites with Wilson intervals and significance tests, and a
+  Terminal-Bench adapter through Harbor. [Guide](docs/guide/evals.md)
+
+## Safety model
+
+Assume the model can be hijacked. Only deterministic harness code grants an action.
+Commands run in a hardened container (non-root, read-only root file system, no
+capabilities, only the workspace mounted, no credentials inside), which limits what
+the agent can do to your files and your machine. **It does not stop data from
+leaving:** the sandbox network is open by default, so a hijacked agent can send the
+workspace out, for example from a script or `python -c`. To contain that, use the
+allowlist egress proxy (`sandbox.network = "allowlist"`). The harness's own outward
+tools (MCP tools, web tools) always ask; for shell commands, a classifier asks
+before the outward-facing and host-executed actions it recognises (pushes, HTTP
+writes, `ssh`, writes to git hooks ...), showing the exact command. That classifier
+is a tripwire: a script file or code in another language gets past it. Untrusted
+content marks the session tainted, after which those actions need a person every
+time; every write step is snapshotted and every decision audited. Read
+[Permissions and guardrails](docs/guide/safety.md), then
+[SECURITY.md](docs/SECURITY.md) for the threat model and known limits.
+
+## Documentation
+
+- [User guide](docs/guide/README.md): install, first run, TUI, headless, configuration
+  ([reference](docs/guide/config-reference.md)), sandbox, permissions, memory, skills,
+  MCP, hooks, plugins, goals, evals, local models, troubleshooting, FAQ.
+- [Design](docs/DESIGN.md) · [Architecture](docs/ARCHITECTURE.md) ·
+  [Event protocol](docs/PROTOCOL.md) · [Permissions](docs/PERMISSIONS.md) ·
+  [Security](docs/SECURITY.md) · [Changelog](CHANGELOG.md) ·
+  [Contributing](CONTRIBUTING.md)
+
+## Project status
+
+Alpha: **v0.1.0** is the first release. All milestones of the
+[design](docs/DESIGN.md#12-milestones) through M6 are merged, and M7 (goals) is
+merged in its core form, including supervising goals inside the TUI. Still in
+progress: multi-day reliability (model-server watchdog, crash resume, log rotation)
+and fixes from the long-horizon evals (compaction). Configuration keys and the event
+protocol are versioned but may still change before 1.0; see the
+[changelog](CHANGELOG.md). Developed and tested on Linux and Windows (Python 3.11
+and 3.12). Progress is tracked on the [board](https://github.com/users/se4thvin/projects/2).
 
 ## License
 

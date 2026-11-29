@@ -1,0 +1,238 @@
+# Goals
+
+A goal is a long-horizon objective that outlives any single session. You define what
+"done" means as a script; a **supervisor** runs work sessions until that script
+passes, a budget runs out, or you stop it. Each session starts from a fresh context
+rebuilt from the goal file, the handoff in `progress.md`, the todo list and memory,
+never from a giant transcript. The agent can sleep, or wait for a background job, at
+no token cost; the supervisor wakes it.
+
+The model can only *claim* completion. The goal is completed when your `verify.sh`
+exits 0, run from an approved copy the agent cannot touch.
+
+## A worked example
+
+A project with a bug and a test for it:
+
+```text
+calc/
+  calc.py              def add(a, b): return a - b
+  tests/test_calc.py   asserts add(2, 3) == 5 and add(-1, 1) == 0, prints "ok"
+  verify.sh
+```
+
+`tests/test_calc.py`:
+
+```python
+import sys
+
+sys.path.insert(0, "/workspace")
+from calc import add
+
+assert add(2, 3) == 5
+assert add(-1, 1) == 0
+print("ok")
+```
+
+`verify.sh` decides when the goal is met. It runs in a fresh container with the
+workspace mounted at `/workspace`, no network and a clean environment, so run the
+test **by explicit path**:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+python3 /workspace/tests/test_calc.py
+```
+
+Define the goal. `--pin` records the test's hash in the approved `verify.sh`, so the
+goal fails if the agent edits or deletes the test (or plants a module that shadows
+it) instead of fixing the code:
+
+```bash
+cd calc
+atrox trust                    # your own project: sessions start untainted
+atrox goal new \
+  --objective "Make tests/test_calc.py pass by fixing calc.py." \
+  --criterion "python3 tests/test_calc.py prints ok" \
+  --verify verify.sh --pin tests/test_calc.py \
+  --wall-clock 1h --tokens 500k --max-sessions 3
+```
+
+```text
+created goal_01M8MAXS6VMX5PMYJSWCRNFRZK: Make tests/test_calc.py pass by fixing calc.py.
+  .../calc/.agent/goals/goal_01M8MAXS6VMX5PMYJSWCRNFRZK/goal.md
+  verify.sh approved; the supervisor only ever runs this copy
+start it with `atrox goal start goal_01M8MAXS6VMX5PMYJSWCRNFRZK`
+```
+
+Run it from the command line (or with `/goal start` in the [TUI](#from-the-terminal-ui)).
+From the command line nobody answers questions, so start it in `accept-edits` mode if
+its sessions should edit files:
+
+```bash
+atrox goal start --permission-mode accept-edits goal_01M8MAXS
+```
+
+```text
+19:01:23  supervising goal_01M8MAXS6VMX5PMYJSWCRNFRZK (active)
+19:01:23  working  (session 1 starting)
+19:06:53  verifying  (session 1 claims completion)
+19:06:55  verify.sh passed (exit 0, 0.6s)
+19:06:55  completed  (verify.sh passed)
+19:06:55  supervisor stopped, goal completed: verify.sh passed
+```
+
+```bash
+atrox goal status goal_01M8MAXS
+```
+
+```text
+goal_01M8MAXS6VMX5PMYJSWCRNFRZK: Make tests/test_calc.py pass by fixing calc.py.
+  state     completed
+  why       verify.sh passed
+  sessions  1 of 3
+  tokens    26335 of 500000
+  verifier  passed at 2026-11-29T19:06:55Z (exit 0)
+```
+
+Had the verifier failed, the tail of its output would have gone into the next
+session's prompt, and the supervisor would have started that session.
+
+`atrox goal new` without options asks for what is missing when run in a terminal;
+`--start` starts the goal right away.
+
+## The goal file
+
+`atrox goal new` writes `.agent/goals/<id>/goal.md` (and `verify.sh` next to it):
+
+```markdown
+---
+id: goal_01M8MAXS6VMX5PMYJSWCRNFRZK
+title: Make tests/test_calc.py pass by fixing calc.py.
+created: 2026-11-29T19:00:58Z
+status: draft
+verify: verify.sh
+verify_timeout: 10m
+verify_network: off
+budgets:
+  wall_clock: 1h
+  tokens: 500000
+  max_sessions: 3
+  session_steps: 60
+  no_progress_sessions: 3
+---
+
+# Objective
+
+Make tests/test_calc.py pass by fixing calc.py.
+
+# Success criteria
+
+- python3 tests/test_calc.py prints ok
+```
+
+`status` mirrors the supervisor's state; editing it changes nothing. The goal files
+are protected like memory files: read-only in the container, and the supervisor uses
+its own approved copy under `~/.atrox/goals/`, restoring the workspace copy if it
+changes. To change a goal: `atrox goal pause ID`, edit the files, then
+`atrox goal approve ID` (shows the diff and asks).
+
+## Budgets
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--wall-clock DUR` | `1d` | from start to deadline (`8h`, `2d`, `1h30m`); paused or blocked time is added back |
+| `--tokens N` | `5M` | every model response of the goal's sessions |
+| `--max-sessions N` | 20 | work sessions started |
+| `--session-steps N` | 60 | model requests per session |
+| `--no-progress N` | 3 | sessions in a row without progress before the goal waits for you |
+| `--verify-timeout DUR` | `10m` | how long `verify.sh` may run |
+| `--verify-network` | off | give the verifier's container a network |
+
+When the model server or the sandbox is down, the supervisor waits with back-off
+and health checks; that time does not use up sessions. A goal that runs out of a
+budget **fails**; `atrox goal extend ID --sessions 2 --tokens 1M` adds to it and makes
+the goal active again, then `atrox goal resume ID` carries on.
+
+## Lifecycle
+
+```text
+DRAFT → ACTIVE → WORKING ⇄ SLEEPING / WAITING_ON_JOB → VERIFYING → COMPLETED
+                                         also BLOCKED, FAILED, CANCELLED
+```
+
+| Command | Effect |
+|---|---|
+| `atrox goal list` / `status [ID]` | where goals stand |
+| `atrox goal watch ID` | follow the events as they happen (`--json`: raw lines) |
+| `atrox goal pause ID` | the running supervisor stops its session cleanly; background jobs are stopped |
+| `atrox goal resume ID [--message TEXT]` | carry on after a pause, a block, a crash or a reboot, optionally with a note for the next session |
+| `atrox goal wake ID` | wake a sleeping goal, or one waiting for a job, now |
+| `atrox goal cancel ID` | cancel for good |
+| `atrox goal confirm ID` | complete a goal that has no verifier (`--no-verify`) |
+
+The state is written atomically after every transition, so `atrox goal resume`
+continues after a crash or a reboot. The agent ends a session with
+`sleep(until | duration, reason)` or `wait_for_job(job_id)` when it has nothing to do
+until a timer or a background job; the supervisor wakes it.
+
+## From the terminal UI
+
+| Command | Effect |
+|---|---|
+| `/goal` | list the goals and where they stand |
+| `/goal status ID` | one goal in detail |
+| `/goal new OBJECTIVE [--verify PATH]` | define a goal (a draft) |
+| `/goal start ID` | start a draft and supervise it in the TUI |
+| `/goal resume ID [MESSAGE]` | carry on after a pause or a block, with a note for the next session, supervised in the TUI |
+| `/goal watch ID` | follow a goal another process supervises |
+| `/goal pause ID`, `/goal cancel ID` | pause or cancel (its supervisor is asked) |
+| `/goal wake ID` | wake a sleeping or waiting goal now |
+| `/goal extend ID [--sessions N] [--tokens N] [--time DURATION]` | raise the budget of a goal that ran out of one |
+| `/goal confirm ID` | complete a goal that has no verifier |
+
+`/goal start` and `/goal resume` run the supervisor inside the TUI, with a live panel
+above the prompt: state, sessions, tokens and time left, what a sleeping goal waits
+for, the reason for a block, taint, and the last verifier verdict with the tail of
+its output. Approval requests of the goal's work sessions appear as ordinary cards,
+marked with the goal, so in the TUI a person *can* answer them.
+
+**One writer per workspace.** While a goal runs, the chat is read-only: sending a
+message, `/continue`, `/undo`, `/rewind`, `/compact`, `/trust` and plugin commands
+are refused with a notice; commands that only read still work. Only one goal per
+workspace can be active at a time. If another process (an `atrox goal resume` in
+another terminal) already supervises the goal, the TUI follows it instead of
+starting a second supervisor, and it picks up a goal started elsewhere on its own.
+Closing the TUI pauses a goal it supervises (resume it later with `/goal resume` or
+`atrox goal resume`); a goal it only follows keeps running.
+
+## Writing a good verifier
+
+The verifier trusts two things: the sandbox image, and the workspace contents it
+reads. The workspace is what is being verified, so anything the agent controls can
+make a weak verifier pass.
+
+- Check what you care about, not what is easy: run the tests, compare outputs, check
+  that nothing was deleted.
+- `--pin` every file the agent must not change: tests, fixtures, `conftest.py`,
+  `pytest.ini`, `pyproject.toml`. For a pinned Python file the check also fails when
+  something could be loaded in its place (a same-name package, bytecode, a `.pth`
+  file, `sitecustomize.py`).
+- Run tests by explicit path (`python3 /workspace/tests/test_x.py`,
+  `pytest /workspace/tests/test_x.py`), never by module name.
+- A virtual environment inside the workspace has `.pth` files and fails a pinned
+  check; put what the verifier needs into the sandbox image instead.
+- Keep it deterministic and offline (`--verify-network` only if it must).
+
+Details: [SECURITY.md](../SECURITY.md#other-limits-worth-knowing) and
+[PERMISSIONS.md](../PERMISSIONS.md#goals).
+
+## Safety
+
+A goal's sessions are ordinary sessions with your configuration, rules, mode, trust
+and guardrails. Supervised from the command line, nobody is at the keyboard, so
+questions are answered as in a headless run: denied, unless
+`permissions.unattended = "allow"`. Supervised in the TUI, they are put to you as
+approval cards. Taint is sticky for the goal:
+once one of its sessions is tainted, every later session starts tainted. Do not chat
+in another session of the same workspace while a supervisor works.

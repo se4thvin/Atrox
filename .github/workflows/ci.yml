@@ -78,3 +78,33 @@ jobs:
         run: |
           uv run atrox eval report "$RUNNER_TEMP/evals"
           uv run atrox eval compare "$RUNNER_TEMP/evals" "$RUNNER_TEMP/evals/results.json"
+
+  # The release workflow builds the same way; this catches a broken package (missing
+  # sandbox assets, entry points, README links) before a tag does.
+  package:
+    name: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv and Python
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Build the sdist and the wheel
+        run: uv build
+
+      - name: Check the distributions
+        run: |
+          uv run --no-project python scripts/check_dist.py dist
+          uvx twine@7.0.0 check --strict dist/*
+
+      - name: Install the wheel in a clean environment
+        run: |
+          uv venv --python 3.11 "$RUNNER_TEMP/clean"
+          uv pip install --python "$RUNNER_TEMP/clean/bin/python" dist/*.whl
+          "$RUNNER_TEMP/clean/bin/atrox" --version
+          "$RUNNER_TEMP/clean/bin/atrox" --help > /dev/null
