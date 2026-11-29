@@ -149,6 +149,7 @@ class ProviderConfig(_Section):
         model: Model name to request, or ``None`` to use whatever the server has
             loaded.
         profile: Name of the model profile (tool-call format, sampling defaults).
+            ``auto`` (the default) picks the profile from the model id.
         timeouts: Time limits for one call.
         max_retries: Retries after a retryable failure (0 disables retrying; at
             most ``MAX_RETRIES``, 100).
@@ -158,7 +159,7 @@ class ProviderConfig(_Section):
     base_url: str = Field(default="http://localhost:1234/v1", min_length=1)
     api_key_env: str | None = None
     model: str | None = None
-    profile: str = Field(default="generic", min_length=1)
+    profile: str = Field(default="auto", min_length=1)
     timeouts: TimeoutsConfig = TimeoutsConfig()
     max_retries: int = Field(default=3, ge=0, le=MAX_RETRIES)
 

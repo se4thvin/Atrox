@@ -20,7 +20,10 @@ classifiers = [
 # Kept minimal on purpose. Third-party SDKs arrive with the issue that needs them and
 # stay at the edge (docs/ARCHITECTURE.md §2.6): httpx in providers, mcp in
 # extensions/mcp, textual in tui.
-dependencies = ["pydantic>=2"]
+dependencies = [
+    "httpx>=0.27",
+    "pydantic>=2",
+]
 
 [project.scripts]
 atrox = "atrox.cli.main:main"
