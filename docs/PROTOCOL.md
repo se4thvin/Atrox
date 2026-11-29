@@ -499,7 +499,7 @@ An approval request was answered.
 |---|---|---|---|
 | `approval_id` | string | yes | Id of the request. |
 | `decision` | `"approved"` \| `"denied"` | yes | `"approved"` or `"denied"`. |
-| `by` | string | yes | Who decided: `"user"`, `"policy"`, `"timeout"` or `"interrupt"` (the turn was interrupted while waiting). |
+| `by` | string | yes | Who decided: `"user"`, `"policy"`, `"timeout"`, `"interrupt"` (the turn was interrupted while waiting) or `"error"` (the approval gate failed). |
 | `reason` | string \| null | no | Optional human-readable reason. |
 
 ```json
@@ -600,7 +600,7 @@ A steering message reached the conversation: it is now part of the history.
 
 ### `interrupt.requested`
 
-Someone asked the agent to stop what it is doing (Esc in the TUI).
+Someone asked the agent to stop what it is doing (Esc in the TUI). Published once per turn, however often it is asked.
 
 | Field | Type | Required | Description |
 |---|---|---|---|

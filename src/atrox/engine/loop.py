@@ -33,6 +33,9 @@ There are two ways to stop a running turn, and both leave a valid history:
 
 * :meth:`Agent.interrupt` cancels the model request or tool run in progress. The
   turn ends with reason ``"interrupted"`` and ``run_turn`` *returns* normally.
+  The request is latched on the turn and checked at every safe point, so one
+  that arrives while nothing is running (between a response and its tools)
+  still stops the turn before the next step.
 * Cancelling the task that awaits ``run_turn`` does the same clean-up and then
   lets ``CancelledError`` continue.
 
@@ -54,9 +57,12 @@ How a turn ends
 ``provider_unavailable`` ``INTERRUPTED`` the model server stayed unreachable
 ``loop_guard``           ``FAILED``      the model kept repeating itself
 ``no_progress``          ``FAILED``      the model kept returning nothing usable
-``context_overflow``     ``FAILED``      the request no longer fits the window
+``context_overflow``     ``FAILED``      too long, and no (working) compactor
 ``error``                ``FAILED``      any other failure
 ======================== =============== ==========================================
+
+The loop guard, the step, token and time budgets and the nudge counters are per
+turn: a resumed turn starts with fresh ones.
 
 ``INTERRUPTED`` turns can be continued with :meth:`Agent.resume_turn`; a new
 ``run_turn`` works from every resting state. The limits are fields of
@@ -104,6 +110,7 @@ from atrox.core import (
     StateMachine,
     TextPart,
     ToolCallId,
+    ToolCallPart,
     ToolMessage,
     ToolSpec,
     TurnId,
@@ -112,24 +119,41 @@ from atrox.core import (
 )
 from atrox.engine._async import ChildInterrupted, DeadlineExceeded, run_with_deadline
 from atrox.engine.approval import AllowAll, ApprovalGate
-from atrox.engine.dispatch import DEFAULT_VERBATIM_TOOLS, CallOutcome, ToolDispatcher
+from atrox.engine.compaction import (
+    CompactionRequest,
+    CompactionResult,
+    CompactionTrigger,
+    Compactor,
+)
+from atrox.engine.dispatch import (
+    CANCELLED_TEXT,
+    DEFAULT_VERBATIM_TOOLS,
+    TIME_LIMIT_TEXT,
+    CallOutcome,
+    ToolDispatcher,
+)
 from atrox.engine.guard import (
     GuardAction,
     GuardFinding,
     LoopGuard,
     RepetitionDetector,
     VerifyTracker,
+    constrained_response_note,
     empty_response_note,
     loop_guard_note,
     repetition_note,
+    resume_note,
     truncated_response_note,
     verify_note,
 )
-from atrox.engine.history import History, missing_tool_results
+from atrox.engine.history import History, missing_tool_results, open_tool_calls
 from atrox.engine.prompt import PromptPrefix
 from atrox.engine.sessions import SessionHeader, SessionLog, TurnRecord
 from atrox.engine.states import LOOP_MACHINE_NAME, LoopState, new_loop_machine
 from atrox.events import (
+    CompactionCompleted,
+    CompactionFailed,
+    CompactionStarted,
     ContextBudgetUpdated,
     ErrorEvent,
     Event,
@@ -147,6 +171,7 @@ from atrox.events import (
     SessionStarted,
     SteeringDelivered,
     SteeringQueued,
+    ToolCallCompleted,
     TurnEnded,
     TurnStarted,
     WarningEvent,
@@ -170,9 +195,27 @@ from atrox.providers import (
 )
 from atrox.tools import ToolContext, ToolRegistry
 
-__all__ = ["Agent", "AgentDeps", "TurnResult"]
+__all__ = ["Agent", "AgentDeps", "TurnEndReason", "TurnResult"]
 
 T = TypeVar("T")
+
+TurnEndReason = Literal[
+    "completed",
+    "interrupted",
+    "step_limit",
+    "token_limit",
+    "time_limit",
+    "provider_unavailable",
+    "loop_guard",
+    "no_progress",
+    "context_overflow",
+    "error",
+]
+"""Why a turn ended: the ``reason`` of ``turn.ended`` and of :class:`TurnResult`."""
+
+_MAX_COMPACTION_FAILURES: Final[int] = 2
+# A constrained request the server will not take is refused as a bad request.
+_REFUSAL_STATUS: Final[frozenset[int]] = frozenset({400, 404, 415, 422, 501})
 
 _MS_PER_S: Final[int] = 1000
 _PARSE_STATUS: Final[Mapping[CallStatus, Literal["ok", "repaired", "failed"]]] = MappingProxyType(
@@ -212,6 +255,8 @@ class AgentDeps:
             (``constrained_output``). ``None`` means it is not, unless
             ``EngineConfig.constrained_retry`` forces it.
         approval: Decides whether tool calls may run; ``None`` allows everything.
+        compactor: Shrinks a history that no longer fits (the hook described in
+            ``atrox.engine.compaction``); ``None`` means an overflow ends the turn.
         verify: Tracks edits that were not checked; ``None`` uses the default
             (after ``edit``/``write``, a ``bash`` call or a ``read`` of the file).
         verbatim_tools: Tools whose output the pipeline must not clean.
@@ -228,6 +273,7 @@ class AgentDeps:
     context: ContextConfig = field(default_factory=ContextConfig)
     profile: ModelProfile | None = None
     approval: ApprovalGate | None = None
+    compactor: Compactor | None = None
     verify: VerifyTracker | None = None
     verbatim_tools: frozenset[str] = DEFAULT_VERBATIM_TOOLS
 
@@ -248,7 +294,7 @@ class TurnResult:
     """
 
     turn_id: TurnId
-    reason: str
+    reason: TurnEndReason
     state: LoopState
     steps: int
     text: str = ""
@@ -271,7 +317,7 @@ class TurnResult:
 class _End:
     """Why and how the loop of one turn stopped."""
 
-    reason: str
+    reason: TurnEndReason
     state: LoopState
     detail: str | None = None
 
@@ -293,6 +339,11 @@ class _Turn:
     # One-request overrides, consumed by the next request.
     constrain_tool: str | None = None
     thinking: ThinkingEffort | None = None
+    # The interrupt request of this turn, once there is one. It is the latch the
+    # loop checks at every safe point, so a request is never lost between sections.
+    interrupt: InterruptRequested | None = None
+    # Failed compactions in a row.
+    compaction_failures: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,6 +354,7 @@ class _Response:
     calls: tuple[ToolCallComplete, ...]
     finish: FinishReason
     repetition: bool = False
+    constrained: bool = False
 
 
 class _Parts:
@@ -432,12 +484,15 @@ class Agent:
         self._queued: Final[deque[str]] = deque()
         # The model request or tool run in progress; what `interrupt` cancels.
         self._active: asyncio.Task[Any] | None = None
-        self._turn_id: TurnId | None = None
+        # The turn in progress, if any.
+        self._turn: _Turn | None = None
         self._prefix_tokens: Final[int] = self._provider.count_tokens(
             (self.prefix.system,), self._tools
         )
         # Set to "off" for the session when the server refuses a constrained request.
-        self._constrained_retry: str = _constrained_mode(deps.config, deps.profile)
+        self._constrained_retry: Literal["off", "response_format"] = _constrained_mode(
+            deps.config, deps.profile
+        )
 
     # --- inspection -------------------------------------------------------------------
 
@@ -495,21 +550,30 @@ class Agent:
     def interrupt(self, reason: str | None = None) -> bool:
         """Stop the running turn: cancel the model request or tool run in progress.
 
+        The request is recorded on the turn and honoured at the next safe point even
+        if nothing can be cancelled this instant (the response has just completed,
+        the tools have not started yet): the turn then stops before its next step.
         The history stays valid (every tool call has a result) and ``run_turn``
         returns a result with reason ``"interrupted"``.
 
+        Calling it again for the same turn changes nothing and publishes nothing.
+
         Returns:
-            Whether something was cancelled. ``False`` when no turn is running, or
-            the current step had just finished.
+            ``True`` if a turn is running (it will end as interrupted); ``False``
+            if there is no turn to stop.
         """
-        active, turn_id = self._active, self._turn_id
-        if active is None or turn_id is None or not active.cancel():
+        turn = self._turn
+        if turn is None:
             return False
-        self._bus.publish(
-            InterruptRequested(
-                turn_id=turn_id, during=_DURING.get(self._machine.state, "model"), reason=reason
+        if turn.interrupt is None:
+            turn.interrupt = InterruptRequested(
+                turn_id=turn.turn_id,
+                during=_DURING.get(self._machine.state, "model"),
+                reason=reason,
             )
-        )
+            self._bus.publish(turn.interrupt)
+        if self._active is not None:
+            self._active.cancel()
         return True
 
     # --- turns ------------------------------------------------------------------------
@@ -526,6 +590,12 @@ class Agent:
 
     async def resume_turn(self) -> TurnResult:
         """Carry on without a new user message (after an interrupted turn).
+
+        If the history ends with an assistant message (a response that was
+        interrupted in mid-answer), a ``[system note]`` is appended first: a request
+        must not end on an assistant message, which model servers read as a
+        prefill and several refuse. The turn starts with fresh step, token and
+        time budgets and an empty loop guard.
 
         Raises:
             IllegalTransition: If a turn is already running or the agent is closed.
@@ -577,7 +647,7 @@ class Agent:
             LoopState.AWAITING_MODEL, reason="resume" if first is None else "user message"
         )
         turn = _Turn(turn_id=self._deps.ids.turn_id(), started=self._clock.monotonic())
-        self._turn_id = turn.turn_id
+        self._turn = turn
         self._guard.reset()
         self._verify.reset()
         try:
@@ -590,13 +660,17 @@ class Agent:
                     self._bus.publish(
                         SteeringDelivered(mode="queue", turn_id=turn.turn_id, text=first.text)
                     )
+            elif self._history.messages and isinstance(
+                self._history.messages[-1], AssistantMessage
+            ):
+                self._note(resume_note())
             end = await self._loop(turn)
         except asyncio.CancelledError:
             self._finish(turn, _End("interrupted", LoopState.INTERRUPTED, "the task was cancelled"))
             raise
         except Exception as exc:
             # The boundary of the turn: a bug below must not take the session
-            # down. The history is valid here (the dispatcher closes open calls).
+            # down. `_finish` closes any tool call that is still open.
             self._publish(
                 ErrorEvent(
                     code="engine.internal",
@@ -636,7 +710,8 @@ class Agent:
 
     def _finish(self, turn: _Turn, end: _End) -> TurnResult:
         """Move to the turn's resting state, publish ``turn.ended``, persist the record."""
-        self._turn_id = None
+        self._turn = None
+        self._close_open_calls(turn, end)
         self._machine.transition(end.state, reason=end.reason)
         self._publish(
             TurnEnded(turn_id=turn.turn_id, reason=end.reason, steps=turn.steps, detail=end.detail)
@@ -666,31 +741,75 @@ class Agent:
             output_tokens=turn.output_tokens,
         )
 
+    def _close_open_calls(self, turn: _Turn, end: _End) -> None:
+        """Give every tool call that is still unanswered a result, whatever ended the turn.
+
+        The dispatcher answers its calls itself, also when it is cancelled. But a
+        dispatcher task that is cancelled before its first step never runs, and an
+        interrupt can arrive between the response and the dispatch. This is the
+        last line of the "every call gets a result" rule: it runs at every turn
+        end and does nothing when the history is already valid.
+        """
+        if end.reason == "interrupted":
+            text = CANCELLED_TEXT
+        elif end.reason == "time_limit":
+            text = TIME_LIMIT_TEXT
+        else:
+            text = f"Not run: the turn ended first ({end.reason})."
+        for call in open_tool_calls(self._history.messages):
+            self._append(ToolMessage.from_text(call.id, text, is_error=True))
+            self._publish(
+                ToolCallCompleted(
+                    turn_id=turn.turn_id,
+                    tool_call_id=call.id,
+                    name=call.name,
+                    is_error=True,
+                    content=text,
+                    duration_ms=0,
+                )
+            )
+
+    def _cancel_text(self, turn: _Turn) -> str:
+        """Say why the tool run is being cancelled right now (for the calls' results)."""
+        if turn.interrupt is None and self._clock.monotonic() >= self._deadline(turn):
+            return TIME_LIMIT_TEXT
+        return CANCELLED_TEXT
+
+    def _deadline(self, turn: _Turn) -> float:
+        return turn.started + self._config.max_turn_seconds
+
     # --- the loop ---------------------------------------------------------------------
 
     async def _loop(self, turn: _Turn) -> _End:  # noqa: PLR0911, PLR0912, PLR0915 - one exit per way a turn ends
         config = self._config
         while True:
+            # The safe point: nothing is half-done here.
+            if _interrupt_pending(turn):
+                return _interrupted("between two steps")
             self._deliver_injected(turn)
             cap = self._cap_reached(turn)
             if cap is not None:
                 return cap
+            stopped = await self._compact_if_due(turn)
+            if stopped is not None:
+                return stopped
             turn.steps += 1
             try:
                 response = await self._section(turn, self._request(turn))
             except ChildInterrupted:
-                return _End(
-                    "interrupted", LoopState.INTERRUPTED, "interrupted during the model request"
-                )
+                return _interrupted("during the model request")
             except DeadlineExceeded:
                 return self._time_limit()
             except ContextLengthExceeded as exc:
-                return self._on_context_overflow(exc)
+                stopped = await self._on_context_overflow(turn, exc)
+                if stopped is not None:
+                    return stopped
+                continue
             except (ProviderUnavailable, RateLimited) as exc:
                 self._publish_error("provider.unavailable", exc)
                 return _End("provider_unavailable", LoopState.INTERRUPTED, str(exc))
             except ProviderError as exc:
-                if turn.constrain_tool is not None:
+                if turn.constrain_tool is not None and _is_refusal(exc):
                     # The constrained retry was refused; carry on without it.
                     turn.constrain_tool = None
                     self._constrained_retry = "off"
@@ -704,6 +823,13 @@ class Agent:
                 self._publish_error("provider.error", exc)
                 return _End("error", LoopState.FAILED, str(exc))
             turn.constrain_tool = None
+
+            if _interrupt_pending(turn):
+                # The response completed in the instant it was interrupted. Keep the
+                # answer text the user has seen; its tool calls are not run.
+                if response.message.text.strip() and not response.repetition:
+                    self._append(AssistantMessage(content=_prose(response.message)))
+                return _interrupted("as the model response completed")
 
             if response.repetition:
                 turn.recoveries += 1
@@ -730,12 +856,15 @@ class Agent:
                 try:
                     outcomes = await self._section(
                         turn,
-                        self._dispatcher.run(turn.turn_id, response.calls, self._deliver_result),
+                        self._dispatcher.run(
+                            turn.turn_id,
+                            response.calls,
+                            self._deliver_result,
+                            lambda: self._cancel_text(turn),
+                        ),
                     )
                 except ChildInterrupted:
-                    return _End(
-                        "interrupted", LoopState.INTERRUPTED, "interrupted during a tool call"
-                    )
+                    return _interrupted("during a tool call")
                 except DeadlineExceeded:
                     return self._time_limit()
                 stopped = self._review(turn, outcomes)
@@ -786,6 +915,10 @@ class Agent:
         Appends what is worth keeping of the response (cut-off answer text) first.
         """
         text = response.message.text.strip()
+        if response.constrained:
+            # The answer had to be a tool call. Whatever came instead (JSON the
+            # parser could not read as a call) is not an answer for the user.
+            return constrained_response_note()
         if response.finish is FinishReason.LENGTH:
             if text:
                 self._append(response.message)
@@ -883,25 +1016,130 @@ class Agent:
             f"stopped after {self._config.max_turn_seconds:g} s (engine.max_turn_seconds)",
         )
 
-    def _on_context_overflow(self, exc: ContextLengthExceeded) -> _End:
+    # --- compaction hook (atrox.engine.compaction) --------------------------------------
+
+    def _history_budget(self) -> int:
+        context = self._deps.context
+        return max(0, context.window_tokens - context.output_reserve - self._prefix_tokens)
+
+    async def _compact_if_due(self, turn: _Turn) -> _End | None:
+        """At the safe point: compact when the compactor says the history is too big.
+
+        Returns:
+            The end of the turn if compaction was interrupted or ran into the time
+            cap; ``None`` otherwise (compacted, failed harmlessly, or not due).
+        """
+        compactor = self._deps.compactor
+        if compactor is None or turn.compaction_failures >= _MAX_COMPACTION_FAILURES:
+            return None
+        tokens = self._provider.count_tokens(self._history.messages, ())
+        if not compactor.due(tokens, self._history_budget()):
+            return None
+        return await self._compact(turn, compactor, "threshold")
+
+    async def _on_context_overflow(self, turn: _Turn, exc: ContextLengthExceeded) -> _End | None:
         """Handle a request that no longer fits the context window.
 
-        This is where compaction will hook in (issue #13): move to ``COMPACTING``,
-        rebuild the history, return to ``AWAITING_MODEL`` and retry. Until then the
-        turn stops with a clear message.
+        With a compactor, compact and let the loop make the request again. Without
+        one, or if compaction fails, the turn stops with a clear message.
+
+        Returns:
+            The end of the turn, or ``None`` to retry the request.
         """
         self._publish_error("context.length_exceeded", exc)
+        compactor = self._deps.compactor
+        if compactor is not None:
+            stopped = await self._compact(turn, compactor, "context_exceeded")
+            if stopped is not None:
+                return stopped
+            if turn.compaction_failures == 0:
+                return None
         return _End(
             "context_overflow",
             LoopState.FAILED,
             "the conversation no longer fits the model's context window "
-            f"({self._deps.context.window_tokens} tokens configured); start a new session "
-            "or fork this one from an earlier message",
+            f"({self._deps.context.window_tokens} tokens configured)"
+            + (
+                " and could not be compacted"
+                if compactor is not None
+                else "; start a new session or fork this one from an earlier message"
+            ),
         )
 
+    async def _compact(
+        self, turn: _Turn, compactor: Compactor, trigger: CompactionTrigger
+    ) -> _End | None:
+        """Run the compactor in ``COMPACTING`` and, if it succeeds, swap the history.
+
+        Returns:
+            The end of the turn if the compaction was interrupted or hit the time
+            cap (the history is unchanged); ``None`` otherwise, with the loop back
+            in ``AWAITING_MODEL`` and ``turn.compaction_failures`` saying how it went.
+        """
+        history = self._history.messages
+        before = self._provider.count_tokens(history, ())
+        self._machine.transition(LoopState.COMPACTING, reason=trigger)
+        self._publish(CompactionStarted(trigger=trigger, tokens_before=before))
+        started = self._clock.monotonic()
+        request = CompactionRequest(
+            turn_id=turn.turn_id,
+            trigger=trigger,
+            prefix=self.prefix,
+            history=history,
+            history_tokens=before,
+            history_budget_tokens=self._history_budget(),
+        )
+        failure: str | None = None
+        result: CompactionResult | None = None
+        try:
+            result = await self._section(turn, compactor.compact(request))
+        except ChildInterrupted:
+            return _interrupted("during compaction")
+        except DeadlineExceeded:
+            return self._time_limit()
+        except Exception as exc:
+            # The compactor is a boundary like a tool: its failure is reported and
+            # the turn goes on with the history it had.
+            failure = f"{type(exc).__name__}: {exc}"
+        if result is None:
+            failure = failure or "the compactor returned no history"
+        elif open_tool_calls(tuple(result.messages)):
+            failure = "the compacted history has unanswered tool calls"
+        if failure is not None or result is None:
+            turn.compaction_failures += 1
+            self._publish(
+                CompactionFailed(
+                    reason=failure or "failed", consecutive_failures=turn.compaction_failures
+                )
+            )
+        else:
+            messages = tuple(result.messages)
+            self._history.replace(messages)
+            if self._log is not None:
+                self._log.append_compaction(messages)
+            turn.compaction_failures = 0
+            self._publish(
+                CompactionCompleted(
+                    tokens_before=before,
+                    tokens_after=self._provider.count_tokens(messages, ()),
+                    summary_tokens=result.summary_tokens,
+                    duration_ms=_ms(self._clock.monotonic() - started),
+                )
+            )
+        self._machine.transition(LoopState.AWAITING_MODEL, reason="compaction finished")
+        return None
+
     async def _section(self, turn: _Turn, work: Coroutine[Any, Any, T]) -> T:
-        """Run one interruptible piece of the turn, bounded by the turn's time cap."""
-        remaining = turn.started + self._config.max_turn_seconds - self._clock.monotonic()
+        """Run one interruptible piece of the turn, bounded by the turn's time cap.
+
+        Raises:
+            ChildInterrupted: The turn was interrupted, before or while ``work`` ran.
+            DeadlineExceeded: The turn's time cap passed while ``work`` ran.
+        """
+        if _interrupt_pending(turn):
+            work.close()  # never started; closing it avoids a "never awaited" warning
+            raise ChildInterrupted("interrupted before the next step")
+        remaining = self._deadline(turn) - self._clock.monotonic()
         try:
             return await run_with_deadline(self._clock, work, remaining, started=self._activate)
         finally:
@@ -938,9 +1176,7 @@ class Agent:
                 window_tokens=context.window_tokens,
                 prefix_tokens=self._prefix_tokens,
                 history_tokens=history_tokens,
-                history_budget_tokens=max(
-                    0, context.window_tokens - context.output_reserve - self._prefix_tokens
-                ),
+                history_budget_tokens=self._history_budget(),
             )
         )
         self._publish(
@@ -1041,6 +1277,7 @@ class Agent:
             calls=() if repetition else tuple(calls),
             finish=finish,
             repetition=repetition,
+            constrained=settings.response_format is not None,
         )
 
     def _detector(self) -> RepetitionDetector:
@@ -1126,7 +1363,37 @@ def _ms(seconds: float) -> int:
     return max(0, round(seconds * _MS_PER_S))
 
 
-def _constrained_mode(config: EngineConfig, profile: ModelProfile | None) -> str:
+def _interrupt_pending(turn: _Turn) -> bool:
+    """Whether an interrupt was requested for ``turn``.
+
+    A function, so that a type checker does not assume the answer still holds
+    after an ``await``: ``Agent.interrupt`` sets the latch from another task.
+    """
+    return turn.interrupt is not None
+
+
+def _interrupted(when: str) -> _End:
+    return _End("interrupted", LoopState.INTERRUPTED, f"interrupted {when}")
+
+
+def _prose(message: AssistantMessage) -> tuple[AssistantContentPart, ...]:
+    """The parts of ``message`` without its tool calls."""
+    return tuple(part for part in message.content if not isinstance(part, ToolCallPart))
+
+
+def _is_refusal(exc: ProviderError) -> bool:
+    """Whether a failed constrained request was refused for being constrained.
+
+    A bad-request status (or none at all: an error reported inside the stream)
+    means the server does not take the request; anything else (credentials, a
+    server fault) has nothing to do with the constraint.
+    """
+    return exc.status_code is None or exc.status_code in _REFUSAL_STATUS
+
+
+def _constrained_mode(
+    config: EngineConfig, profile: ModelProfile | None
+) -> Literal["off", "response_format"]:
     """Return how malformed-call retries are constrained: ``response_format`` or ``off``.
 
     The engine setting wins when it is explicit; ``auto`` follows the profile.

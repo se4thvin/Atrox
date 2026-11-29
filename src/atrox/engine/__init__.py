@@ -9,6 +9,7 @@ The agent loop, tool dispatch, loop guards and the session store.
 * ``dispatch``: tool calls through approval, execution and the output pipeline.
 * ``guard``: loop guard, repeated-text detection, verify tracking, model notes.
 * ``sessions``: the append-only JSONL session store (create, resume, fork).
+* ``compaction``: the ``Compactor`` hook the context layer plugs into.
 * ``loop``: :class:`Agent`, which ties them together.
 
 The names below are the public API of the layer; import them from ``atrox.engine``.
@@ -21,9 +22,16 @@ from atrox.engine.approval import (
     ApprovalRequest,
     ApprovalVerdict,
 )
+from atrox.engine.compaction import (
+    CompactionRequest,
+    CompactionResult,
+    CompactionTrigger,
+    Compactor,
+)
 from atrox.engine.dispatch import (
     CANCELLED_TEXT,
     DEFAULT_VERBATIM_TOOLS,
+    TIME_LIMIT_TEXT,
     CallOutcome,
     ToolDispatcher,
 )
@@ -39,8 +47,13 @@ from atrox.engine.guard import (
     VerifyTracker,
     call_signature,
 )
-from atrox.engine.history import LOST_RESULT_TEXT, History, missing_tool_results
-from atrox.engine.loop import Agent, AgentDeps, TurnResult
+from atrox.engine.history import (
+    LOST_RESULT_TEXT,
+    History,
+    missing_tool_results,
+    open_tool_calls,
+)
+from atrox.engine.loop import Agent, AgentDeps, TurnEndReason, TurnResult
 from atrox.engine.prompt import (
     DEFAULT_SYSTEM_PROMPT,
     EmptySlot,
@@ -79,6 +92,7 @@ __all__ = [
     "LOST_RESULT_TEXT",
     "NOTE_PREFIX",
     "SESSION_FORMAT_VERSION",
+    "TIME_LIMIT_TEXT",
     "TOOL_CALL_TRANSITIONS",
     "Agent",
     "AgentDeps",
@@ -88,6 +102,10 @@ __all__ = [
     "ApprovalRequest",
     "ApprovalVerdict",
     "CallOutcome",
+    "CompactionRequest",
+    "CompactionResult",
+    "CompactionTrigger",
+    "Compactor",
     "EmptySlot",
     "GuardAction",
     "GuardFinding",
@@ -104,6 +122,7 @@ __all__ = [
     "StoredSession",
     "ToolCallState",
     "ToolDispatcher",
+    "TurnEndReason",
     "TurnRecord",
     "TurnResult",
     "VerifyTracker",
@@ -112,4 +131,5 @@ __all__ = [
     "missing_tool_results",
     "new_loop_machine",
     "new_tool_call_machine",
+    "open_tool_calls",
 ]

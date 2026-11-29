@@ -780,7 +780,8 @@ class ApprovalResolved(Event):
         approval_id: Id of the request.
         decision: ``"approved"`` or ``"denied"``.
         by: Who decided: ``"user"``, ``"policy"``, ``"timeout"`` or
-            ``"interrupt"`` (the turn was interrupted while waiting).
+            ``"interrupt"`` (the turn was interrupted while waiting) or ``"error"``
+            (the approval gate failed).
         reason: Optional human-readable reason.
     """
 

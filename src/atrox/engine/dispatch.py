@@ -16,11 +16,14 @@ decision can depend on what the earlier calls did. The one exception: when
 ``EngineConfig.parallel_read_only_tools`` is on and *every* call of the response
 is valid and read-only, they are all approved first and then run at the same time.
 
-Whatever happens, **every call gets exactly one result**, delivered to the
-``deliver`` callback in call order: on an interrupt, the calls that did not finish
-get :data:`CANCELLED_TEXT`; if the dispatcher itself fails, they get an error
-text. That is what keeps the history valid (each tool call answered) on every
-path.
+Whatever happens once the dispatcher runs, **every call gets exactly one result**,
+delivered to the ``deliver`` callback in call order: when it is cancelled, the
+calls that did not finish get the text of the ``cancel_text`` callback (the loop
+knows whether the user or the time cap stopped the turn); if the dispatcher
+itself fails, they get an error text. A dispatcher that is cancelled before its
+first step never runs at all, so the loop closes whatever is still open when the
+turn ends (``Agent._close_open_calls``); between the two, the history is valid
+(each tool call answered) on every path.
 
 A ``state.changed`` event is not published per tool call: the ``tool.*`` events
 carry the same information, with the call id.
@@ -72,12 +75,16 @@ __all__ = [
     "ERROR_INTERNAL",
     "ERROR_INVALID_CALL",
     "ERROR_TIMEOUT",
+    "TIME_LIMIT_TEXT",
     "CallOutcome",
     "ToolDispatcher",
 ]
 
 CANCELLED_TEXT: Final[str] = "Cancelled by user."
 """Result of a tool call that an interrupt stopped (or kept from starting)."""
+
+TIME_LIMIT_TEXT: Final[str] = "Stopped: the turn reached its time limit."
+"""Result of a tool call that the turn's wall-clock cap stopped."""
 
 DEFAULT_VERBATIM_TOOLS: Final[frozenset[str]] = frozenset({"read"})
 """Tools whose output is file content: capped, but never cleaned or collapsed."""
@@ -173,12 +180,20 @@ class ToolDispatcher:
         turn_id: TurnId,
         calls: Sequence[ToolCallComplete],
         deliver: Callable[[CallOutcome], None],
+        cancel_text: Callable[[], str] | None = None,
     ) -> tuple[CallOutcome, ...]:
         """Run ``calls`` and hand each outcome to ``deliver``, in call order.
 
         ``deliver`` is called exactly once per call, also when this coroutine is
         cancelled or fails (the unfinished calls then get a cancelled or error
         outcome before the exception continues).
+
+        Args:
+            turn_id: The turn the calls belong to.
+            calls: The calls of one model response, in order.
+            deliver: Receives each outcome.
+            cancel_text: Asked, at the moment of a cancellation, for the result
+                text of the calls it stops; ``None`` uses :data:`CANCELLED_TEXT`.
 
         Returns:
             The outcomes, in call order.
@@ -211,7 +226,8 @@ class ToolDispatcher:
                         await self._execute(turn_id, record)
                     flush()
         except asyncio.CancelledError:
-            self._abandon(turn_id, records, CANCELLED_TEXT, ERROR_CANCELLED)
+            text = CANCELLED_TEXT if cancel_text is None else cancel_text()
+            self._abandon(turn_id, records, text, ERROR_CANCELLED)
             flush()
             raise
         except Exception as exc:
@@ -270,7 +286,7 @@ class ToolDispatcher:
             arguments=call.parsed,
             touched_paths=tuple(tool.touches_paths(call.parsed, self._context.workspace_root)),
         )
-        verdict = await self._gate.check(request)
+        verdict = await self._check(request)
         if verdict.outcome is ApprovalOutcome.ASK:
             verdict = await self._ask(request, record)
         if verdict.outcome is ApprovalOutcome.ALLOW:
@@ -298,6 +314,16 @@ class ToolDispatcher:
         )
         result = await self._processed(ToolResult.error(text, error_kind=ERROR_DENIED), call.name)
         self._finish(turn_id, record, result, started=None)
+
+    async def _check(self, request: ApprovalRequest) -> ApprovalVerdict:
+        """Ask the gate, bounded like every external call (a policy may run hooks)."""
+        timeout_s = self._config.approval_timeout_s
+        try:
+            return await run_with_deadline(self._clock, self._gate.check(request), timeout_s)
+        except DeadlineExceeded:
+            return ApprovalVerdict.deny(
+                f"the approval check did not answer within {timeout_s:g} s", by="timeout"
+            )
 
     async def _ask(self, request: ApprovalRequest, record: _Record) -> ApprovalVerdict:
         """Wait for a person's decision, with the loop in ``AWAITING_APPROVAL``."""
@@ -332,6 +358,17 @@ class ToolDispatcher:
             self._bus.publish(
                 ApprovalResolved(
                     approval_id=approval_id, decision="denied", by="interrupt", reason="interrupted"
+                )
+            )
+            raise
+        except Exception as exc:
+            # The request must not stay open in a front end when the gate breaks.
+            self._bus.publish(
+                ApprovalResolved(
+                    approval_id=approval_id,
+                    decision="denied",
+                    by="error",
+                    reason=f"{type(exc).__name__}: {exc}",
                 )
             )
             raise

@@ -33,9 +33,11 @@ __all__ = [
     "RepetitionDetector",
     "VerifyTracker",
     "call_signature",
+    "constrained_response_note",
     "empty_response_note",
     "loop_guard_note",
     "repetition_note",
+    "resume_note",
     "truncated_response_note",
     "verify_note",
 ]
@@ -325,6 +327,22 @@ def empty_response_note() -> str:
     return (
         f"{NOTE_PREFIX}Your last response contained no answer and no tool call. Call a "
         "tool to continue the task, or reply with your final answer."
+    )
+
+
+def constrained_response_note() -> str:
+    """Tell the model that an answer that had to be a tool call was not one."""
+    return (
+        f"{NOTE_PREFIX}Your last response had to be a single tool call and was not. "
+        "Call the tool now, with arguments that match its schema."
+    )
+
+
+def resume_note() -> str:
+    """Tell the model that its last response was cut short and it should carry on."""
+    return (
+        f"{NOTE_PREFIX}Your last response was interrupted before it was finished. "
+        "Continue the task from where you stopped; do not repeat what you already said."
     )
 
 

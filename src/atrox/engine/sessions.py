@@ -13,6 +13,9 @@ process: the frozen prompt prefix, every message, and a few facts per turn.
 * ``message``: one message of the history with its index (0, 1, 2, ...).
 * ``turn``: written when a turn ends: its id, why it ended, the loop state, steps,
   token counts and the event sequence number the next event will get.
+* ``compaction``: the history was compacted (``atrox.engine.compaction``): the
+  complete new history. It replaces every message before it, and the messages
+  after it are numbered on from its length.
 * ``end``: written when the session is closed: the reason and, again, the next
   event sequence number.
 
@@ -22,7 +25,10 @@ close. After a crash they are those of the last finished turn, and events of the
 unfinished one may have been published since: a composition root that also has
 the session's trace should continue from whichever is higher.
 
-Lines with an unknown ``record`` tag are skipped, so later versions can add kinds.
+A line with any other ``record`` tag is an error, not something to skip: a record
+kind this version does not know may change what the history is (as ``compaction``
+does), and loading the wrong conversation silently is worse than refusing. New
+kinds therefore come with a new format version.
 
 Crash safety
 ------------
@@ -51,10 +57,15 @@ into a new file with a new id, recording where it came from. The original is not
 touched. Because the prefix and the copied messages are byte-identical, a fork
 reuses the model server's prompt cache up to the fork point.
 
-These classes block on file I/O for a few lines at a time; the engine calls them
-inline (appends) and from ``asyncio.to_thread`` (``fsync``).
+These classes block on file I/O for a few lines at a time, and for one ``fsync``
+per turn. The engine calls them inline: the turn-end ``fsync`` also has to happen
+on the cancellation path, where nothing can be awaited.
+
+A write that fails (disk full) is undone: the file is cut back to the end of
+the last complete line and the error is raised, so the file stays loadable.
 """
 
+import contextlib
 import json
 import os
 import re
@@ -231,6 +242,21 @@ class SessionLog:
             }
         )
 
+    def append_compaction(self, messages: Sequence[Message]) -> None:
+        """Append a record saying that ``messages`` is now the whole history.
+
+        Raises:
+            SessionError: If the log is closed.
+            OSError: If the file cannot be written.
+        """
+        self._write(
+            {
+                "record": "compaction",
+                "messages": [message.model_dump(mode="json") for message in messages],
+            }
+        )
+        self._message_count = len(messages)
+
     def append_end(self, reason: str, next_seq: int) -> None:
         """Append the record of the session being closed.
 
@@ -271,8 +297,17 @@ class SessionLog:
             raise SessionError(f"session log {self.path.name} is closed")
         # One write per line, then a flush: a crash leaves whole lines plus at
         # most one torn one, which loading ignores.
-        handle.write(canonical_json(record).encode("utf-8") + _NEWLINE)
-        handle.flush()
+        data = canonical_json(record).encode("utf-8") + _NEWLINE
+        good = handle.tell()
+        try:
+            handle.write(data)
+            handle.flush()
+        except OSError:
+            # Part of the line may be on disk. Cut it off again, or the next
+            # append would follow it and the file could not be loaded.
+            with contextlib.suppress(OSError):
+                handle.truncate(good)
+            raise
 
 
 class SessionStore:
@@ -460,7 +495,7 @@ def _header_line(header: SessionHeader) -> bytes:
     )
 
 
-def _parse(data: bytes, name: str) -> StoredSession:
+def _parse(data: bytes, name: str) -> StoredSession:  # noqa: PLR0912 - one branch per record kind
     """Decode the bytes of a session file."""
     pieces = data.split(_NEWLINE)
     torn = bool(pieces[-1])
@@ -490,8 +525,13 @@ def _parse(data: bytes, name: str) -> StoredSession:
             elif kind == "turn":
                 turns.append(_read_turn(record))
                 next_seq = turns[-1].next_seq
+            elif kind == "compaction":
+                compacted: Sequence[Any] = record["messages"]
+                messages = [_MESSAGE.validate_python(item) for item in compacted]
             elif kind == "end":
                 next_seq = _int(record, "next_seq")
+            else:
+                raise ValueError(f"unknown record kind {kind!r} (written by a newer version?)")
         except (ValueError, KeyError, TypeError, ValidationError, SerializationError) as exc:
             raise SessionError(f"{name}:{number}: {_describe(exc)}") from exc
     if header is None:

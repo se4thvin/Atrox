@@ -7,7 +7,6 @@ timeout measured on the injected ``Clock`` (so tests drive time with a
 """
 
 import asyncio
-import contextlib
 from collections.abc import Callable, Coroutine
 from typing import Any, TypeVar
 
@@ -86,9 +85,11 @@ async def run_with_deadline(
         await settle(task)
         raise
     finally:
+        # No await here: the caller may be cancelled at any await point, and a
+        # cancellation that lands during clean-up must not be lost. The timer
+        # finishes on its own in the next loop iteration.
         timer.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await _finished(timer)
+        timer.add_done_callback(_retrieve)
     if not task.done():
         task.cancel()
         if await settle(task):
@@ -100,9 +101,7 @@ async def run_with_deadline(
     return task.result()
 
 
-async def _finished(timer: "asyncio.Future[None]") -> None:
-    """Let a cancelled timer task run its clean-up, without waiting for anything else."""
-    if not timer.done():
-        await asyncio.sleep(0)
-    if timer.done() and not timer.cancelled():
+def _retrieve(timer: "asyncio.Future[None]") -> None:
+    """Mark a finished timer's outcome as seen, so nothing is logged about it."""
+    if not timer.cancelled():
         timer.exception()

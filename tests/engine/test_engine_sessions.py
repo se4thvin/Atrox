@@ -214,13 +214,13 @@ def test_damage_anywhere_else_is_an_error(tmp_path: Path, damage: Any, problem: 
         store.load(SESSION)
 
 
-def test_unknown_record_kinds_and_blank_lines_are_skipped(tmp_path: Path) -> None:
+def test_blank_lines_are_skipped(tmp_path: Path) -> None:
     store = SessionStore(tmp_path)
     log = store.create(header())
     log.append_message(CONVERSATION[0])
     log.close()
     path = store.path(SESSION)
-    path.write_bytes(path.read_bytes() + b'{"record":"compaction","summary":"..."}\n\n')
+    path.write_bytes(path.read_bytes() + b"\n\n")
 
     assert store.load(SESSION).messages == CONVERSATION[:1]
 
