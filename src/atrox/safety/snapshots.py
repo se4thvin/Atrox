@@ -144,6 +144,9 @@ DEFAULT_EXCLUDES: Final[tuple[str, ...]] = (
     ".agent/log/",
     ".agent/progress.md",
     ".agent/inbox/",
+    # What the agent learned: an undo of the work must not delete a fact.
+    ".agent/notes/",
+    ".agent/MEMORY.md",
 )
 """What snapshots leave out unless the user's configuration says otherwise."""
 _CONFIG_MARK: Final[str] = "# --- managed by atrox: do not edit below ---"
@@ -353,6 +356,16 @@ class _Change:
 class _Taken:
     id: SnapshotId
     commit: str
+    tree: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class _Staged:
+    """The work tree as staged for a snapshot: its tree and what was staged."""
+
+    tree: str
+    counted: frozenset[str]
+    warnings: tuple[str, ...]
 
 
 def workspace_id_for(workspace: Path) -> str:
@@ -484,7 +497,10 @@ class SnapshotStore:
 
         Returns:
             The id of the new snapshot. :meth:`list` gives its details, including any
-            warnings about files that could not be read.
+            warnings about files that could not be read. A ``STEP`` snapshot whose
+            content equals the latest snapshot's (also a ``STEP``) is not stored
+            again: that snapshot's id is returned, so undo never lands on a state
+            that is the same as the one before it.
 
         Raises:
             SnapshotError: If git fails or times out.
@@ -494,7 +510,19 @@ class SnapshotStore:
         if details.kind is SnapshotKind.PRE_RESTORE:
             raise SnapshotError("PRE_RESTORE snapshots are taken by restore() only")
         async with self._locked():
-            return (await self._take(reason, details, details.kind, None)).id
+            staged = await self._stage_tree()
+            if details.kind is SnapshotKind.STEP:
+                snapshots = await self._all()
+                latest = snapshots[-1] if snapshots else None
+                if (
+                    latest is not None
+                    and latest.kind is SnapshotKind.STEP
+                    and latest.tree == staged.tree
+                ):
+                    # Nothing changed since the last step snapshot: the step in
+                    # between wrote nothing, so there is nothing to undo for it.
+                    return latest.id
+            return (await self._record(staged, reason, details, details.kind, None)).id
 
     async def list(self, session: SessionId | None = None) -> tuple[Snapshot, ...]:
         """Return the stored snapshots, oldest first.
@@ -598,14 +626,24 @@ class SnapshotStore:
         return await self.rewind(1, session, meta=meta)
 
     async def rewind(
-        self, steps: int, session: SessionId | None = None, *, meta: SnapshotMeta | None = None
+        self,
+        steps: int,
+        session: SessionId | None = None,
+        *,
+        meta: SnapshotMeta | None = None,
+        force: bool = False,
     ) -> RestoreResult:
         """Undo the last ``steps`` write steps in one restore.
+
+        Step snapshots with the same content as the workspace has now are passed
+        over (the steps after them wrote nothing), so an undo always changes the
+        workspace when it can.
 
         Args:
             steps: How many write steps to go back (at least 1).
             session: Only count this session's steps; ``None`` counts all.
             meta: Recorded on the pre-restore snapshot.
+            force: As for :meth:`restore`; only for a restore a person asked for.
 
         Raises:
             NothingToUndo: If fewer than ``steps`` steps can be undone; its
@@ -615,13 +653,24 @@ class SnapshotStore:
         if steps < 1:
             raise SnapshotError(f"rewind needs a positive step count, got {steps}")
         async with self._locked():
-            targets = undo_targets(await self._all(), session)
+            staged = await self._stage_tree()
+            targets = list(undo_targets(await self._all(), session))
+            while targets and targets[0].tree == staged.tree:
+                targets.pop(0)
             if len(targets) < steps:
                 raise NothingToUndo(
                     f"asked to undo {steps} step(s) but only {len(targets)} can be undone",
                     available=len(targets),
                 )
-            return await self._restore(targets[steps - 1], None, meta)
+            target = targets[steps - 1]
+            before = await self._record(
+                staged,
+                f"before restore to {target.id}",
+                meta if meta is not None else SnapshotMeta(),
+                SnapshotKind.PRE_RESTORE,
+                target.id,
+            )
+            return await self._restore(target, None, meta, force=force, before=before)
 
     async def gc(self, policy: RetentionPolicy | None = None) -> GcReport:
         """Drop snapshots the retention policy no longer keeps and reclaim the space.
@@ -825,6 +874,11 @@ class SnapshotStore:
         restored_to: SnapshotId | None,
     ) -> _Taken:
         """Snapshot the work tree; the caller holds the lock."""
+        staged = await self._stage_tree()
+        return await self._record(staged, reason, meta, kind, restored_to)
+
+    async def _stage_tree(self) -> "_Staged":
+        """Bring the index in line with the work tree and write its tree object."""
         # The search for links and git's listing run side by side. The listing uses
         # the links known from the last snapshot; if the search finds a different
         # set (and links are excluded on this platform), it is listed once more.
@@ -873,8 +927,18 @@ class SnapshotStore:
         ]
         warnings = await self._stage(stage) if stage else ()
         tree = (await self._git.run("write-tree")).stdout.decode("ascii").strip()
+        return _Staged(tree=tree, counted=frozenset({*stage, *dropped}), warnings=warnings)
 
-        counted = {*stage, *dropped}
+    async def _record(
+        self,
+        staged: "_Staged",
+        reason: str,
+        meta: SnapshotMeta,
+        kind: SnapshotKind,
+        restored_to: SnapshotId | None,
+    ) -> _Taken:
+        """Store the staged tree as a snapshot; the caller holds the lock."""
+        tree, counted, warnings = staged.tree, staged.counted, staged.warnings
         snapshot_id = SnapshotId(f"snap_{self._ids.ulid()}")
         now = self._clock.now()
         record: dict[str, Any] = {
@@ -905,7 +969,7 @@ class SnapshotStore:
             "--stdin",
             stdin=f"create {_SNAPSHOT_REFS}{snapshot_id} {commit}\n".encode(),
         )
-        return _Taken(snapshot_id, commit)
+        return _Taken(snapshot_id, commit, tree)
 
     async def _stage(self, paths: Sequence[str]) -> tuple[str, ...]:
         """Bring the index entries of ``paths`` in line with the work tree.
@@ -1079,14 +1143,19 @@ class SnapshotStore:
         meta: SnapshotMeta | None,
         *,
         force: bool = False,
+        before: _Taken | None = None,
     ) -> RestoreResult:
-        """Restore ``target``; the caller holds the lock."""
-        before = await self._take(
-            f"before restore to {target.id}",
-            meta if meta is not None else SnapshotMeta(),
-            SnapshotKind.PRE_RESTORE,
-            target.id,
-        )
+        """Restore ``target``; the caller holds the lock.
+
+        ``before`` is the pre-restore snapshot if the caller has taken it already.
+        """
+        if before is None:
+            before = await self._take(
+                f"before restore to {target.id}",
+                meta if meta is not None else SnapshotMeta(),
+                SnapshotKind.PRE_RESTORE,
+                target.id,
+            )
         try:
             await self._clear_the_way(before, target, paths, force=force)
             if paths is None:

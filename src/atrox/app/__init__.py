@@ -10,14 +10,24 @@ together. The only place that constructs concrete cross-layer dependencies.
 * ``sessions``: listing, finding and forking stored sessions.
 * ``trust``: the projects the user has trusted (``atrox trust``).
 * ``sandboxctl``: Docker checks and the ``atrox sandbox`` operations.
-* ``doctor``: the checks of ``atrox doctor``.
+* ``doctor`` and ``checks``: the checks of ``atrox doctor``.
+* ``parts``: the extension hook (:class:`SessionParts`, :class:`Contribution`).
+* ``standard``: the extensions every session gets: ``memoryctl`` (``.agent/``
+  memory), ``skillsctl`` (Agent Skills and ``AGENTS.md``), ``safetyctl``
+  (snapshots before write steps, undo, the audit log) and ``mcpctl`` (MCP servers
+  behind ``tool_search``/``call_tool``). Each also holds the operations of its
+  ``atrox`` subcommands.
 
 Front ends (``cli``, ``tui``) import from here and from ``atrox.core`` /
 ``atrox.events``; they do not construct providers, backends or agents themselves.
 """
 
 from atrox.app.doctor import CheckResult, CheckStatus, run_doctor
+from atrox.app.mcpctl import TrustOutcome
+from atrox.app.memoryctl import MemoryOverview
+from atrox.app.parts import McpServerState, SkillsSummary
 from atrox.app.paths import AppPaths, workspace_key
+from atrox.app.safetyctl import RewindOutcome, SnapshotsOverview
 from atrox.app.sandboxctl import (
     DockerInfo,
     check_docker,
@@ -58,6 +68,7 @@ from atrox.app.trust import (
     fingerprint,
     read_project_config,
 )
+from atrox.engine import QueuedMessage
 
 __all__ = [
     "SESSION_MACHINE_NAME",
@@ -68,13 +79,20 @@ __all__ = [
     "Contribution",
     "DockerInfo",
     "Extension",
+    "McpServerState",
+    "MemoryOverview",
     "Notice",
+    "QueuedMessage",
+    "RewindOutcome",
     "ServerProber",
     "Session",
     "SessionParts",
     "SessionState",
     "SessionSummary",
+    "SkillsSummary",
+    "SnapshotsOverview",
     "StatusCallback",
+    "TrustOutcome",
     "TrustState",
     "TrustStore",
     "TrustedProject",

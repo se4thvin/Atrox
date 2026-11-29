@@ -224,6 +224,8 @@ async def _run_job(
         env=runtime.env,
         wiring=runtime.wiring,
         project_permissions=settings.loaded.project_permissions,
+        # Project skills load only for a project the user trusted.
+        project_trusted=settings.loaded.project_trusted,
         # Headless: nobody can be asked. What needs approval is denied with a
         # message telling the model so (`permissions.unattended` can change that).
         responder=None,

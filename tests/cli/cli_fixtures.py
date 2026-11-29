@@ -51,7 +51,14 @@ class Cli:
         return self.tmp_path / "home"
 
     def runtime(self) -> Runtime:
-        env = {"ATROX_PATHS__HOME": str(self.home), "ATROX_PROVIDER__MODEL": "qwen3-test"}
+        env = {
+            "ATROX_PATHS__HOME": str(self.home),
+            "ATROX_PROVIDER__MODEL": "qwen3-test",
+            # Off unless a test turns them on: both change the prompt and the tool
+            # list, and skills are also read from the user's home directory.
+            "ATROX_MEMORY__ENABLED": "false",
+            "ATROX_SKILLS__ENABLED": "false",
+        }
         env.update(self.env)
         return Runtime(
             env=env,

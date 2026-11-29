@@ -33,8 +33,16 @@ atrox --resume <session> [-p "..."]               # continue any stored session
 atrox sessions list | show <id> | fork <id>       # stored sessions (~/.atrox/sessions)
 atrox config show --sources                       # the effective configuration and where each value comes from
 atrox sandbox up | down | status | shell          # the per-project sandbox container
-atrox trust [DIR] | --list | --revoke [DIR]       # trust a project's .atrox/config.toml
+atrox trust [DIR] | --list | --revoke [DIR]       # trust a project's .atrox/config.toml (and its skills)
+atrox undo | rewind N                             # take back the agent's last (N) write steps
+atrox snapshots list | diff <id> [<id>]           # the snapshots taken before each write step
+atrox audit verify                                # check the hash chain of ~/.atrox/audit
+atrox mcp list [--probe] | import <tool> | trust [NAME] | login NAME   # MCP servers (~/.atrox/mcp.json)
+atrox memory show | garden [--apply]              # the workspace's memory in .agent/
+atrox skills list                                 # Agent Skills a session here would have
 ```
+
+Sessions use memory (`.agent/`), the project's `AGENTS.md`, Agent Skills (`~/.atrox/skills`, `~/.agents/skills`, `~/.claude/skills`; a project's own only once it is trusted), and the MCP servers of `~/.atrox/mcp.json` (a project's `.mcp.json` servers only after `atrox mcp trust` approves their exact definition). MCP tools are found with `tool_search` and run through `call_tool`, so the tool list never changes during a session.
 
 Useful options: `--model`, `--base-url`, `--provider chat_completions|anthropic`, `--sandbox docker|host`, `--workspace DIR`, `--max-steps N`, and `--no-guardrails`. Exit codes of `-p`: `0` done, `1` failed, `2` usage or startup error, `3` stopped at a limit (resumable), `130` interrupted. Ctrl+C once stops the turn cleanly; twice quits. Either way the session can be resumed.
 

@@ -268,3 +268,23 @@ def test_report_and_compare_of_missing_results(tmp_path: Path) -> None:
     (tmp_path / "broken" / "results.json").write_text("[]", encoding="utf-8")
     assert run_replay(cli, tmp_path / "broken", "--resume") == 2
     assert "schema version" in cli.err
+
+
+def test_the_users_own_configuration_does_not_reach_the_runs(tmp_path: Path) -> None:
+    cli = Cli(tmp_path)
+    # Plan mode would deny the replays' file writes; an evaluation ignores it.
+    cli.write_user_config('[permissions]\nmode = "plan"\n')
+    assert run_replay(cli, tmp_path / "out") == 0, cli.err
+    assert (tmp_path / "out" / "home" / "user").is_dir()
+
+
+def test_an_eval_home_is_used_when_asked_for(tmp_path: Path) -> None:
+    cli = Cli(tmp_path)
+    home = tmp_path / "eval-home"
+    home.mkdir()
+    (home / "config.toml").write_text('[permissions]\nmode = "plan"\n', encoding="utf-8")
+    assert run_replay(cli, tmp_path / "out", "--eval-home", str(home), "--no-fail") == 0
+    results = load_results(tmp_path / "out")
+    assert {run.status for run in results.runs} == {"failed"}  # plan mode applied
+    assert list((home / "traces").glob("*.metrics.jsonl"))
+    assert not (tmp_path / "out" / "home").exists()
