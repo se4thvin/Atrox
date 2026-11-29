@@ -219,7 +219,8 @@ class Watchdog:
                 caller can persist it.
             first_wait_s: The first wait instead of ``settings.first_wait_s``: a caller
                 whose work failed again right after the server came back carries its
-                back-off on instead of starting over (the terminal UI, per turn).
+                back-off on instead of starting over (the terminal UI, per turn; the
+                supervisor, for a verifier that keeps failing to run).
 
         Returns:
             ``None`` once everything answers, else the latest problem (the wait was

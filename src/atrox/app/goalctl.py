@@ -68,7 +68,6 @@ from atrox.core import (
     ProviderError,
     SandboxError,
     SystemClock,
-    atomic_write_bytes,
 )
 from atrox.core.fsutil import FileWitness
 from atrox.events import ModelResponseComplete, SubagentEnded, Subscription
@@ -344,14 +343,16 @@ class IsolatedVerifier:
     1. the workspace's sandbox container is **stopped**, which ends every process
        the agent started there (background jobs included), so nothing changes the
        workspace or the script while the verifier runs;
-    2. the approved script is written to the goal's directory under the ATROX home
-       and mounted read-only into a **fresh one-off container** from the same image
-       (``atrox-verify-<id>``, removed afterwards): workspace bind-mounted, no
-       ``~/.local`` volume, empty ``HOME`` and ``/tmp``, read-only root, clean
-       environment, ``/bin/bash`` by absolute path, no network unless the goal
-       allows it (in allowlist mode then only through the egress proxy), the
-       image by its ID, the goal's timeout (``atrox.sandbox.isolated``). A
-       verifier container a crash left behind is removed first.
+    2. the approved script goes, through standard input, into a **fresh one-off
+       container** from the same image (``atrox-verify-<id>``, removed afterwards;
+       no host file of the ATROX home is mounted, however deep that lies): the
+       workspace bind-mounted, no ``~/.local`` volume, empty ``HOME`` and
+       ``/tmp``, read-only root, clean environment, ``/bin/bash`` by absolute
+       path, no network unless the goal allows it (in allowlist mode then only
+       through the egress proxy), the image by its ID, the goal's timeout
+       (``atrox.sandbox.isolated``). A verifier container a crash left behind is
+       removed first. Anything that keeps the script from running (Docker, a
+       mount, the staging) is an infrastructure error, not a failed verification.
 
     The next work session starts the sandbox container again. With the host backend
     there is no isolation (the script runs on the host with a clean environment);
@@ -391,14 +392,12 @@ class IsolatedVerifier:
             image = await image_id(sandbox.image, runner)
             # Every agent process ends; the egress proxy (allowlist mode) stays up.
             await compose_stop(sandbox, runner=runner, services=(_SANDBOX_SERVICE,))
-            script = request.scratch / "verify.sh"
-            await asyncio.to_thread(atomic_write_bytes, script, request.script)
             allowlist = sandbox.network == "allowlist"
             project = compose_project(sandbox, require_workspace=False)
             run = IsolatedRun(
                 image=image,
                 workspace=self.workspace,
-                script=script,
+                script=request.script,
                 timeout_s=request.timeout_s,
                 network=request.network,
                 env={"ATROX_GOAL_ID": request.goal_id},

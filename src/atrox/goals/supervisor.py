@@ -56,6 +56,12 @@ between health checks (:class:`~atrox.goals.ports.HealthCheck`, paced by the
 ``goal.waiting_for_infrastructure`` warning before each wait and
 ``goal.infrastructure_back`` at the end, until everything answers again or the
 wall-clock budget runs out (``FAILED``, which ``atrox goal extend`` can reopen).
+A verifier that could not run (Docker, a mount, staging the script: an
+infrastructure error, ``VerifierResult.error``) is not a failed verification
+either: the goal stays ``VERIFYING`` and the verifier runs again after the wait,
+and each further infrastructure error in a row doubles the first wait (up to
+``[watchdog] max_wait_s``), so a health check that answers while the verifier
+still cannot run never makes it a tight loop. A verdict (pass or fail) resets it.
 With a :class:`~atrox.goals.watchdog.Restarter` (the user's own restart command,
 ``[watchdog] restart_command``; never by default) a model server that stays away
 is restarted after a few failed checks (``goal.model_restart``,
@@ -295,6 +301,7 @@ class GoalSupervisor:
         self._restarter: Final[Restarter | None] = restarter
         self._housekeeper: Final[Housekeeper | None] = housekeeper
         self._keep_jobs = False
+        self._verifier_outages = 0
         self._keeper: GoalKeeper | None = None
         self._request: tuple[str, str] | None = None
         self._signal: Final[asyncio.Event] = asyncio.Event()
@@ -531,12 +538,15 @@ class GoalSupervisor:
         if done:
             keeper.warn("goal.housekeeping", done)
 
-    async def _wait_for_infrastructure(self, keeper: GoalKeeper, *, model: bool) -> None:
+    async def _wait_for_infrastructure(
+        self, keeper: GoalKeeper, *, model: bool, first_wait_s: float | None = None
+    ) -> None:
         """Wait with back-off and health checks until the outage is over.
 
         Returns early on a request, or when the wall-clock budget runs out (the
         caller's next budget check then fails the goal). Nothing counts against
         the session budget or as a lack of progress while it waits.
+        ``first_wait_s`` replaces the watchdog's first wait.
         """
         record = keeper.record
         if record.outage is None:
@@ -562,6 +572,7 @@ class GoalSupervisor:
             remaining=lambda: float(self._seconds_left(keeper)),
             wait=wait,
             checked=checked,
+            first_wait_s=first_wait_s,
         )
 
     async def _pause_for(self, seconds: float) -> bool:
@@ -853,7 +864,9 @@ class GoalSupervisor:
             return
         await self._check_definition(keeper)
         if record.outage is not None:
-            await self._wait_for_infrastructure(keeper, model=False)
+            await self._wait_for_infrastructure(
+                keeper, model=False, first_wait_s=self._verifier_wait_s()
+            )
             if record.outage is not None:
                 if self._seconds_left(keeper) <= 0:
                     record.failure = "budget"
@@ -898,16 +911,28 @@ class GoalSupervisor:
         )
         record.last_verify = result
         if result.passed:
+            self._verifier_outages = 0
             await keeper.move(GoalState.COMPLETED, "verify.sh passed")
             return
         if result.infrastructure_error:
+            # Not a verdict: no session, no failed verification; wait, then again.
+            self._verifier_outages += 1
             record.outage = f"the verifier could not run: {result.error}"
             keeper.save()
             return  # the loop runs it again once the outage is over
+        self._verifier_outages = 0
         record.verify_failures += 1
         record.claim = None
         how = "timed out" if result.timed_out else f"exit {result.exit_code}"
         await keeper.move(GoalState.ACTIVE, f"verify.sh failed ({how})")
+
+    def _verifier_wait_s(self) -> float | None:
+        """The first wait after the verifier could not run, doubled for each time in a row."""
+        outages = self._verifier_outages
+        if outages <= 1:
+            return None  # the watchdog's own first wait
+        pacing = self._settings.watchdog
+        return float(min(pacing.first_wait_s * 2.0 ** (outages - 1), pacing.max_wait_s))
 
     async def _run_verifier(self, spec: GoalSpec, script: bytes) -> VerifierRun:
         request = VerifyRequest(
@@ -1072,7 +1097,11 @@ _NOTICE_CODES: Final[Mapping[NoticeKind, str]] = MappingProxyType(
 def _tell(keeper: GoalKeeper, notice: WatchdogNotice) -> None:
     """Publish a watchdog step as a ``warning`` of the goal's stream."""
     keeper.warn(
-        _NOTICE_CODES[notice.kind], notice.message, attempt=notice.attempt, problem=notice.problem
+        _NOTICE_CODES[notice.kind],
+        notice.message,
+        attempt=notice.attempt,
+        problem=notice.problem,
+        wait_s=notice.wait_s,
     )
 
 

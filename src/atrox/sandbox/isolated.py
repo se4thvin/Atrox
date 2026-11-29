@@ -11,7 +11,12 @@ run. So the verifier runs in a container of its own (:func:`run_isolated`):
   ``atrox-verify-<id>`` and removed afterwards (also after a timeout or a
   cancellation, with ``docker rm -f``);
 * the **workspace** bind-mounted at ``/workspace`` (it is what is being verified);
-  the approved script bind-mounted **read-only** at ``/atrox-verify/verify.sh``;
+  the approved script is **not** a host file: its bytes go in through the
+  container's standard input and land on a tmpfs of its own
+  (``/atrox-verify/verify.sh``) before it runs, so no host path under the ATROX
+  home is mounted (Docker Desktop for Windows answers ``Input/output error`` to a
+  non-root process reading a bind mount whose host path is more than about 16
+  folders deep; issue #92);
 * **no** ``~/.local`` volume: ``HOME`` is an empty tmpfs, ``/tmp`` is a fresh tmpfs,
   the root file system is read-only;
 * a **clean environment**: ``/usr/bin/env -i`` sets only a minimal ``PATH`` of
@@ -34,6 +39,15 @@ run. So the verifier runs in a container of its own (:func:`run_isolated`):
 What it still trusts: the image, and the workspace contents the script reads. The
 caller stops the agent's container before (so no agent process runs while the
 verifier does).
+
+**Infrastructure or verdict.** A small ``/bin/sh`` wrapper runs first: it checks
+that ``/workspace`` can be read, stages the script, writes :data:`READY_MARK` as the
+first line of standard error and only then executes the script. Whatever goes
+wrong before that line (Docker cannot start the container, a mount answers
+``Input/output error``, the script cannot be staged), and a ``docker run`` that does
+not end on its own, is an infrastructure problem (:func:`run_isolated` raises
+``SandboxError``), never a verdict on the work. Once the line is there, the exit
+status is the script's, whatever it is (125, 126 and 127 included).
 """
 
 import contextlib
@@ -51,6 +65,8 @@ from atrox.sandbox.process import ProcessRunner
 
 __all__ = [
     "CLEAN_PATH",
+    "INFRA_MARK",
+    "READY_MARK",
     "SCRIPT_TARGET",
     "VERIFY_CONTAINER_PREFIX",
     "IsolatedRun",
@@ -62,7 +78,12 @@ __all__ = [
 ]
 
 VERIFY_CONTAINER_PREFIX: Final[str] = "atrox-verify-"
-SCRIPT_TARGET: Final[str] = "/atrox-verify/verify.sh"
+SCRIPT_DIR: Final[str] = "/atrox-verify"
+SCRIPT_TARGET: Final[str] = f"{SCRIPT_DIR}/verify.sh"
+READY_MARK: Final[str] = "atrox-verify: ready"
+"""The wrapper's first line of standard error once the script is staged (then it runs)."""
+INFRA_MARK: Final[str] = "atrox-verify: cannot run: "
+"""Starts the wrapper's first line of standard error when the script cannot run at all."""
 CLEAN_PATH: Final[str] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 """The only ``PATH`` the verifier gets: directories of the image, none the agent writes."""
 
@@ -73,8 +94,19 @@ _START_GRACE_S: Final[float] = 120.0
 _REMOVE_TIMEOUT_S: Final[float] = 60.0
 _KILL_AFTER_S: Final[int] = 10
 _TIMED_OUT: Final[int] = 124
-_DOCKER_FAILED: Final[int] = 125
-"""``docker run``'s own failure (the daemon, the image, a mount), not the script's."""
+_SCRIPT_DIR_SIZE: Final[str] = "16m"
+_WRAPPER: Final[str] = (
+    f'w=$(/bin/ls -d {_WORKSPACE}/. 2>&1) || {{ printf "%s%s\\n" "{INFRA_MARK}" '
+    '"the workspace cannot be read in the verifier container (Docker Desktop cannot share '
+    'a folder that lies more than about 16 folders deep; move the workspace up): $w" >&2; '
+    "exit 125; }; "
+    "umask 077; "
+    f'e=$(/bin/cat > {SCRIPT_TARGET} 2>&1) || {{ printf "%s%s\\n" "{INFRA_MARK}" '
+    '"the verifier could not be staged in the container: $e" >&2; exit 125; }; '
+    f'printf "%s\\n" "{READY_MARK}" >&2; '
+    'exec "$@" </dev/null'
+)
+"""Checks the workspace mount, stages the script from stdin, marks the start, runs it."""
 _BASE_ENV: Final[Mapping[str, str]] = MappingProxyType(
     {
         "PATH": CLEAN_PATH,
@@ -97,7 +129,7 @@ class IsolatedRun:
     Attributes:
         image: The sandbox image.
         workspace: The workspace on the host (mounted at ``/workspace``).
-        script: The approved script on the host (mounted read-only).
+        script: The approved script's bytes (sent through standard input).
         timeout_s: How long the script may run.
         network: Whether the container gets a network (default: none).
         env: Extra environment variables for the script.
@@ -114,7 +146,7 @@ class IsolatedRun:
 
     image: str
     workspace: Path
-    script: Path
+    script: bytes
     timeout_s: float
     network: bool = False
     env: Mapping[str, str] = field(default_factory=dict)
@@ -134,6 +166,8 @@ def isolated_argv(run: IsolatedRun, *, docker: str = "docker") -> list[str]:
         docker,
         "run",
         "--rm",
+        # Standard input carries the script (the wrapper stages it from there).
+        "--interactive",
         "--name",
         run.name,
         "--label",
@@ -157,10 +191,10 @@ def isolated_argv(run: IsolatedRun, *, docker: str = "docker") -> list[str]:
         f"/tmp:rw,exec,nosuid,nodev,mode=1777,size={run.tmp_size}",
         "--tmpfs",
         f"{_HOME}:rw,exec,nosuid,nodev,uid=1000,gid=1000,mode=0700,size={run.tmp_size}",
+        "--tmpfs",
+        f"{SCRIPT_DIR}:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700,size={_SCRIPT_DIR_SIZE}",
         "--mount",
         f"type=bind,source={run.workspace},target={_WORKSPACE}",
-        "--mount",
-        f"type=bind,source={run.script},target={SCRIPT_TARGET},readonly",
         "--workdir",
         _WORKSPACE,
         "--entrypoint",
@@ -178,6 +212,11 @@ def isolated_argv(run: IsolatedRun, *, docker: str = "docker") -> list[str]:
         run.image,
         "-i",
         *(f"{key}={value}" for key, value in sorted(environment.items())),
+        # The wrapper (module docstring) stages the script from stdin, then runs:
+        "/bin/sh",
+        "-c",
+        _WRAPPER,
+        "atrox-verify",
         # coreutils `timeout` of the image ends the script (and what it started)
         # inside the container; exit status 124 means it ran out of time.
         "/usr/bin/timeout",
@@ -198,29 +237,43 @@ async def run_isolated(
     """Run the verifier container and return its result; it is removed afterwards.
 
     Raises:
-        SandboxError: If Docker could not start the container at all (exit status
-            125, or the ``docker`` program is missing): an infrastructure problem,
-            not a verdict.
+        SandboxError: If the script never ran (Docker could not start the
+            container, a mount or the staging failed, the ``docker`` program is
+            missing) or ``docker run`` did not end on its own: an infrastructure
+            problem, not a verdict (module docstring).
     """
     try:
         result = await runner.run(
             isolated_argv(run, docker=docker),
+            stdin=run.script,
             timeout_s=run.timeout_s + _START_GRACE_S,
             max_output_bytes=max_output_bytes,
         )
     finally:
         # --rm removes it on a normal exit; a timeout or a cancellation leaves it.
         await _remove(run.name, runner, docker)
-    if not result.timed_out and result.exit_code == _DOCKER_FAILED:
+    if result.timed_out:
+        # The script's own limit (`timeout` in the container) ends it well before.
+        raise SandboxError(
+            f"the verifier container did not end within {run.timeout_s + _START_GRACE_S:g}s "
+            f"although the script's limit is {run.timeout_s:g}s: Docker did not respond"
+        )
+    first, newline, rest = result.stderr.partition(b"\n")
+    head = first.decode("utf-8", "replace").strip()
+    if head != READY_MARK:
+        if head.startswith(INFRA_MARK):
+            raise SandboxError(head.removeprefix(INFRA_MARK))
         detail = result.stderr.decode("utf-8", "replace").strip()[-500:]
-        raise SandboxError(f"the verifier container could not be started: {detail}")
-    timed_out = result.timed_out or result.exit_code == _TIMED_OUT
+        raise SandboxError(
+            "the verifier container could not be started "
+            f"(exit {result.exit_code}): {detail or 'no output'}"
+        )
     return ExecResult(
         exit_code=result.exit_code,
         stdout=result.stdout,
-        stderr=result.stderr,
+        stderr=rest if newline else b"",
         duration_s=result.duration_s,
-        timed_out=timed_out,
+        timed_out=result.exit_code == _TIMED_OUT,
         truncated=result.truncated,
     )
 
@@ -270,5 +323,5 @@ async def _remove(name: str, runner: ProcessRunner, docker: str) -> None:
 def argv_environment(argv: Sequence[str]) -> dict[str, str]:
     """The environment a :func:`isolated_argv` command line gives the script (for tests)."""
     start = argv.index("-i") + 1
-    end = argv.index("/usr/bin/timeout", start)
+    end = argv.index("/bin/sh", start)
     return dict(item.split("=", 1) for item in argv[start:end])

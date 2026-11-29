@@ -55,7 +55,7 @@ def test_forged_bytecode_is_loaded_unless_the_cache_prefix_points_elsewhere(
 
 
 def test_both_verifier_paths_keep_bytecode_out_of_the_workspace(tmp_path: Path) -> None:
-    run = IsolatedRun(image="sha256:x", workspace=tmp_path, script=tmp_path / "v.sh", timeout_s=10)
+    run = IsolatedRun(image="sha256:x", workspace=tmp_path, script=b"true\n", timeout_s=10)
     env = argv_environment(isolated_argv(run))
     assert env["PYTHONDONTWRITEBYTECODE"] == "1"
     assert env["PYTHONPYCACHEPREFIX"].startswith("/tmp/")

@@ -33,6 +33,7 @@ from atrox.providers.fake import ScriptedProvider, ScriptStep
 from atrox.providers.health import ModelInfo, ServerProbe
 from atrox.sandbox import WORKSPACE_ROOT, ExecResult, ProcessResult
 from atrox.sandbox.fake import FakeCall, ProcessCall, ScriptedProcessRunner
+from atrox.sandbox.isolated import READY_MARK
 from atrox.tools.testing import FakeSandbox
 
 __all__ = ["FAKE_IMAGE_ID", "FakeDocker", "FakeWiring", "fake_wiring", "fixed_prober"]
@@ -120,7 +121,8 @@ class FakeDocker:
 
     Use it as the handler of a ``ScriptedProcessRunner``. It keeps one container:
     ``compose up`` creates it, ``compose down`` removes it and ``inspect`` reports
-    it. ``nvidia-smi`` is reported as not installed.
+    it. A verifier container (``docker run --rm``) passes. ``nvidia-smi`` is
+    reported as not installed.
 
     Attributes:
         installed: Whether the ``docker`` program exists.
@@ -173,6 +175,9 @@ class FakeDocker:
             return ProcessResult(exit_code=0, stdout=FAKE_IMAGE_ID.encode() + b"\n")
         if argv[1] == "inspect":
             return self._inspect()
+        if argv[1:3] == ("run", "--rm"):
+            # A verifier container: the wrapper staged the script and it passed.
+            return ProcessResult(exit_code=0, stderr=READY_MARK.encode() + b"\n")
         if argv[1] == "compose" and "up" in argv:
             if self.up_fails:
                 return ProcessResult(exit_code=1, stderr=b"pull access denied\n")
