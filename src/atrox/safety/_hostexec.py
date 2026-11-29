@@ -409,8 +409,10 @@ _REPOSITORY_MARKS: Final[tuple[str, ...]] = (
 class _Finder:
     """Collects the targets of one workspace (one scan)."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, max_git_dirs: int, max_includes: int) -> None:
         self.root: Final[Path] = root
+        self.max_git_dirs: Final[int] = max_git_dirs
+        self.max_includes: Final[int] = max_includes
         self.targets: dict[str, Target] = {}
         self.git_dirs: dict[str, str] = {}  # git directory -> the pointer that led there
         self.includes = 0
@@ -481,8 +483,8 @@ class _Finder:
             return False
         if not any(_children(self.root, rel, mark) for mark in _REPOSITORY_MARKS):
             return False  # an empty directory is no repository, and costs nothing
-        if len(self.git_dirs) >= MAX_GIT_DIRS:
-            self.problem(f"more than {MAX_GIT_DIRS} git directories")
+        if len(self.git_dirs) >= self.max_git_dirs:
+            self.problem(f"more than {self.max_git_dirs} git directories")
             return False
         self.git_dirs[rel] = via
         if worktree:
@@ -555,8 +557,8 @@ class _Finder:
             kind, target = classify_path(self.root, path.parent, value)
             if kind != "inside" or target in self.targets:
                 continue  # `~/...` and absolute paths elsewhere: outside the workspace
-            if self.includes >= MAX_INCLUDES:
-                self.problem(f"more than {MAX_INCLUDES} include targets")
+            if self.includes >= self.max_includes:
+                self.problem(f"more than {self.max_includes} include targets")
                 return
             self.includes += 1
             self.add(target, "git-config", "", rel)
@@ -604,12 +606,14 @@ def _fixed_targets(finder: _Finder) -> None:
             finder.add(found, "file")
 
 
-def find_targets(
+def find_targets(  # noqa: PLR0913 - the parts of one scan
     root: Path,
     *,
     nested_git: Sequence[str] = (),
     extra: Sequence[str] = (),
     known_git: Sequence[str] = (),
+    max_git_dirs: int | None = None,
+    max_includes: int | None = None,
 ) -> Found:
     """Every host-executed path that exists in ``root``.
 
@@ -620,8 +624,14 @@ def find_targets(
         extra: More host-executed files (the scripts configured hooks run).
         known_git: Git directories found before (kept in the manifest). They are
             scanned first, so filling the budget with new ones cannot hide them.
+        max_git_dirs: The budget of git directories (default :data:`MAX_GIT_DIRS`).
+        max_includes: The budget of include targets (default :data:`MAX_INCLUDES`).
     """
-    finder = _Finder(root)
+    finder = _Finder(
+        root,
+        max_git_dirs=MAX_GIT_DIRS if max_git_dirs is None else max_git_dirs,
+        max_includes=MAX_INCLUDES if max_includes is None else max_includes,
+    )
     finder.known(known_git)
     _fixed_targets(finder)
     for found in _children(root, "", ".git"):

@@ -796,9 +796,10 @@ def test_a_tree_already_past_the_cap_fails_closed(
     assert (entry.kind, entry.digest) == ("other", "capped")
     rig.write(".vscode/x0.json", "changed\n")  # inside a capped tree: not seen ...
     rig.durable.after_call("bash")
-    (warning,) = unverifiable(rig)  # ... so the session is tainted, once
+    (warning,) = unverifiable(rig)  # ... so host-executed writes need a person, once
     assert ".vscode holds more than 2 entries" in warning.message
-    assert_tampering(rig)
+    assert not rig.taint.tainted  # a large tree is no attack
+    assert rig.gate.host_writes_need_person == (".vscode holds more than 2 entries",)
     rig.durable.after_call("bash")
     assert unverifiable(rig) == []
 
@@ -811,7 +812,8 @@ def test_hashing_past_the_time_budget_fails_closed(
     rig.durable.after_call("bash")
     (warning,) = unverifiable(rig)
     assert "hashing ran out of time" in warning.message
-    assert_tampering(rig)
+    assert not rig.taint.tainted
+    assert rig.gate.host_writes_need_person
 
 
 def test_large_files_are_hashed_completely(tmp_path: Path) -> None:

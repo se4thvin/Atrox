@@ -21,6 +21,7 @@ from atrox.safety import (
     QuarantinedFile,
     QuarantineListing,
     SafetyError,
+    ScanLimits,
     restore_quarantined,
     workspace_id_for,
 )
@@ -30,6 +31,7 @@ __all__ = [
     "quarantine_listing",
     "quarantined_version",
     "restore_quarantined_version",
+    "scan_limits",
 ]
 
 
@@ -40,7 +42,19 @@ def integrity_manifest(config: AtroxConfig, workspace: Path) -> IntegrityManifes
         SafetyError: If the stored manifest is damaged.
     """
     directory = AppPaths.from_config(config).integrity / workspace_id_for(workspace)
-    return IntegrityManifest(directory, workspace)
+    return IntegrityManifest(directory, workspace, limits=scan_limits(config))
+
+
+def scan_limits(config: AtroxConfig) -> ScanLimits:
+    """The caps of the integrity check's scans, from the user's ``[integrity]``."""
+    caps = config.integrity
+    return ScanLimits(
+        tree_entries=caps.max_tree_entries,
+        hash_seconds=caps.max_hash_seconds,
+        git_dirs=caps.max_git_dirs,
+        includes=caps.max_includes,
+        nested_directories=caps.max_nested_directories,
+    )
 
 
 def quarantine_listing(config: AtroxConfig, workspace: Path) -> QuarantineListing:

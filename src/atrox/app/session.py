@@ -126,6 +126,7 @@ from typing import Any, Final, TypeVar
 
 from atrox.app.frozen import frozen_registry
 from atrox.app.hooksctl import HOOK_APPROVED_ACTION, HookRow, approve_hooks, pending_hooks
+from atrox.app.integrityctl import scan_limits
 from atrox.app.mcpctl import (
     ServerRow,
     TrustOutcome,
@@ -245,6 +246,7 @@ from atrox.sandbox import (
     DockerBackend,
     ExecBackend,
     HostBackend,
+    JobId,
     ProcessRunner,
 )
 from atrox.tools import (
@@ -1451,7 +1453,9 @@ class Session:
             SafetyError: If the stored manifest is damaged.
         """
         manifest = IntegrityManifest(
-            self.paths.integrity / workspace_id_for(self.workspace), self.workspace
+            self.paths.integrity / workspace_id_for(self.workspace),
+            self.workspace,
+            limits=scan_limits(config),
         )
         manifest.open_session(session_id)
         # A start that fails later still ends the session record (no jobs then).
@@ -2071,6 +2075,7 @@ async def _end_durable_files(
     durable: DurableFiles,
     backend: ExecBackend,
     guardrails: Callable[[], bool],
+    spared: Callable[[], frozenset[JobId]] = frozenset,
 ) -> None:
     """At session end: a last check of the protected files, then the session record.
 
@@ -2081,27 +2086,53 @@ async def _end_durable_files(
     killed first (the container keeps running), and the session counts as ended
     cleanly only if none survived. When it cannot be found out, they are assumed
     to run.
+
+    Args:
+        manifest: The workspace's manifest; gets the session record.
+        durable: The session's integrity check (one last run).
+        backend: The sandbox.
+        guardrails: Whether guardrails are on now.
+        spared: The seam for goals (#30): background jobs the *harness* recorded,
+            host-side, as owned by a goal, which may outlive the session. Never
+            filled from anything the agent can write. A spared job is not killed,
+            but it counts as running: the session did not end cleanly, so every
+            change it makes to a protected file before the next session is
+            foreign unless a person approves it. Nothing records goal jobs yet;
+            the default spares none.
     """
     with contextlib.suppress(AtroxError, OSError):
         durable.verify("as the session ends")
         durable.restore_pending()  # nobody is left to ask about an instruction change
     try:
-        running = await asyncio.wait_for(_still_running(backend, guardrails()), _JOBS_AT_END_S)
+        running = await asyncio.wait_for(
+            _still_running(backend, guardrails(), spared()), _JOBS_AT_END_S
+        )
     except (AtroxError, OSError, TimeoutError):
         running = True
     manifest.close_session(jobs_running=running)
 
 
-async def _still_running(backend: ExecBackend, stop: bool) -> bool:
-    """Whether the agent left anything running in ``backend`` (killing it first if ``stop``)."""
-    if isinstance(backend, DockerBackend):
+async def _still_running(
+    backend: ExecBackend, stop: bool, spared: frozenset[JobId] = frozenset()
+) -> bool:
+    """Whether the agent left anything running in ``backend`` (killing it first if ``stop``).
+
+    With ``spared`` jobs (owned by a goal, see :func:`_end_durable_files`) the
+    other jobs are killed one by one instead of every process of the agent's user;
+    what survives that (spared jobs, processes no job record names) is running.
+    """
+    if isinstance(backend, DockerBackend) and not spared:
         left = await (backend.end_agent_processes() if stop else backend.agent_processes())
         return bool(left)
     jobs = [job for job in await backend.list_jobs() if not job.done]
     if stop:
         for job in jobs:
-            await backend.kill_job(job.job_id)
+            if job.job_id not in spared:
+                await backend.kill_job(job.job_id)
         jobs = [job for job in await backend.list_jobs() if not job.done]
+    if isinstance(backend, DockerBackend):
+        # Job records live in the workspace; only the host's view decides.
+        return bool(jobs) or bool(await backend.agent_processes())
     return bool(jobs)
 
 

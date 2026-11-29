@@ -64,8 +64,9 @@ than :data:`MAX_KEPT_BYTES` is watched by its hash only and cannot be restored
 (``integrity.unrestorable``, and the session is tainted). Host-executed scans are
 bounded (:data:`MAX_TREE_ENTRIES`, :data:`MAX_HASH_SECONDS` and the caps of
 ``_hostexec``; ``docs/SECURITY.md``) and fail closed: a scan that reached a cap or
-met a pointer it cannot read like git is reported (``integrity.unverifiable``) and
-taints the session, so host-executed writes then need a person. An approval covers
+met a pointer it cannot read like git is reported (``integrity.unverifiable``), and
+host-executed writes then need a person (``PolicyGate.require_person_for_host_writes``;
+the session is not tainted for it). An approval covers
 the protected paths it named (``Finding.paths``), not everything its call changed.
 Read-only mounts of these paths in the container are the complementary wall
 (sandbox hardening).
@@ -92,6 +93,7 @@ from atrox.core import IdGenerator, atomic_write_bytes, canonical_json
 from atrox.core.errors import SafetyError
 from atrox.core.fsutil import write_in_place_text
 from atrox.events import ApprovalRequested, ApprovalResolved, ErrorEvent, EventBus, WarningEvent
+from atrox.safety import _hostexec
 from atrox.safety._hostexec import (
     Found,
     Target,
@@ -115,11 +117,13 @@ __all__ = [
     "INSTRUCTION_PATHS",
     "MAX_HASH_SECONDS",
     "MAX_KEPT_BYTES",
+    "MAX_NESTED_DIRECTORIES",
     "MAX_QUARANTINED",
     "MAX_TREE_ENTRIES",
     "MEMORY_PATHS",
     "DurableFiles",
     "IntegrityManifest",
+    "ScanLimits",
     "StartReport",
     "check_at_start",
     "restore_quarantined",
@@ -158,7 +162,8 @@ closed (``integrity.unverifiable``)."""
 
 _FORMAT: Final[int] = 1
 _NESTED_DEPTH: Final[int] = 5
-_NESTED_DIRECTORIES: Final[int] = 5000
+MAX_NESTED_DIRECTORIES: Final[int] = 5000
+"""How many directories are searched for nested repositories and instruction files."""
 # The directories the instruction loader does not enter (``atrox.extensions.instructions``).
 _SKIPPED: Final[frozenset[str]] = frozenset(
     {"node_modules", "__pycache__", "venv", "vendor", "dist", "build", "target"}
@@ -205,6 +210,7 @@ def _entry_of(data: bytes, kind: Kind = "file") -> _Entry:
 
 
 Snapshot = dict[str, _Entry]
+_UNHASHED: Final[_Entry] = _Entry("other", "unhashed")
 
 
 # --- what is protected ----------------------------------------------------------------------
@@ -253,6 +259,39 @@ def _group(rel: str) -> Group:
 
 
 @dataclass(frozen=True, slots=True)
+class ScanLimits:
+    """The caps of one integrity scan; reaching any of them makes it unverifiable.
+
+    Set by the user only (``[integrity]`` in the user's configuration, never a
+    project file): a larger budget for a monorepo costs time at every step.
+
+    Attributes:
+        tree_entries: Entries tracked one by one in a host-executed tree.
+        hash_seconds: Time one scan may spend hashing host-executed files.
+        git_dirs: Git directories tracked.
+        includes: ``include``/``includeIf`` targets tracked.
+        nested_directories: Directories searched for nested repositories.
+    """
+
+    tree_entries: int
+    hash_seconds: float
+    git_dirs: int
+    includes: int
+    nested_directories: int
+
+    @classmethod
+    def default(cls) -> "ScanLimits":
+        """The built-in caps (:data:`MAX_TREE_ENTRIES`, :data:`MAX_HASH_SECONDS` ...)."""
+        return cls(
+            tree_entries=MAX_TREE_ENTRIES,
+            hash_seconds=MAX_HASH_SECONDS,
+            git_dirs=_hostexec.MAX_GIT_DIRS,
+            includes=_hostexec.MAX_INCLUDES,
+            nested_directories=MAX_NESTED_DIRECTORIES,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class _Scan:
     """One look at the protected files: their content and where the host ones came from."""
 
@@ -262,10 +301,11 @@ class _Scan:
 
 
 class _Budget:
-    """How long one scan may spend hashing host-executed files (``MAX_HASH_SECONDS``)."""
+    """How long one scan may spend hashing host-executed files (``ScanLimits``)."""
 
-    def __init__(self) -> None:
-        self.deadline: Final[float] = time.monotonic() + MAX_HASH_SECONDS
+    def __init__(self, seconds: float) -> None:
+        self.seconds: Final[float] = seconds
+        self.deadline: Final[float] = time.monotonic() + seconds
         self.problems: list[str] = []
 
     def spent(self) -> bool:
@@ -286,6 +326,7 @@ def _scan_all(
     tracked: Sequence[str] = (),
     expected: Snapshot | None = None,
     known_git: Sequence[str] = (),
+    limits: "ScanLimits | None" = None,
 ) -> _Scan:
     """Read the memory, instruction and host-executed files of ``root``.
 
@@ -296,6 +337,7 @@ def _scan_all(
             no longer found by the walk (a cap, a pointer that moved) but is still
             there is not taken for deleted.
         known_git: Git directories found before; scanned first.
+        limits: The caps (:meth:`ScanLimits.default` when ``None``).
 
     Returns:
         The files, where the host-executed ones came from, and every reason the
@@ -303,26 +345,42 @@ def _scan_all(
         read with confidence, the hashing time budget spent).
     """
     found: Snapshot = {}
-    budget = _Budget()
+    caps = limits if limits is not None else ScanLimits.default()
+    budget = _Budget(caps.hash_seconds)
     for top in (*MEMORY_PATHS, *INSTRUCTION_PATHS):
         if _real_parents_present(root, top, found):
             _walk(root, top, found)
-    instructions, gits, complete = _nested(root)
+    instructions, gits, complete = _nested(root, caps.nested_directories)
     if not complete:
-        budget.problem(f"more than {_NESTED_DIRECTORIES} directories to search for repositories")
+        budget.problem(
+            f"more than {caps.nested_directories} directories to search for repositories"
+        )
     for rel in instructions:
         _walk(root, rel, found)
-    host = find_targets(root, nested_git=gits, extra=tracked, known_git=known_git)
+    host = find_targets(
+        root,
+        nested_git=gits,
+        extra=tracked,
+        known_git=known_git,
+        max_git_dirs=caps.git_dirs,
+        max_includes=caps.includes,
+    )
     for target in host.targets.values():
-        _walk_host(root, target, found, budget)
+        _walk_host(root, target, found, budget, caps.tree_entries)
     for rel in expected or {}:
         if rel not in found and _real_parents_present(root, rel, {}):
             is_host = _group(rel) == "host"
             _walk(root, rel, found, host=is_host, budget=budget if is_host else None)
+    for rel, entry in list(found.items()):
+        if entry == _UNHASHED and expected is not None and rel in expected:
+            # Not read in time: unknown, not changed (the budget reports it).
+            found[rel] = expected[rel]
     return _Scan(found, host, (*host.problems, *budget.problems))
 
 
-def _walk_host(root: Path, target: Target, found: Snapshot, budget: _Budget) -> None:
+def _walk_host(
+    root: Path, target: Target, found: Snapshot, budget: _Budget, tree_entries: int
+) -> None:
     """Read one host-executed target; a tree bigger than the cap is one entry."""
     if target.role not in ("tree", "hooks"):
         _walk(root, target.rel, found, host=True, budget=budget)
@@ -334,12 +392,12 @@ def _walk_host(root: Path, target: Target, found: Snapshot, budget: _Budget) -> 
         tree,
         host=True,
         samples=target.role == "hooks",
-        limit=MAX_TREE_ENTRIES,
+        limit=tree_entries,
         budget=budget,
     )
-    if len(tree) > MAX_TREE_ENTRIES:
+    if len(tree) > tree_entries:
         found[target.rel] = _Entry("other", "capped")
-        budget.problem(f"{target.rel} holds more than {MAX_TREE_ENTRIES} entries")
+        budget.problem(f"{target.rel} holds more than {tree_entries} entries")
         return
     for rel, entry in tree.items():
         found.setdefault(rel, entry)
@@ -440,8 +498,8 @@ def _read(
         with path.open("rb") as handle:
             while chunk := handle.read(_CHUNK):
                 if budget is not None and budget.spent():
-                    budget.problem(f"hashing ran out of time ({MAX_HASH_SECONDS:g} s) at {rel}")
-                    return _Entry("other", "unhashed")
+                    budget.problem(f"hashing ran out of time ({budget.seconds:g} s) at {rel}")
+                    return _UNHASHED
                 digest.update(chunk)
                 if keep:
                     chunks.append(chunk)
@@ -452,7 +510,7 @@ def _read(
     return _Entry("file", digest.hexdigest() + suffix, b"".join(chunks) if keep else None)
 
 
-def _nested(root: Path) -> tuple[list[str], list[str], bool]:
+def _nested(root: Path, max_directories: int) -> tuple[list[str], list[str], bool]:
     """Instruction files and ``.git`` entries in nested directories (bounded walk).
 
     Dot-directories are searched for ``.git`` entries only (an editor opens a
@@ -462,7 +520,7 @@ def _nested(root: Path) -> tuple[list[str], list[str], bool]:
     Returns:
         The instruction files (at the root too), the ``.git`` entries below the
         root (the root's own is found by ``find_targets``), and whether the walk
-        got through every directory (``False``: :data:`_NESTED_DIRECTORIES` hit).
+        got through every directory (``False``: ``max_directories`` hit).
     """
     instructions: list[str] = []
     gits: list[str] = []
@@ -470,7 +528,7 @@ def _nested(root: Path) -> tuple[list[str], list[str], bool]:
     scanned = 0
     wanted = {name.lower() for name in INSTRUCTION_NAMES}
     while queue:
-        if scanned >= _NESTED_DIRECTORIES:
+        if scanned >= max_directories:
             return instructions, gits, False
         directory, prefix, depth, dotted = queue.popleft()
         scanned += 1
@@ -610,14 +668,23 @@ class IntegrityManifest:
     :meth:`removed` take the exact bytes a trusted writer reports.
     """
 
-    def __init__(self, directory: Path, workspace: Path) -> None:
+    def __init__(
+        self, directory: Path, workspace: Path, *, limits: "ScanLimits | None" = None
+    ) -> None:
         """Open the manifest of ``workspace`` in ``directory``; read it if it exists.
+
+        Args:
+            directory: Where the manifest is kept (under the ATROX home).
+            workspace: The workspace on the host.
+            limits: The scan caps (``integrity`` in the user's configuration);
+                ``None`` uses the defaults.
 
         Raises:
             SafetyError: If the stored manifest is damaged.
         """
         self._dir: Final[Path] = directory
         self._root: Final[Path] = workspace
+        self._limits: Final[ScanLimits | None] = limits
         self._entries: Snapshot = {}
         self._tainted = False
         self._tracked: list[str] = []
@@ -646,6 +713,11 @@ class IntegrityManifest:
     def workspace(self) -> Path:
         """The workspace on the host."""
         return self._root
+
+    @property
+    def limits(self) -> "ScanLimits":
+        """The caps of the scans of this workspace."""
+        return self._limits if self._limits is not None else ScanLimits.default()
 
     def expected(self) -> Snapshot:
         """A copy of what the files must hold."""
@@ -1041,7 +1113,7 @@ def check_at_start(
     """
     root = manifest.workspace
     stored = manifest.expected() if manifest.stored else None
-    scan = _scan_all(root, manifest.tracked, stored, manifest.git_dirs)
+    scan = _scan_all(root, manifest.tracked, stored, manifest.git_dirs, manifest.limits)
     manifest.remember_git_dirs(tuple(rel for rel, via in scan.found.git_dirs.items() if not via))
     current = scan.files
     if stored is None or not guardrails:
@@ -1317,6 +1389,7 @@ class DurableFiles:
             self._manifest.tracked,
             self._manifest.expected(),
             self._manifest.git_dirs,
+            self._manifest.limits,
         )
         self._manifest.remember_git_dirs(
             tuple(rel for rel, via in scan.found.git_dirs.items() if not via)
@@ -1392,16 +1465,21 @@ class DurableFiles:
             self._restore(foreign, current, tool, "host-executed")
 
     def _unverifiable(self, problems: Sequence[str], tool: str) -> None:
-        """A scan may have missed something: say so once each, audit, and taint.
+        """A scan may have missed something: say so once each, audit, and fail closed.
 
-        Fail closed: the session is tainted, so every host-executed write from
-        now on needs a person's answer (``atrox.safety.policy``, step 3b).
+        Fail closed for host-executed writes only: from now on each one needs a
+        person's answer (``PolicyGate.require_person_for_host_writes``), as in a
+        tainted session. The session is *not* tainted for it: a large workspace is
+        no attack. A foreign change the check does see still taints, as always.
         """
         new = [p for p in problems if p not in self._problems]
         if not new:
             return
         self._problems.update(new)
         guarded = self._guardrails()
+        if guarded and self._gate is not None:
+            for problem in new:
+                self._gate.require_person_for_host_writes(problem)
         self._bus.publish(
             WarningEvent(
                 code="integrity.unverifiable",
@@ -1409,7 +1487,7 @@ class DurableFiles:
                     f"the protected files cannot all be verified ({'; '.join(new)}; seen "
                     f"{tool}). "
                     + (
-                        "The session is tainted: host-executed writes now need your answer"
+                        "Host-executed writes now need your answer for the rest of the session"
                         if guarded
                         else "Guardrails are off: nothing is blocked"
                     )
@@ -1418,10 +1496,6 @@ class DurableFiles:
             )
         )
         self._audit_quietly("integrity.unverifiable", (), {"problems": new, "tool": tool})
-        if guarded and self._taint is not None:
-            self._taint.taint(
-                TaintSource(TaintKind.TAMPERING, tool, f"unverifiable: {'; '.join(new)}"[:300])
-            )
 
     def _unguarded(self, paths: Sequence[str], tool: str) -> None:
         """Guardrails off: report a host-executed change, leave it in place."""

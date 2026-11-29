@@ -110,6 +110,7 @@ __all__ = [
     "ExploreConfig",
     "GuardrailsConfig",
     "IgnoredSetting",
+    "IntegrityConfig",
     "LoadedConfig",
     "McpConfig",
     "MemoryConfig",
@@ -184,6 +185,7 @@ PROJECT_RESTRICTED_KEYS: Final[frozenset[str]] = frozenset(
         "memory",
         "skills",
         "snapshots",
+        "integrity",
         "tracing",
         "paths",
         "permissions",
@@ -200,11 +202,13 @@ USER_ONLY_KEYS: Final[frozenset[str]] = frozenset(
         "sandbox.workspace",
         "sandbox.container_name",
         "snapshots",
+        "integrity",
     }
 )
 """Dotted keys no project file may set, trusted or not: the guardrails master switch,
 the choice of sandbox (backend, network, the directory it mounts and the
-container it uses) and what undo covers (snapshots). They decide whether anything
+container it uses), what undo covers (snapshots) and the caps of the integrity
+check (integrity). They decide whether anything
 stands between the model and the machine, so only the user's own file, the
 environment and the command line set them. (Trusting a project means running its
 tools and settings *inside* that choice.)
@@ -683,6 +687,34 @@ class SkillsConfig(_Section):
     discovery_timeout_s: float = Field(default=5.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
 
 
+class IntegrityConfig(_Section):
+    """The caps of the integrity check's scans (``[integrity]``; ``atrox.safety.integrity``).
+
+    Only the user's own configuration, the environment and the command line set
+    this section: a project must not be able to lower the caps (to make its files
+    unverifiable) or raise them (to make every step slow). Reaching a cap is not an
+    attack: the session goes on, but every host-executed write needs a person's
+    answer for the rest of it (``integrity.unverifiable``). Raise the caps for a
+    monorepo; each check then takes longer.
+
+    Attributes:
+        max_tree_entries: Entries tracked one by one in a host-executed tree
+            (``.vscode/``, a hooks directory).
+        max_hash_seconds: Time one scan may spend hashing host-executed files.
+        max_git_dirs: Git directories tracked (repository, submodules, worktrees,
+            nested repositories).
+        max_includes: Git config ``include``/``includeIf`` targets tracked.
+        max_nested_directories: Directories searched for nested repositories and
+            instruction files.
+    """
+
+    max_tree_entries: int = Field(default=512, ge=1, le=1_000_000)
+    max_hash_seconds: float = Field(default=5.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    max_git_dirs: int = Field(default=64, ge=1, le=100_000)
+    max_includes: int = Field(default=64, ge=1, le=100_000)
+    max_nested_directories: int = Field(default=5000, ge=1, le=10_000_000)
+
+
 class SnapshotsConfig(_Section):
     """Workspace snapshots, the store behind ``atrox undo`` (``[snapshots]``).
 
@@ -860,6 +892,7 @@ class AtroxConfig(_Section):
     memory: MemoryConfig = MemoryConfig()
     skills: SkillsConfig = SkillsConfig()
     snapshots: SnapshotsConfig = SnapshotsConfig()
+    integrity: IntegrityConfig = IntegrityConfig()
     tracing: TracingConfig = TracingConfig()
     cli: CliConfig = CliConfig()
     guardrails: GuardrailsConfig = GuardrailsConfig()

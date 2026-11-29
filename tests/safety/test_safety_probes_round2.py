@@ -359,4 +359,5 @@ def test_no_project_file_chooses_the_sandbox(tmp_path: Path, trusted: bool) -> N
         "sandbox.workspace",
         "sandbox.container_name",
         "snapshots",
+        "integrity",
     } == USER_ONLY_KEYS

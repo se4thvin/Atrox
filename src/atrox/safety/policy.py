@@ -276,6 +276,9 @@ class PolicyDecision:
             given for the session; for an answer, the findings the person was
             shown. ``PolicyGate`` remembers an allowed call whose lifted findings
             include ``builtin.host-executed-file`` (:meth:`PolicyGate.approved_host_write`).
+        person_only: Set on an ask that only a person's answer settles although
+            the session is not tainted: a host-executed write after the integrity
+            check could not verify everything (:meth:`PolicyGate.require_person_for_host_writes`).
     """
 
     effect: Effect
@@ -287,6 +290,7 @@ class PolicyDecision:
     scope: Literal["exact", "tool"] = "exact"
     taint: TaintSource | None = None
     lifted: tuple[Finding, ...] = ()
+    person_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -398,6 +402,7 @@ class Policy:
         session: Sequence[SessionRule] = (),
         taint: TaintSource | None = None,
         host_executed: Sequence[str] = (),
+        person_for_host: Sequence[str] = (),
     ) -> PolicyDecision:
         """Decide about ``action``; see the module docstring for the order.
 
@@ -410,6 +415,10 @@ class Policy:
             host_executed: Host-executed files added during the session (the
                 scripts of hooks approved since it started), on top of the
                 ``host_executed_paths`` the policy was built with.
+            person_for_host: Why host-executed writes need a person's answer for
+                the rest of the session (the integrity check could not verify
+                everything); empty when they do not. Like a taint, but for
+                ``builtin.host-executed-file`` alone.
         """
         if not guardrails:
             return PolicyDecision(
@@ -476,6 +485,19 @@ class Policy:
                 )
 
         findings = self._findings(subject, self._with_scripts(host_executed))
+        if person_for_host and any(f.rule_id == RULE_HOST_EXECUTED_FILE for f in findings):
+            # The integrity check could not verify the host-executed files: no
+            # earlier approval, relax entry or allow rule stands in for a person.
+            details = "; ".join(dict.fromkeys(finding.detail for finding in findings))
+            return PolicyDecision(
+                Effect.ASK,
+                RULE_HOST_EXECUTED_FILE,
+                f"{details} (the host-executed files could not all be verified: "
+                f"{'; '.join(person_for_host)}; so a person must decide)",
+                source=RuleSource.BUILTIN.value,
+                findings=findings,
+                person_only=True,
+            )
         digest = action_digest(action)
         pin = next((rule for rule in session if rule.digest == digest), None)
         if pin is not None:
@@ -988,6 +1010,9 @@ class PolicyGate:
         # Tool calls allowed although they write host-executed files (by a person,
         # or by the user's relax entries or session approvals), oldest first.
         self._host_writes: Final[dict[str, tuple[str, ...]]] = {}
+        # Why host-executed writes need a person (the integrity check could not
+        # verify everything); empty while they do not. Only ever grows.
+        self._person_for_host: Final[list[str]] = []
         # The `warn` argument of an announcement still to be made (see
         # `announce_before_first_decision`); empty when none is pending.
         self._pending_announcement: Final[list[bool]] = []
@@ -1165,6 +1190,23 @@ class PolicyGate:
         self._note_host_write(action, final, human=False)
         return final
 
+    @property
+    def host_writes_need_person(self) -> tuple[str, ...]:
+        """Why host-executed writes need a person's answer now; empty if they do not."""
+        return tuple(self._person_for_host)
+
+    def require_person_for_host_writes(self, reason: str) -> None:
+        """From now on, only a person's answer approves a host-executed write.
+
+        For the rest of the session: ``builtin.host-executed-file`` is asked like
+        in a tainted session (no session approval, ``relax`` entry, allow rule or
+        unattended answer stands in for a person), without tainting the session.
+        The integrity check calls it when a scan could not verify everything (a
+        cap reached in a large workspace, a pointer it cannot read like git).
+        """
+        if reason and reason not in self._person_for_host:
+            self._person_for_host.append(reason)
+
     def approved_host_write(self, tool_call_id: str | None) -> tuple[str, ...]:
         """The protected paths the call ``tool_call_id`` was allowed to write.
 
@@ -1190,8 +1232,9 @@ class PolicyGate:
     def _note_host_write(self, action: Action, decision: PolicyDecision, *, human: bool) -> None:
         if decision.effect is not Effect.ALLOW or action.tool_call_id is None:
             return
-        if (decision.taint is not None or self.taint is not None) and not human:
-            return  # tainted: nothing but a person's answer approves a host write
+        strict = decision.taint is not None or self.taint is not None or self._person_for_host
+        if strict and not human:
+            return  # tainted or unverified: only a person's answer approves a host write
         paths = tuple(
             dict.fromkeys(
                 path
@@ -1224,6 +1267,7 @@ class PolicyGate:
                 session=self._session,
                 taint=self.taint,
                 host_executed=tuple(self._host_executed),
+                person_for_host=tuple(self._person_for_host),
             )
         if asked.effect is not Effect.ASK:
             return asked
@@ -1264,24 +1308,26 @@ class PolicyGate:
             "choice": response.choice.value,
             "origin": response.origin.value,
         }
-        if asked.taint is not None and response.choice is not ApprovalChoice.DENY:
+        person_only = asked.taint is not None or asked.person_only
+        if person_only and response.choice is not ApprovalChoice.DENY:
+            why = "the session is tainted" if asked.taint is not None else "unverified files"
             if response.origin is not ApprovalOrigin.HUMAN:
-                # Only a person may approve in a tainted session: an answer of
-                # any other origin is a denial, whatever it says.
+                # Only a person may approve here: an answer of any other origin
+                # is a denial, whatever it says.
                 response = ApprovalResponse(
                     ApprovalChoice.DENY,
                     response.origin,
                     feedback=(
                         f"this action needs a person's approval ({asked.reason}); "
-                        "the session is tainted, so it cannot be approved automatically"
+                        f"{why}, so it cannot be approved automatically"
                     ),
                     approver=response.approver,
                 )
-                extra["refused"] = "tainted session: an automatic approval does not count"
+                extra["refused"] = f"{why}: an automatic approval does not count"
             elif response.choice is ApprovalChoice.ALLOW_SESSION:
                 response = replace(response, choice=ApprovalChoice.ALLOW_ONCE)
                 extra["session_rule"] = None
-                extra["refused"] = "tainted session: approved for this call only"
+                extra["refused"] = f"{why}: approved for this call only"
         if response.choice is ApprovalChoice.DENY:
             feedback = (response.feedback or "").strip()
             extra["feedback"] = feedback or None
@@ -1333,6 +1379,7 @@ class PolicyGate:
         mode, guardrails, session = self._mode, self._guardrails == "on", tuple(self._session)
         taint = self.taint
         extra = tuple(self._host_executed)
+        person_for_host = tuple(self._person_for_host)
         try:
             return await asyncio.to_thread(
                 self._policy.evaluate,
@@ -1342,6 +1389,7 @@ class PolicyGate:
                 session=session,
                 taint=taint,
                 host_executed=extra,
+                person_for_host=person_for_host,
             )
         except (AtroxError, RecursionError, ValueError) as exc:
             if not guardrails:
