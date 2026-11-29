@@ -207,7 +207,8 @@ async def _doctor(  # noqa: PLR0913 - one keyword per thing a test may replace
         LoadedConfig(config=config, ignored=ignored) if loaded else None,
         workspace=make_workspace(tmp_path),
         config_error=None if loaded else "invalid configuration:\n  provider.kind: bad",
-        env=env or {},
+        # The user's home directory (skills) is an empty one of the test's.
+        env=env or {"USERPROFILE": str(tmp_path), "HOME": str(tmp_path)},
         runner=ScriptedProcessRunner(docker if docker is not None else FakeDocker()),
         prober=prober if prober is not None else fixed_prober(GOOD_MODEL),
         free_bytes=lambda path: free,
@@ -228,6 +229,12 @@ async def test_doctor_all_good(tmp_path: Path) -> None:
         "gpu",
         "disk (atrox home)",
         "disk (workspace)",
+        "memory",
+        "instructions",
+        "skills",
+        "mcp",
+        "snapshots",
+        "audit log",
     ]
     assert {r.status for r in results.values()} == {CheckStatus.OK}
     assert results["docker"].detail == "daemon 29.9.3, compose 5.7.0"

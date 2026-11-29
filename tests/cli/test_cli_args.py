@@ -156,6 +156,18 @@ def test_every_command_is_reachable() -> None:
             ["eval", "run"],
             ["eval", "report", "results.json"],
             ["eval", "compare", "a.json", "b.json"],
+            ["mcp", "list"],
+            ["mcp", "import", "claude"],
+            ["mcp", "trust"],
+            ["mcp", "login", "x"],
+            ["undo"],
+            ["rewind", "2"],
+            ["snapshots", "list"],
+            ["snapshots", "diff", "a"],
+            ["audit", "verify"],
+            ["memory", "show"],
+            ["memory", "garden"],
+            ["skills", "list"],
         )
     }
     assert reached == COMMANDS

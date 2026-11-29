@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 
-from atrox.app import Wiring
+from atrox.app import InteractiveLauncher, Wiring
 from atrox.cli.args import parse
 from atrox.cli.console import Console
 from atrox.cli.main import run
@@ -37,6 +37,7 @@ class Cli:
     stdin_stream: TextIO | None = None
     env: dict[str, str] = field(default_factory=dict)
     interrupt_installer: Callable[[Callable[[], None]], Callable[[], None]] | None = None
+    interactive: InteractiveLauncher | None = None
     out: str = ""
     err: str = ""
 
@@ -56,6 +57,10 @@ class Cli:
             "ATROX_PROVIDER__MODEL": "qwen3-test",
             # Tests of other things run in a trusted workspace; the taint tests say so.
             "ATROX_PERMISSIONS__WORKSPACE": "trusted",
+            # Off unless a test turns them on: both change the prompt and the tool
+            # list, and skills are also read from the user's home directory.
+            "ATROX_MEMORY__ENABLED": "false",
+            "ATROX_SKILLS__ENABLED": "false",
         }
         env.update(self.env)
         return Runtime(
@@ -69,6 +74,7 @@ class Cli:
             user_config=self.tmp_path / "user" / "config.toml",
             wiring=self.wiring,
             on_interrupt=self.interrupt_installer or (lambda callback: lambda: None),
+            interactive=self.interactive,
         )
 
     def __call__(self, *argv: str) -> int:

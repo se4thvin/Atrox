@@ -1,6 +1,6 @@
 """Tool sources for the catalogue, and the one call that sets tool search up."""
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -104,6 +104,7 @@ def setup_tool_search(
     *,
     reserved: Iterable[str] = (),
     notify: Notify | None = None,
+    pinned: Mapping[str, str] | None = None,
 ) -> ToolSearchSetup:
     """Build the catalogue and the tools a session's registry is extended with.
 
@@ -116,8 +117,10 @@ def setup_tool_search(
         reserved: The names of the tools already in the registry
             (``registry.names``); a source's tool of such a name is left out.
         notify: Told about tools that appear, disappear or change mid-session.
+        pinned: Definition hashes approved in earlier sessions
+            (``ToolCatalogue(pinned=...)``).
     """
-    catalogue = ToolCatalogue(sources, settings, reserved=reserved, notify=notify)
+    catalogue = ToolCatalogue(sources, settings, reserved=reserved, notify=notify, pinned=pinned)
     fixed: tuple[CatalogueTool, ...] = ()
     if sources and catalogue.settings.enabled:
         fixed = (ToolSearch(catalogue), CallTool(catalogue))

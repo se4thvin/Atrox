@@ -111,12 +111,15 @@ __all__ = [
     "IgnoredSetting",
     "LoadedConfig",
     "McpConfig",
+    "MemoryConfig",
     "PathsConfig",
     "PermissionsConfig",
     "ProjectPermissions",
     "ProviderConfig",
     "RelaxRule",
     "SandboxConfig",
+    "SkillsConfig",
+    "SnapshotsConfig",
     "TimeoutsConfig",
     "ToolSearchConfig",
     "ToolsConfig",
@@ -177,6 +180,9 @@ PROJECT_RESTRICTED_KEYS: Final[frozenset[str]] = frozenset(
         "tools.max_text_file_bytes",
         "mcp",
         "tool_search",
+        "memory",
+        "skills",
+        "snapshots",
         "tracing",
         "paths",
         "permissions",
@@ -192,13 +198,15 @@ USER_ONLY_KEYS: Final[frozenset[str]] = frozenset(
         "sandbox.network",
         "sandbox.workspace",
         "sandbox.container_name",
+        "snapshots",
     }
 )
-"""Dotted keys no project file may set, trusted or not: the guardrails master switch
-and the choice of sandbox (backend, network, the directory it mounts and the
-container it uses). They decide whether anything stands between the model and
-the machine, so only the user's own file, the environment and the command line set
-them. (Trusting a project means running its tools and settings *inside* that choice.)
+"""Dotted keys no project file may set, trusted or not: the guardrails master switch,
+the choice of sandbox (backend, network, the directory it mounts and the
+container it uses) and what undo covers (snapshots). They decide whether anything
+stands between the model and the machine, so only the user's own file, the
+environment and the command line set them. (Trusting a project means running its
+tools and settings *inside* that choice.)
 A key covers everything below it."""
 
 _USER_ONLY_REASON: Final[str] = (
@@ -538,9 +546,7 @@ class McpConfig(_Section):
     """Time limits of MCP server connections.
 
     Only the limits live here; which servers exist is read by the MCP client from
-    its own files. Nothing uses this section until the MCP client is wired into
-    the composition root: the keys are fixed now so configuration files written
-    today keep working.
+    its own files (``<home>/mcp.json`` and the project's ``.mcp.json``).
 
     Attributes:
         connect_timeout_s: Limit for starting a server, negotiating the protocol
@@ -551,8 +557,13 @@ class McpConfig(_Section):
         shutdown_timeout_s: Limit for closing a server's session.
         input_timeout_s: Longest wait for the user (a form, an OAuth browser step)
             that is not counted against a request's own limit.
+        startup_wait_s: Longest a session start waits for the servers' first
+            connection. Servers connect in the background; one that is slower
+            than this is not in the tool catalogue the session starts with, and
+            its tools become searchable when it is ready.
     """
 
+    startup_wait_s: float = Field(default=10.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
     connect_timeout_s: float = Field(default=30.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
     call_timeout_s: float = Field(default=60.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
     request_timeout_s: float = Field(default=30.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
@@ -604,6 +615,53 @@ class ToolSearchConfig(_Section):
         if self.max_results > self.max_results_limit:
             raise ValueError("max_results must not exceed max_results_limit")
         return self
+
+
+class MemoryConfig(_Section):
+    """The file memory in the workspace's ``.agent/`` directory (``[memory]``).
+
+    Attributes:
+        enabled: Whether sessions use memory at all: the index in the prompt, the
+            per-turn "where am I" block, the action log, the handoff in
+            ``progress.md`` and the memory tools.
+        session_end_handoff: Who writes the handoff when a session ends: ``model``
+            asks the model once (one more request on top of the history) if the
+            session ran a tool and ended normally; ``harness`` never asks and
+            writes the entry from the action log and the todo list.
+    """
+
+    enabled: bool = True
+    session_end_handoff: Literal["model", "harness"] = "model"
+
+
+class SkillsConfig(_Section):
+    """Agent Skills (``[skills]``).
+
+    Attributes:
+        enabled: Whether skills are discovered, listed in the prompt and loadable
+            with the ``skill`` tool.
+        discovery_timeout_s: Longest a session start waits for the search of the
+            skill directories; past it the session starts without skills.
+    """
+
+    enabled: bool = True
+    discovery_timeout_s: float = Field(default=5.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+
+
+class SnapshotsConfig(_Section):
+    """Workspace snapshots, the store behind ``atrox undo`` (``[snapshots]``).
+
+    Only the user's own configuration, the environment and the command line set
+    this section: what undo covers must not be decided from inside the workspace.
+
+    Attributes:
+        enabled: Whether a snapshot is taken before every write step.
+        extra_excludes: Patterns (``.gitignore`` syntax, relative to the workspace)
+            left out of snapshots in addition to the built-in ones.
+    """
+
+    enabled: bool = True
+    extra_excludes: tuple[str, ...] = ()
 
 
 class TracingConfig(_Section):
@@ -745,6 +803,9 @@ class AtroxConfig(_Section):
         tools: Limits of the built-in tools.
         mcp: Time limits of MCP server connections.
         tool_search: Which extension tools are deferred behind ``tool_search``.
+        memory: The file memory in ``.agent/``.
+        skills: Agent Skills.
+        snapshots: Workspace snapshots (undo).
         tracing: The run tracer.
         cli: Defaults of the command line.
         guardrails: The guardrails master switch.
@@ -759,6 +820,9 @@ class AtroxConfig(_Section):
     tools: ToolsConfig = ToolsConfig()
     mcp: McpConfig = McpConfig()
     tool_search: ToolSearchConfig = ToolSearchConfig()
+    memory: MemoryConfig = MemoryConfig()
+    skills: SkillsConfig = SkillsConfig()
+    snapshots: SnapshotsConfig = SnapshotsConfig()
     tracing: TracingConfig = TracingConfig()
     cli: CliConfig = CliConfig()
     guardrails: GuardrailsConfig = GuardrailsConfig()

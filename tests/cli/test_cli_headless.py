@@ -355,14 +355,10 @@ def test_resume_without_a_task_carries_an_interrupted_turn_on(tmp_path: Path) ->
     ]
 
 
-def test_nothing_to_run_exits_two(tmp_path: Path) -> None:
+def test_nothing_to_run_exits_two_when_piped(tmp_path: Path) -> None:
     piped = Cli(tmp_path)
     assert piped() == EXIT_USAGE
     assert "give a task with -p" in piped.err
-    terminal = Cli(tmp_path, terminal=True)
-    assert terminal() == EXIT_OK
-    assert "terminal UI arrives with milestone M5" in terminal.out
-    assert 'atrox -p "' in terminal.out
 
 
 # --- ctrl+c ---------------------------------------------------------------------------

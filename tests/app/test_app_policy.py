@@ -186,7 +186,7 @@ async def test_the_workspace_default_follows_project_trust(tmp_path: Path, trust
         config,
         workspace=make_workspace(tmp_path),
         wiring=fake_wiring(response("Hi.")).wiring,
-        workspace_trusted=trusted,
+        project_trusted=trusted,
     )
     async with session:
         events = session.subscribe(name="test", maxsize=10_000)

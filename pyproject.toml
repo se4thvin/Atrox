@@ -26,10 +26,16 @@ dependencies = [
     "pydantic>=2",
     "pywin32>=311 ; sys_platform == 'win32'",
     "pyyaml>=6",
+    "textual>=8.2,<9",
 ]
 
 [project.scripts]
 atrox = "atrox.cli.main:main"
+
+# The interactive front end `atrox` opens on a terminal (atrox.app.frontend): found by
+# name, because atrox.cli and atrox.tui share a layer and do not import each other.
+[project.entry-points."atrox.frontends"]
+interactive = "atrox.tui.launch:launch"
 
 [dependency-groups]
 dev = [

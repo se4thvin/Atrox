@@ -717,7 +717,8 @@ def test_snapshots_leave_the_harness_history_alone() -> None:
     from atrox.safety import DEFAULT_EXCLUDES  # noqa: PLC0415
 
     assert {".agent/log/", ".agent/progress.md", ".agent/inbox/"} <= set(DEFAULT_EXCLUDES)
-    assert ".agent/notes/" not in DEFAULT_EXCLUDES
+    # Learned facts too (PR 59): an undo of the work must not delete a note.
+    assert {".agent/notes/", ".agent/MEMORY.md"} <= set(DEFAULT_EXCLUDES)
 
 
 # --- review of PR 49 ------------------------------------------------------------------
