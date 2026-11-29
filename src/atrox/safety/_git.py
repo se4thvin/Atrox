@@ -21,7 +21,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Final
 
-from atrox.safety.errors import SnapshotError
+from atrox.core.errors import SnapshotError
 from atrox.sandbox.process import ProcessResult, ProcessRunner
 
 __all__ = ["Git", "decode_path", "encode_path", "stderr_text"]

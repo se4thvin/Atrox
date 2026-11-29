@@ -60,13 +60,18 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Final, NewType
 
 from atrox.core.clock import Clock
-from atrox.core.errors import SandboxError
+from atrox.core.errors import (
+    LockTimeout,
+    NothingToUndo,
+    SandboxError,
+    SnapshotError,
+    SnapshotNotFound,
+)
 from atrox.core.fsutil import atomic_write_text
 from atrox.core.ids import IdGenerator, SessionId, ToolCallId, TurnId
 from atrox.core.serialization import canonical_json
 from atrox.safety._git import Git, decode_path, encode_path, stderr_text
 from atrox.safety._lock import LOCK_POLL_S, FileLock
-from atrox.safety.errors import LockTimeout, NothingToUndo, SnapshotError, SnapshotNotFound
 from atrox.sandbox.process import ProcessResult, ProcessRunner
 
 __all__ = [
@@ -84,6 +89,7 @@ __all__ = [
     "StoreSize",
     "store_dir_for",
     "undo_targets",
+    "workspace_id_for",
 ]
 
 SnapshotId = NewType("SnapshotId", str)
@@ -305,15 +311,19 @@ class _Taken:
     commit: str
 
 
-def store_dir_for(home: Path, workspace: Path) -> Path:
-    """Return the store directory for ``workspace`` under the ATROX home.
+def workspace_id_for(workspace: Path) -> str:
+    """Return the stable id of a workspace: a hash of its resolved path.
 
-    The directory name is a hash of the resolved workspace path (case-folded where
-    the file system is), so one workspace always maps to one store.
+    Case-folded where the file system is, so one directory always has one id. The
+    snapshot store is keyed by it and audit records carry it.
     """
     resolved = os.path.normcase(str(workspace.resolve()))
-    key = hashlib.sha256(resolved.encode("utf-8", "surrogateescape")).hexdigest()[:20]
-    return home / "snapshots" / key
+    return hashlib.sha256(resolved.encode("utf-8", "surrogateescape")).hexdigest()[:20]
+
+
+def store_dir_for(home: Path, workspace: Path) -> Path:
+    """Return the snapshot store directory for ``workspace`` under the ATROX home."""
+    return home / "snapshots" / workspace_id_for(workspace)
 
 
 def undo_targets(
@@ -496,13 +506,15 @@ class SnapshotStore:
         paths: Iterable[str] | None = None,
         *,
         meta: SnapshotMeta | None = None,
+        force: bool = False,
     ) -> RestoreResult:
         """Bring the workspace (or some paths of it) back to a snapshot.
 
         The current state is snapshotted first, so the restore can be taken back by
         restoring ``RestoreResult.undo_snapshot``. Files that no snapshot covers
         (ignored, excluded, too large) are left alone; if one of them is in the way
-        of a file to restore, the restore fails without changing anything.
+        of a file to restore, the restore fails without changing anything, unless
+        ``force`` is set.
 
         Args:
             snapshot_id: The snapshot to go back to.
@@ -510,18 +522,24 @@ class SnapshotStore:
                 ``None`` restores everything. Under a restored directory, files that
                 the snapshot does not have are deleted.
             meta: Session, turn and tool call to record on the pre-restore snapshot.
+            force: Overwrite files that are in the way even though no snapshot holds
+                their current content. **That content is lost for good**: it cannot
+                be undone. Only for a restore a *person* asked for and confirmed
+                (``/rewind --force``). The engine and every agent-facing tool must
+                never pass it: undo exists to recover from the agent, and must not
+                become a way for the agent to destroy data.
 
         Raises:
             SnapshotNotFound: If ``snapshot_id`` is unknown.
-            SnapshotError: If a path is outside the workspace, git fails, or a file
-                in no snapshot would be overwritten.
+            SnapshotError: If a path is outside the workspace, git fails, or
+                (without ``force``) a file in no snapshot would be overwritten.
         """
         selected = None if paths is None else [_relative(path) for path in paths]
         if selected is not None and not selected:
             raise SnapshotError("restore() needs at least one path, or None for all")
         async with self._locked():
             target = _require({s.id: s for s in await self._all()}, snapshot_id)
-            return await self._restore(target, selected, meta)
+            return await self._restore(target, selected, meta, force=force)
 
     async def undo(
         self, session: SessionId | None = None, *, meta: SnapshotMeta | None = None
@@ -908,7 +926,12 @@ class SnapshotStore:
     # --- restoring -------------------------------------------------------------------
 
     async def _restore(
-        self, target: Snapshot, paths: Sequence[str] | None, meta: SnapshotMeta | None
+        self,
+        target: Snapshot,
+        paths: Sequence[str] | None,
+        meta: SnapshotMeta | None,
+        *,
+        force: bool = False,
     ) -> RestoreResult:
         """Restore ``target``; the caller holds the lock."""
         before = await self._take(
@@ -918,7 +941,7 @@ class SnapshotStore:
             target.id,
         )
         try:
-            await self._refuse_to_overwrite(before, target, paths)
+            await self._clear_the_way(before, target, paths, force=force)
             if paths is None:
                 # A two-tree merge is what `git checkout` does: it moves every tracked
                 # file from `before` to `target`, and stops before touching anything
@@ -954,15 +977,16 @@ class SnapshotStore:
             ) from exc
         return RestoreResult(restored=target.id, undo_snapshot=before.id)
 
-    async def _refuse_to_overwrite(
-        self, before: _Taken, target: Snapshot, paths: Sequence[str] | None
+    async def _clear_the_way(
+        self, before: _Taken, target: Snapshot, paths: Sequence[str] | None, *, force: bool
     ) -> None:
         """Fail if the restore would write over a file that no snapshot holds.
 
         A path the target has and ``before`` (the state just captured) has not must
         not exist in the workspace. If it does, it is a file snapshots leave out
         (ignored, excluded or over the size limit) and overwriting it could not be
-        undone.
+        undone. With ``force`` such files are deleted instead, so that the restore
+        behaves the same on every git version.
         """
         added = await self._git.run(
             "diff-tree",
@@ -978,7 +1002,9 @@ class SnapshotStore:
         )
         names = [decode_path(item) for item in added.stdout.split(b"\0") if item]
         blocked = await asyncio.to_thread(_existing, self._workspace, names)
-        if blocked:
+        if blocked and force:
+            await asyncio.to_thread(_remove_files, self._workspace, blocked)
+        elif blocked:
             shown = ", ".join(blocked[:_MAX_LISTED])
             more = f" and {len(blocked) - _MAX_LISTED} more" if len(blocked) > _MAX_LISTED else ""
             raise SnapshotError(
@@ -1065,6 +1091,14 @@ def _oversize(workspace: Path, paths: Sequence[str], limit: int) -> frozenset[st
 def _existing(workspace: Path, paths: Sequence[str]) -> list[str]:
     """Return those of ``paths`` that exist in the workspace (links included)."""
     return [path for path in paths if os.path.lexists(workspace / path)]
+
+
+def _remove_files(workspace: Path, paths: Sequence[str]) -> None:
+    """Delete files and links (not directories) so a forced restore can replace them."""
+    for path in paths:
+        full = workspace / path
+        if full.is_symlink() or full.is_file():
+            full.unlink()
 
 
 def _relative(path: str) -> str:

@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Final
 
-from atrox.safety.errors import LockTimeout
+from atrox.core.errors import LockTimeout
 
 __all__ = ["LOCK_POLL_S", "FileLock", "locked"]
 

@@ -39,6 +39,7 @@ from atrox.safety import (
     SnapshotStore,
     store_dir_for,
     undo_targets,
+    workspace_id_for,
 )
 from atrox.safety._lock import FileLock
 from atrox.sandbox import ProcessResult
@@ -232,6 +233,7 @@ async def test_user_repository_is_never_touched(
     assert not (workspace / "agent.txt").exists()
     # The shadow repository is elsewhere, and leaves nothing behind in the workspace.
     assert store.store_dir == store_dir_for(home, workspace)
+    assert store.store_dir.name == workspace_id_for(workspace)
     assert not store.store_dir.is_relative_to(workspace)
     assert sorted(os.listdir(workspace)) == [
         ".git",
@@ -362,6 +364,17 @@ async def test_files_over_the_size_limit_are_left_out_and_left_alone(
         await store.restore(first)
     assert (workspace / "grows.txt").read_bytes() == b"G" * 4000
     assert (workspace / "small.txt").read_bytes() == b"edited\n"
+
+    # A person may insist: the restore then goes through, the big content is gone,
+    # and everything that was in a snapshot is still recoverable.
+    forced = await store.restore(first, force=True)
+    assert (workspace / "grows.txt").read_bytes() == b"tiny\n"
+    assert (workspace / "small.txt").read_bytes() == b"small\n"
+    assert (workspace / "model [v1].bin").read_bytes() == b"N" * 6000
+    await store.restore(forced.undo_snapshot)
+    assert (workspace / "small.txt").read_bytes() == b"edited\n"
+    assert not (workspace / "grows.txt").exists()
+    write(workspace, {"grows.txt": b"G" * 4000})
 
     # Once it is small again it is captured again, and a restore works.
     write(workspace, {"grows.txt": "tiny again\n"})

@@ -12,7 +12,10 @@ tool (which all work on ``/workspace``) has a path to it.
 
     {"action":..., "actor":..., "approver":..., "decision":..., "details":{...},
      "hash":..., "prev_hash":..., "rule_id":..., "seq":..., "session_id":...,
-     "target":..., "ts":...}
+     "target":..., "ts":..., "workspace_id":...}
+
+There is one chain per ATROX home, shared by every workspace and session;
+``workspace_id`` says which workspace a record is about.
 
 ``hash`` is the SHA-256 of the canonical JSON of the record *without* ``hash``;
 ``prev_hash`` is the ``hash`` of the record before it (64 zeros for the first), and
@@ -30,6 +33,14 @@ log) as an external anchor.
 would grow past the size limit, the next record starts a new segment. ``seq`` and
 ``prev_hash`` simply continue, so the chain spans all segments and a missing segment
 shows up as a gap.
+
+**Retention.** Nothing is ever deleted. :meth:`AuditLog.archive` (optional, by
+size or age) first writes an ``audit.archive`` record as the first line of a new
+segment, naming the ``seq`` and ``hash`` of the record before it, and then moves all
+older segments into ``archive/``. ``verify`` reads the archived segments too, so the
+chain is still checked from record 1. If the archive has been moved elsewhere, the
+live log starts with that link record instead of record 1; ``verify`` then checks
+the live part and says so (``archive_absent``) rather than reporting missing records.
 
 **Durability (fsync policy).** ``append`` returns only after (1) the record line has
 been written and ``fsync``-ed, and (2) the head file has been written to a temporary
@@ -57,21 +68,24 @@ import os
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, TypeAlias, TypeGuard
 
 from atrox.core.clock import Clock
-from atrox.core.errors import SerializationError
+from atrox.core.errors import AuditError, SerializationError
 from atrox.core.fsutil import atomic_write_bytes
 from atrox.core.serialization import canonical_json
 from atrox.safety._lock import locked
-from atrox.safety.errors import AuditError
 
 __all__ = [
+    "ARCHIVE_ACTION",
     "GENESIS_HASH",
     "RECOVERY_ACTION",
     "Actor",
+    "ArchivePolicy",
+    "ArchiveReport",
     "AuditHead",
     "AuditIssue",
     "AuditLog",
@@ -92,7 +106,11 @@ GENESIS_HASH: Final[str] = "0" * 64
 RECOVERY_ACTION: Final[str] = "audit.recovery"
 """``action`` of the records the log writes about its own damage."""
 
+ARCHIVE_ACTION: Final[str] = "audit.archive"
+"""``action`` of the record that links a live log to its archived segments."""
+
 _HEAD_NAME: Final[str] = "head.json"
+_ARCHIVE_DIR: Final[str] = "archive"
 _LOCK_NAME: Final[str] = "lock"
 _SEGMENT_RE: Final[re.Pattern[str]] = re.compile(r"^audit-(\d{6,})\.jsonl$")
 _HASH_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
@@ -110,6 +128,7 @@ _RECORD_KEYS: Final[frozenset[str]] = frozenset(
         "session_id",
         "target",
         "ts",
+        "workspace_id",
     }
 )
 _APPEND_FLAGS: Final[int] = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
@@ -165,6 +184,10 @@ class IssueKind(StrEnum):
     RECOVERED_TORN_WRITE = "recovered_torn_write"
     """Note, not an error: a torn line that a later ``audit.recovery`` record
     accounts for."""
+    ARCHIVE_ABSENT = "archive_absent"
+    """Note, not an error: the log starts with an ``audit.archive`` link record and
+    the archived segments before it are not in ``archive/``, so only the live part
+    was checked."""
     RECOVERY_RECORD = "recovery_record"
     """Note, not an error by itself: the log contains an ``audit.recovery`` record of
     another kind (it once found its head file missing, or itself truncated)."""
@@ -177,6 +200,8 @@ class AuditRecord:
     Attributes:
         seq: Position in the chain, from 1.
         ts: UTC time of the append, ISO 8601 with microseconds.
+        workspace_id: The workspace the action belongs to (``None`` only on
+            records written without one).
         session_id: The session the action belongs to, if any.
         actor: Who acted or decided.
         action: What was done, as a dotted name (``tool.bash``, ``policy.decision``).
@@ -191,6 +216,7 @@ class AuditRecord:
 
     seq: int
     ts: str
+    workspace_id: str | None
     session_id: str | None
     actor: Actor
     action: str
@@ -276,6 +302,34 @@ class AuditOptions:
     lock_timeout_s: float = 10.0
 
 
+@dataclass(frozen=True, slots=True)
+class ArchivePolicy:
+    """When :meth:`AuditLog.archive` moves the live segments away.
+
+    With both limits ``None`` it always does (an explicit "archive now").
+
+    Attributes:
+        max_bytes: Archive once the live segments together are larger than this.
+        max_age: Archive once the oldest live record is older than this.
+    """
+
+    max_bytes: int | None = None
+    max_age: timedelta | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ArchiveReport:
+    """What :meth:`AuditLog.archive` did.
+
+    Attributes:
+        files: Names of the segments moved to ``archive/`` (empty if not due).
+        link: The ``audit.archive`` record that now starts the live log.
+    """
+
+    files: tuple[str, ...] = ()
+    link: AuditRecord | None = None
+
+
 @dataclass(slots=True)
 class _Tail:
     """Where the next record goes, and what recovery has to be written first."""
@@ -294,17 +348,27 @@ class AuditLog:
     """
 
     def __init__(
-        self, directory: Path, *, clock: Clock, options: AuditOptions | None = None
+        self,
+        directory: Path,
+        *,
+        clock: Clock,
+        workspace_id: str | None = None,
+        options: AuditOptions | None = None,
     ) -> None:
         """Open (without touching the disk) the log in ``directory``.
 
         Args:
             directory: Where the segments and the head file live. Must be outside
-                the workspace; the composition root passes ``<home>/audit``.
+                the workspace; the composition root passes ``<home>/audit``, one
+                log for the whole ATROX home.
             clock: Source of record timestamps.
+            workspace_id: Stamped on every record this object writes; the
+                composition root passes ``workspace_id_for(workspace)``. Leave it
+                out only for tools that work on the whole log (verify, archive).
             options: Size and lock settings.
         """
         self._dir: Final[Path] = directory
+        self._workspace_id: Final[str | None] = workspace_id
         self._clock: Final[Clock] = clock
         self._options: Final[AuditOptions] = options if options is not None else AuditOptions()
 
@@ -345,6 +409,7 @@ class AuditLog:
             LockTimeout: If another process held the log for too long.
         """
         fields: dict[str, Any] = {
+            "workspace_id": self._workspace_id,
             "session_id": session_id,
             "actor": actor.value,
             "action": action,
@@ -360,24 +425,54 @@ class AuditLog:
             raise AuditError(f"audit record is not serialisable: {exc}") from exc
         try:
             with locked(self._dir / _LOCK_NAME, self._options.lock_timeout_s):
-                tail = self._recover()
-                for note in tail.notes:
-                    self._write(
-                        tail,
-                        {
-                            "session_id": None,
-                            "actor": Actor.SYSTEM.value,
-                            "action": RECOVERY_ACTION,
-                            "target": str(note.get("file", "")),
-                            "decision": Decision.NONE.value,
-                            "rule_id": None,
-                            "approver": None,
-                            "details": note,
-                        },
-                    )
-                return self._write(tail, fields)
+                return self._write(self._open_tail(), fields)
         except OSError as exc:
             raise AuditError(f"cannot write the audit log in {self._dir}: {exc}") from exc
+
+    def archive(self, policy: ArchivePolicy | None = None) -> ArchiveReport:
+        """Move the live segments to ``archive/`` if the policy says it is time.
+
+        Never deletes anything. The link record is written and made durable before
+        any file moves, so a crash in between leaves a complete, verifiable log (the
+        next call finishes the job).
+
+        Args:
+            policy: Size and age limits; ``None`` archives unconditionally.
+
+        Returns:
+            The moved files and the link record; empty if nothing was due.
+
+        Raises:
+            AuditError: If the log cannot be written or moved.
+            LockTimeout: If another process held the log for too long.
+        """
+        rules = policy if policy is not None else ArchivePolicy()
+        try:
+            with locked(self._dir / _LOCK_NAME, self._options.lock_timeout_s):
+                tail = self._open_tail()
+                live = self._segments()
+                if tail.seq == 0 or not live or not self._archive_due(live, rules):
+                    return ArchiveReport()
+                link = self._write(
+                    tail,
+                    self._system_fields(
+                        ARCHIVE_ACTION,
+                        _ARCHIVE_DIR,
+                        {
+                            "through_seq": tail.seq,
+                            "through_hash": tail.hash,
+                            "files": [segment.name for segment in live],
+                        },
+                    ),
+                    new_segment=True,
+                )
+                archive = self._dir / _ARCHIVE_DIR
+                archive.mkdir(parents=True, exist_ok=True)
+                for segment in live:
+                    os.replace(segment, archive / segment.name)
+                return ArchiveReport(files=tuple(segment.name for segment in live), link=link)
+        except OSError as exc:
+            raise AuditError(f"cannot archive the audit log in {self._dir}: {exc}") from exc
 
     def head(self) -> AuditHead | None:
         """Return the head file's content, or ``None`` if there is no readable head."""
@@ -389,7 +484,7 @@ class AuditLog:
         Lines that are not records are skipped; use :meth:`verify` to learn about
         them.
         """
-        for segment in self._segments():
+        for segment in self._all_segments():
             with contextlib.suppress(OSError):
                 for line in segment.read_bytes().split(b"\n"):
                     record, _ = _parse(line)
@@ -400,7 +495,8 @@ class AuditLog:
         """Check every record, the chain across all segments, and the head file.
 
         Detects edited records, deleted records, reordered records, a cut-off tail,
-        a missing or disagreeing head file and torn lines. Reads the log as it was
+        a missing or disagreeing head file and torn lines. Archived segments in
+        ``archive/`` are part of the chain and are checked too. Reads the log as it was
         at the moment of the call; appends made meanwhile are not included.
 
         Raises:
@@ -411,7 +507,7 @@ class AuditLog:
             with locked(self._dir / _LOCK_NAME, self._options.lock_timeout_s):
                 head = self._read_head()
                 head_present = (self._dir / _HEAD_NAME).exists()
-                sized = [(segment, segment.stat().st_size) for segment in self._segments()]
+                sized = [(segment, segment.stat().st_size) for segment in self._all_segments()]
             return _Verifier(head, head_present).run(sized)
         except OSError as exc:
             raise AuditError(f"cannot read the audit log in {self._dir}: {exc}") from exc
@@ -419,15 +515,50 @@ class AuditLog:
     # --- internals -----------------------------------------------------------------
 
     def _segments(self) -> list[Path]:
-        """Return the segment files in chain order."""
-        if not self._dir.is_dir():
-            return []
-        found: list[tuple[int, Path]] = []
-        for entry in self._dir.iterdir():
-            match = _SEGMENT_RE.match(entry.name)
-            if match is not None:
-                found.append((int(match.group(1)), entry))
+        """Return the live segment files in chain order."""
+        return [path for _, path in sorted(_numbered(self._dir))]
+
+    def _all_segments(self) -> list[Path]:
+        """Return archived and live segments together, in chain order."""
+        found = [*_numbered(self._dir / _ARCHIVE_DIR), *_numbered(self._dir)]
         return [path for _, path in sorted(found)]
+
+    def _system_fields(self, action: str, target: str, details: dict[str, Any]) -> dict[str, Any]:
+        """Build the fields of a record the log writes about itself."""
+        return {
+            "workspace_id": self._workspace_id,
+            "session_id": None,
+            "actor": Actor.SYSTEM.value,
+            "action": action,
+            "target": target,
+            "decision": Decision.NONE.value,
+            "rule_id": None,
+            "approver": None,
+            "details": details,
+        }
+
+    def _open_tail(self) -> _Tail:
+        """Find the end of the chain and write a recovery record for any damage."""
+        tail = self._recover()
+        for note in tail.notes:
+            self._write(tail, self._system_fields(RECOVERY_ACTION, str(note.get("file", "")), note))
+        tail.notes.clear()
+        return tail
+
+    def _archive_due(self, live: Sequence[Path], policy: ArchivePolicy) -> bool:
+        if policy.max_bytes is None and policy.max_age is None:
+            return True
+        size = sum(segment.stat().st_size for segment in live)
+        if policy.max_bytes is not None and size > policy.max_bytes:
+            return True
+        if policy.max_age is not None:
+            with live[0].open("rb") as handle:
+                oldest, _ = _parse(handle.readline().rstrip(b"\n"))
+            if oldest is not None:
+                with contextlib.suppress(ValueError, TypeError):
+                    written = datetime.fromisoformat(oldest.ts)
+                    return self._clock.now() - written > policy.max_age
+        return False
 
     def _segment(self, index: int) -> Path:
         return self._dir / f"audit-{index:06d}.jsonl"
@@ -539,7 +670,9 @@ class AuditLog:
             }
         )
 
-    def _write(self, tail: _Tail, fields: Mapping[str, Any]) -> AuditRecord:
+    def _write(
+        self, tail: _Tail, fields: Mapping[str, Any], *, new_segment: bool = False
+    ) -> AuditRecord:
         """Append one record after ``tail`` and move the head to it."""
         body: dict[str, Any] = {
             **fields,
@@ -552,7 +685,7 @@ class AuditLog:
 
         segment = tail.segment
         size = segment.stat().st_size if segment.exists() else 0
-        if size and size + len(line) > self._options.max_file_bytes:
+        if size and (new_segment or size + len(line) > self._options.max_file_bytes):
             match = _SEGMENT_RE.match(segment.name)
             segment = self._segment((int(match.group(1)) if match is not None else 0) + 1)
             size = 0
@@ -624,7 +757,18 @@ class _Verifier:
                 number,
                 record.seq,
             )
-        if record.seq != self._expected:
+        if record.seq != self._expected and self._count == 0 and _is_archive_link(record):
+            self._notes.append(
+                AuditIssue(
+                    IssueKind.ARCHIVE_ABSENT,
+                    f"records 1..{record.seq - 1} are archived and not in {_ARCHIVE_DIR}/; "
+                    "only the live log was checked",
+                    file,
+                    number,
+                    record.seq,
+                )
+            )
+        elif record.seq != self._expected:
             if record.seq > self._expected:
                 kind = IssueKind.MISSING_START if self._expected == 1 else IssueKind.SEQ_GAP
                 text = f"records {self._expected}..{record.seq - 1} are missing"
@@ -741,6 +885,28 @@ class _Verifier:
         self._issues.append(AuditIssue(kind, message, file, line, seq))
 
 
+def _numbered(directory: Path) -> list[tuple[int, Path]]:
+    """Return the segment files in ``directory`` with their numbers."""
+    if not directory.is_dir():
+        return []
+    found: list[tuple[int, Path]] = []
+    for entry in directory.iterdir():
+        match = _SEGMENT_RE.match(entry.name)
+        if match is not None:
+            found.append((int(match.group(1)), entry))
+    return found
+
+
+def _is_archive_link(record: AuditRecord) -> bool:
+    """True if ``record`` is a link record that names the record just before it."""
+    return (
+        record.action == ARCHIVE_ACTION
+        and record.actor is Actor.SYSTEM
+        and record.details.get("through_seq") == record.seq - 1
+        and record.details.get("through_hash") == record.prev_hash
+    )
+
+
 def _is_int(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
@@ -755,6 +921,7 @@ def _as_json(record: AuditRecord) -> dict[str, Any]:
     return {
         "seq": record.seq,
         "ts": record.ts,
+        "workspace_id": record.workspace_id,
         "session_id": record.session_id,
         "actor": record.actor.value,
         "action": record.action,
@@ -787,7 +954,7 @@ def _parse(line: bytes) -> tuple[AuditRecord | None, str]:  # noqa: PLR0911 - on
     for key in ("ts", "action", "target", "prev_hash", "hash"):
         if not isinstance(data[key], str):
             return None, f"{key} is not a string"
-    for key in ("session_id", "rule_id", "approver"):
+    for key in ("workspace_id", "session_id", "rule_id", "approver"):
         if data[key] is not None and not isinstance(data[key], str):
             return None, f"{key} is not a string or null"
     if not _is_int(data["seq"]) or data["seq"] < 1:
@@ -802,6 +969,7 @@ def _parse(line: bytes) -> tuple[AuditRecord | None, str]:  # noqa: PLR0911 - on
         AuditRecord(
             seq=data["seq"],
             ts=data["ts"],
+            workspace_id=data["workspace_id"],
             session_id=data["session_id"],
             actor=actor,
             action=data["action"],

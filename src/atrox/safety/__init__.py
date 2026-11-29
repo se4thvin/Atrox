@@ -6,16 +6,29 @@ the other L3 packages.
 * :mod:`~atrox.safety.snapshots` - ``SnapshotStore``: shadow-git snapshots of the
   workspace, restore, undo/rewind, retention.
 * :mod:`~atrox.safety.audit` - ``AuditLog``: the append-only, hash-chained audit log.
-* :mod:`~atrox.safety.errors` - the layer's exceptions.
+
+The layer's exceptions (``SafetyError`` and its subclasses) are defined in
+:mod:`atrox.core.errors` and re-exported here.
 
 Both stores live under the ATROX home on the host, outside the workspace and outside
 the sandbox, and both stay on when guardrails are off.
 """
 
+from atrox.core.errors import (
+    AuditError,
+    LockTimeout,
+    NothingToUndo,
+    SafetyError,
+    SnapshotError,
+    SnapshotNotFound,
+)
 from atrox.safety.audit import (
+    ARCHIVE_ACTION,
     GENESIS_HASH,
     RECOVERY_ACTION,
     Actor,
+    ArchivePolicy,
+    ArchiveReport,
     AuditHead,
     AuditIssue,
     AuditLog,
@@ -25,14 +38,6 @@ from atrox.safety.audit import (
     IssueKind,
     Json,
     VerifyReport,
-)
-from atrox.safety.errors import (
-    AuditError,
-    LockTimeout,
-    NothingToUndo,
-    SafetyError,
-    SnapshotError,
-    SnapshotNotFound,
 )
 from atrox.safety.snapshots import (
     FileChange,
@@ -49,12 +54,16 @@ from atrox.safety.snapshots import (
     StoreSize,
     store_dir_for,
     undo_targets,
+    workspace_id_for,
 )
 
 __all__ = [
+    "ARCHIVE_ACTION",
     "GENESIS_HASH",
     "RECOVERY_ACTION",
     "Actor",
+    "ArchivePolicy",
+    "ArchiveReport",
     "AuditError",
     "AuditHead",
     "AuditIssue",
@@ -84,4 +93,5 @@ __all__ = [
     "VerifyReport",
     "store_dir_for",
     "undo_targets",
+    "workspace_id_for",
 ]

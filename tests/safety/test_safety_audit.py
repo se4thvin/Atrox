@@ -3,6 +3,7 @@
 import hashlib
 import json
 import threading
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -10,9 +11,12 @@ from safety_fixtures import run_python
 
 from atrox.core import FakeClock, canonical_json
 from atrox.safety import (
+    ARCHIVE_ACTION,
     GENESIS_HASH,
     RECOVERY_ACTION,
     Actor,
+    ArchivePolicy,
+    ArchiveReport,
     AuditError,
     AuditLog,
     AuditOptions,
@@ -27,7 +31,7 @@ from atrox.safety._lock import FileLock, locked
 
 @pytest.fixture
 def log(tmp_path: Path) -> AuditLog:
-    return AuditLog(tmp_path / "home" / "audit", clock=FakeClock())
+    return AuditLog(tmp_path / "home" / "audit", clock=FakeClock(), workspace_id="ws_test")
 
 
 def fill(log: AuditLog, count: int, start: int = 0) -> list[AuditRecord]:
@@ -103,6 +107,7 @@ def test_records_are_chained_canonical_json(log: AuditLog) -> None:
             "session_id",
             "target",
             "ts",
+            "workspace_id",
         ]
         assert line == canonical_json(data).encode() + b"\n"
         # The hash is SHA-256 over the canonical JSON of the record without `hash`.
@@ -501,7 +506,8 @@ from pathlib import Path
 from atrox.core import SystemClock
 from atrox.safety import Actor, AuditLog, AuditOptions
 
-log = AuditLog(Path(sys.argv[1]), clock=SystemClock(), options=AuditOptions(max_file_bytes=4000))
+log = AuditLog(Path(sys.argv[1]), clock=SystemClock(), workspace_id=sys.argv[2],
+               options=AuditOptions(max_file_bytes=4000))
 for number in range(int(sys.argv[3])):
     log.append(actor=Actor.AGENT, action="tool.bash", session_id=sys.argv[2], details={"n": number})
 """
@@ -551,3 +557,163 @@ def test_two_processes_append_to_one_chain(tmp_path: Path) -> None:
         mine = [record.details["n"] for record in records if record.session_id == name]
         assert mine == list(range(count))
     assert len(segments(log)) > 1
+
+
+# --- one chain per home, workspace ids -----------------------------------------------
+
+
+def test_one_chain_for_all_workspaces_each_record_names_its_own(tmp_path: Path) -> None:
+    directory = tmp_path / "home" / "audit"
+    clock = FakeClock()
+    one = AuditLog(directory, clock=clock, workspace_id="aaaa")
+    two = AuditLog(directory, clock=clock, workspace_id="bbbb")
+    first = one.append(actor=Actor.AGENT, action="tool.write")
+    second = two.append(actor=Actor.AGENT, action="tool.write")
+    third = one.append(actor=Actor.AGENT, action="tool.bash")
+
+    assert [r.workspace_id for r in (first, second, third)] == ["aaaa", "bbbb", "aaaa"]
+    assert (second.seq, second.prev_hash, third.prev_hash) == (2, first.hash, second.hash)
+    assert json.loads(lines(segments(one)[0])[1])["workspace_id"] == "bbbb"
+    # The id is covered by the hash like every other field.
+    path = segments(one)[0]
+    path.write_bytes(path.read_bytes().replace(b'"bbbb"', b'"aaaa"'))
+    assert kinds(AuditLog(directory, clock=clock).verify()) == {IssueKind.HASH_MISMATCH}
+
+
+# --- archiving -----------------------------------------------------------------------
+
+
+def small_log(tmp_path: Path, clock: FakeClock | None = None) -> AuditLog:
+    return AuditLog(
+        tmp_path / "audit",
+        clock=clock if clock is not None else FakeClock(),
+        workspace_id="ws_test",
+        options=AuditOptions(max_file_bytes=1200),
+    )
+
+
+def test_nothing_is_archived_unless_asked_and_due(tmp_path: Path) -> None:
+    clock = FakeClock()
+    log = small_log(tmp_path, clock)
+    assert log.archive() == ArchiveReport()  # empty log
+    fill(log, 10)
+    live = [path.name for path in segments(log)]
+
+    assert log.archive(ArchivePolicy(max_bytes=10**9)) == ArchiveReport()
+    assert log.archive(ArchivePolicy(max_age=timedelta(days=30))) == ArchiveReport()
+    assert [path.name for path in segments(log)] == live
+    assert not (log.directory / "archive").exists()
+
+    clock.advance(31 * 86400)
+    report = log.archive(ArchivePolicy(max_age=timedelta(days=30)))
+    assert list(report.files) == live
+    fill(log, 10)
+    assert log.archive(ArchivePolicy(max_bytes=2000)).files != ()
+    assert log.verify().ok
+
+
+def test_archive_moves_segments_and_verify_still_covers_everything(tmp_path: Path) -> None:
+    log = small_log(tmp_path)
+    before = fill(log, 10)
+    old = [path.name for path in segments(log)]
+
+    report = log.archive()
+
+    link = report.link
+    assert link is not None
+    assert list(report.files) == old
+    assert sorted(p.name for p in (log.directory / "archive").iterdir()) == old
+    # The live log is one new file that starts with the link to the old chain head.
+    (live,) = segments(log)
+    assert live.name > old[-1]
+    assert json.loads(lines(live)[0])["hash"] == link.hash
+    assert (link.seq, link.prev_hash, link.action, link.actor) == (
+        11,
+        before[-1].hash,
+        ARCHIVE_ACTION,
+        Actor.SYSTEM,
+    )
+    assert link.details == {"through_seq": 10, "through_hash": before[-1].hash, "files": old}
+    assert link.workspace_id == "ws_test"
+
+    after = fill(log, 5)
+    assert (after[0].seq, after[0].prev_hash) == (12, link.hash)
+    report2 = log.verify()
+    assert report2.ok
+    assert (report2.records, report2.recovered) == (16, ())
+    assert [record.seq for record in log.records()] == list(range(1, 17))
+
+    # Tampering inside the archive is still caught.
+    victim = log.directory / "archive" / old[1]
+    victim.write_bytes(victim.read_bytes().replace(b"tool.bash", b"tool.rmrf", 1))
+    assert kinds(log.verify()) == {IssueKind.HASH_MISMATCH}
+
+
+def test_live_log_verifies_when_the_archive_is_stored_elsewhere(tmp_path: Path) -> None:
+    log = small_log(tmp_path)
+    fill(log, 10)
+    log.archive()
+    fill(log, 5)
+    archive = log.directory / "archive"
+    moved = tmp_path / "cold-storage"
+    archive.rename(moved)
+
+    report = log.verify()
+    assert report.ok
+    assert notes(report) == {IssueKind.ARCHIVE_ABSENT}
+    assert (report.records, report.last_seq) == (6, 16)
+
+    # Without the archive, tampering with the live part is still caught...
+    live = segments(log)[0]
+    intact = live.read_bytes()
+    live.write_bytes(b"".join(lines(live)[1:]))  # drop the link record
+    assert IssueKind.MISSING_START in kinds(log.verify())
+    live.write_bytes(intact.replace(b"tool.bash", b"tool.rmrf", 1))
+    assert kinds(log.verify()) == {IssueKind.HASH_MISMATCH}
+    live.write_bytes(intact)
+
+    # ...and a link record that does not name its predecessor is not accepted.
+    data = json.loads(lines(live)[0])
+    data["details"]["through_hash"] = "0" * 64
+    del data["hash"]
+    data["hash"] = hashlib.sha256(canonical_json(data).encode()).hexdigest()
+    live.write_bytes(canonical_json(data).encode() + b"\n" + b"".join(lines(live)[1:]))
+    assert IssueKind.MISSING_START in kinds(log.verify())
+
+    # Put the archive back: the whole chain verifies again, with no note.
+    live.write_bytes(intact)
+    moved.rename(archive)
+    assert log.verify() == VerifyReport(
+        ok=True, records=16, last_seq=16, last_hash=log.verify().last_hash
+    )
+
+
+def test_a_partly_missing_archive_is_a_gap(tmp_path: Path) -> None:
+    log = small_log(tmp_path)
+    fill(log, 10)
+    report = log.archive()
+    (log.directory / "archive" / report.files[1]).unlink()
+    assert kinds(log.verify()) == {IssueKind.SEQ_GAP}
+
+
+def test_repeated_archiving_and_a_crash_between_link_and_move(tmp_path: Path) -> None:
+    log = small_log(tmp_path)
+    fill(log, 6)
+    first = log.archive()
+    fill(log, 6)
+    # Simulate a crash after the link record was written but before any file moved:
+    # write the link by archiving, then move the files back.
+    second = log.archive()
+    for name in second.files:
+        (log.directory / "archive" / name).rename(log.directory / name)
+    assert log.verify().ok
+
+    fill(log, 2)
+    third = log.archive()
+    assert set(second.files) < set(third.files)
+    report = log.verify()
+    assert report.ok
+    assert report.records == 6 + 1 + 6 + 1 + 2 + 1
+    archived = sorted(p.name for p in (log.directory / "archive").iterdir())
+    assert archived == sorted({*first.files, *third.files})
+    assert len(segments(log)) == 1
