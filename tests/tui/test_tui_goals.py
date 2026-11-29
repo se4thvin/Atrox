@@ -375,3 +375,47 @@ async def test_the_event_tail_survives_truncation_and_replacement(tmp_path: Path
         store.append_event(goal_id, event(1, "fresh start"))
         view = await watch.poll()
         assert [line.text for line in view.lines] == ["fresh start"]
+
+
+def rewrite_in_place(path: Path, lines: list[str]) -> None:
+    """Truncate ``path`` and write ``lines`` into the same file (same inode)."""
+    with open(path, "r+b") as handle:
+        handle.truncate(0)
+        handle.write("".join(f"{line}\n" for line in lines).encode())
+
+
+async def test_a_replaced_event_stream_on_the_same_inode_is_read_from_its_start(
+    tmp_path: Path,
+) -> None:
+    # Linux gives a deleted file's inode to the next new file at once; rewriting the
+    # file in place forces that reuse on every platform (same device, inode and
+    # creation time), with the new stream longer than what was read of the old one.
+    async with running(tmp_path) as ui:
+        goal_id = await new_goal(ui, verifier=False)
+        goals = goals_of(ui)
+        await goals.control().activate(goal_id)
+        watch = GoalWatch(goals, goal_id, supervise=False)
+        await watch.start()
+        store = goals.store
+
+        def event(seq: int, status: str) -> str:
+            return json.dumps({"type": "goal.progress", "status": status, "seq": seq})
+
+        start = store.load_record(goal_id).event_seq
+        store.append_event(goal_id, event(start + 10, "old"))
+        view = await watch.poll()
+        assert [line.text for line in view.lines] == ["old"]
+        path = store.events_path(goal_id)
+        before = path.stat()
+        long = "a fresh start " + "x" * before.st_size  # longer than all that was read
+        fresh = [event(1, long), event(2, "then more")]
+        rewrite_in_place(path, fresh)
+        after = path.stat()
+        assert (after.st_dev, after.st_ino) == (before.st_dev, before.st_ino)
+        assert after.st_size > before.st_size
+        view = await watch.poll()
+        assert [line.text for line in view.lines] == [long, "then more"]
+        # And the stream carries on from there as usual.
+        store.append_event(goal_id, event(3, "next"))
+        view = await watch.poll()
+        assert [line.text for line in view.lines] == ["next"]

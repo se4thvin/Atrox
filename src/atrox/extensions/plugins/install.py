@@ -107,6 +107,7 @@ _PLUGIN_AT: Final[re.Pattern[str]] = re.compile(
     r"(?P<plugin>[a-z0-9][a-z0-9.-]*)@(?P<market>[A-Za-z0-9][A-Za-z0-9._-]*)"
 )
 _STDERR_CHARS: Final[int] = 600
+_NS_PER_S: Final[int] = 1_000_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,7 +285,9 @@ class GitFetcher:
         protocol = check_git_url(source.url, allow_local=source.local)
         no_hooks = destination.with_name(f".{destination.name}-no-hooks")
         no_hooks.mkdir(parents=True, exist_ok=True)
-        deadline = self._clock.monotonic() + self._timeout_s
+        # The budget is kept in whole nanoseconds: ``(t + limit) - t`` in floats can
+        # exceed ``limit`` by a rounding step, handing git more time than configured.
+        started_ns = _to_ns(self._clock.monotonic())
         try:
             settings = [*_GIT_SETTINGS, f"core.hooksPath={no_hooks.as_posix()}"]
             if protocol == "file":
@@ -299,18 +302,17 @@ class GitFetcher:
                 clone += ["--depth", "1"]
                 if source.ref:
                     clone += ["--branch", source.ref]
-            await self._bounded(
-                [*clone, "--", source.url.strip(), str(destination)], "clone", destination, deadline
-            )
+            argv = [*clone, "--", source.url.strip(), str(destination)]
+            await self._bounded(argv, "clone", destination, started_ns)
             here = [*git, "-C", str(destination)]
             if source.sha:
                 await self._bounded(
                     [*here, "checkout", "--quiet", "--detach", source.sha],
                     "checkout",
                     destination,
-                    deadline,
+                    started_ns,
                 )
-            out = await self._bounded([*here, "rev-parse", "HEAD"], "rev-parse", None, deadline)
+            out = await self._bounded([*here, "rev-parse", "HEAD"], "rev-parse", None, started_ns)
             await self._check_size(destination)
         except BaseException:
             remove_tree(destination)
@@ -327,13 +329,18 @@ class GitFetcher:
         return commit
 
     async def _bounded(
-        self, argv: list[str], what: str, watched: Path | None, deadline: float
+        self, argv: list[str], what: str, watched: Path | None, started_ns: int
     ) -> str:
-        """Run one git command before ``deadline``, stopping it if ``watched`` grows too large."""
-        remaining = deadline - self._clock.monotonic()
-        if remaining <= 0:
+        """Run one git command in what is left of the fetch's time limit.
+
+        The fetch started at ``started_ns`` (monotonic, whole nanoseconds); ``watched``
+        is stopped if it grows too large.
+        """
+        elapsed_ns = max(0, _to_ns(self._clock.monotonic()) - started_ns)
+        remaining_ns = _to_ns(self._timeout_s) - elapsed_ns
+        if remaining_ns <= 0:
             raise PluginError(self._too_slow(what))
-        running = asyncio.ensure_future(self._git(argv, what, remaining))
+        running = asyncio.ensure_future(self._git(argv, what, remaining_ns / _NS_PER_S))
         try:
             while watched is not None and not running.done():
                 pause = asyncio.ensure_future(self._clock.sleep(self._poll_s))
@@ -411,6 +418,11 @@ def tree_usage(
             if over_bytes or (max_entries is not None and entries > max_entries):
                 return total, entries
     return total, entries
+
+
+def _to_ns(seconds: float) -> int:
+    """Whole nanoseconds of ``seconds``, so deadline arithmetic is exact."""
+    return round(seconds * _NS_PER_S)
 
 
 def _megabytes(count: int) -> str:

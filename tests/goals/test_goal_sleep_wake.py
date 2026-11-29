@@ -392,7 +392,9 @@ async def test_a_restart_while_sleeping_keeps_the_wake_time(tmp_path: Path) -> N
     await stop(task)  # the process dies
     assert rig.state() is GoalState.SLEEPING
     resumed = asyncio.ensure_future(supervisor(rig, runner).run())
-    await wait_until(rig.clock, lambda: len(runner.requests) == 2, step=2, limit=20_000)
+    # Minute steps: the check below has a 25-minute margin, and 2-second steps
+    # through the 90 minutes left cost thousands of real event-loop sleeps.
+    await wait_until(rig.clock, lambda: len(runner.requests) == 2, step=60, limit=200)
     # The same wake time: a new two-hour sleep from the restart on would end 30
     # minutes after it.
     assert at <= rig.clock.now() < at + timedelta(minutes=25)

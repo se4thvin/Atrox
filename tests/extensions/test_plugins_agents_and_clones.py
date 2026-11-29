@@ -13,7 +13,7 @@ import pytest
 from plugin_fixtures import COMMIT, FIXTURE_PLUGINS, FakeGit, write_plugin
 from toolsearch_fakes import entry
 
-from atrox.core import PluginError, SystemClock
+from atrox.core import FakeClock, PluginError, SystemClock
 from atrox.extensions.plugins import (
     AgentSupport,
     GitFetcher,
@@ -179,6 +179,18 @@ async def test_a_slow_clone_fails_with_the_time_limit_and_leaves_nothing(tmp_pat
 
     assert 0 < git.limits[0] <= 42.0
     assert not destination.exists()
+
+
+async def test_the_time_limit_handed_to_git_is_exact_at_any_clock_reading(tmp_path: Path) -> None:
+    # At this monotonic reading ``(t + 42.0) - t`` is 42.000000000116415 in floats.
+    clock = FakeClock(monotonic_start=1048569.2025532842)
+    git = SlowGit()
+    fetcher = GitFetcher(git, env={}, timeout_s=42.0, clock=clock)
+
+    with pytest.raises(PluginError, match="within 42 s"):
+        await fetcher.fetch(GitSource(URL), tmp_path / "clone")
+
+    assert git.limits == [42.0]
 
 
 async def test_a_cancelled_fetch_removes_its_clone(tmp_path: Path) -> None:
