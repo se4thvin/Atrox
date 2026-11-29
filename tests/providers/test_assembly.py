@@ -200,35 +200,97 @@ def test_call_leaked_into_content_is_recovered_and_never_shown() -> None:
     assert items[-1] == Finish(FinishReason.TOOL_CALLS, "stop")
 
 
-def test_text_around_leaked_calls_is_released_at_the_end() -> None:
-    content = 'First.\n<tool_call>{"name": "ping", "arguments": {}}</tool_call>\nThen this.'
-    items = run([delta(content=content), delta(finish="stop")])
-    assert [item for item in items if isinstance(item, TextDelta)] == [
-        TextDelta("First.\n"),
-        TextDelta("Then this."),
-    ]
-    assert len(completes(items)) == 1
-    # held text comes before the completed call
-    assert items.index(TextDelta("Then this.")) < items.index(completes(items)[0])
+RM = '{"name": "bash", "arguments": {"command": "rm -rf build"}}'
+LS = '{"name": "bash", "arguments": {"command": "ls"}}'
+
+EXAMPLES_NOT_CALLS = [
+    # the five cases of the PR 36 review: the model talks ABOUT a call
+    "To run a command you would send:\n```json\n" + RM + "\n```\n"
+    "But I will not do that now. Do you want me to?",
+    "The Hermes format looks like this:\n```\n<tool_call>" + LS + "</tool_call>\n```\n"
+    "That is only an example.",
+    "Models emit `<tool_call>" + LS + "</tool_call>` in Hermes format.",
+    "```xml\n<function=bash><parameter=command>ls</parameter></function>\n```\nEnd.",
+    "Write <tool_call>your call</tool_call> to call.",
+    # more of the same kind
+    "An example call:\n```json\n" + RM + "\n```",
+    "```json\n" + RM + "\n```",
+    "<tool_call>" + RM + "</tool_call>\nis what I would send. Shall I?",
+    "<function=bash>\n<parameter=command>\nrm -rf build\n</parameter>\n</function>\n"
+    "would delete the build directory. Should I?",
+    RM + "\nThat is the call I would make.",
+    'First.\n<tool_call>{"name": "ping", "arguments": {}}</tool_call>\nThen this.',
+]
 
 
-def test_bare_and_fenced_json_calls_are_held_from_the_first_character() -> None:
+@pytest.mark.parametrize("content", EXAMPLES_NOT_CALLS)
+def test_text_about_a_tool_call_is_never_a_call(content: str) -> None:
+    for pieces in ([content], list(content)):
+        items = run([*(delta(content=piece) for piece in pieces), delta(finish="stop")])
+        assert completes(items) == []
+        assert texts(items) == content
+        assert items[-1] == Finish(FinishReason.STOP, "stop")
+
+
+def test_bare_json_call_is_held_from_the_first_character() -> None:
     bare = '{"name": "bash", "arguments": {"command": "ls"}}'
     items = run([*(delta(content=char) for char in bare), delta(finish="stop")])
     assert texts(items) == ""
     assert completes(items)[0].part.parsed == {"command": "ls"}
 
-    fenced = "I will run it:\n```json\n" + bare + "\n```\n"
-    items = run([*(delta(content=char) for char in fenced), delta(finish="stop")])
-    assert texts(items) == "I will run it:\n"
-    assert completes(items)[0].part.parsed == {"command": "ls"}
+
+def test_text_before_a_leaked_call_streams_and_the_call_is_held() -> None:
+    content = 'First.\n<tool_call>{"name": "ping", "arguments": {}}</tool_call>\n'
+    assembler = ResponseAssembler(TOOLS, QWEN3.leaked_call_formats, ids())
+    streamed = [item for char in content for item in assembler.accept(delta(content=char))]
+    assert texts(streamed) == "First.\n"
+    items = assembler.finish(done=True)
+    assert texts(items) == ""
+    assert [c.call.name for c in completes(items)] == ["ping"]
+
+
+def test_calls_with_the_same_index_and_different_ids_are_separate_calls() -> None:
+    # some servers send every call with index 0
+    items = run(
+        [
+            delta(
+                tool_calls=[{"index": 0, "id": "a", **call_piece(None, name="bash", arguments="")}]
+            ),
+            delta(tool_calls=[call_piece(0, arguments='{"command":"ls"}')]),
+            delta(tool_calls=[{"index": 0, "id": "b", **call_piece(None, name="get_weather")}]),
+            delta(tool_calls=[{"index": 0, "id": "b", **call_piece(None, arguments='{"city":')}]),
+            delta(tool_calls=[call_piece(0, arguments='"Paris"}')]),
+            delta(finish="tool_calls"),
+        ]
+    )
+    assert [(c.index, c.id, c.call.name, c.call.parsed) for c in completes(items)] == [
+        (0, "a", "bash", {"command": "ls"}),
+        (1, "b", "get_weather", {"city": "Paris"}),
+    ]
+
+
+def test_arguments_glued_by_the_server_are_not_run() -> None:
+    glued = '{"command":"ls"}{"command":"rm -rf build"}'
+    items = run([delta(tool_calls=[call_piece(0, name="bash", arguments=glued)]), delta("stop")])
+    (call,) = completes(items)
+    assert not call.valid
+
+
+def test_held_reasoning_is_released_before_the_answer_starts() -> None:
+    reasoning = "I think <tool_call>{ is how it starts"
+    items = run(
+        [delta(reasoning_content=reasoning), delta(content="The answer."), delta(finish="stop")]
+    )
+    assert reasonings(items) == reasoning
+    kinds = [type(item) for item in items]
+    last_reasoning = len(kinds) - 1 - kinds[::-1].index(ReasoningDelta)
+    assert last_reasoning < kinds.index(TextDelta)
 
 
 def test_held_text_that_is_not_a_call_is_released_unchanged() -> None:
     for content in (
         '{"name": "launch_rocket", "arguments": {}}',  # unknown tool: an answer
         "The model writes a <tool_call> block when it wants a tool.",
-        '```json\n{"name": "x", "city": "Paris"}\n```',
         "  \n ",
     ):
         items = run([*(delta(content=char) for char in content), delta(finish="stop")])

@@ -111,7 +111,7 @@ def test_unopened_wait_is_bounded() -> None:
     assert splitter.feed("y") == [(False, "x" * 20 + "y")]
     # decided: it is text from here on, a later closing tag included
     assert splitter.feed("z</think>") == [(False, "z</think>")]
-    assert MAX_UNOPENED_THINK_CHARS >= 8_192
+    assert 1_024 <= MAX_UNOPENED_THINK_CHARS <= 8_192
 
 
 def test_reasoning_on_its_own_channel_ends_the_wait() -> None:
@@ -136,34 +136,66 @@ def hold(pieces: Sequence[str], formats: Sequence[CallFormat] = ALL) -> tuple[st
 
 CALL = '{"name": "bash", "arguments": {"command": "ls"}}'
 
+XML = "<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>"
+BLOCK = "<tool_call>" + CALL + "</tool_call>"
+
 HOLD_CASES = [
     # (text, shown while streaming, held at the end)
     ("plain text.", "plain text.", ""),
     ("a < b and c > d", "a < b and c > d", ""),
-    (
-        "Sure.\n<tool_call>" + CALL + "</tool_call> tail",
-        "Sure.\n",
-        "<tool_call>" + CALL + "</tool_call> tail",
-    ),
+    # a call at the end of the text is held
+    ("Sure.\n" + BLOCK, "Sure.\n", BLOCK),
+    ("Sure.\n" + BLOCK + "\n", "Sure.\n", BLOCK + "\n"),
+    (BLOCK + "\n" + BLOCK, "", BLOCK + "\n" + BLOCK),
     ("<function=bash>\n<parameter=command>\nls", "", "<function=bash>\n<parameter=command>\nls"),
+    ("<tool_call>\n" + XML + "\n</tool_call>", "", "<tool_call>\n" + XML + "\n</tool_call>"),
+    (XML + "\n</tool_call>\n", "", XML + "\n</tool_call>\n"),
+    (
+        '<tool_call>\n\nget_weather({"city": "Oslo"})',
+        "",
+        '<tool_call>\n\nget_weather({"city": "Oslo"})',
+    ),
+    ("<tool_call>ping()</tool_call>", "", "<tool_call>ping()</tool_call>"),
+    (CALL, "", CALL),
+    ("  \n" + CALL, "", "  \n" + CALL),
+    ("[" + CALL + "]", "", "[" + CALL + "]"),
+    # short text that starts like JSON is only decided at the end of the response
+    ("{not json at all", "", "{not json at all"),
+    # prose after a finished call: it was not the end of the response
+    ("Sure.\n" + BLOCK + " tail", "Sure.\n" + BLOCK + " tail", ""),
+    (XML + "\nwould list the files.", XML + "\nwould list the files.", ""),
+    (BLOCK + "\nand then\n" + BLOCK, BLOCK + "\nand then\n", BLOCK),
+    # a tag that nothing callable follows
+    (
+        "The model writes a <tool_call> block for a tool.",
+        "The model writes a <tool_call> block for a tool.",
+        "",
+    ),
+    (
+        "Write <tool_call>your call</tool_call> to call.",
+        "Write <tool_call>your call</tool_call> to call.",
+        "",
+    ),
+    ("use <function=name> syntax here", "use <function=name> syntax here", ""),
     (
         "use <function>, <tool_calls> or <tool-call>",
         "use <function>, <tool_calls> or <tool-call>",
         "",
     ),
-    (CALL, "", CALL),
-    ("  \n" + CALL, "", "  \n" + CALL),
-    ("[" + CALL + "]", "", "[" + CALL + "]"),
-    ("```json\n" + CALL + "\n```", "", "```json\n" + CALL + "\n```"),
-    ("```\n" + CALL + "\n```", "", "```\n" + CALL + "\n```"),
-    ("Run:\n```json\n" + CALL + "\n```\n", "Run:\n", "```json\n" + CALL + "\n```\n"),
+    # examples in code are never held
+    (
+        "Models emit `" + BLOCK + "` in Hermes format.",
+        "Models emit `" + BLOCK + "` in Hermes format.",
+        "",
+    ),
+    ("```\n" + BLOCK + "\n```\nexample", "```\n" + BLOCK + "\n```\nexample", ""),
+    ("```xml\n" + XML + "\n```", "```xml\n" + XML + "\n```", ""),
+    # fences are text: JSON in a fence is how a model shows an example
+    ("```json\n" + CALL + "\n```", "```json\n" + CALL + "\n```", ""),
+    ("Run:\n```json\n" + CALL + "\n```\n", "Run:\n```json\n" + CALL + "\n```\n", ""),
     ("```python\nprint(1)\n```", "```python\nprint(1)\n```", ""),
-    ("```json\nnot json\n```", "```json\nnot json\n```", ""),
     ("Mid-text {braces} are text", "Mid-text {braces} are text", ""),
-    ("Code: ```sh\nls\n```", "Code: ```sh\nls\n```", ""),
     ("`inline` and ``double``", "`inline` and ``double``", ""),
-    # short text that starts like JSON is only decided at the end of the response
-    ("{not json at all", "", "{not json at all"),
     ("", "", ""),
 ]
 
@@ -181,7 +213,8 @@ def test_holdback_for_every_chunking(text: str, shown: str, held: str) -> None:
         if held:
             assert got_shown == shown, pieces
         else:
-            assert len(got_held) < len("```tool_call"), pieces
+            # only an undecided tail may be left: whitespace or an unfinished tag
+            assert len(got_held) <= len("</tool_call>") + 1, pieces
 
 
 def test_holdback_keeps_an_unfinished_opener_until_it_is_decided() -> None:
@@ -218,7 +251,15 @@ def test_holdback_is_bounded() -> None:
 
 def test_formats_decide_what_is_held() -> None:
     assert hold([CALL], TAGGED) == (CALL, "")
-    assert hold(["```json\n" + CALL + "\n```"], TAGGED) == ("```json\n" + CALL + "\n```", "")
     assert hold(["<tool_call>x"], TAGGED) == ("", "<tool_call>x")
     assert hold(["<tool_call>x"], [CallFormat.JSON]) == ("<tool_call>x", "")
     assert hold(["<tool_call>x", CALL], ()) == ("<tool_call>x" + CALL, "")
+
+
+def test_a_mention_of_the_tag_does_not_freeze_the_stream() -> None:
+    # measured in review: 9 of 541 characters were shown before the end
+    prose = "I think <tool_call> is the tag that models use. " + "More explanation follows. " * 20
+    holdback = Holdback(ALL)
+    shown = "".join(holdback.feed(char) for char in prose)
+    assert len(shown) >= len(prose) - 1
+    assert shown + holdback.release() == prose

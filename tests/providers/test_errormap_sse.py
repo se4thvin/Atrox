@@ -10,7 +10,7 @@ from atrox.providers.errormap import (
     is_context_length_message,
     parse_retry_after,
 )
-from atrox.providers.sse import SseDecoder, SseEvent
+from atrox.providers.sse import LineSplitter, SseDecoder, SseEvent
 
 NOW = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
 
@@ -176,3 +176,38 @@ def test_multi_line_data_and_unterminated_last_event() -> None:
 
 def test_blank_lines_without_data_produce_nothing() -> None:
     assert decode(["", "", "event: lonely", "", "data: z", ""]) == [SseEvent("message", "z")]
+
+
+# --- line splitting -------------------------------------------------------------------
+
+
+def lines_of(parts: list[bytes]) -> list[str]:
+    splitter = LineSplitter()
+    return [line for part in parts for line in splitter.feed(part)] + splitter.flush()
+
+
+def test_lines_end_only_at_sse_line_endings() -> None:
+    assert lines_of([b"a\nb\r\nc\rd\n\ne"]) == ["a", "b", "c", "d", "", "e"]
+    # these are line breaks for str.splitlines, but not in an event stream
+    text = "x\u2028y\u2029z\u0085w\x0bv\x0cu\x1ct"
+    assert lines_of([text.encode() + b"\n"]) == [text]
+
+
+def test_lines_survive_any_split_of_the_bytes() -> None:
+    raw = "data: h\xe9llo \U0001f600\r\n\r\ndata: two\rdata: three\n".encode()
+    expected = ["data: h\xe9llo \U0001f600", "", "data: two", "data: three"]
+    for cut in range(len(raw) + 1):
+        assert lines_of([raw[:cut], raw[cut:]]) == expected, cut
+    assert lines_of([bytes([byte]) for byte in raw]) == expected
+
+
+def test_trailing_carriage_return_and_unterminated_line() -> None:
+    assert lines_of([b"a\r"]) == ["a"]
+    assert lines_of([b"a\r", b"\nb"]) == ["a", "b"]
+    assert lines_of([b"a\r", b"b"]) == ["a", "b"]
+    assert lines_of([b""]) == []
+
+
+def test_byte_order_mark_and_invalid_bytes() -> None:
+    assert lines_of([b"\xef\xbb\xbfdata: x\n", b"\xef\xbb\xbfy\n"]) == ["data: x", "\ufeffy"]
+    assert lines_of([b"bad \xff byte\n"]) == ["bad \ufffd byte"]

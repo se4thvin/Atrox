@@ -14,6 +14,7 @@ No I/O happens here, so the whole stream logic is tested with plain dicts.
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Final
 
 from atrox.core.errors import ProviderUnavailable
@@ -43,16 +44,18 @@ from atrox.providers.toolcalls import (
 
 __all__ = ["ResponseAssembler"]
 
-_FINISH_REASONS: Final[dict[str, FinishReason]] = {
-    "stop": FinishReason.STOP,
-    "eos": FinishReason.STOP,
-    "end_turn": FinishReason.STOP,
-    "tool_calls": FinishReason.TOOL_CALLS,
-    "function_call": FinishReason.TOOL_CALLS,
-    "length": FinishReason.LENGTH,
-    "max_tokens": FinishReason.LENGTH,
-    "content_filter": FinishReason.CONTENT_FILTER,
-}
+_FINISH_REASONS: Final[Mapping[str, FinishReason]] = MappingProxyType(
+    {
+        "stop": FinishReason.STOP,
+        "eos": FinishReason.STOP,
+        "end_turn": FinishReason.STOP,
+        "tool_calls": FinishReason.TOOL_CALLS,
+        "function_call": FinishReason.TOOL_CALLS,
+        "length": FinishReason.LENGTH,
+        "max_tokens": FinishReason.LENGTH,
+        "content_filter": FinishReason.CONTENT_FILTER,
+    }
+)
 # Reasoning is only searched for calls in formats with explicit tags: a JSON object
 # in reasoning is usually the model drafting, not calling.
 _REASONING_FORMATS: Final[frozenset[CallFormat]] = frozenset(
@@ -62,6 +65,7 @@ _REASONING_FORMATS: Final[frozenset[CallFormat]] = frozenset(
 
 @dataclass(slots=True)
 class _PartialCall:
+    index: int
     id: str = ""
     name: str = ""
     arguments: list[str] = field(default_factory=list)
@@ -114,11 +118,11 @@ class ResponseAssembler:
             may_be_unopened=content_may_start_in_think
         )
         self._text_hold: Final[Holdback] = Holdback(self._formats if self._tools else ())
-        self._reasoning_hold: Final[Holdback] = Holdback(
-            self._reasoning_formats if self._tools else ()
-        )
+        self._reasoning_hold = Holdback(self._reasoning_formats if self._tools else ())
         self._content: list[str] = []  # answer text shown so far
-        self._calls: dict[int, _PartialCall] = {}
+        self._calls: list[_PartialCall] = []  # in order of arrival
+        self._open_calls: dict[int, _PartialCall] = {}  # wire index -> latest call
+        self._reasoning_pieces = 0
         self._finish_raw: str | None = None
         self._usage: Mapping[str, Any] | None = None
         self._timings: Mapping[str, Any] | None = None
@@ -148,6 +152,7 @@ class ResponseAssembler:
         reasoning = delta.get("reasoning_content") or delta.get("reasoning")
         if isinstance(reasoning, str) and reasoning:
             self._think.reasoning_seen()
+            self._reasoning_pieces += 1
             items.extend(self._show_reasoning(reasoning))
         content = delta.get("content")
         if isinstance(content, str) and content:
@@ -173,9 +178,16 @@ class ResponseAssembler:
         if index is None:
             # No index: a piece that names a function starts a new call, any other
             # piece continues the latest one.
-            latest = max(self._calls, default=-1)
+            latest = max(self._open_calls, default=-1)
             index = latest + 1 if name or latest < 0 else latest
-        call = self._calls.setdefault(index, _PartialCall())
+        call = self._open_calls.get(index)
+        if call is None or (call_id and call.id and call_id != call.id):
+            # A new id on a used index is a new call: some servers send every call
+            # with index 0, and merging them would run one call with the other's
+            # name.
+            call = _PartialCall(index)
+            self._calls.append(call)
+            self._open_calls[index] = call
         if call_id:
             call.id = call_id
         if name:
@@ -198,8 +210,24 @@ class ResponseAssembler:
         """Route the output of the think splitter to its channel."""
         items: list[StreamItem] = []
         for is_reasoning, piece in pieces:
-            items.extend(self._show_reasoning(piece) if is_reasoning else self._show_text(piece))
+            if is_reasoning:
+                items.extend(self._show_reasoning(piece))
+                continue
+            if piece.strip():
+                # The answer has started: reasoning is only searched for calls when
+                # there is no answer, so held reasoning is released now, before
+                # the text, and no longer held.
+                held = self._reasoning_hold.release()
+                self._reasoning_hold = Holdback(())
+                if held:
+                    items.append(ReasoningDelta(held))
+            items.extend(self._show_text(piece))
         return items
+
+    @property
+    def saw_reasoning_channel(self) -> bool:
+        """Whether the server sent reasoning on its own channel in this response."""
+        return self._reasoning_pieces > 0
 
     def finish(self, *, done: bool) -> list[StreamItem]:
         """Close the response and return its final items.
@@ -249,14 +277,13 @@ class ResponseAssembler:
 
     def _native_calls(self, *, truncated: bool) -> list[ToolCallComplete]:
         completed: list[ToolCallComplete] = []
-        last = max(self._calls, default=-1)
-        for position, index in enumerate(sorted(self._calls)):
-            partial = self._calls[index]
+        ordered = sorted(self._calls, key=lambda call: call.index)  # stable
+        for position, partial in enumerate(ordered):
             parsed = parse_native_call(
                 partial.name,
                 "".join(partial.arguments),
                 self._tools,
-                truncated=truncated and index == last,
+                truncated=truncated and partial is ordered[-1],
             )
             completed.append(self._complete(position, parsed, partial.id))
         return completed

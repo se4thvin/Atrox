@@ -14,8 +14,12 @@ A model can get a tool call wrong in two places:
     missing;
   - *Hermes*: ``<tool_call>{"name": ..., "arguments": {...}}</tool_call>``, also
     unclosed, and the ``name({...})`` variant seen inside the tag;
-  - *JSON*: the whole text, or a fenced block, holding
+  - *JSON*: the whole text being
     ``{"name": ..., "arguments": {...}}`` for a tool that exists.
+
+  Text *about* tool calls must never run: only calls at the very end of the text
+  count, and never one inside a Markdown fence or inline code (see
+  :func:`extract_leaked_calls`).
 
 Every result is a :class:`ParsedToolCall` that says whether the call is usable as
 is (``OK``), usable after the listed repairs (``REPAIRED``) or not usable
@@ -47,6 +51,7 @@ __all__ = [
     "ParsedToolCall",
     "build_feedback",
     "extract_leaked_calls",
+    "inside_code",
     "parse_native_call",
 ]
 
@@ -273,6 +278,10 @@ def _read_arguments(name: str, arguments: str, *, truncated: bool) -> _Candidate
             else "the arguments are not valid JSON"
         )
         return _Candidate(name, arguments, None, (), problem)
+    if parsed.trailing[:1] in ("{", "["):
+        # Two JSON values glued together: two calls merged into one by the server.
+        problem = "the arguments hold more than one JSON value; send one object per call"
+        return _Candidate(name, arguments, None, (), problem)
     value, repairs = parsed.value, list(parsed.repairs)
     if isinstance(value, str):
         inner = repair_json(value)
@@ -299,9 +308,6 @@ _PARAMETER: Final[re.Pattern[str]] = re.compile(
 _CALL_SYNTAX: Final[re.Pattern[str]] = re.compile(
     r"\A\s*(?P<name>[A-Za-z_][\w.\-]*)\s*\((?P<args>.*?)\)?\s*\Z", re.DOTALL
 )
-_FENCED: Final[re.Pattern[str]] = re.compile(
-    r"```[A-Za-z0-9_-]*[ \t]*\r?\n(?P<body>.*?)\r?\n[ \t]*```", re.DOTALL
-)
 _STRAY_TAGS: Final[re.Pattern[str]] = re.compile(r"</?tool_call>|</function>")
 _BLANK_RUN: Final[re.Pattern[str]] = re.compile(r"\n{3,}")
 _ARGUMENT_KEYS: Final[tuple[str, ...]] = ("arguments", "parameters", "args", "input", "tool_input")
@@ -317,9 +323,18 @@ def extract_leaked_calls(
 ) -> LeakedCalls:
     """Find tool calls written into ``text`` instead of being sent natively.
 
-    Tagged formats (Qwen XML, Hermes) are tried first; the JSON format is tried
-    only when they found nothing, and only accepts calls to a tool that exists, so
-    that JSON the model wrote as an answer is not mistaken for a call.
+    A model also *writes about* tool calls: it shows an example, explains a format,
+    says what it would run. Running such text would be a serious error, so a call
+    is only accepted where a real leaked call sits, at the very end of the text:
+
+    * tagged calls (Qwen XML, Hermes) count only as the tail of the text: after the
+      last call there is nothing but whitespace, and calls before it count only
+      when nothing but whitespace separates them from the next one;
+    * a tagged call inside a Markdown fence or an inline code span never counts;
+    * the JSON format counts only when the *whole* text is the call (never inside
+      a fence, never with prose around it) and names a tool that exists.
+
+    Tagged formats are tried first; JSON only when they found nothing.
 
     Args:
         text: The response text (content or reasoning).
@@ -328,21 +343,34 @@ def extract_leaked_calls(
         source: Recorded on the calls: which channel ``text`` came from.
 
     Returns:
-        The calls and the text with them removed.
+        The calls and the text before them. With no calls, the text unchanged.
     """
-    calls: list[ParsedToolCall] = []
-    cleaned = text
     if _TAGGED.intersection(formats) and ("<tool_call>" in text or "<function=" in text):
-        cleaned = _extract_tagged(text, tools, formats, source, calls)
-    if not calls and CallFormat.JSON in formats:
-        cleaned = _extract_json(text, tools, source, calls)
-    if not calls:
-        return LeakedCalls((), text)
-    return LeakedCalls(tuple(calls), _tidy(cleaned))
+        tagged = _extract_tagged(text, tools, formats, source)
+        if tagged is not None:
+            return tagged
+    if CallFormat.JSON in formats:
+        found = _known_json_calls(text.strip(), tools, source)
+        if found:
+            return LeakedCalls(tuple(found), "")
+    return LeakedCalls((), text)
+
+
+def inside_code(text: str, position: int) -> bool:
+    """Whether ``position`` in ``text`` lies in a Markdown fence or inline code span.
+
+    Counts the fence markers before the position, and the backticks before it on
+    its own line. Good enough to tell an example from a call; not a Markdown parser.
+    """
+    before = text[:position]
+    if before.count("```") % 2:
+        return True
+    line = before[before.rfind("\n") + 1 :].replace("```", "")
+    return bool(line.count("`") % 2)
 
 
 def _tidy(text: str) -> str:
-    return _BLANK_RUN.sub("\n\n", _STRAY_TAGS.sub("", text)).strip()
+    return _BLANK_RUN.sub("\n\n", text).strip()
 
 
 def _extract_tagged(
@@ -350,33 +378,49 @@ def _extract_tagged(
     tools: Sequence[ToolSpec],
     formats: Sequence[CallFormat],
     source: CallSource,
-    calls: list[ParsedToolCall],
-) -> str:
-    kept: list[str] = []
-    last = 0
-    for match in _SEGMENT.finditer(text):
-        block = match.group("block")
-        body = block if block is not None else match.group("bare")
-        found: list[ParsedToolCall] = []
-        if "<function=" in body:
-            if CallFormat.QWEN_XML in formats:
-                found = [
-                    _finish(_qwen_candidate(function, tools), tools, source, CallFormat.QWEN_XML)
-                    for function in _FUNCTION.finditer(body)
-                ]
-        elif CallFormat.HERMES in formats and body.strip():
-            found = [
-                _finish(candidate, tools, source, CallFormat.HERMES)
-                for candidate in _hermes_candidates(
-                    body, closed=match.group().endswith("</tool_call>")
-                )
-            ]
-        if found:
-            calls.extend(found)
-            kept.append(text[last : match.start()])
-            last = match.end()
-    kept.append(text[last:])
-    return "".join(kept)
+) -> LeakedCalls | None:
+    """Return the tagged calls at the tail of ``text``, or ``None`` if there are none."""
+    tail: list[ParsedToolCall] = []
+    start = len(text)
+    for match in reversed(list(_SEGMENT.finditer(text))):
+        if _STRAY_TAGS.sub("", text[match.end() : start]).strip():
+            break  # something other than whitespace follows: not the tail
+        found = (
+            []
+            if inside_code(text, match.start())
+            else _segment_calls(match, tools, formats, source)
+        )
+        if not found:
+            break
+        tail[:0] = found
+        start = match.start()
+    if not tail:
+        return None
+    return LeakedCalls(tuple(tail), _tidy(text[:start]))
+
+
+def _segment_calls(
+    match: re.Match[str],
+    tools: Sequence[ToolSpec],
+    formats: Sequence[CallFormat],
+    source: CallSource,
+) -> list[ParsedToolCall]:
+    block = match.group("block")
+    body = block if block is not None else match.group("bare")
+    if "<function=" in body:
+        if CallFormat.QWEN_XML not in formats:
+            return []
+        return [
+            _finish(_qwen_candidate(function, tools), tools, source, CallFormat.QWEN_XML)
+            for function in _FUNCTION.finditer(body)
+        ]
+    if CallFormat.HERMES not in formats or not body.strip():
+        return []
+    closed = match.group().endswith("</tool_call>")
+    return [
+        _finish(candidate, tools, source, CallFormat.HERMES)
+        for candidate in _hermes_candidates(body, closed=closed)
+    ]
 
 
 def _qwen_candidate(function: re.Match[str], tools: Sequence[ToolSpec]) -> _Candidate:
@@ -480,32 +524,13 @@ def _json_candidate(item: Any, raw: str, repairs: tuple[str, ...]) -> _Candidate
     return _Candidate(name, raw, arguments, tuple(notes), None)
 
 
-def _extract_json(
-    text: str, tools: Sequence[ToolSpec], source: CallSource, calls: list[ParsedToolCall]
-) -> str:
-    """Recover calls written as plain JSON: the whole text, or fenced blocks."""
-    stripped = text.strip()
-    if stripped[:1] in ("{", "["):
-        found = _known_json_calls(stripped, tools, source)
-        if found:
-            calls.extend(found)
-            return ""
-    kept: list[str] = []
-    last = 0
-    for match in _FENCED.finditer(text):
-        found = _known_json_calls(match.group("body").strip(), tools, source)
-        if found:
-            calls.extend(found)
-            kept.append(text[last : match.start()])
-            last = match.end()
-    kept.append(text[last:])
-    return "".join(kept)
-
-
 def _known_json_calls(
     text: str, tools: Sequence[ToolSpec], source: CallSource
 ) -> list[ParsedToolCall]:
-    """Return the calls in ``text`` if all of it is calls to tools that exist."""
+    """Return the calls in ``text`` if all of it is calls to tools that exist.
+
+    A fenced block is not accepted: JSON in a fence is how a model shows an example.
+    """
     if text[:1] not in ("{", "["):
         return []
     parsed = repair_json(text)

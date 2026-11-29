@@ -9,6 +9,8 @@ Decisions:
 
 * Text content is sent as one string per message (all text parts joined).
 * An assistant message always has ``content`` (``""`` when it only calls tools).
+* A tool message carries only its text: the wire format has no error flag, so
+  the engine must put the error wording into the content of a failed result.
 * Reasoning is sent back as ``reasoning_content`` when the profile keeps it in
   history, and left out otherwise.
 * Tool-call arguments are replayed exactly as the model wrote them. Servers render
@@ -19,7 +21,8 @@ Decisions:
 """
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import Any, Final
 
 from atrox.core.messages import AssistantMessage, Message, ToolCallPart, ToolMessage, ToolSpec
@@ -29,12 +32,14 @@ from atrox.providers.profiles import ModelProfile, ThinkingControl
 
 __all__ = ["build_request", "to_wire_messages", "to_wire_tools"]
 
-_REASONING_EFFORT: Final[dict[ThinkingEffort, str]] = {
-    ThinkingEffort.OFF: "none",
-    ThinkingEffort.LOW: "low",
-    ThinkingEffort.MEDIUM: "medium",
-    ThinkingEffort.HIGH: "high",
-}
+_REASONING_EFFORT: Final[Mapping[ThinkingEffort, str]] = MappingProxyType(
+    {
+        ThinkingEffort.OFF: "none",
+        ThinkingEffort.LOW: "low",
+        ThinkingEffort.MEDIUM: "medium",
+        ThinkingEffort.HIGH: "high",
+    }
+)
 
 
 def to_wire_messages(messages: Sequence[Message], *, keep_reasoning: bool) -> list[dict[str, Any]]:

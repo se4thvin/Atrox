@@ -18,6 +18,7 @@ from atrox.providers.toolcalls import (
     CallStatus,
     build_feedback,
     extract_leaked_calls,
+    inside_code,
     parse_native_call,
 )
 
@@ -336,12 +337,38 @@ LEAKED: list[tuple[str, str, Expected, str, CallFormat]] = [
         CallFormat.HERMES,
     ),
     (
-        "hermes-two-blocks-text-between",
-        '<tool_call>{"name": "ping", "arguments": {}}</tool_call>\nand then\n'
-        '<tool_call>{"name": "bash", "arguments": {"command": "ls"}}</tool_call>\nDone.',
+        "hermes-two-blocks-at-the-tail",
+        'First.\n<tool_call>{"name": "ping", "arguments": {}}</tool_call>\n'
+        '<tool_call>{"name": "bash", "arguments": {"command": "ls"}}</tool_call>\n',
         [("ping", {}), ("bash", {"command": "ls"})],
-        "and then\n\nDone.",
+        "First.",
         CallFormat.HERMES,
+    ),
+    (
+        # only the call that ends the response counts; the earlier one, followed by
+        # prose, stays text
+        "hermes-earlier-block-followed-by-prose",
+        '<tool_call>{"name": "ping", "arguments": {}}</tool_call>\nand then\n'
+        '<tool_call>{"name": "bash", "arguments": {"command": "ls"}}</tool_call>',
+        [("bash", {"command": "ls"})],
+        '<tool_call>{"name": "ping", "arguments": {}}</tool_call>\nand then',
+        CallFormat.HERMES,
+    ),
+    (
+        "hermes-after-a-finished-code-block",
+        "Here is the file:\n```python\nprint(1)\n```\nNow I run it.\n"
+        '<tool_call>{"name": "bash", "arguments": {"command": "python a.py"}}</tool_call>',
+        [("bash", {"command": "python a.py"})],
+        "Here is the file:\n```python\nprint(1)\n```\nNow I run it.",
+        CallFormat.HERMES,
+    ),
+    (
+        "qwen-xml-value-with-backticks-and-fences",
+        "<tool_call>\n<function=bash>\n<parameter=command>\necho '```' > a.md; echo `date`\n"
+        "</parameter>\n</function>\n</tool_call>",
+        [("bash", {"command": "echo '```' > a.md; echo `date`"})],
+        "",
+        CallFormat.QWEN_XML,
     ),
     (
         "hermes-broken-json",
@@ -416,20 +443,6 @@ LEAKED: list[tuple[str, str, Expected, str, CallFormat]] = [
         "",
         CallFormat.JSON,
     ),
-    (
-        "fenced-json-with-text",
-        'I will run it:\n```json\n{"name": "bash", "arguments": {"command": "ls"}}\n```\n',
-        [("bash", {"command": "ls"})],
-        "I will run it:",
-        CallFormat.JSON,
-    ),
-    (
-        "fenced-json-broken",
-        "```json\n{'name': 'bash', 'arguments': {'command': 'ls'},}\n```",
-        [("bash", {"command": "ls"})],
-        "",
-        CallFormat.JSON,
-    ),
 ]
 
 
@@ -468,6 +481,75 @@ NOT_CALLS: list[tuple[str, str]] = [
     ("fenced-json-data", '```json\n{"city": "Paris", "temp": 18}\n```'),
     ("empty-tool-call-tag", "<tool_call></tool_call>"),
     ("mentions-tag-in-prose", "Use the bash tool; I never write tool_call tags by hand."),
+    # --- text ABOUT tool calls must never run (review of PR 36) ---
+    (
+        "example-in-json-fence-then-prose",
+        "To run a command you would send:\n```json\n"
+        '{"name": "bash", "arguments": {"command": "rm -rf build"}}\n```\n'
+        "But I will not do that now. Do you want me to?",
+    ),
+    (
+        "hermes-example-in-fence-then-prose",
+        "The Hermes format looks like this:\n```\n"
+        '<tool_call>{"name": "bash", "arguments": {"command": "ls"}}</tool_call>\n```\n'
+        "That is only an example.",
+    ),
+    (
+        "hermes-example-in-inline-code",
+        'Models emit `<tool_call>{"name": "bash", "arguments": {"command": "ls"}}</tool_call>` '
+        "in Hermes format.",
+    ),
+    (
+        "qwen-example-in-xml-fence",
+        "```xml\n<function=bash><parameter=command>ls</parameter></function>\n```\nEnd.",
+    ),
+    (
+        "closed-block-with-prose-inside-a-sentence",
+        "Write <tool_call>your call</tool_call> to call.",
+    ),
+    (
+        "example-in-json-fence-at-the-end",
+        "An example call:\n```json\n"
+        '{"name": "bash", "arguments": {"command": "rm -rf build"}}\n```',
+    ),
+    (
+        "whole-answer-is-a-fenced-json-example",
+        '```json\n{"name": "bash", "arguments": {"command": "rm -rf build"}}\n```',
+    ),
+    (
+        "hermes-example-in-fence-at-the-end",
+        "Like this:\n```\n"
+        '<tool_call>{"name": "bash", "arguments": {"command": "ls"}}</tool_call>\n```',
+    ),
+    (
+        "hermes-example-in-unclosed-fence",
+        "Like this:\n```xml\n"
+        '<tool_call>{"name": "bash", "arguments": {"command": "ls"}}</tool_call>',
+    ),
+    (
+        "hermes-call-then-prose",
+        '<tool_call>{"name": "bash", "arguments": {"command": "ls"}}</tool_call>\n'
+        "is what I would send, but tell me first if that is fine.",
+    ),
+    (
+        "qwen-call-then-prose",
+        "<function=bash>\n<parameter=command>\nrm -rf build\n</parameter>\n</function>\n"
+        "would delete the build directory. Should I?",
+    ),
+    (
+        "two-blocks-with-text-between-and-after",
+        '<tool_call>{"name": "ping", "arguments": {}}</tool_call>\nand then\n'
+        '<tool_call>{"name": "bash", "arguments": {"command": "ls"}}</tool_call>\nDone.',
+    ),
+    (
+        "bare-json-then-prose",
+        '{"name": "bash", "arguments": {"command": "rm -rf build"}}\n'
+        "That is the call I would make.",
+    ),
+    (
+        "inline-code-qwen-opener-at-the-end",
+        "The opener is `<function=bash>",
+    ),
     ("mentions-open-tag-in-prose", "The model writes a <tool_call> block when it wants a tool."),
 ]
 
@@ -584,3 +666,22 @@ def test_qwen_parameter_without_schema_is_read_as_json_when_possible() -> None:
     )
     call = extract_leaked_calls(text, (spec,)).calls[0]
     assert call.parsed == {"n": 3, "s": "hello world", "o": {"a": 1}}
+
+
+def test_inside_code() -> None:
+    text = "a `b` c ```\nd\n``` e `f"
+    assert not inside_code(text, text.index("a"))
+    assert inside_code(text, text.index("b"))
+    assert not inside_code(text, text.index("c"))
+    assert inside_code(text, text.index("d"))
+    assert not inside_code(text, text.index("e"))
+    assert inside_code(text, text.index("f"))
+    assert not inside_code("x ```a``` y", 10)
+
+
+def test_glued_native_arguments_are_rejected(tools: tuple[ToolSpec, ...]) -> None:
+    # two calls merged into one by a server that reuses the same index
+    call = parse_native_call("bash", '{"command":"ls"}{"command":"rm -rf build"}', tools)
+    assert call.status is CallStatus.INVALID
+    assert call.error is not None
+    assert "more than one JSON value" in call.error

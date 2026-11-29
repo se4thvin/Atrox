@@ -7,10 +7,10 @@ Two small incremental parsers, used by ``assembly.ResponseAssembler``:
   handles content that has only the closing ``</think>`` (chat templates that
   open the block in the prompt).
 * :class:`Holdback` keeps back text that may be the start of a tool call written
-  into the text (``<tool_call>``, ``<function=``, a fenced or bare JSON call), so
-  a front end never shows text that later turns out to be a call. Text is
-  released as soon as it is known to be plain text; text that may be a call stays
-  held until the response ends, where the assembler parses it.
+  into the text (``<tool_call>``, ``<function=``, a bare JSON call), so a front
+  end never shows text that later turns out to be a call. Text is released as
+  soon as it is known to be plain text; text that may be a call stays held until
+  the response ends, where the assembler parses it.
 
 Both take text in arbitrary pieces: a tag split over two chunks is handled by
 keeping the undecided tail until the next piece arrives. One instance serves one
@@ -22,29 +22,30 @@ from collections.abc import Sequence
 from enum import Enum
 from typing import Final
 
-from atrox.providers.toolcalls import CallFormat
+from atrox.providers.toolcalls import CallFormat, inside_code
 
 __all__ = ["MAX_HELD_CHARS", "MAX_UNOPENED_THINK_CHARS", "Holdback", "ThinkSplitter"]
 
 MAX_HELD_CHARS: Final[int] = 65_536
 """Most text :class:`Holdback` keeps back; beyond it the text is released as text."""
 
-MAX_UNOPENED_THINK_CHARS: Final[int] = 32_768
+MAX_UNOPENED_THINK_CHARS: Final[int] = 4_096
 """Most content :class:`ThinkSplitter` keeps while waiting for a lone ``</think>``."""
 
 _THINK_OPEN: Final[str] = "<think>"
 _THINK_CLOSE: Final[str] = "</think>"
 _TAG_OPENERS: Final[tuple[str, ...]] = ("<tool_call>", "<function=")
-_FENCE: Final[str] = "```"
-# Fence openers looked for in the middle of the text. At the very start any fence
-# is examined (see ``_may_be_json_call``).
-_JSON_FENCE_OPENERS: Final[tuple[str, ...]] = ("```json", "```tool_call", "```tool_code")
-_JSON_FENCE_TAGS: Final[frozenset[str]] = frozenset({"", "json", "tool_call", "tool_code"})
+_CLOSERS: Final[tuple[str, ...]] = ("</tool_call>", "</function>")
+_CLOSER: Final[re.Pattern[str]] = re.compile(r"</tool_call>|</function>")
+# What may follow <tool_call> when the next character is "<".
+_AFTER_TOOL_CALL: Final[tuple[str, ...]] = ("<function=", "</tool_call>")
+# A function-call-syntax name: get_weather(
+_CALL_NAME: Final[re.Pattern[str]] = re.compile(r"[A-Za-z_][\w.\-]*[ \t]*")
+_MAX_NAME_CHARS: Final[int] = 64
 _CALL_KEY: Final[re.Pattern[str]] = re.compile(r"""["'](?:name|function|tool)["']""")
 # A JSON value that is a call names its tool early; without such a key after this
 # many characters, the value is data, not a call.
 _PROBE_CHARS: Final[int] = 256
-_MAX_FENCE_TAG_CHARS: Final[int] = 32
 
 
 def _partial_suffix(text: str, markers: Sequence[str]) -> int:
@@ -174,7 +175,18 @@ class _HoldMode(Enum):
 
 
 class Holdback:
-    """Keeps back text that may be a tool call until it is known not to be one."""
+    """Keeps back text that may be a tool call until it is known not to be one.
+
+    Held: text from ``<tool_call>`` or ``<function=`` on (unless the tag sits in a
+    Markdown fence or inline code: that is an example), and content that starts
+    with ``{`` or ``[``. Released while streaming, so an answer does not freeze:
+
+    * a tag that is not followed by something a call can start with;
+    * a finished call followed by prose (only a call at the end of the response
+      counts, see ``toolcalls.extract_leaked_calls``);
+    * JSON that names no tool in its first characters;
+    * anything beyond the size limit.
+    """
 
     def __init__(self, formats: Sequence[CallFormat], *, max_chars: int = MAX_HELD_CHARS) -> None:
         """Create a holdback for one channel.
@@ -187,12 +199,12 @@ class Holdback:
         """
         tagged = CallFormat.QWEN_XML in formats or CallFormat.HERMES in formats
         self._json: Final[bool] = CallFormat.JSON in formats
-        self._openers: Final[tuple[str, ...]] = (_TAG_OPENERS if tagged else ()) + (
-            _JSON_FENCE_OPENERS if self._json else ()
-        )
+        self._openers: Final[tuple[str, ...]] = _TAG_OPENERS if tagged else ()
+        self._active: Final[bool] = tagged or self._json
         self._max_chars: Final[int] = max_chars
-        self._mode = _HoldMode.START if self._openers else _HoldMode.TEXT
+        self._mode = _HoldMode.START if self._json else _HoldMode.TEXT
         self._buffer = ""
+        self._shown = ""  # everything released so far, to tell code from prose
 
     @property
     def held(self) -> str:
@@ -201,16 +213,18 @@ class Holdback:
 
     def feed(self, text: str) -> str:
         """Take the next piece of text; return the text that can be shown now."""
-        if not self._openers:
+        if not self._active:
             return text
         self._buffer += text
         out: list[str] = []
         while self._buffer and self._step(out):
             pass
-        return "".join(out)
+        shown = "".join(out)
+        self._shown += shown
+        return shown
 
     def release(self) -> str:
-        """Hand over the held text and stop holding (end of the response)."""
+        """Hand over the held text (end of the response)."""
         held, self._buffer = self._buffer, ""
         return held
 
@@ -218,55 +232,96 @@ class Holdback:
         out.append(self._buffer[:count])
         self._buffer = self._buffer[count:]
 
-    def _step(self, out: list[str]) -> bool:  # noqa: PLR0911 - one per state
+    def _step(self, out: list[str]) -> bool:
         """Decide what can be decided; return whether another step may help."""
-        buffer = self._buffer
         if self._mode is _HoldMode.HOLD:
-            if len(buffer) > self._max_chars:
-                self._emit(out, len(buffer))
-                self._mode = _HoldMode.TEXT
-                return False
-            if buffer.lstrip().startswith("<") or _may_be_json_call(buffer):
-                return False
-            # Not a call after all: let the first character go and look again.
-            self._emit(out, 1)
-            self._mode = _HoldMode.TEXT
-            return True
+            return self._step_hold(out)
+        buffer = self._buffer
         if self._mode is _HoldMode.START:
             stripped = buffer.lstrip()
             if not stripped:
                 return False
-            if self._json and (stripped[0] in "{[" or _starts_fence(stripped)):
+            if stripped[0] in "{[":
                 self._mode = _HoldMode.HOLD
                 return True
             self._mode = _HoldMode.TEXT
         starts = [pos for pos in (buffer.find(opener) for opener in self._openers) if pos >= 0]
-        if starts:
-            self._emit(out, min(starts))
-            self._mode = _HoldMode.HOLD
+        if not starts:
+            self._emit(out, len(buffer) - _partial_suffix(buffer, self._openers))
+            return False
+        start = min(starts)
+        if inside_code(
+            self._shown + "".join(out) + buffer, len(self._shown) + _length(out) + start
+        ):
+            self._emit(out, start + 1)  # an example in code: step past the tag
             return True
-        self._emit(out, len(buffer) - _partial_suffix(buffer, self._openers))
-        return False
+        self._emit(out, start)
+        self._mode = _HoldMode.HOLD
+        return True
+
+    def _step_hold(self, out: list[str]) -> bool:
+        buffer = self._buffer
+        if len(buffer) > self._max_chars:
+            count = len(buffer)
+        elif buffer.startswith(_TAG_OPENERS):
+            count = _tagged_release(buffer)
+        else:
+            # Not a call after all: let the first character go and look again.
+            count = 0 if _may_be_json_call(buffer) else 1
+        if count == 0:
+            return False
+        self._emit(out, count)
+        self._mode = _HoldMode.TEXT
+        return True
 
 
-def _starts_fence(stripped: str) -> bool:
-    return stripped.startswith(_FENCE) or _FENCE.startswith(stripped)
+def _length(parts: Sequence[str]) -> int:
+    return sum(len(part) for part in parts)
 
 
 def _may_be_json_call(held: str) -> bool:
-    """Whether held text that starts like JSON or a code fence can still be a call."""
+    """Whether held text that starts like JSON can still be a call."""
     text = held.lstrip()
-    if _starts_fence(text):
-        if len(text) < len(_FENCE):
-            return True
-        line_end = text.find("\n")
-        if line_end < 0:
-            return len(text) <= _MAX_FENCE_TAG_CHARS
-        if text[len(_FENCE) : line_end].strip().lower() not in _JSON_FENCE_TAGS:
-            return False
-        text = text[line_end + 1 :].lstrip()
-        if not text:
-            return True
-    if text[0] not in "{[":
-        return False
     return len(text) < _PROBE_CHARS or _CALL_KEY.search(text, 0, _PROBE_CHARS) is not None
+
+
+def _tagged_release(held: str) -> int:
+    """How much of held text that starts with a tag is known to be plain text.
+
+    Returns 0 while the text can still become a tool call at the end of the
+    response.
+    """
+    if not _opener_may_start_call(held):
+        return 1  # prose after the tag: let the tag go, look at the rest again
+    for match in _CLOSER.finditer(held):
+        rest = held[match.end() :].lstrip()
+        while rest.startswith(_CLOSERS):
+            rest = rest[rest.index(">") + 1 :].lstrip()
+        if not rest or rest.startswith(_TAG_OPENERS):
+            continue  # the end so far, or the next call
+        if any(marker.startswith(rest) for marker in (*_TAG_OPENERS, *_CLOSERS)):
+            return 0  # an unfinished tag: wait for the rest of it
+        # Prose after a finished call: the call was not the end of the response.
+        return len(held) - len(rest)
+    return 0
+
+
+def _opener_may_start_call(held: str) -> bool:
+    """Whether what follows the opening tag can be the start of a call."""
+    if held.startswith(_TAG_OPENERS[1]):  # <function=name>
+        close = held.find(">")
+        if close < 0:
+            return "\n" not in held and len(held) <= _MAX_NAME_CHARS
+        body = held[close + 1 :].lstrip()
+        return not body or body[0] in "<{"
+    body = held[len(_TAG_OPENERS[0]) :].lstrip()
+    if not body or body[0] in "{[`":
+        return True
+    if body[0] == "<":
+        probe = body[: len(_TAG_OPENERS[1])]
+        return any(tag.startswith(probe) or probe.startswith(tag) for tag in _AFTER_TOOL_CALL)
+    name = _CALL_NAME.match(body)
+    if name is None:
+        return False
+    rest = body[name.end() :]
+    return rest.startswith("(") if rest else len(body) <= _MAX_NAME_CHARS

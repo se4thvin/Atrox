@@ -615,3 +615,60 @@ async def test_content_streams_at_once_when_the_server_splits_reasoning() -> Non
     items = await collect(provider, clock, settings=THINKING)
     assert items[:3] == [ReasoningDelta("Think."), TextDelta("Hel"), TextDelta("lo")]
     await provider.close()
+
+
+# --- review of PR 36 ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\u0085"])
+async def test_unicode_line_separators_in_model_output_do_not_break_a_chunk(separator: str) -> None:
+    clock = FakeClock()
+    text = f"a{separator}b"
+    # sent raw, as llama.cpp and LM Studio write non-ASCII text
+    raw = "".join(
+        f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+        for item in (chunk(content=text), chunk(finish="stop"))
+    )
+    provider = make(Server(ok(raw.encode() + b"data: [DONE]\n\n")), clock)
+    assert await collect(provider, clock) == [TextDelta(text), Finish(FinishReason.STOP, "stop")]
+    await provider.close()
+
+
+async def test_bytes_split_inside_a_character_and_a_leading_byte_order_mark() -> None:
+    clock = FakeClock()
+    raw = b"\xef\xbb\xbf" + sse(chunk(content="h\xe9"), chunk(finish="stop"))
+    raw = raw.replace(b"h\\u00e9", "h\xe9".encode())
+    cut = raw.index("\xe9".encode()) + 1  # between the two bytes of the character
+    body = ScriptedBody([raw[:cut], raw[cut:]])
+    provider = make(Server(httpx.Response(200, stream=body, headers=SSE_HEADERS)), clock)
+    assert await collect(provider, clock) == [
+        TextDelta("h\xe9"),
+        Finish(FinishReason.STOP, "stop"),
+    ]
+    await provider.close()
+
+
+async def test_total_timeout_is_not_retried() -> None:
+    clock = FakeClock()
+    body = ScriptedBody([b": keep-alive\n\n"] * 5, clock=clock, step_s=4.0)
+    server = Server(httpx.Response(200, stream=body, headers=SSE_HEADERS))
+    provider = make(server, clock, total_s=10.0)
+    with pytest.raises(ProviderUnavailable, match="total timeout"):
+        await collect(provider, clock)
+    assert len(server.requests) == 1
+    await provider.close()
+
+
+async def test_a_server_seen_to_split_reasoning_is_not_waited_on_again() -> None:
+    clock = FakeClock()
+    plain = sse(chunk(content="Just "), chunk(content="an answer."), chunk(finish="stop"))
+    server = Server(ok(HELLO), ok(plain))
+    provider = make(server, clock)
+    await collect(provider, clock, settings=THINKING)
+    # a turn without reasoning on the same server streams normally
+    assert await collect(provider, clock, settings=THINKING) == [
+        TextDelta("Just "),
+        TextDelta("an answer."),
+        Finish(FinishReason.STOP, "stop"),
+    ]
+    await provider.close()

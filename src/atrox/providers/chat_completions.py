@@ -16,7 +16,8 @@ the model's output has started to reach the caller, a failure is raised.
 
 Timeouts come from configuration: ``connect_s`` for the connection, ``read_s`` for
 the silence between two chunks (this covers prompt processing), ``total_s`` for
-the whole attempt, checked between chunks.
+the whole attempt, checked between chunks. An attempt that used up ``total_s`` is
+not retried.
 
 Cancellation: the response is open only inside an ``async with`` in the generator,
 so cancelling the consuming task or closing the iterator closes the connection,
@@ -41,7 +42,7 @@ from atrox.providers.assembly import ResponseAssembler
 from atrox.providers.base import StreamItem, StreamSettings, ThinkingEffort
 from atrox.providers.errormap import error_from_status
 from atrox.providers.profiles import ModelProfile
-from atrox.providers.sse import SseDecoder, SseEvent
+from atrox.providers.sse import LineSplitter, SseDecoder, SseEvent
 from atrox.providers.tokens import estimate_request_tokens
 from atrox.providers.wire import build_request
 
@@ -56,6 +57,10 @@ MAX_RETRY_AFTER_S: Final[float] = 120.0
 _DONE: Final[str] = "[DONE]"
 _HTTP_ERROR: Final[int] = 400
 _EVENT_STREAM: Final[str] = "text/event-stream"
+
+
+class _TotalTimeoutError(ProviderUnavailable):
+    """The whole-call time limit passed; never retried (the budget is spent)."""
 
 
 class ChatCompletionsProvider:
@@ -105,6 +110,8 @@ class ChatCompletionsProvider:
         self._new_call_id: Final[Callable[[], ToolCallId]] = (
             new_call_id if new_call_id is not None else IdGenerator().tool_call_id
         )
+        # Learned from the server: responses that carried reasoning_content.
+        self._reasoning_channel_responses = 0
         self._jitter: Final[Callable[[], float]] = (
             jitter if jitter is not None else random.Random().random
         )
@@ -139,7 +146,13 @@ class ChatCompletionsProvider:
         """
         body = self.request_body(messages, tools, settings)
         effort = settings.thinking or self._profile.default_thinking
-        unopened_think = self._profile.think_opened_in_prompt and effort is not ThinkingEffort.OFF
+        unopened_think = (
+            self._profile.think_opened_in_prompt
+            and effort is not ThinkingEffort.OFF
+            # A server seen to send reasoning on its own channel does not leave a
+            # lone </think> in the content: nothing to wait for.
+            and self._reasoning_channel_responses == 0
+        )
         attempt = 0
         while True:
             started = False
@@ -152,7 +165,8 @@ class ChatCompletionsProvider:
                         yield item
                 return
             except (RateLimited, ProviderUnavailable) as exc:
-                if started or attempt >= self._config.max_retries:
+                out_of_time = isinstance(exc, _TotalTimeoutError)
+                if started or out_of_time or attempt >= self._config.max_retries:
                     raise
                 delay = self._backoff(attempt, exc)
             attempt += 1
@@ -178,7 +192,7 @@ class ChatCompletionsProvider:
 
     def _check_deadline(self, deadline: float) -> None:
         if self._clock.monotonic() > deadline:
-            raise ProviderUnavailable(
+            raise _TotalTimeoutError(
                 f"model call exceeded the total timeout of {self._config.timeouts.total_s:g} s"
             )
 
@@ -208,6 +222,9 @@ class ChatCompletionsProvider:
             raise ProviderUnavailable(
                 f"model server unreachable or connection lost ({type(exc).__name__}: {exc})"
             ) from exc
+        finally:
+            if assembler.saw_reasoning_channel:
+                self._reasoning_channel_responses += 1
 
     async def _read(
         self, response: httpx.Response, assembler: ResponseAssembler, deadline: float
@@ -224,25 +241,48 @@ class ChatCompletionsProvider:
             for item in assembler.finish(done=True):
                 yield item
             return
-        decoder = SseDecoder()
-        done = False
-        async for line in response.aiter_lines():
+        reader = _EventReader(assembler)
+        async for data in response.aiter_bytes():
             self._check_deadline(deadline)
-            event = decoder.feed(line)
+            for item in reader.feed(data):
+                yield item
+            if reader.done:
+                break
+        for item in reader.finish():
+            yield item
+
+
+class _EventReader:
+    """Turns the bytes of an event stream into stream items."""
+
+    def __init__(self, assembler: ResponseAssembler) -> None:
+        self._assembler: Final[ResponseAssembler] = assembler
+        self._lines: Final[LineSplitter] = LineSplitter()
+        self._decoder: Final[SseDecoder] = SseDecoder()
+        self.done = False  # the server's end-of-stream marker was read
+
+    def feed(self, data: bytes) -> list[StreamItem]:
+        """Take the next bytes of the response body."""
+        return self._take(self._lines.feed(data))
+
+    def finish(self) -> list[StreamItem]:
+        """Take what is left unterminated, then close the response."""
+        items = self._take([*self._lines.flush(), ""])  # "" completes a pending event
+        return items + self._assembler.finish(done=self.done)
+
+    def _take(self, lines: Sequence[str]) -> list[StreamItem]:
+        items: list[StreamItem] = []
+        for line in lines:
+            if self.done:
+                break
+            event = self._decoder.feed(line)
             if event is None:
                 continue
             if event.data.strip() == _DONE:
-                done = True
-                break
-            for item in _items(assembler, event):
-                yield item
-        else:
-            pending = decoder.flush()
-            if pending is not None and pending.data.strip() != _DONE:
-                for item in _items(assembler, pending):
-                    yield item
-        for item in assembler.finish(done=done):
-            yield item
+                self.done = True
+            else:
+                items.extend(_items(self._assembler, event))
+        return items
 
 
 def _items(assembler: ResponseAssembler, event: SseEvent) -> list[StreamItem]:

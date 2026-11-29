@@ -28,7 +28,9 @@ Pure functions, no state.
 
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Final
 
 __all__ = ["JsonRepair", "repair_json"]
@@ -46,16 +48,18 @@ _LITERALS: Final[tuple[tuple[str, Any, str | None], ...]] = (
     ("False", False, "replaced Python literal False"),
     ("None", None, "replaced Python literal None"),
 )
-_SIMPLE_ESCAPES: Final[dict[str, str]] = {
-    '"': '"',
-    "\\": "\\",
-    "/": "/",
-    "b": "\b",
-    "f": "\f",
-    "n": "\n",
-    "r": "\r",
-    "t": "\t",
-}
+_SIMPLE_ESCAPES: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        '"': '"',
+        "\\": "\\",
+        "/": "/",
+        "b": "\b",
+        "f": "\f",
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+    }
+)
 _HEX_DIGITS: Final[int] = 4
 # Characters that may legally follow the closing quote of a string.
 _AFTER_STRING: Final[frozenset[str]] = frozenset(",}]:")
@@ -69,10 +73,13 @@ class JsonRepair:
         value: The parsed JSON value.
         repairs: What had to be fixed, in the order it was found, without
             duplicates. Empty when the text was valid JSON.
+        trailing: Text found after the value and ignored (stripped); empty when
+            there was none.
     """
 
     value: Any
     repairs: tuple[str, ...] = ()
+    trailing: str = ""
 
 
 class _UnrepairableError(Exception):
@@ -112,9 +119,10 @@ def repair_json(text: str, *, allow_truncated: bool = True) -> JsonRepair | None
         value = parser.parse_value()
     except (_UnrepairableError, RecursionError):
         return None
-    if body[parser.pos :].strip():
+    trailing = body[parser.pos :].strip()
+    if trailing:
         repairs.append("ignored text after the JSON value")
-    return JsonRepair(value, tuple(dict.fromkeys(repairs)))
+    return JsonRepair(value, tuple(dict.fromkeys(repairs)), trailing)
 
 
 def _first_container(text: str) -> int | None:

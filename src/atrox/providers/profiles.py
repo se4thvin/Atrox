@@ -165,7 +165,9 @@ def select_profile(
 
     Returns:
         The named profile; otherwise the first profile with a pattern that
-        matches ``model_id``; otherwise :data:`GENERIC`.
+        matches ``model_id``; otherwise :data:`GENERIC`. With ``auto`` and no
+        model id the result is ``generic`` whatever the server has loaded, so the
+        composition root should ask the server for its model id first.
 
     Raises:
         ConfigError: If ``name`` is given and no profile has that name.
