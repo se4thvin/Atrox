@@ -270,12 +270,13 @@ def test_write_in_place_does_not_write_into_a_file_swapped_in(
 
 @pytest.mark.skipif(sys.platform != "win32", reason="junctions are a Windows feature")
 def test_write_in_place_refuses_a_reparse_point(tmp_path: Path) -> None:
-    import _winapi  # noqa: PLC0415 - Windows only
-
     outside = tmp_path / "outside"
     outside.mkdir()
     link = tmp_path / "notes"
-    _winapi.CreateJunction(str(outside), str(link))
+    if sys.platform == "win32":  # also narrows the platform for the type checker
+        import _winapi  # noqa: PLC0415 - Windows only
+
+        _winapi.CreateJunction(str(outside), str(link))
     # A directory junction cannot be replaced by a file: the write fails, and
     # nothing is written through it.
     with pytest.raises(PermissionError):
