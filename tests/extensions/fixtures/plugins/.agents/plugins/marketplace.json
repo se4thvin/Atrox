@@ -1,0 +1,10 @@
+{
+  "name": "fixture-market",
+  "interface": {"displayName": "Fixture marketplace"},
+  "plugins": [
+    {"name": "notes-codex", "source": {"source": "local", "path": "./notes-codex"}, "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"}, "category": "Productivity"},
+    {"name": "bare-tools", "source": "./bare-tools"},
+    {"name": "hidden", "source": {"source": "local", "path": "./bare-tools"}, "policy": {"installation": "NOT_AVAILABLE"}},
+    {"name": "review-kit", "source": "./bare-tools"}
+  ]
+}

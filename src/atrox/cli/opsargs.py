@@ -1,7 +1,7 @@
 """The parser of the subcommands that look after a workspace's extensions and safety net.
 
-``atrox mcp``, ``hooks``, ``undo``, ``rewind``, ``snapshots``, ``audit``, ``memory`` and
-``skills``. Kept apart from :mod:`atrox.cli.args` so that module stays the grammar
+``atrox mcp``, ``hooks``, ``plugin``, ``undo``, ``rewind``, ``snapshots``, ``audit``,
+``memory`` and ``skills``. Kept apart from :mod:`atrox.cli.args` so that module stays the grammar
 of running a task; like it, this module imports nothing from ATROX's lower layers.
 
 The grammar::
@@ -12,6 +12,14 @@ The grammar::
     atrox mcp login NAME
     atrox hooks list [--json]
     atrox hooks trust [ID ...] [--all] [--fingerprint FP]
+    atrox plugin install SOURCE [--set KEY=VALUE ...]
+    atrox plugin list [--json]
+    atrox plugin update NAME
+    atrox plugin remove NAME [--keep-data]
+    atrox plugin enable|disable NAME
+    atrox plugin marketplace add SOURCE
+    atrox plugin marketplace list [--json]
+    atrox plugin marketplace remove NAME
     atrox undo [--force]
     atrox rewind N [--force]
     atrox snapshots list [--json]
@@ -36,6 +44,15 @@ OPS_COMMANDS: Final[frozenset[str]] = frozenset(
         "mcp.login",
         "hooks.list",
         "hooks.trust",
+        "plugin.install",
+        "plugin.list",
+        "plugin.update",
+        "plugin.remove",
+        "plugin.enable",
+        "plugin.disable",
+        "plugin.marketplace.add",
+        "plugin.marketplace.list",
+        "plugin.marketplace.remove",
         "undo",
         "rewind",
         "snapshots.list",
@@ -81,6 +98,7 @@ def add_ops_commands(commands: Any, add_config_options: AddOptions) -> None:
     """Add the subcommands of this module to ``commands`` (``add_subparsers()``)."""
     _add_mcp(commands, add_config_options)
     _add_hooks(commands, add_config_options)
+    _add_plugin(commands, add_config_options)
 
     undo = commands.add_parser(
         "undo",
@@ -225,9 +243,84 @@ def _add_hooks(commands: Any, add_config_options: AddOptions) -> None:
     add_config_options(trust)
 
 
-def ops_command(group: str, action: str | None) -> str | None:
-    """Return the command name of ``group``/``action``, or ``None`` if not one of these."""
+def _add_plugin(commands: Any, add_config_options: AddOptions) -> None:
+    plugin = commands.add_parser(
+        "plugin",
+        help="install and manage plugins and marketplaces",
+        description="Plugins bundle skills, MCP servers, hooks, slash commands and "
+        "subagents (Agent Plugins 1.0, Claude Code and Codex layouts). Installing always "
+        "shows every component and asks; a plugin whose files change afterwards is off "
+        "until you approve it again with `atrox plugin update`.",
+        allow_abbrev=False,
+    )
+    plugin_sub = plugin.add_subparsers(dest="action", metavar="ACTION", required=True)
+    install = plugin_sub.add_parser(
+        "install",
+        help="fetch a plugin, show what it adds and install it if you approve",
+        description="SOURCE is a directory, a git URL (optionally #branch, #tag or "
+        "#commit), github:owner/repo[#ref], or a plugin of an added marketplace: "
+        "marketplace:NAME, NAME@MARKETPLACE. Needs a terminal: a person approves it.",
+        allow_abbrev=False,
+    )
+    install.add_argument("names", metavar="SOURCE", nargs=1, help="where the plugin is")
+    install.add_argument(
+        "--set",
+        dest="options",
+        metavar="KEY=VALUE",
+        action="append",
+        default=[],
+        help="a value for one of the plugin's options (repeatable)",
+    )
+    add_config_options(install)
+    listing = plugin_sub.add_parser("list", help="the installed plugins", allow_abbrev=False)
+    _json_flag(listing)
+    add_config_options(listing)
+    update = plugin_sub.add_parser(
+        "update",
+        help="fetch a plugin again, show what changed and install it if you approve",
+        allow_abbrev=False,
+    )
+    update.add_argument("names", metavar="NAME", nargs=1, help="the plugin")
+    add_config_options(update)
+    remove = plugin_sub.add_parser("remove", help="uninstall a plugin", allow_abbrev=False)
+    remove.add_argument("names", metavar="NAME", nargs=1, help="the plugin")
+    remove.add_argument(
+        "--keep-data", action="store_true", help="keep its data directory (${PLUGIN_DATA})"
+    )
+    add_config_options(remove)
+    for action, text in (("enable", "turn a plugin on"), ("disable", "turn a plugin off")):
+        toggle = plugin_sub.add_parser(action, help=text, allow_abbrev=False)
+        toggle.add_argument("names", metavar="NAME", nargs=1, help="the plugin")
+        add_config_options(toggle)
+    market = plugin_sub.add_parser(
+        "marketplace", help="add, list and remove plugin marketplaces", allow_abbrev=False
+    )
+    market_sub = market.add_subparsers(dest="sub_action", metavar="ACTION", required=True)
+    add = market_sub.add_parser(
+        "add",
+        help="add a marketplace (a directory or a git URL); adding it again refreshes it",
+        allow_abbrev=False,
+    )
+    add.add_argument("names", metavar="SOURCE", nargs=1, help="where the marketplace is")
+    add_config_options(add)
+    market_list = market_sub.add_parser(
+        "list", help="the marketplaces and the plugins they offer", allow_abbrev=False
+    )
+    _json_flag(market_list)
+    add_config_options(market_list)
+    market_remove = market_sub.add_parser("remove", help="forget a marketplace", allow_abbrev=False)
+    market_remove.add_argument("names", metavar="NAME", nargs=1, help="the marketplace")
+    add_config_options(market_remove)
+
+
+def ops_command(group: str, action: str | None, sub_action: str | None = None) -> str | None:
+    """Return the command name of ``group``/``action``, or ``None`` if not one of these.
+
+    ``sub_action`` is the third word of ``atrox plugin marketplace add|list|remove``.
+    """
     command = group if group in _GROUPS_WITHOUT_ACTION else f"{group}.{action}"
+    if sub_action is not None:
+        command = f"{command}.{sub_action}"
     return command if command in OPS_COMMANDS else None
 
 
@@ -246,4 +339,6 @@ def ops_values(values: Mapping[str, Any]) -> dict[str, Any]:
         "revoke": bool(values.get("revoke")),
         "tool": bool(values.get("tool")),
         "fingerprint": values.get("fingerprint"),
+        "options": tuple(str(option) for option in values.get("options") or ()),
+        "keep_data": bool(values.get("keep_data")),
     }

@@ -1,4 +1,4 @@
-"""The subcommands of :mod:`atrox.cli.opsargs`: MCP, hooks, undo, snapshots, audit, memory, skills.
+"""The subcommands of :mod:`atrox.cli.opsargs`: MCP, hooks, plugins, undo, snapshots, audit ...
 
 Each function takes the parsed :class:`~atrox.cli.args.Invocation`, the
 :class:`~atrox.cli.runtime.Runtime` and the :class:`~atrox.cli.console.Console` and
@@ -36,6 +36,17 @@ from atrox.app.safetyctl import rewind_workspace, snapshot_diff, snapshots_overv
 from atrox.app.skillsctl import find_skills
 from atrox.cli.args import Invocation
 from atrox.cli.console import Console
+from atrox.cli.plugincmd import (
+    marketplace_add,
+    marketplace_list,
+    marketplace_remove,
+    plugin_disable,
+    plugin_enable,
+    plugin_install,
+    plugin_list,
+    plugin_remove,
+    plugin_update,
+)
 from atrox.cli.render import clean_text
 from atrox.cli.runtime import Runtime, Settings, load_settings
 from atrox.core import AtroxError, ConfigError, NothingToUndo
@@ -730,6 +741,15 @@ OPS_HANDLERS: Final[Mapping[str, Handler]] = MappingProxyType(
         "mcp.login": _mcp_login,
         "hooks.list": _hooks_list,
         "hooks.trust": _hooks_trust,
+        "plugin.install": plugin_install,
+        "plugin.list": plugin_list,
+        "plugin.update": plugin_update,
+        "plugin.remove": plugin_remove,
+        "plugin.enable": plugin_enable,
+        "plugin.disable": plugin_disable,
+        "plugin.marketplace.add": marketplace_add,
+        "plugin.marketplace.list": marketplace_list,
+        "plugin.marketplace.remove": marketplace_remove,
         "undo": _rewind,
         "rewind": _rewind,
         "snapshots.list": _snapshots_list,

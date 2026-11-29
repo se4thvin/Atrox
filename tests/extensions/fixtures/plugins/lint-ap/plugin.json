@@ -1,0 +1,11 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "lint-ap",
+  "version": "2.0.0",
+  "description": "Style linting (test fixture, Agent Plugins 1.0 layout)",
+  "license": "MIT",
+  "extensions": {
+    "dev.atrox": {"note": "reserved for ATROX extras"},
+    "com.openai": {"interface": {"displayName": "Lint"}}
+  }
+}

@@ -2,8 +2,8 @@
 
 Later layers plug into a session without :mod:`atrox.app.session` naming them: an
 :data:`Extension` is an async function that receives the :class:`SessionParts`
-built so far and returns a :class:`Contribution`. The standard set (memory, skills
-and ``AGENTS.md``, snapshots, MCP servers) is in :mod:`atrox.app.standard`.
+built so far and returns a :class:`Contribution`. The standard set (memory,
+plugins, skills and ``AGENTS.md``, snapshots, MCP servers) is in :mod:`atrox.app.standard`.
 
 These types live in a module of their own so that both the session and the
 modules that build extensions can import them without importing each other.
@@ -26,6 +26,7 @@ from atrox.engine import (
     SessionMemory,
 )
 from atrox.events import EventBus
+from atrox.extensions.plugins import PluginAgent, PluginCommand
 from atrox.providers import ModelProfile, Provider
 from atrox.sandbox import ExecBackend
 from atrox.tools import Tool
@@ -36,6 +37,7 @@ __all__ = [
     "HookReload",
     "McpServerState",
     "Notice",
+    "PluginsSummary",
     "SessionParts",
     "SkillsSummary",
     "ToolApprovals",
@@ -131,6 +133,25 @@ class SkillsSummary:
     problems: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class PluginsSummary:
+    """The plugins of a session, as ``Session.plugins_overview`` reports them.
+
+    Attributes:
+        plugins: Names of the loaded plugins.
+        commands: Their slash commands (``/<plugin>:<command>``), in a fixed order.
+        agents: Their subagent definitions; ``support`` says which can run.
+        disabled: Installed plugins the user turned off.
+        changed: Plugins left off because their files changed since approval.
+    """
+
+    plugins: tuple[str, ...] = ()
+    commands: tuple[PluginCommand, ...] = ()
+    agents: tuple[PluginAgent, ...] = ()
+    disabled: tuple[str, ...] = ()
+    changed: tuple[str, ...] = ()
+
+
 def _unheard(code: str, message: str, details: Mapping[str, Any]) -> None:
     del code, message, details
 
@@ -206,6 +227,7 @@ class Contribution:
         after_turn: Called after every turn, whatever its outcome.
         mcp_status: Reports the live state of the session's MCP servers.
         skills_summary: What the session's skill discovery found.
+        plugins_summary: The session's plugins, their commands and agents.
         tool_approvals: Lists and approves changed MCP tool definitions.
         hooks: Runs the session's lifecycle hooks (``atrox.extensions.hooks``).
         reload_hooks: Reads the hooks configuration again (after an approval), so
@@ -231,6 +253,7 @@ class Contribution:
     after_turn: Callable[[], None] | None = None
     mcp_status: Callable[[], tuple[McpServerState, ...]] | None = None
     skills_summary: SkillsSummary | None = None
+    plugins_summary: PluginsSummary | None = None
     tool_approvals: ToolApprovals | None = None
     hooks: Hooks | None = None
     reload_hooks: "HookReload | None" = None

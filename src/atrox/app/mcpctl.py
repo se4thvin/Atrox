@@ -2,8 +2,9 @@
 
 What a session gets from :func:`mcp_extension` (``docs/DESIGN.md`` section 8):
 
-1. The servers are read from ``<home>/mcp.json`` (the user's own) and the
-   project's ``.mcp.json`` / ``.atrox/mcp.json``. A project server is used only
+1. The servers are read from ``<home>/mcp.json`` (the user's own), the
+   project's ``.mcp.json`` / ``.atrox/mcp.json`` and the installed plugins
+   (``plugin_<plugin>_<server>``, approved with the plugin). A project server is used only
    if the user approved *that exact definition* (``atrox mcp trust``); the others
    are held back and named in a ``mcp.pending_trust`` warning.
 2. The servers start **in the background**, at the same time as the sandbox
@@ -27,6 +28,7 @@ Connection state changes are published as ``state.changed`` events of the machin
 """
 
 import asyncio
+import dataclasses
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -48,6 +50,7 @@ from atrox.app.safetyctl import record_user_action
 from atrox.app.skillsctl import user_home
 from atrox.core import AtroxConfig, AtroxError, Clock, SystemClock
 from atrox.core.fsutil import atomic_write_text
+from atrox.extensions.plugins import PluginStore, load_installed
 
 if TYPE_CHECKING:
     from atrox.extensions.mcp import LoadedMcpConfig, McpManager, McpServerConfig, ServerStatus
@@ -103,9 +106,40 @@ def _config_files(home: Path, workspace: Path) -> tuple[Path, ...]:
 def _load(home: Path, workspace: Path, env: Mapping[str, str]) -> "LoadedMcpConfig":
     # Imported late: the MCP client pulls in its SDK, which a session without
     # servers (and `atrox --help`) should not pay for.
-    from atrox.extensions.mcp import load_mcp_config  # noqa: PLC0415
+    from atrox.extensions.mcp import McpConfigProblem, load_mcp_config  # noqa: PLC0415
 
-    return load_mcp_config(home=home, project_dir=workspace, env=env)
+    loaded = load_mcp_config(home=home, project_dir=workspace, env=env)
+    plugin_servers = load_installed(PluginStore(home), env=env).servers
+    if not plugin_servers:
+        return loaded
+    # The servers of installed plugins (approved with the plugin, whose tree is
+    # pinned) come after the user's and the project's; a name already taken by
+    # one of those keeps its definition.
+    taken = {server.name for server in loaded.servers} | {
+        pending.config.name for pending in loaded.pending_trust
+    }
+    servers = list(loaded.servers)
+    problems = list(loaded.problems)
+    for server in plugin_servers:
+        if server.config is None:
+            continue  # a variable without a value; reported by the plugins extension
+        if server.name in taken:
+            problems.append(
+                McpConfigProblem(
+                    server.name, server.written.source, "a configured server has this name"
+                )
+            )
+            continue
+        servers.append(server.config)
+    return dataclasses.replace(
+        loaded,
+        servers=tuple(sorted(servers, key=lambda item: item.name)),
+        problems=tuple(problems),
+    )
+
+
+def _has_plugins(home: Path) -> bool:
+    return bool(PluginStore(home).installed())
 
 
 async def _close_fully(manager: "McpManager") -> None:
@@ -159,7 +193,9 @@ def _manager(  # noqa: PLR0913 - keyword-only wiring
 async def mcp_extension(parts: SessionParts) -> Contribution:
     """The extension that connects a session to its MCP servers."""
     home, workspace = parts.paths.home, parts.workspace
-    if not any(path.is_file() for path in _config_files(home, workspace)):
+    if not any(path.is_file() for path in _config_files(home, workspace)) and not _has_plugins(
+        home
+    ):
         return Contribution()
     loaded = await asyncio.to_thread(_load, home, workspace, parts.env)
     for problem in loaded.problems:
@@ -262,10 +298,16 @@ def _server_keys(
     project = workspace_id_for(workspace)
     return {
         server.name: server_key(
-            server.name, project=None if server.source == user_file else project
+            server.name,
+            project=None if server.source == user_file or _from_plugin(server) else project,
         )
         for server in servers
     }
+
+
+def _from_plugin(server: "McpServerConfig") -> bool:
+    """Whether ``server`` belongs to an installed plugin (pinned for the user)."""
+    return server.source.startswith("plugin:")
 
 
 def _pin_first_seen(

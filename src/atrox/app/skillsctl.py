@@ -12,7 +12,9 @@ Trust. Skills in the project's own directories (``.agents/skills``,
 ``.claude/skills``, ``.atrox/skills``) are used only when the user has trusted the
 project (``atrox trust`` or ``--trust-project``). Otherwise they are held back
 and the session says which (``skills.pending_trust``). The user's own skills
-(``~/.atrox/skills``, ``~/.agents/skills``, ``~/.claude/skills``) always load.
+(``~/.atrox/skills``, ``~/.agents/skills``, ``~/.claude/skills``) always load, and
+so do those of installed plugins (``<plugin>:<skill>``) while the plugin is as
+approved.
 
 Startup. The search reads the disk, so it runs in a worker thread and is bounded
 twice: by the directory limits of ``atrox.extensions.skills.discovery`` and by
@@ -28,6 +30,7 @@ from typing import Final
 
 from atrox.app.parts import Contribution, SessionParts, SkillsSummary
 from atrox.extensions.instructions import ProjectInstructions, load_project_instructions
+from atrox.extensions.plugins import PluginStore, load_installed
 from atrox.extensions.skills import SkillCatalog, SkillsListSlot, SkillTool, discover_skills
 
 __all__ = [
@@ -77,12 +80,18 @@ def find_skills(
     project_trusted: bool,
     env: Mapping[str, str] | None = None,
 ) -> SkillCatalog:
-    """Search the skill directories of ``workspace`` and of the user. Reads the disk."""
+    """Search the skill directories of ``workspace``, of the user and of the plugins.
+
+    Plugin skills come from the installed, enabled plugins whose files are as
+    approved (``atrox.extensions.plugins.load_installed``). Reads the disk.
+    """
+    plugins = load_installed(PluginStore(atrox_home), env=env if env is not None else {})
     return discover_skills(
         project_dir=workspace,
         user_home=user_home(env),
         atrox_home=atrox_home,
         project_trusted=project_trusted,
+        plugin_roots=plugins.skill_roots,
     )
 
 
