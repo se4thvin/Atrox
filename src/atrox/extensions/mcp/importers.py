@@ -2,8 +2,10 @@
 
 Each ``from_*`` function is pure: it takes the text of one configuration file and
 returns the servers in ATROX's own ``mcpServers`` shape (see ``config.py``),
-ready to be merged into ``~/.atrox/mcp.json``. Secrets are never copied out of the
-environment: references are rewritten to ``${VAR}`` and stay references.
+ready to be merged into ``~/.atrox/mcp.json``. None of them raises, whatever the
+text: a file that cannot be parsed comes back as a skipped entry. Secrets are
+never copied out of the environment: references are rewritten to ``${VAR}`` and
+stay references.
 
 =============  ==========================================  =========================
 Source         File                                        Notes
@@ -36,6 +38,7 @@ import yaml
 from atrox.extensions.mcp.config import (
     PROJECT_MCP_FILE_NAME,
     parse_mcp_servers,
+    read_config_text,
     server_to_json,
 )
 
@@ -102,24 +105,32 @@ def from_claude(text: str, *, project_dir: Path | None = None) -> ImportResult:
             (``projects.<path>.mcpServers``, its "local" scope) are included and
             win over user-scope servers of the same name.
     """
-    data = _load_json(text)
-    if isinstance(data, ImportResult):
-        return data
-    entries: dict[str, Any] = dict(_mapping(data.get("mcpServers")))
-    if project_dir is not None:
-        wanted = _path_key(str(project_dir))
-        for path, project in _mapping(data.get("projects")).items():
-            if _path_key(str(path)) == wanted:
-                entries.update(_mapping(_mapping(project).get("mcpServers")))
-    return _finish(entries, lambda name, entry: entry)
+
+    def convert() -> ImportResult:
+        data = _load_json(text)
+        if isinstance(data, ImportResult):
+            return data
+        entries: dict[str, Any] = dict(_mapping(data.get("mcpServers")))
+        if project_dir is not None:
+            wanted = _path_key(str(project_dir))
+            for path, project in _mapping(data.get("projects")).items():
+                if _path_key(str(path)) == wanted:
+                    entries.update(_mapping(_mapping(project).get("mcpServers")))
+        return _finish(entries, lambda name, entry: entry)
+
+    return _contained(convert)
 
 
 def from_cursor(text: str) -> ImportResult:
     """Import from Cursor's ``mcp.json`` (``${env:VAR}`` becomes ``${VAR}``)."""
-    data = _load_json(text)
-    if isinstance(data, ImportResult):
-        return data
-    return _finish(_mapping(data.get("mcpServers")), lambda name, entry: _rewrite(entry))
+
+    def convert() -> ImportResult:
+        data = _load_json(text)
+        if isinstance(data, ImportResult):
+            return data
+        return _finish(_mapping(data.get("mcpServers")), lambda name, entry: _rewrite(entry))
+
+    return _contained(convert)
 
 
 def from_lmstudio(text: str) -> ImportResult:
@@ -129,11 +140,15 @@ def from_lmstudio(text: str) -> ImportResult:
 
 def from_codex(text: str) -> ImportResult:
     """Import from Codex's ``config.toml`` (the ``[mcp_servers.<name>]`` tables)."""
-    try:
-        data = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as exc:
-        return ImportResult(skipped=(SkippedServer("", f"not valid TOML: {exc}"),))
-    return _finish(_mapping(data.get("mcp_servers")), _codex_entry)
+
+    def convert() -> ImportResult:
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as exc:
+            return ImportResult(skipped=(SkippedServer("", f"not valid TOML: {exc}"),))
+        return _finish(_mapping(data.get("mcp_servers")), _codex_entry)
+
+    return _contained(convert)
 
 
 def from_goose(text: str) -> ImportResult:
@@ -141,11 +156,15 @@ def from_goose(text: str) -> ImportResult:
 
     Built-in and platform extensions are Goose's own and are skipped.
     """
-    try:
-        data = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        return ImportResult(skipped=(SkippedServer("", f"cannot read the YAML: {exc}"),))
-    return _finish(_mapping(_mapping(data).get("extensions")), _goose_entry)
+
+    def convert() -> ImportResult:
+        try:
+            data = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            return ImportResult(skipped=(SkippedServer("", f"cannot read the YAML: {exc}"),))
+        return _finish(_mapping(_mapping(data).get("extensions")), _goose_entry)
+
+    return _contained(convert)
 
 
 def default_import_paths(
@@ -195,11 +214,11 @@ def import_servers(
     skipped: list[SkippedServer] = []
     for path in default_import_paths(source, home=home, project_dir=project_dir):
         try:
-            text = path.read_text(encoding="utf-8-sig")
-        except FileNotFoundError:
+            text = read_config_text(path)
+        except ValueError as exc:
+            skipped.append(SkippedServer("", f"{path.name}: {exc}"))
             continue
-        except (OSError, UnicodeDecodeError) as exc:
-            skipped.append(SkippedServer("", f"cannot read {path.name}: {exc}"))
+        if text is None:
             continue
         if source == "claude":
             result = from_claude(text, project_dir=project_dir)
@@ -219,6 +238,19 @@ _PARSERS: Final[Mapping[str, Callable[[str], ImportResult]]] = {
 
 
 # --- internals ----------------------------------------------------------------------
+
+
+def _contained(convert: Callable[[], ImportResult]) -> ImportResult:
+    """Run an importer so that no input, however malformed, makes it raise.
+
+    The files belong to other programs and may be damaged or hostile. Parsers
+    report most damage themselves; what is left is nesting deep enough to exhaust
+    the interpreter's stack, in the parser or in the conversion after it.
+    """
+    try:
+        return convert()
+    except RecursionError:
+        return ImportResult(skipped=(SkippedServer("", "the file is nested too deeply"),))
 
 
 class _Skip(Exception):  # noqa: N818 - control flow, not an error

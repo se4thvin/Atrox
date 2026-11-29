@@ -102,6 +102,7 @@ dependencies = [
     { name = "httpx" },
     { name = "mcp" },
     { name = "pydantic" },
+    { name = "pywin32", marker = "sys_platform == 'win32'" },
     { name = "pyyaml" },
 ]
 
@@ -113,6 +114,7 @@ dev = [
     { name = "pytest-asyncio" },
     { name = "pytest-cov" },
     { name = "ruff" },
+    { name = "types-pywin32" },
     { name = "types-pyyaml" },
 ]
 
@@ -121,6 +123,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27" },
     { name = "mcp", specifier = ">=2.3,<3" },
     { name = "pydantic", specifier = ">=2" },
+    { name = "pywin32", marker = "sys_platform == 'win32'", specifier = ">=311" },
     { name = "pyyaml", specifier = ">=6" },
 ]
 
@@ -132,6 +135,7 @@ dev = [
     { name = "pytest-asyncio", specifier = ">=0.24" },
     { name = "pytest-cov", specifier = ">=6" },
     { name = "ruff", specifier = ">=0.8" },
+    { name = "types-pywin32", specifier = ">=312.0.0.20261122" },
     { name = "types-pyyaml", specifier = ">=6" },
 ]
 
@@ -1534,6 +1538,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/ee/9f/c5201d42a484c061e528825fc8e2d565f5abd50a4ced6fb7d29c4ec99b2b/truststore-0.10.5.tar.gz", hash = "sha256:30d36967ccaded5cbb38d602c433f53600036c79d502f4533a49b60a03bbefcd", size = 28091, upload-time = "2026-10-12T22:27:31.808Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/51/e9/3a7820be2bb0fe53b6bc9c3be26d3d1158004e4c3ab953aa6840b955b1e9/truststore-0.10.5-py3-none-any.whl", hash = "sha256:9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c", size = 19017, upload-time = "2026-10-12T22:27:30.377Z" },
+]
+
+[[package]]
+name = "types-pywin32"
+version = "312.0.0.20261122"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/02/93/b983d9873b99dec7350509d0943d082331dbf318b5a0699f0daed77fc564/types_pywin32-312.0.0.20261122.tar.gz", hash = "sha256:a44196d320cb8311278201fdb29200b4b418f411e28d859e8a4d0313c1b31b93", size = 358837, upload-time = "2026-11-22T09:00:11.567Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/15/6d/d0b244fa499fbe1ce1c602732f96a1932b5cf574ce5e15759d795e29a510/types_pywin32-312.0.0.20261122-py3-none-any.whl", hash = "sha256:4f0b5170bf4f6dde34e3e8c5202c3778907a42fa84726402a29b43934077d5f5", size = 419959, upload-time = "2026-11-22T09:00:10.475Z" },
 ]
 
 [[package]]

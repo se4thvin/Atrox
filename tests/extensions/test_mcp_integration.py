@@ -34,6 +34,7 @@ from atrox.extensions.mcp import (
     UserInputRequest,
     UserInputResponse,
 )
+from atrox.extensions.mcp._sdk import command_available
 
 HERE = Path(__file__).parent
 SERVER = str(HERE / "mcp_test_server.py")
@@ -478,3 +479,55 @@ async def test_http_server_that_is_not_there() -> None:
         await wait_until(lambda: now(connection) is S.FAILED)
         assert connection.last_error is not None
         assert "cannot connect to MCP server `gone`" in connection.last_error
+
+
+# --- finding the command --------------------------------------------------------------
+
+
+def test_a_bare_command_is_looked_up_on_the_path(tmp_path: Path) -> None:
+    python = Path(sys.executable)
+    assert command_available(
+        StdioServerConfig(name="s", command=python.name, env={"PATH": str(python.parent)})
+    )
+    assert not command_available(
+        StdioServerConfig(name="s", command=python.name, env={"PATH": str(tmp_path)})
+    )
+    assert not command_available(StdioServerConfig(name="s", command="atrox-no-such-command-xyz"))
+
+
+def test_a_relative_command_is_resolved_against_the_servers_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Regression: `{"command": "./run.sh", "cwd": "/srv/tool"}` was looked up in
+    # ATROX's own directory and rejected as "not found".
+    tool_dir = tmp_path / "srv" / "tool"
+    (tool_dir / "bin").mkdir(parents=True)
+    for script in (tool_dir / "run.sh", tool_dir / "bin" / "serve"):
+        script.write_text("#!/bin/sh\n", encoding="utf-8")
+        script.chmod(0o755)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    def found(command: str, cwd: str | None) -> bool:
+        return command_available(StdioServerConfig(name="s", command=command, cwd=cwd))
+
+    assert found("./run.sh", str(tool_dir))
+    assert found("bin/serve", str(tool_dir))
+    assert not found("./run.sh", None)  # not in ATROX's directory
+    assert not found("./missing.sh", str(tool_dir))
+    assert not found("./bin", str(tool_dir))  # a directory is not a command
+    assert found(str(tool_dir / "run.sh"), str(elsewhere))  # absolute: cwd is irrelevant
+    monkeypatch.chdir(tool_dir)
+    assert found("./run.sh", None)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the sh wrapper is POSIX only")
+async def test_stdio_server_started_by_a_path_relative_to_its_cwd(tmp_path: Path) -> None:
+    launcher = tmp_path / "run.sh"
+    launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{SERVER}" stdio\n', encoding="utf-8")
+    launcher.chmod(0o755)
+    config = StdioServerConfig(name="rel", command="./run.sh", cwd=str(tmp_path))
+    async with running(config) as manager:
+        assert now(manager.connections["rel"]) is S.READY
+        assert (await tools_of(manager)["echo"].run({"text": "hi"})).content == "hi"

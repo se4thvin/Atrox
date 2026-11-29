@@ -262,3 +262,35 @@ def test_very_deep_schemas_are_cut_off() -> None:
         depth += 1
     assert node == {}
     assert depth <= MAX_SCHEMA_DEPTH
+
+
+def test_a_root_with_properties_but_no_type_is_an_object() -> None:
+    schema = {"properties": {"path": {"type": "string"}}, "required": ["path"]}
+    assert normalize_input_schema(schema) == {
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+        "required": ["path"],
+    }
+
+
+def test_single_branch_all_of_keeps_the_properties_of_both_sides() -> None:
+    schema = {
+        "type": "object",
+        "properties": {"own": {"type": "string"}, "both": {"type": "integer"}},
+        "required": ["own"],
+        "allOf": [
+            {
+                "properties": {"inherited": {"type": "boolean"}, "both": {"type": "string"}},
+                "required": ["inherited"],
+            }
+        ],
+    }
+    assert normalize_input_schema(schema) == {
+        "type": "object",
+        "properties": {
+            "inherited": {"type": "boolean"},
+            "both": {"type": "integer"},
+            "own": {"type": "string"},
+        },
+        "required": ["inherited", "own"],
+    }

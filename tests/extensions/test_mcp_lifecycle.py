@@ -17,6 +17,7 @@ from atrox.extensions.mcp import (
     CallResult,
     ConnectionSettings,
     ConnectionState,
+    McpAuthorizationError,
     McpCallError,
     McpConnection,
     McpConnectionLost,
@@ -697,3 +698,74 @@ async def test_without_a_front_end_the_capability_is_not_offered() -> None:
     await harness.started()
     assert harness.server.session.context.on_input is None
     await harness.connection.close()
+
+
+async def test_a_request_that_starts_during_a_user_wait_keeps_its_full_limit() -> None:
+    # Regression: leaving the wait used to take the unused allowance back from
+    # every deadline, including requests that had never been given it.
+    settings = ConnectionSettings(call_timeout_s=5.0, input_timeout_s=300.0, backoff=FAST.backoff)
+    harness = Harness(FakeServer(), settings=settings, input_handler=Typist(delay_s=0.3))
+    connection = await harness.started()
+    await _asking_tool(harness)
+
+    async def one_second(arguments: Mapping[str, Any]) -> str:
+        await asyncio.sleep(1.0)
+        return "finished"
+
+    harness.server.session.handlers["work"] = one_second
+
+    asking = asyncio.ensure_future(connection.call_tool("ask", {}))
+    await asyncio.sleep(0.1)  # the form is open now
+    working = asyncio.ensure_future(connection.call_tool("work", {}))
+
+    assert (await asking).text == "accept:{'name': 'Ada'}"
+    assert (await working).text == "finished"  # outlived the form by 0.8 s
+    assert now(connection) is S.READY
+    assert S.DEGRADED not in harness.states
+    await connection.close()
+
+
+async def test_requests_in_flight_get_exactly_the_wait_added() -> None:
+    # A request that was running before the form opened is paused for the form's
+    # duration and no longer: its own limit still applies afterwards.
+    settings = ConnectionSettings(call_timeout_s=0.4, input_timeout_s=300.0, backoff=FAST.backoff)
+    harness = Harness(FakeServer(), settings=settings, input_handler=Typist(delay_s=0.5))
+    connection = await harness.started()
+    await _asking_tool(harness)
+    session = harness.server.session
+
+    async def lasting(arguments: Mapping[str, Any]) -> str:
+        await asyncio.sleep(float(arguments["seconds"]))
+        return "finished"
+
+    session.handlers["work"] = lasting
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    survivor = asyncio.ensure_future(connection.call_tool("work", {"seconds": 0.7}))
+    stuck = asyncio.ensure_future(connection.call_tool("work", {"seconds": 30}))
+    await asyncio.sleep(0.05)
+    await connection.call_tool("ask", {})  # 0.5 s of user time, not counted
+
+    assert (await survivor).text == "finished"  # 0.7 s of work under a 0.4 s limit
+    with pytest.raises(McpTimeout):
+        await stuck
+    elapsed = loop.time() - started
+    assert 0.8 <= elapsed < 3.0  # limit + wait, nowhere near the 300 s allowance
+    await connection.close()
+
+
+async def test_a_refused_authorization_is_not_retried() -> None:
+    server = FakeServer(McpAuthorizationError("MCP server `srv` was not authorized: denied"))
+    harness = Harness(server)
+    connection = await harness.started()
+
+    assert now(connection) is S.FAILED
+    assert harness.states == [S.CONNECTING, S.RECONNECTING, S.FAILED]
+    assert connection.last_error == "MCP server `srv` was not authorized: denied"
+    await harness.clock.run_for(3600)
+    assert server.attempts == 1  # the user is not sent back to the browser
+
+    connection.restart()  # asking again is the user's decision
+    await settle()
+    assert now(connection) is S.READY
+    await connection.close()

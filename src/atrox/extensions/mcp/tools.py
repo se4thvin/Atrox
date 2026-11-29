@@ -15,9 +15,9 @@ What the safety layer can rely on:
   server's ``readOnlyHint`` is an unverified claim by code ATROX does not control;
   it is passed on in ``spec.annotations`` as a hint and never turned into a fact.
 * ``definition_hash`` is the SHA-256 of the canonical JSON of the tool's name,
-  description and input schema *as the server sent them*. A server that changes
-  what a tool says or accepts after the user approved it (a "rug pull") changes
-  the hash.
+  title, description, input schema, output schema and annotations *as the server
+  sent them*. A server that changes what a tool says, accepts or claims after
+  the user approved it (a "rug pull") changes the hash.
 
 Results come back as raw text for the engine's output pipeline to cap and spill.
 """
@@ -76,14 +76,27 @@ class ToolCaller(Protocol):
 
 
 def definition_hash(tool: RemoteTool) -> str:
-    """Return the SHA-256 (hex) of a tool's name, description and input schema.
+    """Return the SHA-256 (hex) of a tool's definition as the server sent it.
 
-    The input is the definition exactly as the server sent it, serialised as
+    Covered: name, title, description, input schema, output schema and
+    annotations, which is everything that reaches the model (the title stands in
+    for a missing description) or that a policy may act on. Serialised as
     canonical JSON, so the hash does not depend on key order and changes with any
-    change of wording or schema.
+    change of wording, schema or hint.
+
+    Raises:
+        SerializationError: The definition holds a value JSON cannot express
+            (``NaN``, ``Infinity``).
     """
     payload = canonical_json(
-        {"name": tool.name, "description": tool.description, "inputSchema": tool.input_schema}
+        {
+            "name": tool.name,
+            "title": tool.title,
+            "description": tool.description,
+            "inputSchema": tool.input_schema,
+            "outputSchema": tool.output_schema,
+            "annotations": tool.annotations,
+        }
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 

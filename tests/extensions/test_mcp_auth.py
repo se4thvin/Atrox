@@ -36,12 +36,12 @@ from atrox.extensions.mcp import (
     HttpServerConfig,
     LoopbackOAuthHandler,
     McpManager,
-    McpUnavailable,
     OAuthCallback,
     OAuthSettings,
     SdkSettings,
 )
-from atrox.extensions.mcp.auth import token_file
+from atrox.extensions.mcp.auth import restrict_to_owner, token_file
+from atrox.extensions.mcp.errors import McpAuthorizationError
 
 
 def free_port() -> int:
@@ -169,21 +169,83 @@ async def test_loopback_handler_reports_a_refusal() -> None:
 
     handler = LoopbackOAuthHandler(announce, port=port)
     async with asyncio.timeout(10):
-        with pytest.raises(McpUnavailable, match="authorization was not granted: The user said no"):
+        with pytest.raises(
+            McpAuthorizationError, match="authorization was not granted: The user said no"
+        ):
             await handler.authorize("srv", "https://as.example/authorize")
 
 
-async def test_loopback_handler_port_in_use() -> None:
+async def test_loopback_handler_waits_for_a_busy_port_then_gives_up() -> None:
     with socket.socket() as taken:
         taken.bind(("127.0.0.1", 0))
         taken.listen()
+        port = taken.getsockname()[1]
 
-        async def announce(server: str, url: str) -> None:
+        async def never(server: str, url: str) -> None:
             raise AssertionError("never announced")
 
-        handler = LoopbackOAuthHandler(announce, port=taken.getsockname()[1])
+        handler = LoopbackOAuthHandler(never, port=port, bind_wait_s=0.3)
+        started = asyncio.get_running_loop().time()
         with pytest.raises(OSError, match=r".*"):
             await handler.authorize("srv", "https://as.example/authorize")
+        assert asyncio.get_running_loop().time() - started >= 0.3
+
+        # The port comes free while the handler is still trying: it carries on.
+        async def announce(server: str, url: str) -> None:
+            await http_get(port, "/callback?code=late&state=s")
+
+        patient = LoopbackOAuthHandler(announce, port=port, bind_wait_s=10.0)
+        pending = asyncio.ensure_future(patient.authorize("srv", "https://as.example/authorize"))
+        await asyncio.sleep(0.3)
+        taken.close()
+        async with asyncio.timeout(10):
+            assert (await pending).code == "late"
+
+
+async def test_an_idle_connection_cannot_hold_up_the_login() -> None:
+    # A browser's speculative preconnect: connected, never sends a byte.
+    port = free_port()
+    idle: list[asyncio.StreamWriter] = []
+
+    async def announce(server: str, url: str) -> None:
+        _, writer = await asyncio.open_connection("127.0.0.1", port)
+        idle.append(writer)
+        await http_get(port, "/callback?code=abc&state=xyz")
+
+    handler = LoopbackOAuthHandler(announce, port=port)
+    try:
+        async with asyncio.timeout(3):  # used to wait for the idle socket to close
+            callback = await handler.authorize("srv", "https://as.example/authorize")
+        assert callback.code == "abc"
+    finally:
+        for writer in idle:
+            writer.close()
+
+
+async def test_two_logins_at_once_take_turns_on_the_port() -> None:
+    port = free_port()
+    order: list[str] = []
+    release_first = asyncio.Event()
+
+    async def announce(server: str, url: str) -> None:
+        order.append(f"open {server}")
+        if server == "first":
+            await release_first.wait()
+        await http_get(port, f"/callback?code={server}-code&state=s")
+        order.append(f"done {server}")
+
+    handler = LoopbackOAuthHandler(announce, port=port)
+    first = asyncio.ensure_future(handler.authorize("first", "https://as.example/a"))
+    await asyncio.sleep(0.05)
+    second = asyncio.ensure_future(handler.authorize("second", "https://as.example/b"))
+    await asyncio.sleep(0.2)
+    assert order == ["open first"]  # the second waits; it does not fail on the port
+    assert not second.done()
+
+    release_first.set()
+    async with asyncio.timeout(10):
+        assert [(await first).code, (await second).code] == ["first-code", "second-code"]
+    assert order == ["open first", "done first", "open second", "done second"]
 
 
 # --- a whole flow against the SDK's authorization server ------------------------------
@@ -433,3 +495,175 @@ async def test_a_preregistered_client_id_skips_dynamic_registration(
         assert (await tool.run({})).content == "authorised"
     assert list(secure_server.provider.clients) == ["known-client"]  # nothing was registered
     assert "client_id=known-client" in browser.opened[0][1]
+
+
+class Refusing:
+    """A front end whose user says no (or whose browser step breaks)."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+        self.asked = 0
+
+    @property
+    def redirect_uri(self) -> str:
+        return "http://127.0.0.1:1/callback"
+
+    async def authorize(self, server: str, authorization_url: str) -> OAuthCallback:
+        self.asked += 1
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (McpAuthorizationError("authorization was not granted: access_denied"), "access_denied"),
+        (RuntimeError("the browser could not be opened"), "the browser could not be opened"),
+    ],
+)
+async def test_a_refused_login_fails_at_once_and_asks_only_once(
+    secure_server: SecureServer, tmp_path: Path, error: Exception, reason: str
+) -> None:
+    handler = Refusing(error)
+    # Default-like policy: five restarts would mean six trips to the browser.
+    settings = ConnectionSettings(backoff=BackoffPolicy(initial_s=0.01, max_restarts=5))
+    config = HttpServerConfig(name="secure", url=secure_server.url)
+    manager = McpManager(
+        [config],
+        clock=SystemClock(),
+        settings=settings,
+        sdk=SdkSettings(home=tmp_path, oauth=handler),
+    )
+    async with manager:
+        connection = manager.connections["secure"]
+        await manager.wait_started(30)
+        async with asyncio.timeout(30):
+            while now(connection) is not ConnectionState.FAILED:  # noqa: ASYNC110 - polling
+                await asyncio.sleep(0.02)
+        await asyncio.sleep(0.3)
+        assert handler.asked == 1
+        assert connection.last_error is not None
+        assert "was not authorized" in connection.last_error
+        assert reason in connection.last_error
+
+
+async def test_a_login_nobody_finishes_fails_at_once(
+    secure_server: SecureServer, tmp_path: Path
+) -> None:
+    asked: list[str] = []
+
+    async def announce(server: str, url: str) -> None:
+        asked.append(server)  # the URL is shown, and the user walks away
+
+    handler = LoopbackOAuthHandler(announce, port=free_port())
+    settings = ConnectionSettings(
+        input_timeout_s=0.3, backoff=BackoffPolicy(initial_s=0.01, max_restarts=5)
+    )
+    config = HttpServerConfig(name="secure", url=secure_server.url)
+    manager = McpManager(
+        [config],
+        clock=SystemClock(),
+        settings=settings,
+        sdk=SdkSettings(home=tmp_path, oauth=handler),
+    )
+    async with manager:
+        connection = manager.connections["secure"]
+        async with asyncio.timeout(30):
+            while now(connection) is not ConnectionState.FAILED:  # noqa: ASYNC110 - polling
+                await asyncio.sleep(0.02)
+        await asyncio.sleep(0.3)
+        assert asked == ["secure"]
+        assert connection.last_error is not None
+        assert "not completed in time" in connection.last_error
+
+
+if sys.platform == "win32":
+
+    def _access_entries(path: Path) -> tuple[bool, list[tuple[str, int]]]:
+        """Return (ACL is protected from inheritance, [(account SID, ACE flags)])."""
+        import win32security  # noqa: PLC0415 - pywin32, Windows only
+
+        descriptor = win32security.GetNamedSecurityInfo(
+            str(path), win32security.SE_FILE_OBJECT, win32security.DACL_SECURITY_INFORMATION
+        )
+        control, _ = descriptor.GetSecurityDescriptorControl()
+        acl = descriptor.GetSecurityDescriptorDacl()
+        entries = []
+        for index in range(acl.GetAceCount()):
+            ace = acl.GetAce(index)
+            entries.append((win32security.ConvertSidToStringSid(ace[2]), ace[0][1]))
+        return bool(control & win32security.SE_DACL_PROTECTED), entries
+
+    _EVERYONE = "S-1-1-0"
+
+    def _let_everyone_in(directory: Path) -> None:
+        """Add an inheritable full-control entry for Everyone to ``directory``."""
+        import ntsecuritycon  # noqa: PLC0415
+        import win32security  # noqa: PLC0415
+
+        descriptor = win32security.GetNamedSecurityInfo(
+            str(directory), win32security.SE_FILE_OBJECT, win32security.DACL_SECURITY_INFORMATION
+        )
+        acl = descriptor.GetSecurityDescriptorDacl()
+        acl.AddAccessAllowedAceEx(
+            win32security.ACL_REVISION,
+            ntsecuritycon.OBJECT_INHERIT_ACE | ntsecuritycon.CONTAINER_INHERIT_ACE,
+            ntsecuritycon.FILE_ALL_ACCESS,
+            win32security.ConvertStringSidToSid(_EVERYONE),
+        )
+        win32security.SetNamedSecurityInfo(
+            str(directory),
+            win32security.SE_FILE_OBJECT,
+            win32security.DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            acl,
+            None,
+        )
+
+    def _current_user_sid() -> str:
+        import win32api  # noqa: PLC0415
+        import win32con  # noqa: PLC0415
+        import win32security  # noqa: PLC0415
+
+        token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+        sid = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+        return str(win32security.ConvertSidToStringSid(sid))
+
+    async def test_windows_storage_has_an_explicit_owner_only_acl(tmp_path: Path) -> None:
+        # An ATROX home outside the user's profile: whatever is created below it
+        # would be readable by everyone if the storage relied on inheritance.
+        home = tmp_path / "home"
+        home.mkdir()
+        _let_everyone_in(home)
+        (home / "probe").mkdir()
+        assert _EVERYONE in [sid for sid, _ in _access_entries(home / "probe")[1]]
+
+        storage = FileTokenStorage(home / "mcp" / "oauth" / "tokens.json")
+        await storage.set_tokens(OAuthToken(access_token="secret", refresh_token="refresh"))
+        await storage.set_tokens(OAuthToken(access_token="secret2"))  # replaced: still private
+
+        me = _current_user_sid()
+        for path in (storage.path.parent, storage.path):
+            protected, entries = _access_entries(path)
+            assert protected, path
+            assert [sid for sid, _ in entries] == [me], path
+            assert all(not flags & 0x10 for _, flags in entries), path  # none inherited
+        assert await storage.get_tokens() == OAuthToken(access_token="secret2")  # and still usable
+
+    def test_restrict_to_owner_reports_failure(tmp_path: Path) -> None:
+        with pytest.raises(OSError, match="cannot restrict access"):
+            restrict_to_owner(tmp_path / "does-not-exist")
+
+else:
+
+    def test_restrict_to_owner_sets_private_modes(tmp_path: Path) -> None:
+        directory, file = tmp_path / "d", tmp_path / "d" / "f"
+        directory.mkdir(mode=0o755)
+        file.write_text("x", encoding="utf-8")
+        file.chmod(0o644)
+        restrict_to_owner(directory)
+        restrict_to_owner(file)
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+        assert stat.S_IMODE(file.stat().st_mode) == 0o600
+        with pytest.raises(OSError, match=r".*"):
+            restrict_to_owner(tmp_path / "does-not-exist")

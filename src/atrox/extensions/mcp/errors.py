@@ -8,6 +8,7 @@ exceptions.
 from atrox.core.errors import AtroxError
 
 __all__ = [
+    "McpAuthorizationError",
     "McpCallError",
     "McpConnectionLost",
     "McpError",
@@ -26,6 +27,15 @@ class McpUnavailable(McpError):  # noqa: N818 - reads as a condition
 
 class McpConnectionLost(McpUnavailable):
     """The connection ended while a request was in flight or before it could be sent."""
+
+
+class McpAuthorizationError(McpUnavailable):
+    """The user's authorization of a server was refused, abandoned or could not be run.
+
+    Unlike other connection failures this one is not retried: asking again would
+    send the user back to the browser without their having asked for it. The
+    connection goes to ``FAILED`` until it is restarted by hand.
+    """
 
 
 class McpTimeout(McpError):  # noqa: N818 - reads as a condition

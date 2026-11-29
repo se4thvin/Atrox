@@ -35,6 +35,7 @@ from atrox.core.errors import ObserverError
 from atrox.core.statemachine import StateMachine, TransitionObserver
 from atrox.extensions.mcp.config import McpServerConfig
 from atrox.extensions.mcp.errors import (
+    McpAuthorizationError,
     McpConnectionLost,
     McpError,
     McpTimeout,
@@ -168,6 +169,7 @@ class _Outcome:
     kind: _Kind
     reason: str = ""
     stable: bool = False
+    fatal: bool = False
 
 
 @dataclass(slots=True)
@@ -335,8 +337,10 @@ class McpConnection:
         limit = self._settings.shutdown_timeout_s + _CLOSE_MARGIN_S
         done, _ = await asyncio.wait({task}, timeout=limit)
         if not done:
+            # Last resort. The cancelled supervisor still leaves its session, which
+            # is bounded by the same limit, so wait that long again.
             task.cancel()
-            await asyncio.wait({task}, timeout=_CLOSE_MARGIN_S)
+            await asyncio.wait({task}, timeout=limit)
 
     # --- requests -------------------------------------------------------------------
 
@@ -459,10 +463,12 @@ class McpConnection:
             finally:
                 self._deadlines.discard(deadline)
 
-    def _shift_deadlines(self, seconds: float) -> None:
-        for deadline in self._deadlines:
+    def _shift(self, deadlines: list[asyncio.Timeout], seconds: float) -> None:
+        for deadline in deadlines:
             when = deadline.when()
-            if when is not None and not deadline.expired():
+            # Only limits that are still running: a finished request's deadline is
+            # no longer in the set, an expired one must stay expired.
+            if deadline in self._deadlines and when is not None and not deadline.expired():
                 deadline.reschedule(when + seconds)
 
     @asynccontextmanager
@@ -471,13 +477,17 @@ class McpConnection:
         allowance = self._settings.input_timeout_s
         loop = asyncio.get_running_loop()
         started = loop.time()
-        self._shift_deadlines(allowance)
+        # Exactly the requests in flight now are paused. One that starts while the
+        # user is still thinking was never given the extra time, so nothing is
+        # taken back from it afterwards.
+        paused = list(self._deadlines)
+        self._shift(paused, allowance)
         try:
             async with asyncio.timeout(allowance):
                 yield
         finally:
             # Take back what was not used: the net effect is "the wait did not count".
-            self._shift_deadlines(min(loop.time() - started, allowance) - allowance)
+            self._shift(paused, min(loop.time() - started, allowance) - allowance)
 
     async def _ask_user(self, request: UserInputRequest) -> UserInputResponse:
         handler = self._input_handler
@@ -507,7 +517,6 @@ class McpConnection:
             self._machine.transition(to, reason=reason)
 
     async def _supervise(self) -> None:
-        backoff = self._settings.backoff
         failures = 0
         reason = "starting"
         closing = "closed"
@@ -527,15 +536,7 @@ class McpConnection:
                 failures += 1
                 self._last_error = outcome.reason
                 self._enter_reconnecting(outcome.reason)
-                if backoff.exhausted(failures):
-                    self._move(
-                        ConnectionState.FAILED,
-                        f"gave up after {failures} failed attempts: {outcome.reason}",
-                    )
-                    delay = None
-                else:
-                    delay = backoff.delay(failures)
-                command = await self._next_command(delay)
+                command = await self._next_command(self._retry_delay(outcome, failures))
                 if command is _Kind.STOP:
                     return
                 if command is _Kind.RESTART:
@@ -551,6 +552,24 @@ class McpConnection:
             self._live = None
             if not self._machine.is_terminal:
                 self._move(ConnectionState.CLOSED, closing)
+
+    def _retry_delay(self, outcome: _Outcome, failures: int) -> float | None:
+        """Return how long to wait before the next attempt; ``None`` after giving up.
+
+        Giving up moves the connection to ``FAILED``.
+        """
+        backoff = self._settings.backoff
+        if outcome.fatal:
+            # Trying again would only put the same question to the user.
+            self._move(ConnectionState.FAILED, outcome.reason)
+            return None
+        if backoff.exhausted(failures):
+            self._move(
+                ConnectionState.FAILED,
+                f"gave up after {failures} failed attempts: {outcome.reason}",
+            )
+            return None
+        return backoff.delay(failures)
 
     def _enter_reconnecting(self, reason: str) -> None:
         # A request that found the session dead has already made this move.
@@ -593,6 +612,8 @@ class McpConnection:
                 tools = await session.list_tools()
         except TimeoutError:
             return _Outcome(_Kind.CONNECT_FAILED, f"timed out after {limit:g}s while connecting")
+        except McpAuthorizationError as exc:
+            return _Outcome(_Kind.CONNECT_FAILED, str(exc), fatal=True)
         except (McpError, OSError) as exc:
             return _Outcome(_Kind.CONNECT_FAILED, str(exc) or type(exc).__name__)
         finally:
@@ -681,7 +702,11 @@ class McpConnection:
         return None
 
     def _set_tools(self, tools: tuple[RemoteTool, ...]) -> None:
-        if tools != self._tools:
+        try:
+            changed = tools != self._tools
+        except RecursionError:
+            changed = True  # a definition nested too deeply to compare; the manager drops it
+        if changed:
             self._tools = tools
             self._tools_revision += 1
 

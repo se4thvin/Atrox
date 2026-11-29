@@ -6,14 +6,15 @@ model servers turn the function schema into a grammar and into prompt text, and
 both steps are far less forgiving than a JSON Schema validator. So before a schema
 is advertised it is rewritten into the plain shape every server handles:
 
-* the root is always ``{"type": "object", "properties": {...}}``; a root that is
-  not an object schema becomes an empty one;
+* the root is always ``{"type": "object", "properties": {...}}`` (a root with
+  ``properties`` but no ``type`` is taken as an object); a root that is not an
+  object schema becomes an empty one;
 * local references (``#/$defs/x``, ``#/definitions/x``) are replaced by the schema
   they point to, and the definition tables are dropped; a reference that is
   recursive, external or dangling becomes ``{}`` ("anything"), keeping its
   description;
 * a single-branch ``allOf`` is merged into its parent (pydantic emits it to attach
-  a description to a reference);
+  a description to a reference), ``properties`` and ``required`` of both combined;
 * header keywords (``$schema``, ``$id``, ``$comment``, ``$anchor`` ...) are
   removed, and so is ``title``: schema generators put one on every property
   (``"title": "Path"`` next to ``path``), which costs context and tells the model
@@ -90,6 +91,8 @@ def normalize_input_schema(schema: object) -> dict[str, Any]:
         if isinstance(entries, Mapping):
             definitions.update({str(name): value for name, value in entries.items()})
     root = _normalize(schema, definitions, (), 0)
+    if "type" not in root and isinstance(root.get("properties"), dict):
+        root = {"type": "object", **root}  # an object schema that leaves `type` implied
     if root.get("type") != "object":
         # A root that is `{}`, an array, or a union: not something a function
         # call can carry. An object-typed union (`type: ["object", "null"]`) too.
@@ -136,12 +139,26 @@ def _normalize(
         else:
             result[key] = value
 
-    branches = result.get("allOf")
-    if isinstance(branches, list) and len(branches) == 1:
-        del result["allOf"]
-        result = {**branches[0], **result}
+    result = _merge_single_all_of(result)
     _clean_required(result)
     return result
+
+
+def _merge_single_all_of(schema: dict[str, Any]) -> dict[str, Any]:
+    """Fold a one-branch ``allOf`` into ``schema``; other schemas are returned as they are."""
+    branches = schema.get("allOf")
+    if not isinstance(branches, list) or len(branches) != 1:
+        return schema
+    branch: dict[str, Any] = branches[0]
+    merged = {**branch, **{key: value for key, value in schema.items() if key != "allOf"}}
+    # Both sides may describe properties; neither side's may be lost.
+    ours, theirs = schema.get("properties"), branch.get("properties")
+    if isinstance(ours, dict) and isinstance(theirs, dict):
+        merged["properties"] = {**theirs, **ours}
+    required = [*_strings(branch.get("required")), *_strings(schema.get("required"))]
+    if required:
+        merged["required"] = required
+    return merged
 
 
 def _resolve(
@@ -168,6 +185,10 @@ def _definition_name(reference: object) -> str | None:
             # JSON Pointer escapes: ~1 is "/", ~0 is "~".
             return reference[len(prefix) :].replace("~1", "/").replace("~0", "~")
     return None
+
+
+def _strings(value: object) -> list[str]:
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
 
 
 def _clean_required(schema: dict[str, Any]) -> None:

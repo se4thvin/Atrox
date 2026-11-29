@@ -30,15 +30,22 @@ server name to its definition::
 
 Sources, later ones winning per server name: ``<home>/mcp.json`` (the user's own),
 then ``<project>/.mcp.json`` (shared with Claude Code), then
-``<project>/.atrox/mcp.json``. Project files can start arbitrary commands, so
-their servers are only *returned as pending* until the user has trusted the
-project (the same idea as ``IgnoredSetting`` in ``atrox.core.config``): an
-untrusted project can neither add a server nor replace one of the user's.
+``<project>/.atrox/mcp.json``.
 
-Nothing here raises for bad input: a file that cannot be read or a definition that
-is not valid ends up in ``problems``, worded for the user.
+Project files can start arbitrary commands on the user's machine, so a project
+server is used only if the user has approved *that exact definition*
+(``trust.py``): its fingerprint must equal the one on record for the project.
+Every other project server is *returned as pending* (the same idea as
+``IgnoredSetting`` in ``atrox.core.config``), marked ``changed`` when an earlier
+version of it had been approved. A pending server can neither be started nor
+replace one of the user's servers.
+
+Nothing here raises for bad input: a file that cannot be read, is too large, is
+nested too deeply to parse or holds a definition that is not valid ends up in
+``problems``, worded for the user.
 """
 
+import hashlib
 import json
 import re
 from collections.abc import Mapping
@@ -47,8 +54,11 @@ from pathlib import Path
 from typing import Any, Final, Literal
 
 from atrox.core.config import CONFIG_DIR_NAME
+from atrox.core.serialization import canonical_json
+from atrox.extensions.mcp.trust import McpTrustStore
 
 __all__ = [
+    "MAX_CONFIG_FILE_BYTES",
     "MCP_FILE_NAME",
     "PROJECT_MCP_FILE_NAME",
     "HttpServerConfig",
@@ -59,9 +69,11 @@ __all__ = [
     "ParsedServers",
     "PendingServer",
     "StdioServerConfig",
+    "definition_fingerprint",
     "expand_variables",
     "load_mcp_config",
     "parse_mcp_servers",
+    "read_config_text",
     "server_to_json",
 ]
 
@@ -76,9 +88,15 @@ _MAX_TIMEOUT_S: Final[float] = 86_400.0
 _VARIABLE: Final[re.Pattern[str]] = re.compile(
     r"\$\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?::-(?P<default>[^}]*))?\}"
 )
-_PENDING_REASON: Final[str] = (
-    "defined by the project; it is not started until you trust this project"
+MAX_CONFIG_FILE_BYTES: Final[int] = 1024 * 1024
+"""Largest configuration file that is read; anything larger is reported, not parsed."""
+
+_PENDING_REASON: Final[str] = "defined by the project; it is not started until you approve it"
+_CHANGED_REASON: Final[str] = (
+    "its definition changed since you approved it; it is not started until you "
+    "approve the new definition"
 )
+_NO_DOCUMENT: Final[object] = object()
 _STDIO_KEYS: Final[frozenset[str]] = frozenset({"command", "args", "env", "cwd"})
 _HTTP_KEYS: Final[frozenset[str]] = frozenset({"url", "headers", "oauth"})
 
@@ -185,15 +203,21 @@ class McpConfigProblem:
 
 @dataclass(frozen=True, slots=True)
 class PendingServer:
-    """A project-defined server that is waiting for the project to be trusted.
+    """A project-defined server that is waiting for the user's approval.
 
     Attributes:
         config: The definition, with ``${VAR}`` references left unexpanded so that
             showing it to the user cannot reveal a secret from the environment.
+        fingerprint: What to record when the user approves this definition
+            (``McpTrustStore.approve``).
+        changed: Whether a different definition of this server had been approved
+            before. Show the user that it changed.
         reason: Why it was not started, in words fit to show the user.
     """
 
     config: McpServerConfig
+    fingerprint: str
+    changed: bool = False
     reason: str = _PENDING_REASON
 
 
@@ -211,7 +235,7 @@ class LoadedMcpConfig:
 
     Attributes:
         servers: The definitions to use (including disabled ones), sorted by name.
-        pending_trust: Project definitions held back until the project is trusted,
+        pending_trust: Project definitions held back until the user approves them,
             sorted by name.
         problems: Files and definitions that could not be used.
     """
@@ -287,30 +311,35 @@ def load_mcp_config(
     home: Path,
     project_dir: Path | None = None,
     env: Mapping[str, str],
-    project_trusted: bool = False,
 ) -> LoadedMcpConfig:
     """Load the MCP servers of a session from the user and project files.
 
     Missing files are skipped. See the module docstring for the order and the
-    trust rule.
+    trust rule; the approvals are read from ``<home>/mcp/trust.json``.
 
     Args:
         home: The ATROX home directory (``paths.home`` of the configuration);
             ``<home>/mcp.json`` is the user file.
         project_dir: The project root, or ``None`` for no project files.
         env: Environment for ``${VAR}`` expansion (normally ``os.environ``).
-        project_trusted: Whether the user has trusted this project.
 
     Returns:
-        The definitions to use, the ones waiting for trust, and the problems.
+        The definitions to use, the ones waiting for approval, and the problems.
     """
     user_file = home / MCP_FILE_NAME
     problems: list[McpConfigProblem] = []
     servers: dict[str, McpServerConfig] = {}
-    _load_file(user_file, env, servers, problems)
+    user_document = _read_document(user_file, problems)
+    if user_document is not _NO_DOCUMENT:
+        parsed = parse_mcp_servers(user_document, source=str(user_file), env=env)
+        servers.update(parsed.servers)
+        problems.extend(parsed.problems)
 
     pending: dict[str, PendingServer] = {}
     if project_dir is not None:
+        # The project's own view first (the later file wins per name), then each
+        # server of it is either approved as written, or pending.
+        written: dict[str, tuple[McpServerConfig, object]] = {}
         for path in (
             project_dir / PROJECT_MCP_FILE_NAME,
             project_dir / CONFIG_DIR_NAME / MCP_FILE_NAME,
@@ -318,18 +347,96 @@ def load_mcp_config(
             # Started in the home directory, the project file *is* the user file.
             if _same_file(path, user_file):
                 continue
-            if project_trusted:
-                _load_file(path, env, servers, problems)
+            document = _read_document(path, problems)
+            if document is _NO_DOCUMENT:
                 continue
-            held: dict[str, McpServerConfig] = {}
-            _load_file(path, None, held, problems)
-            pending.update({name: PendingServer(config) for name, config in held.items()})
+            unexpanded = parse_mcp_servers(document, source=str(path), env=None)
+            problems.extend(unexpanded.problems)
+            entries = document.get(_SERVERS_KEY, {}) if isinstance(document, Mapping) else {}
+            for name, config in unexpanded.servers.items():
+                written[name] = (config, entries[name])
+        approved = McpTrustStore(home).approved(project_dir) if written else {}
+        for name, (config, entry) in written.items():
+            fingerprint = definition_fingerprint(config)
+            if approved.get(name) == fingerprint:
+                usable = parse_mcp_servers(
+                    {_SERVERS_KEY: {name: entry}}, source=config.source, env=env
+                )
+                servers.update(usable.servers)
+                problems.extend(usable.problems)
+                continue
+            changed = name in approved
+            pending[name] = PendingServer(
+                config=config,
+                fingerprint=fingerprint,
+                changed=changed,
+                reason=_CHANGED_REASON if changed else _PENDING_REASON,
+            )
 
     return LoadedMcpConfig(
         servers=tuple(servers[name] for name in sorted(servers)),
         pending_trust=tuple(pending[name] for name in sorted(pending)),
         problems=tuple(problems),
     )
+
+
+def definition_fingerprint(config: McpServerConfig) -> str:
+    """Return the SHA-256 (hex) that pins the user's approval of a server definition.
+
+    It covers everything that decides what is run or contacted, and with what:
+    transport, command, arguments, environment (names and values), working
+    directory, URL, headers and OAuth settings. Flags that only change how ATROX
+    treats the server (``alwaysLoad``, ``disabled``, the time limits) are left out.
+
+    Pass the definition *as written in the file*, with ``${VAR}`` unexpanded (as
+    in ``PendingServer.config``): the fingerprint then neither depends on the
+    environment nor contains a secret from it.
+    """
+    payload: dict[str, Any]
+    if isinstance(config, StdioServerConfig):
+        payload = {
+            "transport": "stdio",
+            "command": config.command,
+            "args": list(config.args),
+            "env": dict(config.env),
+            "cwd": config.cwd,
+        }
+    else:
+        payload = {
+            "transport": "http",
+            "url": config.url,
+            "headers": dict(config.headers),
+            "oauth": (
+                None
+                if config.oauth is None
+                else {"clientId": config.oauth.client_id, "scope": config.oauth.scope}
+            ),
+        }
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def read_config_text(path: Path) -> str | None:
+    """Read a configuration file as text; ``None`` if it does not exist.
+
+    Raises:
+        ValueError: The file cannot be read, is not UTF-8, or is larger than
+            ``MAX_CONFIG_FILE_BYTES``. The message is fit to show the user.
+    """
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(MAX_CONFIG_FILE_BYTES + 1)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError(f"cannot read the file: {exc}") from exc
+    if len(raw) > MAX_CONFIG_FILE_BYTES:
+        raise ValueError(
+            f"the file is larger than {MAX_CONFIG_FILE_BYTES // 1024} KiB and was not read"
+        )
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"cannot read the file: {exc}") from exc
 
 
 def server_to_json(config: McpServerConfig) -> dict[str, Any]:
@@ -364,28 +471,26 @@ def server_to_json(config: McpServerConfig) -> dict[str, Any]:
 # --- internals ----------------------------------------------------------------------
 
 
-def _load_file(
-    path: Path,
-    env: Mapping[str, str] | None,
-    servers: dict[str, McpServerConfig],
-    problems: list[McpConfigProblem],
-) -> None:
-    """Parse ``path`` into ``servers`` (replacing same-named entries) and ``problems``."""
+def _read_document(path: Path, problems: list[McpConfigProblem]) -> object:
+    """Return the parsed JSON of ``path``, or ``_NO_DOCUMENT`` if missing or unusable.
+
+    An unusable file adds a problem. (``None`` is a document: the JSON ``null``.)
+    """
     try:
-        text = path.read_text(encoding="utf-8-sig")
-    except FileNotFoundError:
-        return
-    except (OSError, UnicodeDecodeError) as exc:
-        problems.append(McpConfigProblem("", str(path), f"cannot read the file: {exc}"))
-        return
-    try:
-        data = json.loads(text)
+        text = read_config_text(path)
+        if text is None:
+            return _NO_DOCUMENT
+        document: object = json.loads(text)
+    except RecursionError:
+        problems.append(McpConfigProblem("", str(path), "the JSON is nested too deeply"))
+        return _NO_DOCUMENT
     except json.JSONDecodeError as exc:
         problems.append(McpConfigProblem("", str(path), f"not valid JSON: {exc}"))
-        return
-    parsed = parse_mcp_servers(data, source=str(path), env=env)
-    servers.update(parsed.servers)
-    problems.extend(parsed.problems)
+        return _NO_DOCUMENT
+    except ValueError as exc:
+        problems.append(McpConfigProblem("", str(path), str(exc)))
+        return _NO_DOCUMENT
+    return document
 
 
 def _same_file(first: Path, second: Path) -> bool:

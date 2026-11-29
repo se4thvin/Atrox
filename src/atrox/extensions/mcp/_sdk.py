@@ -60,6 +60,7 @@ from atrox.extensions.mcp.auth import FileTokenStorage, OAuthHandler, token_file
 from atrox.extensions.mcp.config import HttpServerConfig, McpServerConfig, StdioServerConfig
 from atrox.extensions.mcp.connection import SessionContext, SessionFactory
 from atrox.extensions.mcp.errors import (
+    McpAuthorizationError,
     McpCallError,
     McpConnectionLost,
     McpError,
@@ -81,7 +82,7 @@ from atrox.extensions.mcp.model import (
 from atrox.extensions.mcp.naming import sanitize_name_part
 from atrox.extensions.mcp.userinput import UserInputRequest
 
-__all__ = ["SdkSettings", "call_result_from_sdk", "sdk_session_factory"]
+__all__ = ["SdkSettings", "call_result_from_sdk", "command_available", "sdk_session_factory"]
 
 T = TypeVar("T")
 
@@ -147,6 +148,7 @@ class _SdkSessionManager:
         self._context = context
         self._settings = settings
         self._stack = AsyncExitStack()
+        self._authorization_failure: str | None = None
 
     async def __aenter__(self) -> McpSession:
         try:
@@ -157,6 +159,13 @@ class _SdkSessionManager:
             await self._close()
             if isinstance(exc, McpError) or not isinstance(exc, Exception):
                 raise
+            if self._authorization_failure is not None:
+                # Not a network error: the user was asked and the answer was no
+                # (or none). The connection must not ask again by retrying.
+                raise McpAuthorizationError(
+                    f"MCP server `{self._config.name}` was not authorized: "
+                    f"{self._authorization_failure}"
+                ) from exc
             # Boundary to the SDK: whatever went wrong while connecting (spawn
             # failure, HTTP error, bad handshake, a task-group exception group)
             # is "this server is unavailable", with the cause attached.
@@ -240,7 +249,7 @@ class _SdkSessionManager:
         id (the group's id; ``exec`` keeps it) in a private file, and a callback
         that runs after the SDK's own shutdown ends whatever is left of the group.
         """
-        if shutil.which(config.command, path=config.env.get("PATH")) is None:
+        if not command_available(config):
             # `sh` would report this on stderr only; say it where the user looks.
             raise McpUnavailable(
                 f"cannot connect to MCP server `{config.name}`: "
@@ -312,8 +321,17 @@ class _SdkSessionManager:
             pending.append(authorization_url)
 
         async def on_callback() -> AuthorizationCodeResult:
-            async with user_wait():
-                callback = await handler.authorize(config.name, pending.pop())
+            try:
+                async with user_wait():
+                    callback = await handler.authorize(config.name, pending.pop())
+            except TimeoutError:
+                self._authorization_failure = "the authorization was not completed in time"
+                raise
+            except Exception as exc:
+                # Boundary to the front end; the SDK wraps what passes through
+                # here, so the reason is kept for `__aenter__` to report.
+                self._authorization_failure = str(exc) or type(exc).__name__
+                raise
             return AuthorizationCodeResult(
                 code=callback.code, state=callback.state, iss=callback.issuer
             )
@@ -467,6 +485,21 @@ class _SdkSession:
             # anyio, exception groups). The request failed; the connection's health
             # is judged by what follows.
             raise McpCallError(f"MCP server `{self._server}`: {_describe(exc)}") from exc
+
+
+def command_available(config: StdioServerConfig) -> bool:
+    """Return whether a stdio server's command can be found, the way the child will look.
+
+    A bare name is searched on ``PATH`` (the server's own, if its ``env`` sets
+    one). A command with a directory part is a path: taken as is when absolute,
+    otherwise relative to the server's ``cwd`` (ATROX's own directory if none).
+    """
+    command = config.command
+    if os.path.dirname(command):
+        base = Path(config.cwd) if config.cwd else Path.cwd()
+        candidate = base / command  # an absolute `command` replaces `base`
+        return candidate.is_file() and os.access(candidate, os.X_OK)
+    return shutil.which(command, path=config.env.get("PATH")) is not None
 
 
 def _recorded_group(pid_file: Path) -> int | None:

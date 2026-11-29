@@ -25,9 +25,10 @@ import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Final
+from typing import Any, Final
 
 from atrox.core.clock import Clock
+from atrox.core.errors import AtroxError
 from atrox.core.statemachine import TransitionObserver
 from atrox.extensions.mcp._sdk import SdkSettings, sdk_session_factory
 from atrox.extensions.mcp.config import McpServerConfig
@@ -45,7 +46,19 @@ from atrox.extensions.mcp.naming import qualified_names
 from atrox.extensions.mcp.tools import McpTool
 from atrox.extensions.mcp.userinput import UserInputHandler
 
-__all__ = ["McpManager", "McpPrompt", "McpResource", "ServerStatus"]
+__all__ = [
+    "WARNING_TOOL_REJECTED",
+    "McpManager",
+    "McpPrompt",
+    "McpResource",
+    "ServerStatus",
+    "ToolProblem",
+]
+
+WARNING_TOOL_REJECTED: Final[str] = "mcp.tool_rejected"
+"""Warning code: a server listed a tool whose definition cannot be advertised."""
+
+_MAX_REASON_CHARS: Final[int] = 300
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +80,35 @@ class ServerStatus:
     tool_count: int = 0
     protocol_version: str | None = None
     error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ToolProblem:
+    """A tool that a server listed but that was left out.
+
+    Attributes:
+        server: The configured server name.
+        tool: The tool's name on the server.
+        reason: What is wrong with its definition.
+    """
+
+    server: str
+    tool: str
+    reason: str
+
+
+def _definition_problem(remote: RemoteTool, caller: McpConnection) -> str | None:
+    """Return why ``remote`` cannot be turned into a tool, or ``None`` if it can.
+
+    The definition comes from a server and may be malformed or hostile, so
+    building the adapter is tried here, once, for each tool on its own.
+    """
+    try:
+        McpTool(name="mcp__check__check", server=caller.name, remote=remote, caller=caller)
+    except (AtroxError, ValueError, TypeError, RecursionError) as exc:
+        text = f"{type(exc).__name__}: {exc}"
+        return text[:_MAX_REASON_CHARS]
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +151,7 @@ class McpManager:
         input_handler: UserInputHandler | None = None,
         session_factory: SessionFactory | None = None,
         observer_factory: Callable[[str], TransitionObserver[ConnectionState]] | None = None,
+        warn: Callable[[str, str, Mapping[str, Any]], None] | None = None,
     ) -> None:
         """Create the connections (not started) for every enabled server.
 
@@ -124,6 +167,9 @@ class McpManager:
             observer_factory: Called with ``"mcp:<server>"`` for each connection;
                 the returned observer is subscribed to its state machine
                 (``EventBus.state_observer`` fits).
+            warn: Called as ``warn(code, message, details)`` for things the user
+                should know about but that stop nothing, such as a tool that was
+                disabled. The app publishes them as ``WarningEvent``.
 
         Raises:
             ValueError: Two definitions share a name.
@@ -134,6 +180,9 @@ class McpManager:
             raise ValueError(f"duplicate MCP server names: {', '.join(duplicates)}")
         factory = session_factory or sdk_session_factory(sdk)
         self._settings: Final[ConnectionSettings] = settings or ConnectionSettings()
+        self._warn: Final[Callable[[str, str, Mapping[str, Any]], None] | None] = warn
+        self._warned: Final[set[ToolProblem]] = set()
+        self._tool_problems: tuple[ToolProblem, ...] = ()
         self._disabled: Final[tuple[McpServerConfig, ...]] = tuple(
             config for config in servers if config.disabled
         )
@@ -229,28 +278,57 @@ class McpManager:
         The snapshot reflects the tool lists as last fetched; a server that is
         reconnecting keeps its tools (calls fail fast until it is back). Call it
         again after :meth:`wait_started` or a refresh to pick up changes.
+
+        A definition that cannot be advertised (a schema holding ``NaN``, nested
+        beyond what can be serialised, ...) disables that one tool: it is left
+        out, listed by :meth:`tool_problems` and reported once through ``warn``.
+        The other tools, of the same server and of every other, are unaffected.
         """
-        pairs: list[tuple[str, str]] = []
-        for server, connection in self._connections.items():
-            # A server that lists a name twice is offering one tool: first wins.
-            pairs.extend(dict.fromkeys((server, tool.name) for tool in connection.tools))
-        names = qualified_names(pairs)
-        result: list[McpTool] = []
+        usable: dict[str, dict[str, RemoteTool]] = {}
+        problems: list[ToolProblem] = []
         for server, connection in self._connections.items():
             by_name: dict[str, RemoteTool] = {}
             for remote in connection.tools:
-                by_name.setdefault(remote.name, remote)
-            result.extend(
-                McpTool(
-                    name=names[(server, remote_name)],
-                    server=server,
-                    remote=by_name[remote_name],
-                    caller=connection,
-                    always_load=connection.config.always_load,
-                )
-                for remote_name in sorted(by_name)
+                if remote.name in by_name:
+                    continue  # listed twice: one tool, the first definition wins
+                reason = _definition_problem(remote, connection)
+                if reason is None:
+                    by_name[remote.name] = remote
+                else:
+                    problems.append(ToolProblem(server, remote.name, reason))
+            usable[server] = by_name
+        self._record(problems)
+        names = qualified_names(
+            (server, name) for server, by_name in usable.items() for name in by_name
+        )
+        return tuple(
+            McpTool(
+                name=names[(server, remote_name)],
+                server=server,
+                remote=by_name[remote_name],
+                caller=self._connections[server],
+                always_load=self._connections[server].config.always_load,
             )
-        return tuple(result)
+            for server, by_name in usable.items()
+            for remote_name in sorted(by_name)
+        )
+
+    def tool_problems(self) -> tuple[ToolProblem, ...]:
+        """Return the tools left out of the last :meth:`tools` call, and why."""
+        return self._tool_problems
+
+    def _record(self, problems: list[ToolProblem]) -> None:
+        self._tool_problems = tuple(problems)
+        for problem in problems:
+            if problem in self._warned or self._warn is None:
+                continue
+            self._warned.add(problem)
+            self._warn(
+                WARNING_TOOL_REJECTED,
+                f"MCP server `{problem.server}`: tool `{problem.tool}` is disabled: "
+                f"{problem.reason}",
+                {"server": problem.server, "tool": problem.tool, "reason": problem.reason},
+            )
 
     def tool_hashes(self) -> dict[str, str]:
         """Return ``{model-facing tool name: definition hash}`` for every known tool."""

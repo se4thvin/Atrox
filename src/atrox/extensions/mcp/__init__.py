@@ -4,8 +4,9 @@ Built on the official Python SDK (``mcp`` 2.x), which is imported nowhere else i
 ATROX. Targets protocol ``2026-07-28`` and falls back to ``2025-11-25`` (and the
 older handshake-era versions the SDK still speaks) per server.
 
-* ``config``: the Claude-compatible ``mcpServers`` format, ``${VAR:-default}``
-  expansion, user and project files, project servers held back until trusted.
+* ``config`` / ``trust``: the Claude-compatible ``mcpServers`` format,
+  ``${VAR:-default}`` expansion, user and project files; a project server runs
+  only once the user has approved that exact definition (pinned by fingerprint).
 * ``importers``: definitions from Claude Code, Codex, Cursor, Goose and LM Studio.
 * ``lifecycle`` / ``connection``: one supervised connection per server, as a state
   machine with exponential-backoff restarts and a time limit on every request.
@@ -34,6 +35,7 @@ from atrox.extensions.mcp.config import (
     OAuthSettings,
     PendingServer,
     StdioServerConfig,
+    definition_fingerprint,
     expand_variables,
     load_mcp_config,
     parse_mcp_servers,
@@ -45,6 +47,7 @@ from atrox.extensions.mcp.connection import (
     SessionFactory,
 )
 from atrox.extensions.mcp.errors import (
+    McpAuthorizationError,
     McpCallError,
     McpConnectionLost,
     McpError,
@@ -64,7 +67,13 @@ from atrox.extensions.mcp.lifecycle import (
     ConnectionState,
     new_connection_machine,
 )
-from atrox.extensions.mcp.manager import McpManager, McpPrompt, McpResource, ServerStatus
+from atrox.extensions.mcp.manager import (
+    McpManager,
+    McpPrompt,
+    McpResource,
+    ServerStatus,
+    ToolProblem,
+)
 from atrox.extensions.mcp.model import (
     CallResult,
     ContentReference,
@@ -81,6 +90,7 @@ from atrox.extensions.mcp.model import (
 from atrox.extensions.mcp.naming import qualified_names, sanitize_name_part
 from atrox.extensions.mcp.schema import normalize_input_schema
 from atrox.extensions.mcp.tools import McpTool, definition_hash, tool_result
+from atrox.extensions.mcp.trust import McpTrustStore
 from atrox.extensions.mcp.userinput import UserInputHandler, UserInputRequest, UserInputResponse
 
 __all__ = [
@@ -97,6 +107,7 @@ __all__ = [
     "ImportSource",
     "LoadedMcpConfig",
     "LoopbackOAuthHandler",
+    "McpAuthorizationError",
     "McpCallError",
     "McpConfigProblem",
     "McpConnection",
@@ -109,6 +120,7 @@ __all__ = [
     "McpSession",
     "McpTimeout",
     "McpTool",
+    "McpTrustStore",
     "McpUnavailable",
     "OAuthCallback",
     "OAuthHandler",
@@ -128,9 +140,11 @@ __all__ = [
     "SessionFactory",
     "SkippedServer",
     "StdioServerConfig",
+    "ToolProblem",
     "UserInputHandler",
     "UserInputRequest",
     "UserInputResponse",
+    "definition_fingerprint",
     "definition_hash",
     "expand_variables",
     "import_servers",

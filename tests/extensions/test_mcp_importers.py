@@ -3,7 +3,7 @@
 import json
 import shutil
 from pathlib import Path
-from typing import get_args
+from typing import Any, get_args
 
 import pytest
 
@@ -262,4 +262,49 @@ def test_import_servers_reports_an_unreadable_file(tmp_path: Path) -> None:
     target.parent.mkdir()
     target.write_bytes(b"\xff\xfe\x00")
     result = import_servers("lmstudio", home=tmp_path)
-    assert "cannot read mcp.json" in result.skipped[0].reason
+    assert "mcp.json: cannot read the file" in result.skipped[0].reason
+
+
+DEEP_JSON = "[" * 200_000
+DEEP_OBJECT = '{"mcpServers": {"s": {"command": "x", "env": ' + '{"a": ' * 400 + "1" + "}" * 402
+DEEP_YAML_FLOW = "extensions: " + "[" * 200_000
+DEEP_YAML_BLOCK = "extensions:\n" + "".join(f"{' ' * n}a:\n" for n in range(1, 3000))
+DEEP_TOML = "x = " + "[" * 200_000
+
+
+@pytest.mark.parametrize(
+    ("importer", "text"),
+    [
+        (from_claude, DEEP_JSON),
+        (from_claude, DEEP_OBJECT),
+        (from_cursor, DEEP_JSON),
+        (from_cursor, DEEP_OBJECT),
+        (from_lmstudio, DEEP_JSON),
+        (from_codex, DEEP_TOML),
+        (from_goose, DEEP_YAML_FLOW),
+        (from_goose, DEEP_YAML_BLOCK),
+        (from_goose, "extensions: {? [a, b] : c}"),
+        (from_goose, "a: &a [*a]\nextensions: *a"),
+        (from_claude, '{"mcpServers": {"s": 1}, "projects": 5}'),
+        (from_codex, "mcp_servers = 3"),
+    ],
+)
+def test_no_importer_raises_on_hostile_input(importer: Any, text: str) -> None:
+    result = importer(text)
+    assert dict(result.servers) == {}
+
+
+def test_deeply_nested_files_are_reported_as_such() -> None:
+    for importer, text in ((from_claude, DEEP_JSON), (from_goose, DEEP_YAML_FLOW)):
+        (skipped,) = importer(text).skipped
+        assert skipped.name == ""
+        assert "nested too deeply" in skipped.reason or "cannot read" in skipped.reason
+
+
+def test_import_servers_does_not_read_oversized_files(tmp_path: Path) -> None:
+    target = tmp_path / ".cursor" / "mcp.json"
+    target.parent.mkdir()
+    target.write_text('{"mcpServers": {}, "pad": "' + "x" * (1024 * 1024) + '"}', encoding="utf-8")
+    result = import_servers("cursor", home=tmp_path)
+    assert dict(result.servers) == {}
+    assert "larger than 1024 KiB" in result.skipped[0].reason

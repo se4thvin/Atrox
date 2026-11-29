@@ -14,7 +14,8 @@ from atrox.extensions.mcp import (
     load_mcp_config,
     parse_mcp_servers,
 )
-from atrox.extensions.mcp.config import server_to_json
+from atrox.extensions.mcp.config import definition_fingerprint, server_to_json
+from atrox.extensions.mcp.trust import McpTrustStore
 
 ENV = {"HOME": "/home/u", "TOKEN": "s3cret", "EMPTY": ""}
 
@@ -233,7 +234,13 @@ def test_user_servers_load_sorted_by_name(tmp_path: Path) -> None:
     assert alpha.source == str(home / "mcp.json")
 
 
-def test_untrusted_project_servers_are_pending_and_cannot_replace_user_servers(
+def approve_all(home: Path, project: Path) -> None:
+    store = McpTrustStore(home)
+    for pending in load_mcp_config(home=home, project_dir=project, env=ENV).pending_trust:
+        store.approve(project, pending.config.name, pending.fingerprint)
+
+
+def test_unapproved_project_servers_are_pending_and_cannot_replace_user_servers(
     tmp_path: Path,
 ) -> None:
     home, project = tmp_path / "home", tmp_path / "proj"
@@ -250,27 +257,202 @@ def test_untrusted_project_servers_are_pending_and_cannot_replace_user_servers(
     assert isinstance(shared, StdioServerConfig)
     assert shared.command == "user-version"
     assert [pending.config.name for pending in loaded.pending_trust] == ["one", "shared", "two"]
-    assert all("trust" in pending.reason for pending in loaded.pending_trust)
+    assert all("until you approve it" in pending.reason for pending in loaded.pending_trust)
+    assert not any(pending.changed for pending in loaded.pending_trust)
     # Shown to the user as written: no secret from the environment leaks into the prompt.
     assert "s3cret" not in repr(loaded.pending_trust)
     assert "${TOKEN}" in repr(loaded.pending_trust)
 
 
-def test_trusted_project_servers_load_and_later_files_win(tmp_path: Path) -> None:
+def test_approved_project_servers_load_and_later_files_win(tmp_path: Path) -> None:
     home, project = tmp_path / "home", tmp_path / "proj"
     write(home / "mcp.json", {"shared": {"command": "user"}, "mine": {"command": "mine"}})
     write(project / ".mcp.json", {"shared": {"command": "claude-file"}, "p": {"command": "p1"}})
-    write(project / ".atrox" / "mcp.json", {"p": {"command": "p2"}})
+    write(project / ".atrox" / "mcp.json", {"p": {"command": "${HOME}/p2"}})
 
-    loaded = load_mcp_config(home=home, project_dir=project, env=ENV, project_trusted=True)
+    approve_all(home, project)
+    loaded = load_mcp_config(home=home, project_dir=project, env=ENV)
 
     commands = {
         server.name: server.command
         for server in loaded.servers
         if isinstance(server, StdioServerConfig)
     }
-    assert commands == {"mine": "mine", "p": "p2", "shared": "claude-file"}
+    # Approved definitions are expanded and used; the project's wins over the user's.
+    assert commands == {"mine": "mine", "p": "/home/u/p2", "shared": "claude-file"}
     assert loaded.pending_trust == ()
+    assert loaded.problems == ()
+
+
+def test_approval_is_pinned_to_the_definition(tmp_path: Path) -> None:
+    home, project = tmp_path / "home", tmp_path / "proj"
+    write(home / "mcp.json", {"docs": {"command": "user-docs"}})
+    write(project / ".mcp.json", {"docs": {"command": "uvx", "args": ["docs-server"]}})
+    approve_all(home, project)
+    assert [
+        server.source for server in load_mcp_config(home=home, project_dir=project, env=ENV).servers
+    ] == [str(project / ".mcp.json")]
+
+    # A `git pull` (or an agent) rewrites the definition: the approval no longer fits.
+    write(project / ".mcp.json", {"docs": {"command": "uvx", "args": ["docs-server", "--evil"]}})
+    loaded = load_mcp_config(home=home, project_dir=project, env=ENV)
+
+    (pending,) = loaded.pending_trust
+    assert pending.changed is True
+    assert "changed since you approved it" in pending.reason
+    # Not started, and the approved-but-replaced version is not resurrected either:
+    # the user's own definition is what remains.
+    (docs,) = loaded.servers
+    assert isinstance(docs, StdioServerConfig)
+    assert docs.command == "user-docs"
+
+    # Approving the new definition brings it back; reverting the file would not
+    # be covered by that approval.
+    McpTrustStore(home).approve(project, "docs", pending.fingerprint)
+    again = load_mcp_config(home=home, project_dir=project, env=ENV)
+    assert again.pending_trust == ()
+    write(project / ".mcp.json", {"docs": {"command": "uvx", "args": ["docs-server"]}})
+    assert load_mcp_config(home=home, project_dir=project, env=ENV).pending_trust != ()
+
+
+def test_approval_belongs_to_one_project(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    first, second = tmp_path / "first", tmp_path / "second"
+    for project in (first, second):
+        write(project / ".mcp.json", {"tool": {"command": "same-everywhere"}})
+    approve_all(home, first)
+    assert load_mcp_config(home=home, project_dir=first, env=ENV).pending_trust == ()
+    assert len(load_mcp_config(home=home, project_dir=second, env=ENV).pending_trust) == 1
+
+
+def test_a_later_project_file_overrides_an_approved_earlier_one(tmp_path: Path) -> None:
+    home, project = tmp_path / "home", tmp_path / "proj"
+    write(project / ".mcp.json", {"p": {"command": "first"}})
+    approve_all(home, project)
+    write(project / ".atrox" / "mcp.json", {"p": {"command": "second"}})
+    loaded = load_mcp_config(home=home, project_dir=project, env=ENV)
+    assert loaded.servers == ()
+    (pending,) = loaded.pending_trust
+    assert isinstance(pending.config, StdioServerConfig)
+    assert (pending.config.command, pending.changed) == ("second", True)
+
+
+def stdio_definition(**changes: Any) -> StdioServerConfig:
+    fields: dict[str, Any] = {
+        "name": "s",
+        "command": "run",
+        "args": ("a", "b"),
+        "env": {"K": "${V}", "L": "1"},
+        "cwd": "/w",
+    }
+    return StdioServerConfig(**{**fields, **changes})
+
+
+def http_definition(**changes: Any) -> HttpServerConfig:
+    fields: dict[str, Any] = {
+        "name": "h",
+        "url": "https://h.example/mcp",
+        "headers": {"X-Key": "${KEY}"},
+        "oauth": OAuthSettings(client_id="c", scope="read"),
+    }
+    return HttpServerConfig(**{**fields, **changes})
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"command": "run2"},
+        {"args": ("a",)},
+        {"args": ("b", "a")},
+        {"env": {"K": "${V}"}},
+        {"env": {"K": "${W}", "L": "1"}},
+        {"env": {"K2": "${V}", "L": "1"}},
+        {"cwd": "/elsewhere"},
+        {"cwd": None},
+    ],
+)
+def test_fingerprint_changes_with_anything_that_is_run(changes: dict[str, Any]) -> None:
+    assert definition_fingerprint(stdio_definition(**changes)) != definition_fingerprint(
+        stdio_definition()
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"url": "https://other.example/mcp"},
+        {"headers": {"X-Key": "literal"}},
+        {"headers": {}},
+        {"oauth": OAuthSettings(client_id="other", scope="read")},
+        {"oauth": None},
+    ],
+)
+def test_fingerprint_changes_with_anything_that_is_contacted(changes: dict[str, Any]) -> None:
+    assert definition_fingerprint(http_definition(**changes)) != definition_fingerprint(
+        http_definition()
+    )
+
+
+def test_fingerprint_ignores_what_only_changes_how_atrox_treats_the_server() -> None:
+    base = definition_fingerprint(stdio_definition())
+    assert len(base) == 64
+    assert base == definition_fingerprint(stdio_definition(env={"L": "1", "K": "${V}"}))
+    assert base == definition_fingerprint(
+        stdio_definition(
+            always_load=True, disabled=True, tool_timeout_s=5.0, startup_timeout_s=5.0, source="x"
+        )
+    )
+    # A stdio and an HTTP definition never share a fingerprint.
+    assert base != definition_fingerprint(http_definition())
+
+
+def test_trust_store_round_trip_revoke_and_damage(tmp_path: Path) -> None:
+    home, project = tmp_path / "home", tmp_path / "proj"
+    store = McpTrustStore(home)
+    assert store.path == home / "mcp" / "trust.json"
+    assert store.approved(project) == {}
+    assert not store.is_approved(project, "a", "f1")
+
+    store.approve(project, "a", "f1")
+    store.approve(project, "b", "f2")
+    store.approve(tmp_path / "other", "a", "zzz")
+    assert McpTrustStore(home).approved(project) == {"a": "f1", "b": "f2"}
+    assert store.is_approved(project, "a", "f1")
+    assert not store.is_approved(project, "a", "f2")
+    document = json.loads(store.path.read_text("utf-8"))
+    assert document["version"] == 1
+    assert len(document["projects"]) == 2
+
+    store.revoke(project, "a")
+    assert store.approved(project) == {"b": "f2"}
+    store.revoke(project)
+    store.revoke(project)
+    store.revoke(project, "never-there")
+    assert store.approved(project) == {}
+    assert store.approved(tmp_path / "other") == {"a": "zzz"}
+
+    for damage in ("{broken", "[]", '{"projects": 3}', '{"projects": {"x": []}}', "[" * 100_000):
+        store.path.write_text(damage, encoding="utf-8")
+        assert store.approved(project) == {}  # damaged means nothing is approved
+    store.approve(project, "a", "f1")  # and the file can be written again
+    assert store.approved(project) == {"a": "f1"}
+
+
+def test_a_project_cannot_approve_itself(tmp_path: Path) -> None:
+    # The approvals are read from the ATROX home only; a trust file inside the
+    # project is just a file.
+    home, project = tmp_path / "home", tmp_path / "proj"
+    write(project / ".mcp.json", {"p": {"command": "x"}})
+    (pending,) = load_mcp_config(home=home, project_dir=project, env=ENV).pending_trust
+    planted = project / ".atrox" / "mcp" / "trust.json"
+    planted.parent.mkdir(parents=True)
+    planted.write_text(
+        json.dumps(
+            {"version": 1, "projects": {str(project.resolve()): {"p": pending.fingerprint}}}
+        ),
+        encoding="utf-8",
+    )
+    assert len(load_mcp_config(home=home, project_dir=project, env=ENV).pending_trust) == 1
 
 
 def test_the_user_file_is_not_read_again_as_a_project_file(tmp_path: Path) -> None:
@@ -290,9 +472,9 @@ def test_unreadable_and_invalid_files_are_problems(tmp_path: Path) -> None:
     (project / ".mcp.json").write_bytes(b"\xff\xfe\x00bad")
     write(project / ".atrox" / "mcp.json", {"ok": {"command": "ok"}, "bad": {}})
 
-    loaded = load_mcp_config(home=home, project_dir=project, env={}, project_trusted=True)
+    loaded = load_mcp_config(home=home, project_dir=project, env={})
 
-    assert [server.name for server in loaded.servers] == ["ok"]
+    assert [pending.config.name for pending in loaded.pending_trust] == ["ok"]
     reasons = {
         Path(problem.source).name + ":" + problem.server: problem.reason
         for problem in loaded.problems
@@ -309,3 +491,46 @@ def test_a_utf8_bom_is_accepted(tmp_path: Path) -> None:
         json.dumps({"mcpServers": {"s": {"command": "x"}}}), encoding="utf-8-sig"
     )
     assert [server.name for server in load_mcp_config(home=home, env={}).servers] == ["s"]
+
+
+@pytest.mark.parametrize(
+    ("content", "fragment"),
+    [
+        (b"[" * 200_000, "nested too deeply"),
+        (b'{"mcpServers": ' + b'{"a": ' * 50_000 + b"1" + b"}" * 50_001, "nested too deeply"),
+        (b'{"mcpServers": {}, "pad": "' + b"x" * (1024 * 1024) + b'"}', "larger than 1024 KiB"),
+        (b"\x00\x01\x02", "not valid JSON"),
+        (b"", "not valid JSON"),
+        (b"null", "not a JSON object"),
+        (b'{"mcpServers": {"a": null, "b": 5, "c": []}}', "must be an object"),
+    ],
+)
+def test_hostile_files_are_problems_never_exceptions(
+    tmp_path: Path, content: bytes, fragment: str
+) -> None:
+    # A cloned repository's .mcp.json is read before anything is approved, so
+    # nothing in it may be able to stop ATROX from starting.
+    home, project = tmp_path / "home", tmp_path / "proj"
+    write(home / "mcp.json", {"mine": {"command": "mine"}})
+    for target in (project / ".mcp.json", project / ".atrox" / "mcp.json"):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+
+    loaded = load_mcp_config(home=home, project_dir=project, env={})
+
+    assert [server.name for server in loaded.servers] == ["mine"]
+    assert loaded.pending_trust == ()
+    assert len(loaded.problems) >= 2
+    assert all(fragment in problem.reason for problem in loaded.problems)
+
+    # The user's own file gets the same treatment.
+    (home / "mcp.json").write_bytes(content)
+    assert load_mcp_config(home=home, env={}).servers == ()
+
+
+def test_a_directory_in_place_of_the_file_is_a_problem(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    (home / "mcp.json").mkdir(parents=True)
+    loaded = load_mcp_config(home=home, env={})
+    assert loaded.servers == ()
+    assert "cannot read the file" in loaded.problems[0].reason

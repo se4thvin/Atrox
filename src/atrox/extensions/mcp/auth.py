@@ -5,10 +5,12 @@ and refresh) is the official SDK's ``OAuthClientProvider``. This module supplies
 the two things the SDK leaves to the application:
 
 * :class:`FileTokenStorage`: where tokens and the client registration are kept.
-  One JSON file per server under ``<atrox home>/mcp/oauth/``, created with mode
-  ``0600`` in a ``0700`` directory and replaced atomically. (On Windows the mode
-  bits do not apply; the file is protected by the ACL of the user's profile
-  directory.)
+  One JSON file per server under ``<atrox home>/mcp/oauth/``, replaced atomically
+  and readable by the owner only. On POSIX that is mode ``0600`` in a ``0700``
+  directory. On Windows the directory and the file get an explicit, protected
+  access-control list with a single entry for the current user, so nothing is
+  inherited from wherever the ATROX home happens to be. If the protection cannot
+  be applied, the write fails and no token is stored.
 * :class:`OAuthHandler`: the protocol a front end implements to send the user to
   the authorization page and to receive the redirect. :class:`LoopbackOAuthHandler`
   is a ready-made implementation that listens on ``127.0.0.1`` for the redirect;
@@ -25,6 +27,7 @@ import hashlib
 import json
 import os
 import secrets
+import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,7 +37,7 @@ from urllib.parse import parse_qs, urlsplit
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from pydantic import BaseModel
 
-from atrox.extensions.mcp.errors import McpUnavailable
+from atrox.extensions.mcp.errors import McpAuthorizationError
 from atrox.extensions.mcp.naming import sanitize_name_part
 
 __all__ = [
@@ -43,6 +46,7 @@ __all__ = [
     "LoopbackOAuthHandler",
     "OAuthCallback",
     "OAuthHandler",
+    "restrict_to_owner",
     "token_file",
 ]
 
@@ -58,6 +62,10 @@ _PRIVATE_DIR: Final[int] = 0o700
 _OPEN_FLAGS: Final[int] = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
 _MAX_REQUEST_LINE: Final[int] = 16 * 1024
 _CALLBACK_PATH: Final[str] = "/callback"
+_REQUEST_READ_S: Final[float] = 5.0
+"""Time a connection to the listener gets to send its request line."""
+_LISTENER_CLOSE_S: Final[float] = 2.0
+_BIND_RETRY_S: Final[float] = 0.25
 _DONE_PAGE: Final[str] = (
     "<!doctype html><meta charset=utf-8><title>ATROX</title>"
     "<p>Authorization received. You can close this tab and return to ATROX.</p>"
@@ -165,8 +173,9 @@ class FileTokenStorage:
         payload = json.dumps(data, indent=2, sort_keys=True).encode("utf-8")
         directory = self._path.parent
         directory.mkdir(mode=_PRIVATE_DIR, parents=True, exist_ok=True)
-        with contextlib.suppress(OSError):
-            os.chmod(directory, _PRIVATE_DIR)
+        # Before anything is written: the temporary file below is created inside
+        # a directory that already lets nobody else in.
+        restrict_to_owner(directory)
         temp = self._path.with_name(f".{self._path.name}.{secrets.token_hex(8)}.tmp")
         try:
             # Created private from the first byte: there is no moment at which the
@@ -176,11 +185,67 @@ class FileTokenStorage:
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
+            restrict_to_owner(temp)
             os.replace(temp, self._path)
         except BaseException:
             with contextlib.suppress(OSError):
                 temp.unlink()
             raise
+
+
+if sys.platform == "win32":
+
+    def restrict_to_owner(path: Path) -> None:
+        """Give ``path`` a protected ACL whose only entry grants the current user full control.
+
+        "Protected" means inherited entries are removed and none are inherited
+        later. On a directory the entry is inheritable, so files created in it
+        start out owner-only as well.
+
+        Raises:
+            OSError: The ACL could not be set.
+        """
+        import ntsecuritycon  # noqa: PLC0415 - pywin32, Windows only
+        import pywintypes  # noqa: PLC0415
+        import win32api  # noqa: PLC0415
+        import win32security  # noqa: PLC0415
+
+        try:
+            token = win32security.OpenProcessToken(
+                win32api.GetCurrentProcess(), ntsecuritycon.TOKEN_QUERY
+            )
+            owner = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+            inherit = (
+                ntsecuritycon.OBJECT_INHERIT_ACE | ntsecuritycon.CONTAINER_INHERIT_ACE
+                if path.is_dir()
+                else 0
+            )
+            acl = win32security.ACL()
+            acl.AddAccessAllowedAceEx(
+                win32security.ACL_REVISION, inherit, ntsecuritycon.FILE_ALL_ACCESS, owner
+            )
+            win32security.SetNamedSecurityInfo(
+                str(path),
+                win32security.SE_FILE_OBJECT,
+                win32security.DACL_SECURITY_INFORMATION
+                | win32security.PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                acl,
+                None,
+            )
+        except pywintypes.error as exc:
+            raise OSError(f"cannot restrict access to {path}: {exc}") from exc
+
+else:
+
+    def restrict_to_owner(path: Path) -> None:
+        """Set ``path`` to mode ``0700`` (directory) or ``0600`` (file).
+
+        Raises:
+            OSError: The mode could not be set.
+        """
+        os.chmod(path, _PRIVATE_DIR if path.is_dir() else _PRIVATE_FILE)
 
 
 def _validated(model: type[_Model], raw: object) -> _Model | None:
@@ -199,6 +264,12 @@ class LoopbackOAuthHandler:
     to ``announce`` (the front end shows it, or opens the browser), and returns
     when the browser arrives at the redirect URI. The listener exists only for the
     duration of one authorization.
+
+    The port is fixed because it is part of the redirect URI that servers have on
+    record. Authorizations therefore take turns: a second server that needs one
+    while the user is still busy with the first waits for it (within the caller's
+    time limit) instead of failing on the occupied port. If another program holds
+    the port, binding is retried for ``bind_wait_s`` before giving up.
     """
 
     def __init__(
@@ -206,6 +277,7 @@ class LoopbackOAuthHandler:
         announce: Callable[[str, str], Awaitable[None]],
         *,
         port: int = DEFAULT_CALLBACK_PORT,
+        bind_wait_s: float = 30.0,
     ) -> None:
         """Create the handler.
 
@@ -213,9 +285,12 @@ class LoopbackOAuthHandler:
             announce: Called as ``announce(server, authorization_url)`` once the
                 listener is ready.
             port: Loopback port of the redirect URI.
+            bind_wait_s: How long to keep trying when the port is in use.
         """
         self._announce: Final[Callable[[str, str], Awaitable[None]]] = announce
         self._port: Final[int] = port
+        self._bind_wait_s: Final[float] = bind_wait_s
+        self._turn: Final[asyncio.Lock] = asyncio.Lock()
 
     @property
     def redirect_uri(self) -> str:
@@ -228,19 +303,26 @@ class LoopbackOAuthHandler:
         The caller bounds the wait (the connection's ``input_timeout_s``).
 
         Raises:
-            OSError: The loopback port is in use.
-            McpUnavailable: The authorization server reported an error (for
+            OSError: The loopback port stayed in use for ``bind_wait_s``.
+            McpAuthorizationError: The authorization server reported an error (for
                 example the user refused).
         """
+        async with self._turn:
+            return await self._authorize(server, authorization_url)
+
+    async def _authorize(self, server: str, authorization_url: str) -> OAuthCallback:
         received: asyncio.Future[OAuthCallback] = asyncio.get_running_loop().create_future()
+        open_writers: set[asyncio.StreamWriter] = set()
 
         async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            open_writers.add(writer)
             try:
-                line = await reader.readuntil(b"\n")
+                async with asyncio.timeout(_REQUEST_READ_S):
+                    line = await reader.readuntil(b"\n")
                 callback = _parse_callback(line[:_MAX_REQUEST_LINE])
                 if callback is None:
                     writer.write(_response(404, "Not found."))
-                elif isinstance(callback, McpUnavailable):
+                elif isinstance(callback, McpAuthorizationError):
                     writer.write(_response(200, _DENIED_PAGE))
                     if not received.done():
                         received.set_exception(callback)
@@ -249,23 +331,47 @@ class LoopbackOAuthHandler:
                     if not received.done():
                         received.set_result(callback)
                 await writer.drain()
-            except (OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
-                pass  # a probe or a broken connection; keep waiting for the real one
+            except (OSError, TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+                pass  # a probe, an idle preconnect or a broken connection; keep waiting
             finally:
+                open_writers.discard(writer)
                 writer.close()
 
-        listener = await asyncio.start_server(
-            handle, "127.0.0.1", self._port, limit=_MAX_REQUEST_LINE
-        )
+        listener = await self._listen(handle)
         try:
             await self._announce(server, authorization_url)
             return await received
         finally:
             listener.close()
-            await listener.wait_closed()
+            # Browsers open spare connections and leave them idle. They must not
+            # keep the listener, and with it the whole login, from finishing.
+            for writer in tuple(open_writers):
+                writer.close()
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(_LISTENER_CLOSE_S):
+                    await listener.wait_closed()
+            if received.done() and not received.cancelled():
+                received.exception()  # mark as retrieved if nobody awaited it
+            else:
+                received.cancel()
+
+    async def _listen(
+        self, handle: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]
+    ) -> asyncio.Server:
+        waited = 0.0
+        while True:
+            try:
+                return await asyncio.start_server(
+                    handle, "127.0.0.1", self._port, limit=_MAX_REQUEST_LINE
+                )
+            except OSError:
+                if waited >= self._bind_wait_s:
+                    raise
+                await asyncio.sleep(_BIND_RETRY_S)
+                waited += _BIND_RETRY_S
 
 
-def _parse_callback(request_line: bytes) -> OAuthCallback | McpUnavailable | None:
+def _parse_callback(request_line: bytes) -> OAuthCallback | McpAuthorizationError | None:
     """Parse ``GET /callback?code=...&state=... HTTP/1.1``.
 
     Returns the parameters, an error to raise if the authorization server reported
@@ -280,7 +386,7 @@ def _parse_callback(request_line: bytes) -> OAuthCallback | McpUnavailable | Non
         return None
     if "error" in query:
         detail = query.get("error_description", query["error"])[0]
-        return McpUnavailable(f"authorization was not granted: {detail}")
+        return McpAuthorizationError(f"authorization was not granted: {detail}")
     code = query.get("code", [""])[0]
     if not code:
         return None
