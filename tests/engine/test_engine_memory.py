@@ -23,8 +23,10 @@ from atrox.core import (
     FakeClock,
     Message,
     ProviderUnavailable,
+    SessionId,
     TextPart,
     ToolResult,
+    Usage,
     UserMessage,
 )
 from atrox.engine import (
@@ -36,11 +38,19 @@ from atrox.engine import (
     LoopState,
     ModelAsker,
     SessionHeader,
+    SessionLog,
     SessionMemory,
+    SessionStore,
     build_prefix,
     where_note,
 )
-from atrox.events import SessionEnded, WarningEvent
+from atrox.events import (
+    CompactionProgress,
+    ModelRequestStarted,
+    ModelResponseComplete,
+    SessionEnded,
+    WarningEvent,
+)
 from atrox.memory import MemorySession, MemoryStore, MemoryStoreError, NoteDraft, memory_tools
 from atrox.providers import ThinkingEffort
 from atrox.providers.fake import Fail, RawToolCall, ScriptStep, response
@@ -88,13 +98,16 @@ class Compactor:
         return CompactionResult(SUMMARY, summary_tokens=9)
 
 
-def memory_rig(
+def memory_rig(  # noqa: PLR0913 - one keyword per thing a test may replace
     workspace: Path,
     scripts: Sequence[Sequence[ScriptStep]],
     *,
     compactor: Compactor | None = None,
     memory: SessionMemory | None = None,
     files: Mapping[str, str] | None = None,
+    log: SessionLog | None = None,
+    history: Sequence[Message] = (),
+    goal: str | None = None,
 ) -> tuple[Rig, MemorySession]:
     """A rig whose agent has a real ``MemorySession`` on ``workspace`` (or ``memory``)."""
     clock = FakeClock()
@@ -132,7 +145,8 @@ def memory_rig(
         compactor=compactor,
         memory=memory if memory is not None else session,
     )
-    rig.agent = Agent(deps, header)
+    rig.deps = deps
+    rig.agent = Agent(deps, header, log=log, history=history, goal=goal)
     return rig, session
 
 
@@ -354,6 +368,24 @@ async def test_progress_is_updated_by_the_model_before_the_history_is_compacted(
     )
     assert warnings(rig, "memory.handoff_fallback") == []
     assert_valid_history(rig.agent.history)
+    # The request is reported like any other, tagged, between the loop's own.
+    started = rig.of(ModelRequestStarted)
+    finished = rig.of(ModelResponseComplete)
+    assert [event.purpose for event in started] == ["turn", "handoff", "turn"]
+    assert [event.purpose for event in finished] == ["turn", "handoff", "turn"]
+    assert (started[1].turn_id, started[1].step) == (result.turn_id, 1)
+    assert started[1].message_count == len(ask.messages)
+    assert finished[1].finish_reason == "stop"
+    assert finished[1].content == (TextPart(text=HANDOFF),)
+    # ... inside the compaction, announced as its first phase.
+    types = rig.types()
+    begun = types.index("context.compaction_started")
+    assert types[begun + 1 : begun + 3] == [
+        "context.compaction_progress",
+        "model.request_started",
+    ]
+    assert [event.phase for event in rig.of(CompactionProgress)] == ["preparing"]
+    assert result.steps == 2
 
 
 async def test_an_unusable_update_makes_the_harness_write_the_entry(tmp_path: Path) -> None:
@@ -467,6 +499,11 @@ async def test_end_session_without_a_turn_or_without_memory_just_closes(tmp_path
 class BrokenMemory:
     """A memory whose every call fails, as with a read-only or full disk."""
 
+    goal = ""
+
+    def restore_goal(self, goal: str) -> None:
+        return None
+
     async def handoff(self, reason: str, ask: ModelAsker | None = None) -> str | None:
         raise MemoryStoreError("disk full")
 
@@ -552,3 +589,126 @@ async def test_an_interrupt_during_the_handoff_stops_the_turn_cleanly(tmp_path: 
     ending.cancel()
     await asyncio.gather(ending, return_exceptions=True)
     assert rig.agent.machine.is_terminal
+
+
+# --- the handoff request in events and totals -----------------------------------------
+
+
+async def test_the_handoff_request_counts_towards_the_turns_tokens(tmp_path: Path) -> None:
+    compactor = Compactor(tmp_path, due_from_call=2)
+    rig, _ = memory_rig(
+        tmp_path,
+        [
+            response(
+                tool_calls=[call("write", path="a.txt", content="x")],
+                usage=Usage(input_tokens=1000, output_tokens=10),
+            ),
+            response(
+                HANDOFF, usage=Usage(input_tokens=1200, output_tokens=30, cached_input_tokens=1100)
+            ),
+            response("All done.", usage=Usage(input_tokens=300, output_tokens=5)),
+        ],
+        compactor=compactor,
+    )
+
+    result = await rig.agent.run_turn("fix the cache")
+
+    assert (result.input_tokens, result.output_tokens) == (2500, 45)
+    handoff = rig.of(ModelResponseComplete)[1]
+    assert handoff.purpose == "handoff"
+    assert handoff.usage == Usage(input_tokens=1200, output_tokens=30, cached_input_tokens=1100)
+
+
+async def test_the_session_end_handoff_is_reported_under_the_last_turn(tmp_path: Path) -> None:
+    rig, _ = memory_rig(
+        tmp_path,
+        [response("Fixed."), response(HANDOFF, usage=Usage(input_tokens=50, output_tokens=20))],
+    )
+    result = await rig.agent.run_turn("fix the cache")
+
+    await rig.agent.end_session()
+
+    request = rig.of(ModelRequestStarted)[-1]
+    answer = rig.of(ModelResponseComplete)[-1]
+    assert (request.purpose, request.turn_id, request.step) == ("handoff", result.turn_id, 1)
+    assert (answer.purpose, answer.usage.output_tokens) == ("handoff", 20)
+    types = rig.types()
+    assert (
+        types.index("turn.ended")
+        < types.index("model.request_started", types.index("turn.ended"))
+        < types.index("session.ended")
+    )
+
+
+async def test_a_failed_handoff_request_still_gets_its_closing_event(tmp_path: Path) -> None:
+    rig, _ = memory_rig(tmp_path, [response("Fixed."), [Fail(ProviderUnavailable("down"))]])
+    await rig.agent.run_turn("fix the cache")
+
+    await rig.agent.end_session()
+
+    answer = rig.of(ModelResponseComplete)[-1]
+    assert (answer.purpose, answer.finish_reason, answer.content) == ("handoff", "error", ())
+    assert len(rig.of(ModelRequestStarted)) == len(rig.of(ModelResponseComplete)) == 2
+
+
+# --- the goal in the session store ----------------------------------------------------
+
+
+async def test_the_goal_is_kept_in_the_session_file_and_restored_on_resume(
+    tmp_path: Path,
+) -> None:
+    workspace, sessions = tmp_path / "ws", SessionStore(tmp_path / "sessions")
+    rig, session = memory_rig(workspace, [response("Looking."), response("Done.")])
+    log = sessions.create(rig.header)
+    rig, session = memory_rig(workspace, [response("Looking."), response("Done.")], log=log)
+
+    await rig.agent.run_turn("Fix the cache tests")
+    await rig.agent.run_turn("also the docs")
+    await rig.agent.end_session(ask_model=False)
+
+    assert session.goal == "Fix the cache tests"
+    stored = sessions.load(SESSION)
+    assert [turn.goal for turn in stored.turns] == ["Fix the cache tests", "Fix the cache tests"]
+    assert stored.goal == "Fix the cache tests"
+
+    # A new process: the app hands over what the store returns, nothing of its own.
+    stored, log = sessions.resume(SESSION)
+    resumed, memory = memory_rig(
+        workspace, [response("On it.")], log=log, history=stored.messages, goal=stored.goal
+    )
+    assert memory.goal == "Fix the cache tests"
+    await resumed.agent.run_turn("carry on")
+    message = resumed.agent.history[len(stored.messages)]
+    assert "Goal: Fix the cache tests" in message.text
+    resumed.agent.close()
+
+    # A fork inherits the goal through its header.
+    fork = sessions.fork(SESSION, SessionId("ses_fork"), created_at=CREATED_AT, upto=2)
+    assert (fork.goal, fork.header.goal) == ("Fix the cache tests", "Fix the cache tests")
+    assert sessions.load(SessionId("ses_fork")).goal == "Fix the cache tests"
+    forked, forked_memory = memory_rig(workspace, [], history=fork.messages)
+    assert forked_memory.goal == ""
+    Agent(forked.deps, fork.header, history=fork.messages)
+    assert forked.deps.memory is not None
+    assert forked.deps.memory.goal == "Fix the cache tests"
+
+
+async def test_a_session_without_memory_stores_no_goal(tmp_path: Path) -> None:
+    sessions = SessionStore(tmp_path / "sessions")
+    rig = make_rig([response("Hi.")])
+    log = sessions.create(rig.header)
+    rig = make_rig([response("Hi.")], log=log)
+
+    await rig.agent.run_turn("hello")
+    rig.agent.close()
+
+    stored = sessions.load(SESSION)
+    assert stored.goal is None
+    assert b'"goal"' not in sessions.path(SESSION).read_bytes()
+
+
+def test_snapshots_leave_the_harness_history_alone() -> None:
+    from atrox.safety import DEFAULT_EXCLUDES  # noqa: PLC0415
+
+    assert {".agent/log/", ".agent/progress.md", ".agent/inbox/"} <= set(DEFAULT_EXCLUDES)
+    assert ".agent/notes/" not in DEFAULT_EXCLUDES

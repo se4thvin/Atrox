@@ -164,6 +164,7 @@ from atrox.engine.states import LOOP_MACHINE_NAME, LoopState, new_loop_machine
 from atrox.events import (
     CompactionCompleted,
     CompactionFailed,
+    CompactionProgress,
     CompactionStarted,
     ContextBudgetUpdated,
     ContextMaskApplied,
@@ -226,6 +227,8 @@ TurnEndReason = Literal[
 """Why a turn ended: the ``reason`` of ``turn.ended`` and of :class:`TurnResult`."""
 
 _MAX_COMPACTION_FAILURES: Final[int] = 2
+# `purpose` of the model request that asks for the progress.md update.
+_HANDOFF: Final[str] = "handoff"
 # A constrained request the server will not take is refused as a bad request.
 _REFUSAL_STATUS: Final[frozenset[int]] = frozenset({400, 404, 415, 422, 501})
 
@@ -437,7 +440,8 @@ class Agent:
 
     * new session: ``Agent(deps, header, log=store.create(header))``;
     * resumed: ``stored, log = store.resume(id)`` then
-      ``Agent(deps, stored.header, history=stored.messages, log=log, resumed=True)``
+      ``Agent(deps, stored.header, history=stored.messages, log=log, resumed=True,
+      goal=stored.goal)``
       on a bus created with ``first_seq=stored.next_seq``;
     * fork: ``store.fork(...)``, then as for a resumed session with
       ``resumed=False``.
@@ -450,7 +454,7 @@ class Agent:
         prefix: The frozen prompt prefix.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - keyword-only options of a session
         self,
         deps: AgentDeps,
         header: SessionHeader,
@@ -458,6 +462,7 @@ class Agent:
         history: Sequence[Message] = (),
         log: SessionLog | None = None,
         resumed: bool = False,
+        goal: str | None = None,
     ) -> None:
         """Create the agent in ``IDLE``; nothing is sent or published yet.
 
@@ -469,6 +474,9 @@ class Agent:
                 session in memory only.
             resumed: Whether this run continues a stored session under its own id
                 (reported in ``session.started``).
+            goal: The stored goal of a resumed or forked session
+                (``StoredSession.goal``), handed to the session's memory;
+                ``None`` uses the header's, if any.
         """
         self.session_id: Final[SessionId] = header.session_id
         self.prefix: Final[PromptPrefix] = header.prefix
@@ -508,6 +516,12 @@ class Agent:
         self._active: asyncio.Task[Any] | None = None
         # The turn in progress, if any.
         self._turn: _Turn | None = None
+        # Id and steps of the last finished turn: what a handoff request at
+        # session end is reported under.
+        self._last_turn: tuple[TurnId, int] | None = None
+        stored_goal = goal if goal is not None else header.goal
+        if deps.memory is not None and stored_goal:
+            deps.memory.restore_goal(stored_goal)
         self._prefix_tokens: Final[int] = self._provider.count_tokens(
             (self.prefix.system,), self._tools
         )
@@ -765,6 +779,7 @@ class Agent:
     def _finish(self, turn: _Turn, end: _End) -> TurnResult:
         """Move to the turn's resting state, publish ``turn.ended``, persist the record."""
         self._turn = None
+        self._last_turn = (turn.turn_id, max(turn.steps, 1))
         self._close_open_calls(turn, end)
         self._machine.transition(end.state, reason=end.reason)
         self._publish(
@@ -781,6 +796,7 @@ class Agent:
                     input_tokens=turn.input_tokens,
                     output_tokens=turn.output_tokens,
                     next_seq=self._bus.next_seq,
+                    goal=self._goal(),
                 )
             )
             self._log.sync()
@@ -1216,6 +1232,11 @@ class Agent:
                 # get the handoff from the model. A context that is already too
                 # long cannot take the question: memory writes the entry itself.
                 ask = self._ask_model if trigger == "threshold" else None
+                self._publish(
+                    CompactionProgress(
+                        phase="preparing", detail="writing the handoff to progress.md"
+                    )
+                )
                 await self._section(turn, self._handoff(memory, "compaction", ask))
             result = await self._section(turn, compactor.compact(request))
         except ChildInterrupted:
@@ -1490,6 +1511,13 @@ class Agent:
 
     # --- memory -----------------------------------------------------------------------
 
+    def _goal(self) -> str | None:
+        """The session's goal as memory has it, for the turn record; ``None`` without one."""
+        memory = self._deps.memory
+        if memory is None:
+            return None
+        return memory.goal or None
+
     def _memory_failed(self, what: str, exc: Exception) -> None:
         """Report a failure of the memory hook; memory never ends a turn."""
         self._publish(
@@ -1543,7 +1571,10 @@ class Agent:
         """Ask the model one question on top of the history and return its answer text.
 
         The request is the unchanged prefix, the history and ``prompt``, so the
-        server's prompt cache is reused; nothing is appended to the history.
+        server's prompt cache is reused; nothing is appended to the history. It
+        is published as ``model.request_started`` / ``model.response_complete``
+        with purpose ``"handoff"``, under the turn in progress (or the last one),
+        and its tokens are added to the turn in progress.
 
         Raises:
             ProviderError: The request failed.
@@ -1555,16 +1586,64 @@ class Agent:
             thinking=ThinkingEffort.OFF,
             tool_choice="none",
         )
+        turn = self._turn
+        if turn is not None:
+            turn_id, step = turn.turn_id, max(turn.steps, 1)
+        elif self._last_turn is not None:
+            turn_id, step = self._last_turn
+        else:  # pragma: no cover - a handoff is only asked for after a turn has run
+            raise IllegalTransition(LOOP_MACHINE_NAME, self._machine.state, self._machine.state)
 
         async def collect() -> str:
-            parts: list[str] = []
-            async with aclosing(
-                self._provider.stream(messages, self._tools, settings=settings)
-            ) as stream:
-                async for item in stream:
-                    if isinstance(item, TextDelta):
-                        parts.append(item.text)
-            return "".join(parts)
+            self._publish(
+                ModelRequestStarted(
+                    turn_id=turn_id,
+                    step=step,
+                    model=self._header.model,
+                    message_count=len(messages),
+                    tool_count=len(self._tools),
+                    purpose=_HANDOFF,
+                )
+            )
+            started = self._clock.monotonic()
+            first_token: float | None = None
+            pieces: list[str] = []
+            usage: Usage | None = None
+            timings: Timings | None = None
+            finish_text = "error"
+            try:
+                async with aclosing(
+                    self._provider.stream(messages, self._tools, settings=settings)
+                ) as stream:
+                    async for item in stream:
+                        if first_token is None and not isinstance(item, UsageReport | Finish):
+                            first_token = self._clock.monotonic()
+                        if isinstance(item, TextDelta):
+                            pieces.append(item.text)
+                        elif isinstance(item, UsageReport):
+                            usage, timings = item.usage, item.timings
+                        elif isinstance(item, Finish):
+                            finish_text = item.reason.value
+            except asyncio.CancelledError:
+                finish_text = "cancelled"
+                raise
+            finally:
+                text = "".join(pieces)
+                content = (TextPart(text=text),) if text else ()
+                if turn is not None:
+                    self._account(turn, messages, content, usage)
+                self._publish(
+                    ModelResponseComplete(
+                        turn_id=turn_id,
+                        step=step,
+                        finish_reason=finish_text,
+                        content=content,
+                        usage=usage if usage is not None else Usage(),
+                        timings=self._timings(started, first_token, timings),
+                        purpose=_HANDOFF,
+                    )
+                )
+            return "".join(pieces)
 
         return await run_with_deadline(self._clock, collect(), HANDOFF_TIMEOUT_S)
 

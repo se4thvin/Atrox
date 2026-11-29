@@ -15,8 +15,8 @@ the "session context" of the memory layer:
   300 tokens (goal, next step, todo count, the last three actions), built by the
   harness from the todo list and the action record. The engine appends it to the
   user's message at the start of a turn and after a compaction; it is part of the
-  turn, never of the prefix. On the first turn it carries the previous session's
-  handoff instead.
+  turn, never of the prefix. On the first turn it also carries the last handoff
+  (the previous session's, or this session's own if it was resumed).
 * **The action log** (:meth:`MemorySession.record_action`).
 * **The handoff** (:meth:`MemorySession.handoff`): the ``progress.md`` update the
   engine forces before a compaction and at session end.
@@ -167,8 +167,9 @@ class MemorySession:
             session_id: Id of the session (provenance of what it writes).
             clock: Time source for timestamps.
             skills: The skills list for the always-loaded block; empty for none.
-            goal: The session's goal, if the caller knows it (a goal run, a
-                resumed session). Otherwise the first user message is taken.
+            goal: The session's goal, if the caller knows it (a goal run).
+                Otherwise the first user message is taken; the engine keeps
+                it in the session file and restores it on resume.
             tainted: Start tainted (a resumed session that was tainted before).
 
         Raises:
@@ -187,11 +188,10 @@ class MemorySession:
             store.agent_dir, clock=clock, session_id=session_id, limits=self._limits
         )
         entries = self._progress.entries()
-        # The newest entry of another session: what the previous session handed over.
-        # Shown once, in the first per-turn block.
-        self._inherited: ProgressEntry | None = next(
-            (entry for entry in entries if entry.session != session_id), None
-        )
+        # The newest entry: what the previous session handed over, or, for a
+        # resumed session, what this one wrote when it stopped. Shown once, in
+        # the first per-turn block.
+        self._inherited: ProgressEntry | None = entries[0] if entries else None
         self._goal = _clip(one_line(goal), _GOAL_CHARS)
         self._taint: Final[StateMachine[TaintState]] = StateMachine(
             TaintState.TAINTED if tainted else TaintState.CLEAN, TAINT_TRANSITIONS, name="taint"
@@ -211,6 +211,18 @@ class MemorySession:
         ``memory_index``.
         """
         return self._block
+
+    # --- the goal ---------------------------------------------------------------------
+
+    @property
+    def goal(self) -> str:
+        """What the session is working on; empty until the first user message."""
+        return self._goal
+
+    def restore_goal(self, goal: str) -> None:
+        """Take over the stored goal of a resumed or forked session, unless one is set."""
+        if not self._goal:
+            self._goal = _clip(one_line(goal), _GOAL_CHARS)
 
     # --- taint ------------------------------------------------------------------------
 
@@ -300,7 +312,7 @@ class MemorySession:
             lines += [f"- {action.brief()}" for action in recent]
         inherited, self._inherited = self._inherited, None
         if inherited is not None:
-            lines.append(f"Handoff from the previous session ({inherited.at[:10]}, may be stale):")
+            lines.append(f"Last handoff ({inherited.at[:10]}, may be stale):")
             update = inherited.update
             for label, items in (
                 ("Next", update.next),

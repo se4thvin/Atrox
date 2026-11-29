@@ -20,9 +20,16 @@ Memory itself (the ``.agent/`` files, the tools, the handoff format) belongs to
 
 For the handoff the loop passes a :data:`ModelAsker`: one model request made of
 the unchanged prefix, the history and the question, so the server's prompt cache
-is reused. The answer is not appended to the history. When the request cannot
-work (the context is already too long) the loop passes ``None`` and memory writes
-its own entry.
+is reused. The answer is not appended to the history. The request is reported
+like any other, as ``model.request_started`` and ``model.response_complete`` with
+``purpose`` ``"handoff"``, and its tokens count towards the turn in progress.
+Before a compaction the loop also publishes ``context.compaction_progress`` with
+phase ``preparing``. When the request cannot work (the context is already too
+long) the loop passes ``None`` and memory writes its own entry.
+
+The session's goal (:attr:`SessionMemory.goal`) is written into the session file
+with every turn record, and given back to the memory of a resumed or forked
+session (``Agent(..., goal=stored.goal)``).
 
 Memory never ends a turn: a failure of any of these calls is published as a
 ``warning`` event (code ``memory.failed``) and the loop goes on. A handoff that
@@ -65,6 +72,15 @@ HANDOFF_TIMEOUT_S: Final[float] = 180.0
 
 class SessionMemory(Protocol):
     """One session's memory, as the loop uses it. See the module docstring."""
+
+    @property
+    def goal(self) -> str:
+        """What the session is working on; empty until it is known."""
+        ...
+
+    def restore_goal(self, goal: str) -> None:
+        """Take over the goal of a resumed or forked session, unless one is set already."""
+        ...
 
     def turn_block(self, user_text: str | None = None, *, after_compaction: bool = False) -> str:
         """Return the "where am I" block for the turn, or the empty string for none."""

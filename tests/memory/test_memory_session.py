@@ -343,7 +343,7 @@ def test_the_first_turn_carries_the_previous_sessions_handoff_once(tmp_path: Pat
     second = session.turn_block("and then?")
 
     assert first == (
-        "Handoff from the previous session (2026-11-28, may be stale):\n"
+        "Last handoff (2026-11-28, may be stale):\n"
         "- Next: Remove the Postgres settings\n"
         "- Gotchas: The cache tests need CACHE_DIR set"
     )
