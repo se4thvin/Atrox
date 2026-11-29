@@ -54,9 +54,13 @@ from atrox.safety.audit import (
 from atrox.safety.commands import Finding, classify_command
 from atrox.safety.integrity import (
     FILE_CHANGE_KIND,
+    INSTRUCTION_NAMES,
     INSTRUCTION_PATHS,
     MEMORY_PATHS,
     DurableFiles,
+    IntegrityManifest,
+    StartReport,
+    check_at_start,
 )
 from atrox.safety.paths import PathResolver, SandboxPathResolver, host_executed
 from atrox.safety.policy import (
@@ -115,6 +119,7 @@ __all__ = [
     "DEFAULT_TRUSTED_TOOLS",
     "FILE_CHANGE_KIND",
     "GENESIS_HASH",
+    "INSTRUCTION_NAMES",
     "INSTRUCTION_PATHS",
     "MEMORY_PATHS",
     "RECOVERY_ACTION",
@@ -142,6 +147,7 @@ __all__ = [
     "FileChange",
     "Finding",
     "GcReport",
+    "IntegrityManifest",
     "IssueKind",
     "Json",
     "LockTimeout",
@@ -169,6 +175,7 @@ __all__ = [
     "SnapshotNotFound",
     "SnapshotOptions",
     "SnapshotStore",
+    "StartReport",
     "StoreSize",
     "TaintKind",
     "TaintSource",
@@ -177,6 +184,7 @@ __all__ = [
     "TaintTracker",
     "UnattendedResponder",
     "VerifyReport",
+    "check_at_start",
     "classify_command",
     "host_executed",
     "inbox_occupied",

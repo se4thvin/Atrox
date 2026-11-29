@@ -216,12 +216,14 @@ from atrox.safety import (
     ApprovalResponder,
     AuditLog,
     DurableFiles,
+    IntegrityManifest,
     Policy,
     PolicyGate,
     SandboxPathResolver,
     TaintSources,
     TaintTracker,
     UnattendedResponder,
+    check_at_start,
     inbox_occupied,
     workspace_id_for,
 )
@@ -1026,6 +1028,10 @@ class Session:
         bus = EventBus(session_id, clock, first_seq=first_seq)
         trace_path = await self._open_tracer(stack, bus, session_id)
 
+        # The protected files are checked against their manifest before any
+        # extension reads them into the prompt (memory index, AGENTS.md, skills).
+        manifest = self._check_durable_files(config, session_id)
+
         # 4. and 5. The sandbox container and, meanwhile, the extensions.
         parts = SessionParts(
             config=config,
@@ -1042,6 +1048,7 @@ class Session:
             project_trusted=self._project_trusted,
             resumed=stored is not None,
             warn=lambda code, message, details: self._warn(bus, code, message, details),
+            witness=manifest,
         )
         registry: ToolRegistry = default_registry()
         loading = self._load_extensions(stack, parts, registry.names)
@@ -1105,7 +1112,7 @@ class Session:
             ),
             taint=taint,
             durable=DurableFiles(
-                self.workspace,
+                manifest,
                 bus=bus,
                 session_id=session_id,
                 ids=self._ids,
@@ -1231,6 +1238,47 @@ class Session:
         if setting == "auto":
             return not self._project_trusted
         return setting == "untrusted"
+
+    def _check_durable_files(self, config: AtroxConfig, session_id: SessionId) -> IntegrityManifest:
+        """Open the workspace's integrity manifest and verify the files against it.
+
+        What changed since the last session is reported as notices (published with
+        the first turn); see ``atrox.safety.integrity.check_at_start``.
+
+        Raises:
+            SafetyError: If the stored manifest is damaged.
+        """
+        manifest = IntegrityManifest(
+            self.paths.integrity / workspace_id_for(self.workspace), self.workspace
+        )
+        report = check_at_start(
+            manifest,
+            guardrails=config.guardrails.enabled,
+            audit=self._audit_log(),
+            session_id=session_id,
+        )
+        if report.restored:
+            self._note(
+                "integrity.restored",
+                f"{', '.join(report.restored)} changed outside ATROX since the last session "
+                "(a background job or another program); the change was undone before "
+                "anything was loaded",
+                paths=list(report.restored),
+            )
+        if report.kept:
+            self._note(
+                "integrity.changed",
+                f"{', '.join(report.kept)} changed since the last session; taken as your edit",
+                paths=list(report.kept),
+            )
+        if report.failed:
+            self._note(
+                "integrity.unrestorable",
+                f"{', '.join(report.failed)} changed since the last session and could not "
+                "be restored",
+                paths=list(report.failed),
+            )
+        return manifest
 
     def _audit_log(self) -> AuditLog:
         return AuditLog(

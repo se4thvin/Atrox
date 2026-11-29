@@ -43,6 +43,11 @@ class AppPaths:
         return self.home / "audit"
 
     @property
+    def integrity(self) -> Path:
+        """The manifests of the protected workspace files, one directory per workspace."""
+        return self.home / "integrity"
+
+    @property
     def trust_file(self) -> Path:
         """The projects the user has trusted (``atrox.app.trust``)."""
         return self.home / "trust" / "projects.json"

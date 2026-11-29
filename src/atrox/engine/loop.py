@@ -574,6 +574,7 @@ class Agent:
             config=deps.config,
             loop=self._machine,
             verbatim_tools=deps.verbatim_tools,
+            before_run=lambda name: self._durable("verify", f"before {name} ran"),
             hooks=self._hooks,
         )
         self._guard: Final[LoopGuard] = LoopGuard(
@@ -905,6 +906,7 @@ class Agent:
         except DeadlineExceeded:
             return self._time_limit()
         if first is not None:
+            self._durable("verify", "when the turn started")
             message = self._with_where_block(first)
             parts = tuple(TextPart(text="\n\n" + text) for text in context)
             self._append(UserMessage(content=(*message.content, *parts)))
@@ -1497,6 +1499,7 @@ class Agent:
                     )
                 )
                 await self._section(turn, self._handoff(memory, "compaction", ask))
+            self._durable("verify", "before the compaction")
             result = await self._section(turn, compactor.compact(request))
         except ChildInterrupted:
             return _interrupted("during compaction")
@@ -1776,13 +1779,12 @@ class Agent:
                 memory.record_action(call.name, args, outcome.result, files)
             except (AtroxError, OSError) as exc:
                 self._memory_failed("the action log could not be written", exc)
-        self._durable("accept_harness_writes")
 
     # --- durable files ----------------------------------------------------------------
 
     def _durable(
         self,
-        step: Literal["accept", "accept_harness_writes", "after_call", "restore_pending"],
+        step: Literal["verify", "after_call", "restore_pending"],
         tool: str = "",
         files: Sequence[str] = (),
     ) -> None:
@@ -1793,8 +1795,10 @@ class Agent:
         try:
             if step == "after_call":
                 durable.after_call(tool, files)
+            elif step == "verify":
+                durable.verify(tool)
             else:
-                getattr(durable, step)()
+                durable.restore_pending()
         except (AtroxError, OSError) as exc:
             self._durable_failed(exc)
 
@@ -1902,8 +1906,6 @@ class Agent:
         except (AtroxError, OSError) as exc:
             self._memory_failed("the handoff (progress.md) could not be written", exc)
             return
-        finally:
-            self._durable("accept_harness_writes")
         if problem is not None:
             self._publish(
                 WarningEvent(

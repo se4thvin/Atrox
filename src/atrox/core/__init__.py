@@ -61,6 +61,7 @@ from atrox.core.errors import (
 )
 from atrox.core.fsutil import (
     FileLock,
+    FileWitness,
     atomic_write_bytes,
     atomic_write_text,
     truncate_torn_line,
@@ -110,6 +111,7 @@ __all__ = [
     "FakeClock",
     "FileLock",
     "FileLockedError",
+    "FileWitness",
     "GoalId",
     "GuardrailsConfig",
     "IdGenerator",

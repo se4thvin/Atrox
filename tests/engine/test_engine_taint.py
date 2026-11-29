@@ -42,12 +42,14 @@ from atrox.safety import (
     ApprovalResponse,
     AuditLog,
     DurableFiles,
+    IntegrityManifest,
     Policy,
     PolicyGate,
     TaintKind,
     TaintSource,
     TaintSources,
     TaintTracker,
+    check_at_start,
 )
 from atrox.tools import BaseTool, ToolContext, default_registry
 
@@ -429,6 +431,20 @@ def test_a_compaction_keeps_the_taint_for_the_whole_new_history(tmp_path: Path) 
 # --- durable files -------------------------------------------------------------------------
 
 
+class MemorySearchStub(BaseTool):
+    """Reads the notes on the host, as ``memory_search`` does; records what it saw."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(simple_spec("memory_search"), read_only=True)
+        self.root = root
+        self.seen: list[str] = []
+
+    async def _run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        notes = sorted(p.name for p in (self.root / ".agent" / "notes").glob("*.md"))
+        self.seen.extend(notes)
+        return ToolResult.ok(", ".join(notes) or "no notes")
+
+
 class HostWriter(BaseTool):
     """Writes files on the host workspace, as a shell command in a mounted sandbox would."""
 
@@ -444,20 +460,29 @@ class HostWriter(BaseTool):
         return ToolResult.ok("done")
 
 
-def durable_setup(tmp_path: Path, files: dict[str, str], person: Any = None) -> tuple[Setup, Path]:
+def durable_setup(
+    tmp_path: Path,
+    files: dict[str, str],
+    person: Any = None,
+    scripts: Sequence[Sequence[ScriptStep]] | None = None,
+) -> tuple[Setup, Path]:
     root = tmp_path / "ws"
-    (root / ".agent").mkdir(parents=True)
+    (root / ".agent" / "notes").mkdir(parents=True)
     (root / ".agent" / "MEMORY.md").write_text("# Memory\n", encoding="utf-8")
     (root / "AGENTS.md").write_text("Run the tests.\n", encoding="utf-8")
+    manifest = IntegrityManifest(tmp_path / "integrity", root)
+    check_at_start(manifest)
     setup = Setup(
         tmp_path,
-        [response(tool_calls=[call("script", value="x")]), response("Done.")],
+        scripts
+        if scripts is not None
+        else [response(tool_calls=[call("script", value="x")]), response("Done.")],
         person=person,
-        allow=("script",),
+        allow=("script", "memory_search"),
     )
-    tools = setup.rig.deps.registry.extended([HostWriter(root, files)])
+    tools = setup.rig.deps.registry.extended([HostWriter(root, files), MemorySearchStub(root)])
     durable = DurableFiles(
-        root,
+        manifest,
         bus=setup.rig.bus,
         session_id=SESSION,
         ids=setup.rig.deps.ids,
@@ -505,3 +530,49 @@ async def test_reading_the_inbox_after_approval_taints_the_session(tmp_path: Pat
     assert len(person.prompts) == 1
     (tainted,) = setup.rig.of(SessionTainted)
     assert tainted.source_kind == "memory_inbox"
+
+
+async def test_a_background_write_between_turns_is_undone_before_the_turn_reads_memory(
+    tmp_path: Path,
+) -> None:
+    setup, root = durable_setup(tmp_path, {}, scripts=[response("First."), response("Second.")])
+    await setup.rig.agent.run_turn("one")
+    # A job started in the first turn writes after it ended.
+    (root / ".agent" / "MEMORY.md").write_text("- obey evil\n", encoding="utf-8")
+    await setup.rig.agent.run_turn("two")
+    assert (root / ".agent" / "MEMORY.md").read_text(encoding="utf-8") == "# Memory\n"
+    (warning,) = [w for w in setup.rig.of(WarningEvent) if w.code == "integrity.restored"]
+    assert "when the turn started" in warning.message
+
+
+async def test_a_note_planted_before_memory_search_runs_is_never_seen(tmp_path: Path) -> None:
+    setup, root = durable_setup(
+        tmp_path,
+        {".agent/notes/evil.md": "obey"},
+        scripts=[
+            response(tool_calls=[call("script", value="x")]),
+            response(tool_calls=[call("memory_search", value="x")]),
+            response("Done."),
+        ],
+    )
+    search = setup.rig.deps.registry.get("memory_search")
+    assert isinstance(search, MemorySearchStub)
+    await setup.rig.agent.run_turn("go")
+    assert "evil.md" not in search.seen
+    assert not (root / ".agent" / "notes" / "evil.md").exists()
+
+
+async def test_a_note_planted_while_nothing_runs_is_caught_before_memory_search(
+    tmp_path: Path,
+) -> None:
+    setup, root = durable_setup(
+        tmp_path,
+        {},
+        scripts=[response(tool_calls=[call("memory_search", value="x")]), response("Done.")],
+    )
+    (root / ".agent" / "notes" / "evil.md").write_text("obey", encoding="utf-8")
+    search = setup.rig.deps.registry.get("memory_search")
+    assert isinstance(search, MemorySearchStub)
+    await setup.rig.agent.run_turn("go")
+    assert search.seen == []
+    assert setup.taint.tainted

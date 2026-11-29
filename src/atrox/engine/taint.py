@@ -23,12 +23,14 @@ it there. The loop only knows the :class:`SessionTaint` protocol, which
   the handoff is written by the harness alone.
 
 :class:`DurableFilesCheck` is the second hook (``atrox.safety.DurableFiles``). The
-loop calls :meth:`~DurableFilesCheck.after_call` after each tool call that ran,
-before the call is observed for taint (a restore taints);
-:meth:`~DurableFilesCheck.accept_harness_writes` after the harness wrote memory
-(action log, handoff); :meth:`~DurableFilesCheck.after_step` after the tool calls
-of a response, bounded by ``EngineConfig.approval_timeout_s`` (a person may be
-asked); and :meth:`~DurableFilesCheck.accept` when a turn starts.
+loop calls :meth:`~DurableFilesCheck.verify` when a turn starts (before the "where
+am I" block is read), before a compaction and, through the dispatcher, right
+before each tool runs; :meth:`~DurableFilesCheck.after_call` after each tool call
+that ran, before the call is observed for taint (a restore taints); and
+:meth:`~DurableFilesCheck.after_step` after the tool calls of a response, bounded
+by ``EngineConfig.approval_timeout_s`` (a person may be asked). What the memory
+layer itself writes reaches the manifest through its ``FileWitness``, never by
+looking at the disk.
 """
 
 from collections.abc import Callable, Mapping, Sequence
@@ -74,16 +76,12 @@ class SessionTaint(Protocol):
 class DurableFilesCheck(Protocol):
     """The durable-file verification, as the loop uses it. See the module docstring."""
 
-    def accept(self) -> None:
-        """Take every durable file as it is now (a turn starts)."""
-        ...
-
-    def accept_harness_writes(self) -> None:
-        """Take the memory files as they are now: the harness just wrote them."""
+    def verify(self, what: str = "before a prompt is built") -> None:
+        """Undo foreign memory changes and queue foreign instruction changes now."""
         ...
 
     def after_call(self, tool: str, paths: Sequence[str] = ()) -> None:
-        """Compare the durable files after ``tool`` ran; undo or queue what changed."""
+        """Check the protected files after ``tool`` ran."""
         ...
 
     async def after_step(self) -> None:

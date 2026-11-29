@@ -258,6 +258,8 @@ class ToolDispatcher:
         loop: The agent loop's machine, moved to ``AWAITING_APPROVAL`` and back
             while a person decides.
         verbatim_tools: Names of the tools whose output is not cleaned.
+        before_run: Called with the tool's name right before it runs (the
+            durable-file check of ``atrox.engine.taint``); ``None`` calls nothing.
         hooks: The session's lifecycle hooks; ``None`` runs none.
     """
 
@@ -274,6 +276,7 @@ class ToolDispatcher:
         config: EngineConfig,
         loop: StateMachine[LoopState],
         verbatim_tools: frozenset[str] = DEFAULT_VERBATIM_TOOLS,
+        before_run: Callable[[str], None] | None = None,
         hooks: HookPoints | None = None,
     ) -> None:
         """Create a dispatcher; see the class docstring for the arguments."""
@@ -287,6 +290,7 @@ class ToolDispatcher:
         self._config: Final[EngineConfig] = config
         self._loop: Final[StateMachine[LoopState]] = loop
         self._verbatim: Final[frozenset[str]] = verbatim_tools
+        self._before_run: Final[Callable[[str], None] | None] = before_run
         self._hooks: Final[HookPoints | None] = hooks
 
     async def run(
@@ -719,6 +723,8 @@ class ToolDispatcher:
         if stale is not None:
             await self._reject(turn_id, record, stale, ERROR_UNAVAILABLE, malformed=False)
             return
+        if self._before_run is not None:
+            self._before_run(name)
         record.machine.transition(ToolCallState.RUNNING)
         self._bus.publish(
             ToolCallStarted(

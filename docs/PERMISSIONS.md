@@ -195,13 +195,20 @@ The memory under `.agent/` reaches later sessions' prompts, so only the memory t
 
 For `bash` this is the shell classifier again: a tripwire, not a wall. A `cd` or `pushd` into `.agent` counts as a write. What the classifier cannot see is caught after the fact:
 
-### Verified after every tool call
+### The integrity manifest
 
-The harness keeps a manifest of the **memory files** and of the **instruction files** (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md` at the workspace root, `.agents/skills/`, `.claude/skills/`, `.atrox/`): kind, SHA-256 and the bytes, on the host. After every tool call that ran it compares the disk with it (`atrox.safety.integrity`), so `git pull`, `git checkout`, `git apply`, `patch`, `tar x`, `cp -r staging/. .`, a script, a planted symbolic link or a `cd` trick are seen whatever the command looked like.
+The harness keeps a **manifest** of the memory files and of the instruction files (every `AGENTS.md`, `CLAUDE.md` and `GEMINI.md` in the workspace, within the bounds the instruction loader uses, plus `.agents/skills/`, `.claude/skills/` and `.atrox/`): kind, SHA-256 and the bytes. It is kept on the host under the ATROX home (`integrity/<workspace id>/`), outside the workspace and the container (`atrox.safety.integrity`).
 
-- A **memory file** changed by anything but the memory tools and the harness is restored at once from the manifest, reported as a `warning` (`integrity.restored`), audited (`integrity.restored`), and the session is tainted (`tampering`). No rule, mode or `relax` entry permits it.
-- An **instruction file** changed by `write`/`edit` for a path it named (the policy asked you first) is kept. Any other change is put before you at the end of the tool step (`approval.requested` with kind `file_change`); without your approval (deny, timeout, interrupt, a headless run, a tainted session without a person's answer) it is restored.
-- What you change between turns is yours: the manifest is taken again when a turn starts. A file over 8 MiB is watched by its hash only and cannot be restored (`integrity.unrestorable`, and the session is tainted). Nested `AGENTS.md` files below the root are guarded by the policy, not by the manifest. With guardrails off nothing is verified.
+**It changes only with bytes a trusted writer reports.** The memory layer tells it the exact bytes of every write: a note `memory_write` saved, the action-log line the harness appended, the handoff, the index. Nothing is taken because "it is on disk now", and no tool call makes a change its own (a note planted by a background job while `memory_search` ran stays foreign). For instruction files, two more cases count: `write`/`edit` writing the path it named (the policy asked you first), and a change you approve.
+
+**Everything else is a foreign change, whenever it is seen:**
+
+- **At session start**, before anything is loaded into the prompt, the files are compared with the stored manifest. Memory changed since then (by a job that outlived its session, or another program) is restored and reported. An instruction file changed since then is restored if a tainted session used the workspace since the manifest was last marked clean. Otherwise it is kept as your own edit and reported (`integrity.changed`). The first session in a workspace takes the files as they are.
+- **Before every tool runs, after every tool call, when a turn starts and before a compaction**, memory changes are restored at once, reported (`warning` `integrity.restored`), audited, and they taint the session (`tampering`). Instruction changes are put before you at the end of the tool step (`approval.requested` with kind `file_change`, the `payload` carries a `diff`). Without your approval (deny, timeout, interrupt, a headless run, a tainted session without a person's answer) they are restored. What you approve is exactly what you were shown.
+
+So `git pull`, `git checkout`, `git apply`, `patch`, `tar x`, `cp -r staging/. .`, a script, a planted symbolic link, a `cd` trick or a background job are seen, whatever the command looked like and whenever the job writes.
+
+Limits: changes are seen at those points, not prevented. A file over 8 MiB is watched by its hash only and cannot be restored (`integrity.unrestorable`, and the session is tainted). Two sessions in the same workspace at once share the manifest. With guardrails off nothing is enforced and the manifest follows the disk.
 
 Read-only mounts of these paths inside the container (planned with the sandbox hardening) will make the first line of defence a wall as well.
 

@@ -528,10 +528,11 @@ class ProgressFile:
             merged = merge_entry(previous, entry, self._limits)
             others = [item for item in existing if item.session != entry.session]
             keep = max(self._limits.progress_sessions - 1, 0)
+            target = self._dir.path(PROGRESS_FILE)
+            text = render_progress((merged, *others[:keep]))
             try:
-                atomic_write_text(
-                    self._dir.path(PROGRESS_FILE), render_progress((merged, *others[:keep]))
-                )
+                atomic_write_text(target, text)
             except OSError as exc:
                 raise MemoryStoreError(f"cannot write {AGENT_DIR}/{PROGRESS_FILE}: {exc}") from exc
+            self._dir.wrote(target, text.encode("utf-8"))
         return merged, tuple(others[keep:])
