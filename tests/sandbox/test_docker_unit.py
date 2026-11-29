@@ -1,8 +1,10 @@
 """DockerBackend and the compose helpers against a simulated docker CLI (no Docker)."""
 
 import asyncio
+import json
 import os
 import re
+import shlex
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -56,6 +58,12 @@ class DockerSim:
     status: str = "absent"
     label_project: str | None = None
     label_workspace: str | None = None
+    # The `atrox.config` label a container started by `running()` carries; the
+    # fixture sets it to what the backend asks for, so such a container is adopted.
+    matching_config: str = ""
+    label_config: str | None = None
+    container_id: int = 0
+    overrides: list[dict[str, object]] = field(default_factory=list)
     on_exec: Callable[[ProcessCall], ProcessResult] | None = None
     compose_failure: ProcessResult | None = None
     daemon_down: bool = False
@@ -67,9 +75,12 @@ class DockerSim:
     def __post_init__(self) -> None:
         self.runner = ScriptedProcessRunner(self._handle)
 
-    def running(self) -> "DockerSim":
+    def running(self, config: str | None = None) -> "DockerSim":
+        if self.status == "absent":
+            self.container_id += 1
         self.status = "running"
         self.label_project, self.label_workspace = self.project, self.workspace
+        self.label_config = config if config is not None else self.matching_config
         return self
 
     @property
@@ -111,6 +122,8 @@ class DockerSim:
             self.label_project or "",
             "atrox-sandbox:latest",
             self.label_workspace or "",
+            f"id{self.container_id}",
+            self.label_config or "",
         )
         return ProcessResult(exit_code=0, stdout=("\t".join(fields) + "\n").encode())
 
@@ -121,7 +134,14 @@ class DockerSim:
             return self.compose_failure
         verb = next(arg for arg in call.argv if arg in {"up", "stop", "down", "build"})
         if verb == "up":
-            self.running()
+            # Like compose: a container whose configuration differs is recreated.
+            override = json.loads(call.stdin or b"{}")
+            self.overrides.append(override)
+            labels = override["services"]["sandbox"]["labels"]
+            if self.status == "absent" or self.label_config != labels["atrox.config"]:
+                self.container_id += 1
+            self.status = "running"
+            self.running(labels["atrox.config"])
         elif verb == "stop":
             self.status = "exited"
         elif verb == "down":
@@ -135,8 +155,9 @@ def config(tmp_path: Path) -> SandboxConfig:
 
 
 @pytest.fixture
-def sim(tmp_path: Path) -> DockerSim:
-    return DockerSim(workspace=tmp_path.resolve().as_posix())
+def sim(tmp_path: Path, config: SandboxConfig) -> DockerSim:
+    wanted = compose_project(config, protect_host_paths=True).config_digest
+    return DockerSim(workspace=tmp_path.resolve().as_posix(), matching_config=wanted)
 
 
 def _backend(
@@ -1083,3 +1104,122 @@ async def test_control_call_that_hangs_is_a_sandbox_error(
     sim.on_exec = lambda call: ProcessResult(exit_code=-1, timed_out=True)
     with pytest.raises(SandboxError, match="did not answer"):
         await _backend(config, sim).list_jobs()
+
+
+# --- configuration changes, protected paths, long commands (issues #23, #39) ------------
+
+
+async def test_a_container_with_another_configuration_is_stopped_then_recreated(
+    config: SandboxConfig, sim: DockerSim
+) -> None:
+    sim.running(config="something-else")
+    backend = _backend(config, sim)
+    reasons: list[str | None] = []
+    backend.subscribe(lambda old, new, reason: reasons.append(reason))
+
+    await backend.ensure_running()
+
+    verbs = [next(a for a in call if a in {"up", "stop"}) for call in sim.compose_calls]
+    assert verbs == ["stop", "up"]
+    assert "-" not in sim.compose_calls[0]  # the stop needs no generated override
+    assert sim.compose_calls[1][-5:-3] == ("-f", "-")
+    assert reasons == ["ensure_running", "recreated container (configuration changed)"]
+
+
+async def test_changing_the_guardrails_mode_recreates_the_container(
+    config: SandboxConfig, sim: DockerSim, tmp_path: Path
+) -> None:
+    (tmp_path / ".vscode").mkdir()
+    on = DockerBackend(config, runner=sim.runner, assets=assets_dir())
+    await on.ensure_running()
+    first = sim.container_id
+    volumes = sim.overrides[-1]["services"]["sandbox"]["volumes"]  # type: ignore[index]
+    assert [volume["target"] for volume in volumes] == ["/workspace/.vscode"]
+
+    off = DockerBackend(config, runner=sim.runner, assets=assets_dir(), protect_host_paths=False)
+    await off.ensure_running()
+
+    assert sim.container_id == first + 1
+    assert "volumes" not in sim.overrides[-1]["services"]["sandbox"]  # type: ignore[index]
+    # And the same mode again adopts the container.
+    again = DockerBackend(config, runner=sim.runner, assets=assets_dir(), protect_host_paths=False)
+    await again.ensure_running()
+    assert sim.container_id == first + 1
+
+
+async def test_put_file_to_a_protected_path_is_written_on_the_host(
+    config: SandboxConfig, sim: DockerSim, tmp_path: Path
+) -> None:
+    backend = _backend(config, sim)
+
+    await backend.put_file(".github/workflows/ci.yml", b"on: push\n")
+    await backend.put_file("/workspace/.agent/MEMORY.md", b"# Memory\n")
+
+    assert (tmp_path / ".github" / "workflows" / "ci.yml").read_bytes() == b"on: push\n"
+    assert (tmp_path / ".agent" / "MEMORY.md").read_bytes() == b"# Memory\n"
+    assert sim.runner.calls == []  # no container needed
+
+    off = DockerBackend(config, runner=sim.runner, assets=assets_dir(), protect_host_paths=False)
+    await off.put_file(".github/workflows/ci.yml", b"x")
+    assert sim.execs[-1].argv[-1] == "/workspace/.github/workflows/ci.yml"
+
+
+async def test_put_file_explains_a_read_only_mount_and_refuses_links_out(
+    config: SandboxConfig, sim: DockerSim
+) -> None:
+    backend = _backend(config, sim)
+    sim.on_exec = lambda call: ProcessResult(
+        exit_code=1, stderr=b"mv: cannot move: Read-only file system\n"
+    )
+    with pytest.raises(SandboxError, match="read-only in the sandbox"):
+        await backend.put_file("nested/.vscode/x", b"")
+    probes = len(sim.probes)
+    sim.on_exec = lambda call: ProcessResult(
+        exit_code=5, stderr=b"atrox: a resolves to /etc/a, outside the workspace\n"
+    )
+    with pytest.raises(SandboxError, match="outside the workspace"):
+        await backend.put_file("a", b"")
+    with pytest.raises(SandboxError, match="outside the workspace"):
+        await backend.get_file("a")
+    assert len(sim.probes) == probes  # exit 5 is the script's own answer, not a docker failure
+    assert "realpath -m" in sim.execs[-1].argv[-4]
+
+
+async def test_a_long_command_is_staged_in_a_file(config: SandboxConfig, sim: DockerSim) -> None:
+    backend = _backend(config, sim)
+    script = "echo " + "x" * 40_000
+
+    await backend.run(script)
+
+    stage, run = sim.execs[-2], sim.execs[-1]
+    assert stage.stdin == script.encode()
+    path = stage.argv[-1]
+    assert path.startswith("/tmp/.atrox-exec/")
+    assert run.argv[-2:] == ("bash", path)
+    assert sum(len(arg) for arg in run.argv) < 2000
+    assert "ATROX_EXEC_ID=ID1" in run.argv
+
+    long_argv = ["printf", "%s", "y" * 40_000]
+    await backend.run(long_argv)
+    assert sim.execs[-2].stdin == shlex.join(long_argv).encode()
+
+    await backend.run("echo short")
+    assert sim.execs[-1].argv[-1] == "echo short"
+
+
+async def test_a_failed_staging_is_a_sandbox_error(config: SandboxConfig, sim: DockerSim) -> None:
+    sim.on_exec = lambda call: ProcessResult(exit_code=1, stderr=b"No space left on device")
+    with pytest.raises(SandboxError, match="No space left"):
+        await _backend(config, sim).run("x" * 40_000)
+
+
+async def test_reasons_for_starting_a_stopped_container(
+    config: SandboxConfig, sim: DockerSim
+) -> None:
+    sim.running()
+    sim.status = "exited"
+    backend = _backend(config, sim)
+    reasons: list[str | None] = []
+    backend.subscribe(lambda old, new, reason: reasons.append(reason))
+    await backend.ensure_running()
+    assert reasons[-1] == "started existing container"

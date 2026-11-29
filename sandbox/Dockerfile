@@ -1,4 +1,7 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+# (The build frontend above is pinned by digest like the base image; it must stay the
+# first line. To update: `docker buildx imagetools inspect docker/dockerfile:1`.)
+#
 # The ATROX sandbox image: the machine the agent works on.
 #
 # Everything the agent runs happens in a container made from this image, as the
@@ -15,7 +18,11 @@
 ARG BASE_IMAGE=ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
 FROM ${BASE_IMAGE}
 
+# Node.js release and the SHA-256 of its tarball per architecture, copied from that
+# release's SHASUMS256.txt. Update the three together.
 ARG NODE_VERSION=24.22.3
+ARG NODE_SHA256_AMD64=4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb
+ARG NODE_SHA256_ARM64=6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c
 ARG ATROX_UID=1000
 ARG ATROX_GID=1000
 
@@ -58,23 +65,23 @@ RUN apt-get update \
         zip \
     && rm -rf /var/lib/apt/lists/*
 
-# Node.js: the official binary build, pinned and checked against the published SHA-256
-# list (Ubuntu's own package is several major versions behind).
+# Node.js: the official binary build, checked against the SHA-256 pinned above (not
+# against a checksum list fetched from the same server). Ubuntu's own package is
+# several major versions behind.
 RUN set -eux; \
     arch="$(dpkg --print-architecture)"; \
     case "${arch}" in \
-        amd64) node_arch=x64 ;; \
-        arm64) node_arch=arm64 ;; \
+        amd64) node_arch=x64; sha256="${NODE_SHA256_AMD64}" ;; \
+        arm64) node_arch=arm64; sha256="${NODE_SHA256_ARM64}" ;; \
         *) echo "unsupported architecture: ${arch}" >&2; exit 1 ;; \
     esac; \
     tarball="node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"; \
     cd /tmp; \
     curl -fsSLO --retry 5 --retry-all-errors "https://nodejs.org/dist/v${NODE_VERSION}/${tarball}"; \
-    curl -fsSLO --retry 5 --retry-all-errors "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt"; \
-    grep " ${tarball}\$" SHASUMS256.txt | sha256sum -c -; \
+    echo "${sha256}  ${tarball}" | sha256sum -c -; \
     tar -xJf "${tarball}" -C /usr/local --strip-components=1 --no-same-owner \
         --exclude="*/CHANGELOG.md" --exclude="*/README.md" --exclude="*/LICENSE"; \
-    rm -f "${tarball}" SHASUMS256.txt; \
+    rm -f "${tarball}"; \
     node --version; \
     npm --version
 

@@ -113,15 +113,22 @@ async def sandbox_up(
     *,
     build: bool = False,
     replace: bool = False,
+    guardrails: bool = True,
 ) -> ContainerInfo:
     """Create and start the sandbox container, building the image if it is missing.
+
+    With ``guardrails`` on, the files the host runs are mounted read-only, as a
+    session would do; pass the configured guardrails mode so that a later session
+    adopts the container instead of recreating it.
 
     Raises:
         SandboxError: If Docker is not usable or the container cannot be started.
     """
     runner = runner if runner is not None else AsyncioProcessRunner()
     await check_docker(runner)
-    return await compose_up(config, runner=runner, build=build, replace=replace)
+    return await compose_up(
+        config, runner=runner, build=build, replace=replace, protect_host_paths=guardrails
+    )
 
 
 async def sandbox_down(

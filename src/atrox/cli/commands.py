@@ -500,21 +500,33 @@ async def sandbox_command(invocation: Invocation, runtime: Runtime, console: Con
         )
         return _USAGE
     try:
-        return await _sandbox_action(invocation, runtime, console, config)
+        guardrails = settings.loaded.config.guardrails.enabled
+        return await _sandbox_action(invocation, runtime, console, config, guardrails=guardrails)
     except AtroxError as exc:
         console.error(str(exc))
         return _PROBLEM
 
 
 async def _sandbox_action(
-    invocation: Invocation, runtime: Runtime, console: Console, config: SandboxConfig
+    invocation: Invocation,
+    runtime: Runtime,
+    console: Console,
+    config: SandboxConfig,
+    *,
+    guardrails: bool,
 ) -> int:
     runner = runtime.wiring.runner if runtime.wiring is not None else None
     name = container_name_for(config)
     action = invocation.command.removeprefix("sandbox.")
     if action == "up":
         console.err(f"atrox: starting {name} (builds the image first if it is missing)")
-        info = await sandbox_up(config, runner, build=invocation.build, replace=invocation.replace)
+        info = await sandbox_up(
+            config,
+            runner,
+            build=invocation.build,
+            replace=invocation.replace,
+            guardrails=guardrails,
+        )
         console.line(f"{info.name}: {info.status} ({info.image})")
         return _OK
     if action == "down":
