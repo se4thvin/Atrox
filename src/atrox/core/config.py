@@ -703,9 +703,11 @@ class PermissionsConfig(ProjectPermissions):
             session denies whatever this says.
         trusted_sources: Tool-name patterns (``mcp__docs__*``, ``web_fetch``)
             whose output does not taint the session (``atrox.safety.taint``).
-        workspace: ``untrusted`` makes every session in the workspace tainted
-            from the start (someone else's repository); ``trusted`` (default)
-            does not.
+        workspace: Whether sessions in the workspace start tainted
+            (``atrox.safety.taint``). ``auto`` (default) follows project trust:
+            a workspace the user has not trusted (``atrox trust``,
+            ``--trust-project``) starts tainted. ``trusted`` and ``untrusted``
+            override that.
     """
 
     mode: Literal["default", "accept-edits", "plan"] = "default"
@@ -713,7 +715,7 @@ class PermissionsConfig(ProjectPermissions):
     trusted_hosts: tuple[str, ...] = ()
     unattended: Literal["deny", "allow"] = "deny"
     trusted_sources: tuple[str, ...] = ()
-    workspace: Literal["trusted", "untrusted"] = "trusted"
+    workspace: Literal["auto", "trusted", "untrusted"] = "auto"
 
 
 class PathsConfig(_Section):

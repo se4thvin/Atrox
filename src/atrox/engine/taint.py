@@ -3,7 +3,11 @@
 Taint itself (which tools' output is untrusted, the one-way state, the
 ``session.tainted`` event) belongs to ``atrox.safety.taint``; the policy gate reads
 it there. The loop only knows the :class:`SessionTaint` protocol, which
-``atrox.safety.TaintTracker`` satisfies, and does three things with it:
+``atrox.safety.TaintTracker`` satisfies, and does four things with it:
+
+* **When the session starts** (``session.started``), :meth:`SessionTaint.announce`
+  publishes a taint the session starts with (a resumed tainted session, an
+  untrusted workspace), whatever approval gate is installed.
 
 * **After every tool call that ran**, before its result is appended to the
   history, :meth:`SessionTaint.observe` gets the tool's name (for a ``call_tool``
@@ -39,6 +43,10 @@ class SessionTaint(Protocol):
         self, tool: str, arguments: Mapping[str, Any], *, tool_call_id: str | None = None
     ) -> TaintSource | None:
         """Take note of a tool call that ran; return the taint it brings, if any."""
+        ...
+
+    def announce(self) -> None:
+        """Publish a taint the session started with; does nothing the second time."""
         ...
 
     def when_tainted(self, listener: Callable[[TaintSource], None]) -> None:

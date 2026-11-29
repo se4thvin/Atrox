@@ -378,6 +378,7 @@ class Session:
         wiring: Wiring,
         project_permissions: ProjectPermissions | None = None,
         responder: ApprovalResponder | None = None,
+        workspace_trusted: bool = False,
     ) -> None:
         """Remember what to build. Use :func:`build_session` instead."""
         self._project_permissions: Final[ProjectPermissions | None] = project_permissions
@@ -387,6 +388,7 @@ class Session:
         self._config: Final[AtroxConfig] = config
         self._resume: Final[SessionId | None] = resume
         self._ignored: Final[tuple[IgnoredSetting, ...]] = tuple(ignored)
+        self._workspace_trusted: Final[bool] = workspace_trusted
         self._env: Final[Mapping[str, str]] = env
         self._extensions: Final[tuple[Extension, ...]] = tuple(extensions)
         self._wiring: Final[Wiring] = wiring
@@ -792,13 +794,14 @@ class Session:
     ) -> TaintTracker:
         """Build the session's taint tracker (``atrox.safety.taint``).
 
-        A stored session that was tainted stays tainted; a session in a workspace
-        the user marked untrusted (``permissions.workspace``) starts tainted.
+        A stored session that was tainted stays tainted. A session in a workspace
+        the user has not trusted starts tainted (``permissions.workspace`` =
+        ``auto``), or as ``permissions.workspace`` says.
         """
         sources = TaintSources(config.permissions.trusted_sources)
         initial = stored.taint.source if stored is not None and stored.taint else None
         inherited = initial is not None
-        if initial is None and config.permissions.workspace == "untrusted":
+        if initial is None and self._workspace_untrusted(config):
             initial = TaintSources.workspace(str(self.workspace))
         return TaintTracker(
             sources,
@@ -808,6 +811,12 @@ class Session:
             initial=initial,
             inherited=inherited,
         )
+
+    def _workspace_untrusted(self, config: AtroxConfig) -> bool:
+        setting = config.permissions.workspace
+        if setting == "auto":
+            return not self._workspace_trusted
+        return setting == "untrusted"
 
     def _audit_log(self) -> AuditLog:
         return AuditLog(
@@ -857,6 +866,19 @@ class Session:
                 key=setting.key,
                 source=setting.source,
                 reason=setting.reason,
+            )
+        if (
+            config.guardrails.enabled
+            and config.permissions.workspace == "auto"
+            and not self._workspace_trusted
+        ):
+            self._note(
+                "taint.untrusted_workspace",
+                "this workspace is not trusted, so the session starts tainted: every "
+                "outward-facing or host-executed action needs your approval each time "
+                "(denied in a headless run) and memory writes go to .agent/inbox/. "
+                f"If you trust this project, run `atrox trust {self.workspace}`.",
+                workspace=str(self.workspace),
             )
         host = config.sandbox.backend == "host" and self._wiring.backend is None
         if not config.guardrails.enabled:
@@ -1145,6 +1167,7 @@ def build_session(  # noqa: PLR0913 - independent keyword options
     wiring: Wiring | None = None,
     project_permissions: ProjectPermissions | None = None,
     responder: ApprovalResponder | None = None,
+    workspace_trusted: bool = False,
 ) -> Session:
     """Describe a session for ``config``; nothing is opened until it is started.
 
@@ -1165,6 +1188,10 @@ def build_session(  # noqa: PLR0913 - independent keyword options
         responder: Puts approval requests before a person (the TUI). ``None``
             for a run where nobody can be asked: what needs approval is then
             denied, or approved if ``permissions.unattended`` says so.
+        workspace_trusted: Whether the user trusts the workspace (``atrox trust``,
+            ``--trust-project``). With ``permissions.workspace = "auto"`` an
+            untrusted workspace starts every session tainted
+            (``atrox.safety.taint``); the default is the safe answer.
 
     Returns:
         The session, in state ``NEW``. ``await session.start()`` wires it.
@@ -1179,6 +1206,7 @@ def build_session(  # noqa: PLR0913 - independent keyword options
         wiring=wiring if wiring is not None else Wiring(),
         project_permissions=project_permissions,
         responder=responder,
+        workspace_trusted=workspace_trusted,
     )
 
 

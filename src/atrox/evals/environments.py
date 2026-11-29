@@ -110,7 +110,11 @@ class SandboxEnvironment:
     def session(self, task: EvalTask, workspace: Path, config: AtroxConfig) -> Session:
         """Return the session ``atrox -p`` would build for ``workspace``."""
         del task
-        return build_session(config, workspace=workspace, env=self._env, wiring=self._wiring)
+        # The workspace is a fresh copy of the suite's own fixture, not someone
+        # else's repository: it does not start the session tainted.
+        return build_session(
+            config, workspace=workspace, env=self._env, wiring=self._wiring, workspace_trusted=True
+        )
 
     async def dispose(self, workspace: Path, config: AtroxConfig) -> None:
         """Remove the workspace's sandbox container and its package volume."""
@@ -190,7 +194,9 @@ class ReplayEnvironment:
         shell = _ReplayShell(replay.expect)
         fakes = fake_wiring(*scripts, files=_fixture_files(task.fixture), shell=shell)
         shell.files = fakes.sandbox.backend.files
-        return build_session(config, workspace=workspace, env={}, wiring=fakes.wiring)
+        return build_session(
+            config, workspace=workspace, env={}, wiring=fakes.wiring, workspace_trusted=True
+        )
 
     async def dispose(self, workspace: Path, config: AtroxConfig) -> None:
         """Nothing lives outside the process."""

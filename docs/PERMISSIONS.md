@@ -153,15 +153,17 @@ A session is **tainted** once untrusted content has entered its context: text th
 | `bash` | Only when the command fetches content from another machine (`curl`, `wget`, HTTPie, `git clone`/`fetch`/`pull`/`submodule`, `gh`/`glab`/`hub`, `ssh`, `scp`, `rsync` from a remote, `nc`, `/dev/tcp/...`), or when the line cannot be read with confidence (what it runs is then unknown). |
 | An MCP tool (`mcp__<server>__<tool>`) | Yes, unless you mark it trusted. |
 | Web and fetch tools, and any tool ATROX does not know | Yes, unless you mark it trusted. |
-| The workspace itself | When you set `permissions.workspace = "untrusted"` (someone else's repository: its files, `AGENTS.md` and skills are its author's words), every session there is tainted from the start. |
+| The workspace itself | A workspace you have not trusted taints every session in it from the start: its files, `AGENTS.md` and skills are someone else's words. Trust is the same as for the project config: `atrox trust [DIR]` (also for a project without `.atrox/config.toml`; it holds while that file stays as it is) or `--trust-project` for one run. `permissions.workspace` overrides it. |
 
 Mark sources trusted in **your** config (no project file can, trusted or not):
 
 ```toml
 [permissions]
 trusted_sources = ["mcp__docs__*", "web_fetch"]   # tool-name patterns; * and ? are wildcards
-workspace = "trusted"                              # or "untrusted"
+workspace = "auto"                                 # auto (follow `atrox trust`) | trusted | untrusted
 ```
+
+A session in an untrusted workspace starts with a warning (code `taint.untrusted_workspace`) that suggests `atrox trust`; a headless run also prints it on standard error.
 
 **What changes in a tainted session** (guardrails on):
 

@@ -29,9 +29,10 @@ harness does not know
 
 The user marks sources trusted with ``permissions.trusted_sources`` in their own
 config: tool-name patterns such as ``mcp__docs__*`` (one server) or ``web_fetch``.
-No project file can, trusted or not. ``permissions.workspace = "untrusted"`` makes
-every session in the workspace tainted from the start (a repository from someone
-else: its files, ``AGENTS.md`` and skills are its author's words).
+No project file can, trusted or not. A workspace the user has not trusted
+(``atrox trust``, ``--trust-project``) taints every session in it from the start:
+its files, ``AGENTS.md`` and skills are someone else's words.
+``permissions.workspace = "trusted"`` or ``"untrusted"`` overrides that.
 
 **One-way.** :class:`TaintTracker` holds a :class:`~atrox.core.StateMachine` with
 the states ``clean`` and ``tainted``, and ``tainted`` has no way out. Nothing
@@ -233,7 +234,7 @@ class TaintSources:
         return TaintSource(
             TaintKind.WORKSPACE,
             workspace,
-            "the workspace is marked untrusted: its files are someone else's words",
+            "the workspace is not trusted (`atrox trust`): its files are someone else's words",
         )
 
 
@@ -393,8 +394,9 @@ class TaintTracker:
     def announce(self) -> None:
         """Publish and audit a taint the session started with; call once at session start.
 
-        The policy gate calls it with its own start-up announcement, so it follows
-        ``session.started``. Does nothing for a session that started clean.
+        The engine calls it right after ``session.started``; the policy gate calls
+        it with its own start-up announcement too, for callers without the engine.
+        Only the first call publishes. Does nothing for a session that started clean.
         """
         while self._unannounced:
             source, inherited = self._unannounced.pop(0)

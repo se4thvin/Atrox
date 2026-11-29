@@ -779,6 +779,11 @@ class Agent:
                 resumed=self._resumed,
             )
         )
+        if self._deps.taint is not None:
+            # A session tainted from the start says so right after it starts,
+            # whichever approval gate is installed (the policy gate's own call is
+            # then a no-op).
+            self._deps.taint.announce()
         memory = self._deps.memory
         if memory is not None:
             for problem in memory.startup_problems():

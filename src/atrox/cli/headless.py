@@ -182,6 +182,18 @@ async def run_headless(invocation: Invocation, runtime: Runtime, console: Consol
         # In text mode the renderer shows the session's own warning; the user of a
         # JSONL consumer deserves to see it too.
         console.err("atrox: GUARDRAILS OFF: no approval prompts and no policy checks.")
+    if (
+        config.guardrails.enabled
+        and config.permissions.workspace == "auto"
+        and not settings.workspace_trusted
+        and not text_mode
+    ):
+        # The session's own warning says the same; in text mode the renderer shows it.
+        console.err(
+            "atrox: this workspace is not trusted, so the session starts tainted: actions "
+            "that always ask are denied here and memory writes go to .agent/inbox/. "
+            f"If you trust this project, run `atrox trust {settings.project_dir}`."
+        )
     task = asyncio.current_task()
     if task is None:  # pragma: no cover - a coroutine always runs in a task
         raise RuntimeError("run_headless must run in a task")
@@ -224,6 +236,7 @@ async def _run_job(
         env=runtime.env,
         wiring=runtime.wiring,
         project_permissions=settings.loaded.project_permissions,
+        workspace_trusted=settings.workspace_trusted,
         # Headless: nobody can be asked. What needs approval is denied with a
         # message telling the model so (`permissions.unattended` can change that).
         responder=None,

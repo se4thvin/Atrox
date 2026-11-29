@@ -15,6 +15,8 @@ def make_config(tmp_path: Path, **sections: Any) -> AtroxConfig:
     merged: dict[str, Any] = {
         "paths": {"home": str(tmp_path / "home")},
         "provider": {"model": MODEL},
+        # Tests of other things run in a trusted workspace; the taint tests say so.
+        "permissions": {"workspace": "trusted"},
     }
     for name, value in sections.items():
         merged[name] = {**merged.get(name, {}), **value}

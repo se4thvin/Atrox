@@ -51,7 +51,12 @@ class Cli:
         return self.tmp_path / "home"
 
     def runtime(self) -> Runtime:
-        env = {"ATROX_PATHS__HOME": str(self.home), "ATROX_PROVIDER__MODEL": "qwen3-test"}
+        env = {
+            "ATROX_PATHS__HOME": str(self.home),
+            "ATROX_PROVIDER__MODEL": "qwen3-test",
+            # Tests of other things run in a trusted workspace; the taint tests say so.
+            "ATROX_PERMISSIONS__WORKSPACE": "trusted",
+        }
         env.update(self.env)
         return Runtime(
             env=env,

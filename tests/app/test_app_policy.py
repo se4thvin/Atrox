@@ -7,10 +7,10 @@ from typing import Any
 import pytest
 from app_fixtures import make_config, make_workspace
 
-from atrox.app import build_session
+from atrox.app import Contribution, SessionParts, build_session
 from atrox.app.testing import fake_wiring
 from atrox.core import ConfigError, FakeClock, ProjectPermissions
-from atrox.engine import SessionStore
+from atrox.engine import AllowAll, SessionStore
 from atrox.events import PolicyModeChanged, SessionTainted, ToolCallApproved, ToolCallDenied
 from atrox.providers.fake import RawToolCall, response
 from atrox.safety import (
@@ -176,3 +176,47 @@ async def test_an_untrusted_workspace_taints_the_session_and_its_file(tmp_path: 
     assert [(e.source_kind, e.inherited) for e in tainted] == [("workspace", True)]
     denied = [e for e in seen if isinstance(e, ToolCallDenied)]
     assert "untrusted content" in denied[0].reason
+
+
+@pytest.mark.parametrize("trusted", [False, True])
+async def test_the_workspace_default_follows_project_trust(tmp_path: Path, trusted: bool) -> None:
+    config = make_config(tmp_path, permissions={"workspace": "auto"})
+    session = build_session(
+        config,
+        workspace=make_workspace(tmp_path),
+        wiring=fake_wiring(response("Hi.")).wiring,
+        workspace_trusted=trusted,
+    )
+    async with session:
+        events = session.subscribe(name="test", maxsize=10_000)
+        await session.run("hello")
+        seen = [envelope.event for envelope in events.drain()]
+    codes = [n.code for n in session.notices]
+    tainted = [e for e in seen if isinstance(e, SessionTainted)]
+    if trusted:
+        assert ("taint.untrusted_workspace" in codes, tainted) == (False, [])
+    else:
+        assert "taint.untrusted_workspace" in codes
+        assert [e.source_kind for e in tainted] == ["workspace"]
+
+
+async def test_a_session_tainted_from_the_start_is_announced_with_any_gate(
+    tmp_path: Path,
+) -> None:
+    async def own_gate(parts: SessionParts) -> Contribution:
+        return Contribution(approval=AllowAll())
+
+    config = make_config(tmp_path, permissions={"workspace": "untrusted"})
+    session = build_session(
+        config,
+        workspace=make_workspace(tmp_path),
+        extensions=[own_gate],
+        wiring=fake_wiring(response("Hi.")).wiring,
+    )
+    async with session:
+        assert session.policy is None
+        events = session.subscribe(name="test", maxsize=10_000)
+        await session.run("hello")
+        seen = [envelope.event.type for envelope in events.drain()]
+    assert "session.tainted" in seen
+    assert seen.index("session.started") < seen.index("session.tainted")
