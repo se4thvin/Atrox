@@ -59,10 +59,12 @@ from atrox.cli.console import Console
 from atrox.cli.render import JsonlRenderer, TextRenderer
 from atrox.cli.runtime import Runtime, Settings, load_settings
 from atrox.core import (
+    AtroxConfig,
     AtroxError,
     ConfigError,
     FileLockedError,
     IdGenerator,
+    LoadedConfig,
     ProviderError,
     SandboxError,
     SessionError,
@@ -70,6 +72,7 @@ from atrox.core import (
     SubscriberOverflowError,
     SystemClock,
 )
+from atrox.core.config import SOURCE_DEFAULT
 from atrox.engine import TurnResult
 from atrox.events import Envelope, ErrorEvent, Subscription, encode
 
@@ -191,13 +194,30 @@ async def run_headless(invocation: Invocation, runtime: Runtime, console: Consol
         restore()
 
 
+def headless_config(loaded: LoadedConfig) -> AtroxConfig:
+    """Return the configuration of a headless run: ``accept-edits`` unless a mode was chosen.
+
+    Nobody can be asked in a headless run, so a question is a denial, and the
+    ``default`` mode's question before every file edit would make ``-p`` unable to
+    edit files. A headless run therefore lets edits inside the workspace through
+    unless the user picked a mode (user config, environment or ``--permission-mode``;
+    an explicit ``default`` is respected). Everything that always asks (pushes,
+    host-executed files, outward tools) is still denied with a message.
+    """
+    config = loaded.config
+    if loaded.sources.get("permissions.mode", SOURCE_DEFAULT) != SOURCE_DEFAULT:
+        return config
+    permissions = config.permissions.model_copy(update={"mode": "accept-edits"})
+    return config.model_copy(update={"permissions": permissions})
+
+
 async def _run_job(
     job: _Job, invocation: Invocation, runtime: Runtime, console: Console, interrupts: _Interrupts
 ) -> int:
     """Start the session, run the turn, close the session; return the exit code."""
     settings = job.settings
     session = build_session(
-        settings.loaded.config,
+        headless_config(settings.loaded),
         workspace=settings.workspace,
         resume=job.resume,
         ignored=settings.loaded.ignored,

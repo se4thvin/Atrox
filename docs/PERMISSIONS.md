@@ -27,7 +27,11 @@ A denial goes back to the model as the result of the call, with the reason. Afte
 | `accept-edits` | As `default`, but file edits inside the workspace run without asking. |
 | `plan` | Read-only tools only. Everything else is denied, so the model presents a plan. |
 
-Set it in the user config (`permissions.mode`), with `ATROX_PERMISSIONS__MODE`, with `atrox --permission-mode MODE`, or at run time. Every change is a `policy.mode_changed` event and an audit record.
+Set it in the user config (`permissions.mode`), with `ATROX_PERMISSIONS__MODE`, with `atrox --permission-mode MODE`, or at run time.
+
+**Headless runs (`atrox -p`) use `accept-edits` unless you set a mode** in one of those places (an explicit `default` is respected). Nobody can answer a question there, and `default` would turn every file edit into a denial. Edits inside the workspace run; everything that always asks (pushes, host-executed files, outward tools) is still denied with a message. Interactive sessions start in `default`.
+
+ Every change is a `policy.mode_changed` event and an audit record.
 
 ## Configuration
 
@@ -148,6 +152,6 @@ Every decision is appended to the hash-chained audit log under the ATROX home: t
 
 The shell analysis reads text; it does not run a shell. It asks about what it does not understand, but some things it cannot see at all: an alias defined in a file, a script file (`bash push.sh`, `make push`), code in another language (`python -c "subprocess.run(['git','push'])"`, `awk 'BEGIN{system(...)}'`), a path assembled inside such code, and what `git pull`, `git checkout`, `tar xf` or `unzip` put on disk. `curl -G -d` and `curl -H @file` send data in a GET, which the open network allows anyway. It makes the usual form of an outward action visible to you with its exact text. What contains a hijacked model is the sandbox, its network profile, and the absence of your credentials in it.
 
-In a headless run (`atrox -p`) nobody can be asked, so a question is a denial: the model is told that the action needs a person. Pick the mode the task needs (`--permission-mode accept-edits` for a run that edits files), add `allow` rules, or set `permissions.unattended = "allow"` if you accept every question unseen.
+In a headless run (`atrox -p`) nobody can be asked, so a question is a denial: the model is told that the action needs a person. To let the rest through, add `allow` rules, or set `permissions.unattended = "allow"` if you accept every question unseen.
 
 Path checks resolve symbolic links in the sandbox before deciding, but a link swapped in between the check and the write is not seen. Inside the container this gives the model nothing its shell does not already give it. With the host backend there is no container, so shell commands ask by default.

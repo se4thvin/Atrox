@@ -60,15 +60,7 @@ def test_text_mode_prints_a_transcript_and_exits_zero(tmp_path: Path) -> None:
     fakes = fake_wiring(*HELLO, shell=hello_shell)
     cli = Cli(tmp_path, wiring=fakes.wiring)
 
-    # In a headless run a question is a denial, so the edit needs its mode.
-    code = cli(
-        "-p",
-        "create hello.py, run it and tell me the output",
-        "--format",
-        "text",
-        "--permission-mode",
-        "accept-edits",
-    )
+    code = cli("-p", "create hello.py, run it and tell me the output", "--format", "text")
 
     assert code == EXIT_OK
     assert fakes.sandbox.text("hello.py") == 'print("hello")\n'

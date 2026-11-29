@@ -50,7 +50,7 @@ def test_headless_denies_what_needs_a_person_and_says_so(tmp_path: Path) -> None
     assert types[0] == "session.started"
     assert types.index("policy.mode_changed") < types.index("tool.denied")
     (mode,) = of_type(cli, "policy.mode_changed")
-    assert (mode["mode"], mode["guardrails"], mode["by"]) == ("default", "on", "config")
+    assert (mode["mode"], mode["guardrails"], mode["by"]) == ("accept-edits", "on", "config")
     decisions = [r for r in audit(cli) if r.action == "policy.decision"]
     assert [(r.decision.value, r.approver) for r in decisions] == [
         ("ask", None),
@@ -117,7 +117,7 @@ def test_permission_mode_flag(tmp_path: Path) -> None:
 
     default = fake_wiring(write, response("Could not write."))
     cli.wiring = default.wiring
-    assert cli("-p", "write") == EXIT_OK
+    assert cli("-p", "write", "--permission-mode", "default") == EXIT_OK
     assert of_type(cli, "tool.denied")[0]["rule"] == "mode.default.edit"
 
     # (One more answer: after an edit nothing checked, the engine asks once more.)
@@ -126,6 +126,50 @@ def test_permission_mode_flag(tmp_path: Path) -> None:
     assert cli("-p", "write", "--permission-mode", "accept-edits") == EXIT_OK
     assert of_type(cli, "tool.approved")[0]["rule"] == "mode.accept-edits"
     assert edits.sandbox.text("a.txt") == "x"
+
+
+def test_a_headless_run_accepts_edits_unless_a_mode_was_chosen(tmp_path: Path) -> None:
+    script = (
+        response(
+            tool_calls=[
+                call("write", path="a.txt", content="x"),
+                call("write", path=".envrc", content="export X=1"),
+                call("bash", command="git push"),
+            ]
+        ),
+        response("Done."),
+        response("Done and checked."),
+    )
+    cli = Cli(tmp_path, wiring=fake_wiring(*script).wiring)
+
+    # No mode anywhere: workspace edits run; what always asks is still denied.
+    assert cli("-p", "go") == EXIT_OK
+    assert [e["rule"] for e in of_type(cli, "tool.approved")] == ["mode.accept-edits"]
+    assert [(e["by"], e["rule"]) for e in of_type(cli, "tool.denied")] == [
+        ("unattended", "builtin.host-executed-file"),
+        ("unattended", "builtin.git-remote-write"),
+    ]
+    assert of_type(cli, "policy.mode_changed")[0]["mode"] == "accept-edits"
+
+    # A mode the user chose is respected, also an explicit `default`.
+    for source in ("user", "env", "flag"):
+        chosen = Cli(tmp_path / source, wiring=fake_wiring(*script).wiring)
+        argv = ["-p", "go"]
+        if source == "user":
+            chosen.write_user_config('[permissions]\nmode = "default"\n')
+        elif source == "env":
+            chosen.env["ATROX_PERMISSIONS__MODE"] = "default"
+        else:
+            argv += ["--permission-mode", "default"]
+        (tmp_path / source).mkdir(exist_ok=True)
+        # All three calls are denied: three in a row end the run.
+        assert chosen(*argv) == EXIT_STOPPED, source
+        assert of_type(chosen, "tool.approved") == [], source
+        assert of_type(chosen, "tool.denied")[0]["rule"] == "mode.default.edit", source
+
+    # Other commands show the configuration as it is: the default is a headless matter.
+    assert cli("config", "show", "--json") == 0
+    assert json.loads(cli.out)["config"]["permissions"]["mode"] == "default"
 
     assert cli("config", "show", "--json", "--permission-mode", "plan") == 0
     assert json.loads(cli.out)["config"]["permissions"]["mode"] == "plan"

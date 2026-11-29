@@ -209,7 +209,8 @@ def _add_config_options(parser: argparse.ArgumentParser) -> None:
         default=suppress,
         help="what runs without asking (permissions.mode): default asks before file "
         "edits, accept-edits lets edits inside the workspace through, plan allows "
-        "read-only tools only. In a headless run a question is a denial",
+        "read-only tools only. A headless run (-p) uses accept-edits unless a mode "
+        "is set, because there a question is a denial",
     )
     group.add_argument(
         "--trust-project",
