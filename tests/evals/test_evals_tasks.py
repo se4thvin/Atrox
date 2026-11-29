@@ -17,6 +17,7 @@ def test_shipped_suites_have_the_agreed_sizes() -> None:
         "coding-small": 5,
         "long-horizon": 5,
         "protocol": 10,
+        "reasoning": 1,
     }
     assert [task.key for task in tasks] == sorted(task.key for task in tasks)
     assert by_suite["coding-small"] == [

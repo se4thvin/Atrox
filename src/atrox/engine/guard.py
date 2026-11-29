@@ -42,6 +42,7 @@ __all__ = [
     "constrained_response_note",
     "empty_response_note",
     "loop_guard_note",
+    "reasoning_budget_note",
     "repetition_note",
     "resume_note",
     "truncated_response_note",
@@ -326,6 +327,15 @@ def truncated_response_note(*, reasoning_only: bool) -> str:
         f"{NOTE_PREFIX}Your last response was cut off by the output limit. Continue from "
         "where it stopped, and keep it short: call a tool for the next step, or finish "
         "your answer in a few sentences."
+    )
+
+
+def reasoning_budget_note() -> str:
+    """Tell the model that its last response thought for too long and was dropped."""
+    return (
+        f"{NOTE_PREFIX}Your last response spent too long thinking and was stopped before "
+        "any tool call or answer. Do not think at length. Act now: call one tool, or give "
+        "your final answer."
     )
 
 

@@ -1,0 +1,4 @@
+tags = ["reasoning", "write", "bash"]
+timeout_s = 900
+max_steps = 25
+difficulty = "medium"

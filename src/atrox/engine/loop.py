@@ -79,6 +79,30 @@ nudge counters are per turn: a resumed turn starts with fresh ones.
 ``run_turn`` works from every resting state. The limits are fields of
 ``EngineConfig``.
 
+Reasoning budget
+----------------
+
+A response whose reasoning goes over its budget (``atrox.engine.reasoning``: too
+many estimated tokens, too long before the answer starts, or reasoning that
+repeats itself) is stopped while it streams: the stream is closed, a stalled one
+by an alarm on the loop's clock. Nothing of it enters the history. The loop
+publishes ``engine.reasoning_budget`` and sends the *same* request again with a
+lower thinking effort (the profile's ``reasoning_retry_efforts``; for Qwen3 only
+"off"), at most ``reasoning_budget_retries`` times in a row. The rest of the turn
+keeps that effort, since a model that overthought one step of a task tends to do
+it again at the next; the next turn starts at the configured one. With no lower effort
+left the response counts as unusable: a note tells the model to act now (or, for
+repetition, the loop guard nudges it), bounded by ``max_recovery_nudges``. The
+budget comes from the model profile unless ``EngineConfig`` sets one. Each stopped
+response gets ``model.response_discarded`` and is charged with the server's token
+counts or, as there usually are none, estimates.
+
+A retry whose request would be the same as the one that overran (the profile maps
+both efforts to one wire value, ``ModelProfile.wire_thinking``) is skipped. The
+retry keeps a local server's prompt cache, since only the end of the prompt
+changes; on the Anthropic Messages API changing the thinking settings invalidates
+the cached messages, so the Claude profiles list no retry efforts and get the note.
+
 Malformed calls
 ---------------
 
@@ -129,7 +153,7 @@ from atrox.core import (
     Usage,
     UserMessage,
 )
-from atrox.engine._async import ChildInterrupted, DeadlineExceeded, run_with_deadline
+from atrox.engine._async import Alarm, ChildInterrupted, DeadlineExceeded, run_with_deadline
 from atrox.engine.approval import AllowAll, ApprovalGate
 from atrox.engine.compaction import (
     CompactionRequest,
@@ -155,6 +179,7 @@ from atrox.engine.guard import (
     constrained_response_note,
     empty_response_note,
     loop_guard_note,
+    reasoning_budget_note,
     repetition_note,
     resume_note,
     truncated_response_note,
@@ -178,6 +203,14 @@ from atrox.engine.memory import (
 )
 from atrox.engine.policy import PolicyApprovalGate
 from atrox.engine.prompt import PromptPrefix
+from atrox.engine.reasoning import (
+    DegenerationDetector,
+    ReasoningBudget,
+    ReasoningOverrun,
+    ReasoningWatch,
+    resolve_budget,
+    retry_effort,
+)
 from atrox.engine.sessions import SessionHeader, SessionLog, TurnRecord
 from atrox.engine.states import LOOP_MACHINE_NAME, LoopState, ToolCallState, new_loop_machine
 from atrox.engine.taint import DurableFilesCheck, SessionTaint
@@ -196,6 +229,7 @@ from atrox.events import (
     ModelReasoningDelta,
     ModelRequestStarted,
     ModelResponseComplete,
+    ModelResponseDiscarded,
     ModelTextDelta,
     ModelTimings,
     ModelToolCallComplete,
@@ -258,6 +292,8 @@ _HANDOFF: Final[str] = "handoff"
 _REFUSAL_STATUS: Final[frozenset[int]] = frozenset({400, 404, 415, 422, 501})
 
 _MS_PER_S: Final[int] = 1000
+# `finish_reason` of a response the harness stopped for its reasoning.
+_BUDGET_FINISH: Final[str] = "reasoning_budget"
 _PARSE_STATUS: Final[Mapping[CallStatus, Literal["ok", "repaired", "failed"]]] = MappingProxyType(
     {
         CallStatus.OK: "ok",
@@ -435,6 +471,12 @@ class _Turn:
     # One-request overrides, consumed by the next request.
     constrain_tool: str | None = None
     thinking: ThinkingEffort | None = None
+    # Times in a row the current request was asked again with less thinking after
+    # its reasoning went over budget; reset by a usable response.
+    budget_retries: int = 0
+    # The effort the rest of the turn runs at after such a retry (the model
+    # overthinks this task); ``None`` until then.
+    reduced_effort: ThinkingEffort | None = None
     # The interrupt request of this turn, once there is one. It is the latch the
     # loop checks at every safe point, so a request is never lost between sections.
     interrupt: InterruptRequested | None = None
@@ -453,6 +495,10 @@ class _Response:
     finish: FinishReason
     repetition: bool = False
     constrained: bool = False
+    # Set when the harness stopped the response for its reasoning; nothing of it
+    # is kept.
+    overrun: ReasoningOverrun | None = None
+    effort: ThinkingEffort | None = None
 
 
 class _Parts:
@@ -560,6 +606,7 @@ class Agent:
         self._bus: Final[EventBus] = deps.bus
         self._clock: Final[Clock] = deps.clock
         self._config: Final[EngineConfig] = deps.config
+        self._reasoning_budget: Final[ReasoningBudget] = resolve_budget(deps.config, deps.profile)
         self._tools: Final[tuple[ToolSpec, ...]] = deps.registry.specs()
         self._history: Final[History] = History(history)
         self._log: Final[SessionLog | None] = log
@@ -1114,11 +1161,23 @@ class Agent:
             if _interrupt_pending(turn):
                 # The response completed in the instant it was interrupted. Keep the
                 # answer text the user has seen; its tool calls are not run.
-                if response.message.text.strip() and not response.repetition:
+                kept = not response.repetition and response.overrun is None
+                if kept and response.message.text.strip():
                     self._append(AssistantMessage(content=_prose(response.message)))
                 return _interrupted("as the model response completed")
 
+            if response.overrun is not None:
+                stopped = self._on_overrun(turn, response, response.overrun)
+                if stopped is not None:
+                    return stopped
+                continue
+
             if response.repetition:
+                self._publish(
+                    ModelResponseDiscarded(
+                        turn_id=turn.turn_id, step=turn.steps, reason="repetition"
+                    )
+                )
                 turn.recoveries += 1
                 stop = turn.recoveries > config.max_recovery_nudges
                 self._publish(
@@ -1138,7 +1197,7 @@ class Agent:
 
             if response.calls:
                 self._append(response.message)
-                turn.recoveries = 0
+                turn.recoveries = turn.budget_retries = 0
                 self._machine.transition(LoopState.RUNNING_TOOLS, reason="tool calls")
                 try:
                     outcomes = await self._section(
@@ -1186,7 +1245,7 @@ class Agent:
                 continue
 
             self._append(response.message)
-            turn.recoveries = 0
+            turn.recoveries = turn.budget_retries = 0
             turn.text = response.message.text
             if self._injected:
                 continue
@@ -1210,6 +1269,79 @@ class Agent:
             if stopped is None:
                 continue
             return stopped
+
+    def _on_overrun(
+        self, turn: _Turn, response: _Response, overrun: ReasoningOverrun
+    ) -> _End | None:
+        """After a response stopped for its reasoning: ask again with less thinking.
+
+        Nothing of the response was kept, so the retry is the same request with a
+        lower effort, and the server's cached prompt stays valid. The lower effort
+        stays for the rest of the turn. With no lower
+        effort left (or the retries used up) the response counts as unusable: a
+        repetition goes to the loop guard, anything else gets a note telling the
+        model to act now. Returns how the turn ends, or ``None`` to go on.
+        """
+        effort = retry_effort(self._reasoning_budget, response.effort, turn.budget_retries)
+        self._publish(
+            ModelResponseDiscarded(
+                turn_id=turn.turn_id,
+                step=turn.steps,
+                reason=_BUDGET_FINISH,
+                kind=overrun.kind,
+                retry_effort=None if effort is None else effort.value,
+            )
+        )
+        self._publish(
+            WarningEvent(
+                code="engine.reasoning_budget",
+                message=_overrun_message(overrun, effort),
+                details={
+                    "kind": overrun.kind,
+                    "reasoning_tokens": overrun.tokens,
+                    "seconds": round(overrun.seconds, 1),
+                    "effort": None if response.effort is None else response.effort.value,
+                    "retry_effort": None if effort is None else effort.value,
+                    "retries": turn.budget_retries,
+                },
+            )
+        )
+        if effort is not None:
+            turn.budget_retries += 1
+            turn.reduced_effort = effort
+            return None
+        turn.recoveries += 1
+        stop = turn.recoveries > self._config.max_recovery_nudges
+        if overrun.kind in ("repetition", "degenerate"):
+            self._publish(
+                LoopGuardTriggered(
+                    turn_id=turn.turn_id,
+                    kind="repeated_text",
+                    count=turn.recoveries,
+                    action="stop" if stop else "nudge",
+                )
+            )
+            if stop:
+                return _End(
+                    "loop_guard", LoopState.FAILED, "the model kept repeating the same text"
+                )
+            self._note(repetition_note())
+            return None
+        if stop:
+            return _End(
+                "no_progress",
+                LoopState.FAILED,
+                f"the model returned nothing usable {turn.recoveries} times in a row",
+            )
+        self._publish(
+            WarningEvent(
+                code="engine.recovery_nudge",
+                message="the response had no answer and no tool call; nudging the model",
+                details={"finish_reason": _BUDGET_FINISH, "count": turn.recoveries},
+            )
+        )
+        self._note(reasoning_budget_note())
+        return None
 
     async def _stop_hooks(self, turn: _Turn) -> _End | None:
         """Run the ``Stop`` hooks as the model finishes; ``None`` keeps the turn going.
@@ -1599,6 +1731,8 @@ class Agent:
         config = self._config
         thinking = None if config.thinking == "default" else ThinkingEffort(config.thinking)
         response_format: dict[str, Any] | None = None
+        if turn.reduced_effort is not None:
+            thinking = turn.reduced_effort
         if turn.thinking is not None:
             thinking, turn.thinking = turn.thinking, None
         if turn.constrain_tool is not None:
@@ -1642,71 +1776,101 @@ class Agent:
         finish = FinishReason.OTHER
         finish_text = "error"
         repetition = False
-        text_watch, reasoning_watch = self._detector(), self._detector()
+        overrun: ReasoningOverrun | None = None
+        text_watch = self._detector()
+        reasoning = ReasoningWatch(self._reasoning_budget, self._detector(), DegenerationDetector())
+        # Stops a response that reasons past its time budget, even one gone quiet.
+        alarm = Alarm(self._clock)
         try:
             async with aclosing(
                 self._provider.stream(messages, self._tools, settings=settings)
             ) as stream:
-                async for item in stream:
-                    if first_token is None and not isinstance(item, UsageReport | Finish):
-                        first_token = self._clock.monotonic()
-                    if isinstance(item, TextDelta):
-                        parts.add_text(item.text)
-                        self._publish(
-                            ModelTextDelta(turn_id=turn.turn_id, step=turn.steps, text=item.text)
-                        )
-                        repetition = text_watch.feed(item.text)
-                    elif isinstance(item, ReasoningDelta):
-                        parts.add_reasoning(item.text)
-                        self._publish(
-                            ModelReasoningDelta(
-                                turn_id=turn.turn_id, step=turn.steps, text=item.text
+                try:
+                    async for item in stream:
+                        now = self._clock.monotonic()
+                        if first_token is None and not isinstance(item, UsageReport | Finish):
+                            first_token = now
+                        if isinstance(item, TextDelta | ToolCallDelta | ToolCallComplete):
+                            reasoning.answer_started()
+                            alarm.clear()
+                        if isinstance(item, TextDelta):
+                            parts.add_text(item.text)
+                            self._publish(
+                                ModelTextDelta(
+                                    turn_id=turn.turn_id, step=turn.steps, text=item.text
+                                )
                             )
-                        )
-                        repetition = reasoning_watch.feed(item.text)
-                    elif isinstance(item, ReasoningComplete):
-                        parts.complete_reasoning(item.part)
-                    elif isinstance(item, ToolCallDelta):
-                        self._publish(
-                            ModelToolCallDelta(
-                                turn_id=turn.turn_id,
-                                step=turn.steps,
-                                index=item.index,
-                                tool_call_id=None if item.id is None else ToolCallId(item.id),
-                                name=item.name,
-                                arguments_delta=item.arguments,
+                            repetition = text_watch.feed(item.text)
+                        elif isinstance(item, ReasoningDelta):
+                            parts.add_reasoning(item.text)
+                            self._publish(
+                                ModelReasoningDelta(
+                                    turn_id=turn.turn_id, step=turn.steps, text=item.text
+                                )
                             )
-                        )
-                    elif isinstance(item, ToolCallComplete):
-                        calls.append(item)
-                        parts.add(item.part)
-                        self._publish(
-                            ModelToolCallComplete(
-                                turn_id=turn.turn_id,
-                                step=turn.steps,
-                                index=item.index,
-                                call=item.part,
-                                parse_status=_PARSE_STATUS[item.call.status],
-                                source=item.call.source.value,
+                            timed = reasoning.deadline() is not None
+                            overrun = reasoning.feed(item.text, now)
+                            deadline = reasoning.deadline()
+                            if not timed and deadline is not None:
+                                alarm.set(deadline - now)
+                        elif isinstance(item, ReasoningComplete):
+                            parts.complete_reasoning(item.part)
+                        elif isinstance(item, ToolCallDelta):
+                            self._publish(
+                                ModelToolCallDelta(
+                                    turn_id=turn.turn_id,
+                                    step=turn.steps,
+                                    index=item.index,
+                                    tool_call_id=None if item.id is None else ToolCallId(item.id),
+                                    name=item.name,
+                                    arguments_delta=item.arguments,
+                                )
                             )
-                        )
-                    elif isinstance(item, UsageReport):
-                        usage, timings = item.usage, item.timings
-                    else:
-                        finish = item.reason
-                    if repetition:
-                        break
-            finish_text = "repetition" if repetition else finish.value
+                        elif isinstance(item, ToolCallComplete):
+                            calls.append(item)
+                            parts.add(item.part)
+                            self._publish(
+                                ModelToolCallComplete(
+                                    turn_id=turn.turn_id,
+                                    step=turn.steps,
+                                    index=item.index,
+                                    call=item.part,
+                                    parse_status=_PARSE_STATUS[item.call.status],
+                                    source=item.call.source.value,
+                                )
+                            )
+                        elif isinstance(item, UsageReport):
+                            usage, timings = item.usage, item.timings
+                        else:
+                            finish = item.reason
+                        if repetition or overrun is not None:
+                            break
+                finally:
+                    # No await between the loop and here: the alarm can only
+                    # cancel this task while it waits for the stream.
+                    alarm.clear()
+            if overrun is not None:
+                finish_text = _BUDGET_FINISH
+            else:
+                finish_text = "repetition" if repetition else finish.value
         except asyncio.CancelledError:
-            finish_text = "cancelled"
-            # Keep what the user has already read; drop calls that never ran.
-            prose = parts.prose()
-            if any(isinstance(part, TextPart) and part.text.strip() for part in prose):
-                self._append(AssistantMessage(content=prose))
-            raise
+            if not alarm.absorb():
+                finish_text = "cancelled"
+                # Keep what the user has already read; drop calls that never ran.
+                prose = parts.prose()
+                if any(isinstance(part, TextPart) and part.text.strip() for part in prose):
+                    self._append(AssistantMessage(content=prose))
+                raise
+            # Only the reasoning alarm: the stream is closed, the response dropped.
+            overrun = reasoning.overrun("seconds", self._clock.monotonic())
+            finish_text = _BUDGET_FINISH
         finally:
             content = parts.all()
-            self._account(turn, messages, content, usage)
+            charged = self._account(turn, messages, content, usage)
+            if usage is None and (repetition or overrun is not None):
+                # Stopped by the harness: the server never reported usage, but the
+                # tokens were spent. Charge the estimate (goal budgets, totals).
+                usage = charged
             self._publish(
                 ModelResponseComplete(
                     turn_id=turn.turn_id,
@@ -1717,12 +1881,15 @@ class Agent:
                     timings=self._timings(started, first_token, timings),
                 )
             )
+        dropped = repetition or overrun is not None
         return _Response(
             message=AssistantMessage(content=parts.all()),
-            calls=() if repetition else tuple(calls),
+            calls=() if dropped else tuple(calls),
             finish=finish,
             repetition=repetition,
             constrained=settings.response_format is not None,
+            overrun=overrun,
+            effort=settings.thinking,
         )
 
     def _detector(self) -> RepetitionDetector:
@@ -1739,8 +1906,13 @@ class Agent:
         messages: Sequence[Message],
         content: Sequence[AssistantContentPart],
         usage: Usage | None,
-    ) -> None:
-        """Add one request's tokens to the turn; estimate what the server did not report."""
+    ) -> Usage:
+        """Add one request's tokens to the turn; estimate what the server did not report.
+
+        Returns:
+            The counts charged: the server's where it reported them, estimates
+            otherwise.
+        """
         reported_in = usage.input_tokens if usage is not None else None
         reported_out = usage.output_tokens if usage is not None else None
         if reported_in is None:
@@ -1753,6 +1925,14 @@ class Agent:
             reported_out = estimate_text_tokens(produced)
         turn.input_tokens += reported_in
         turn.output_tokens += reported_out
+        reasoning = usage.reasoning_tokens if usage is not None else None
+        if reasoning is None:
+            reasoning = estimate_text_tokens(
+                "".join(part.text for part in content if isinstance(part, ReasoningPart))
+            )
+        return Usage(
+            input_tokens=reported_in, output_tokens=reported_out, reasoning_tokens=reasoning
+        )
 
     def _timings(
         self, started: float, first_token: float | None, timings: Timings | None
@@ -2055,6 +2235,22 @@ def _interrupt_pending(turn: _Turn) -> bool:
     after an ``await``: ``Agent.interrupt`` sets the latch from another task.
     """
     return turn.interrupt is not None
+
+
+def _overrun_message(overrun: ReasoningOverrun, effort: ThinkingEffort | None) -> str:
+    """The ``engine.reasoning_budget`` warning text."""
+    what = {
+        "tokens": f"reasoned for more than {overrun.tokens} tokens",
+        "seconds": f"reasoned for {overrun.seconds:.0f} s without acting",
+        "repetition": "kept repeating itself while reasoning",
+        "degenerate": "kept going round in circles while reasoning",
+    }[overrun.kind]
+    then = (
+        "nothing lower to retry with; nudging the model"
+        if effort is None
+        else f"asking again with thinking {effort.value}"
+    )
+    return f"the response {what} and was stopped; {then}"
 
 
 def _hook_stopped(outcomes: Sequence[CallOutcome]) -> _End | None:

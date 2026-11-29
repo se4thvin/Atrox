@@ -41,6 +41,7 @@ from atrox.events.types import (
     ModelReasoningDelta,
     ModelRequestStarted,
     ModelResponseComplete,
+    ModelResponseDiscarded,
     ModelTextDelta,
     ModelTimings,
     ModelToolCallComplete,
@@ -273,6 +274,9 @@ def sample_events() -> tuple[Event, ...]:
             duration_ms=8200,
             output="FAILED tests/test_calc.py::test_add - assert -1 == 5",
             sha256="9f2c1e0b7d3a4c5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6",
+        ),
+        ModelResponseDiscarded(
+            turn_id=_TURN, step=2, reason="reasoning_budget", kind="seconds", retry_effort="off"
         ),
     )
 

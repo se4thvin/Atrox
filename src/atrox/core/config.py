@@ -468,6 +468,17 @@ class EngineConfig(_Section):
             response from which it counts as a degenerate loop and is aborted.
         repetition_min_repeats: Fewest repetitions of a unit that count as a loop.
         repetition_max_period: Longest repeating unit, in characters, looked for.
+        reasoning_budget_tokens: Most reasoning one response may contain, in
+            estimated tokens, before the loop stops it and asks again with less
+            thinking. ``None`` (the default) takes the model profile's budget;
+            0 sets none.
+        reasoning_budget_seconds: Longest the model may reason in one response
+            before the loop does the same. ``None`` takes the model profile's;
+            0 sets none.
+        reasoning_budget_retries: Most times in a row one request is asked again
+            with less thinking, after its reasoning went over budget or
+            degenerated into repeating itself. After that such a response is
+            treated as one without an answer (see ``max_recovery_nudges``).
     """
 
     max_steps: int = Field(default=100, gt=0)
@@ -487,6 +498,11 @@ class EngineConfig(_Section):
     repetition_min_chars: int = Field(default=800, ge=16)
     repetition_min_repeats: int = Field(default=6, ge=3)
     repetition_max_period: int = Field(default=400, ge=1)
+    reasoning_budget_tokens: int | None = Field(default=None, ge=0)
+    reasoning_budget_seconds: float | None = Field(
+        default=None, ge=0, le=MAX_TIMEOUT_S, allow_inf_nan=False
+    )
+    reasoning_budget_retries: int = Field(default=2, ge=0, le=5)
 
     @model_validator(mode="after")
     def _check_guard(self) -> "EngineConfig":
