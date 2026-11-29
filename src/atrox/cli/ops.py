@@ -1,4 +1,4 @@
-"""The subcommands of :mod:`atrox.cli.opsargs`: MCP, hooks, plugins, undo, snapshots, audit ...
+"""The subcommands of :mod:`atrox.cli.opsargs`: MCP, hooks, plugins, undo, integrity ...
 
 Each function takes the parsed :class:`~atrox.cli.args.Invocation`, the
 :class:`~atrox.cli.runtime.Runtime` and the :class:`~atrox.cli.console.Console` and
@@ -11,10 +11,16 @@ only words it.
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any, Final
 
 from atrox.app.hooksctl import HookRow, approve_hooks, hooks_overview, pending_hooks
+from atrox.app.integrityctl import (
+    quarantine_listing,
+    quarantined_version,
+    restore_quarantined_version,
+)
 from atrox.app.mcpctl import (
     McpOverview,
     ServerRow,
@@ -617,6 +623,99 @@ async def _audit_verify(
     return _PROBLEM
 
 
+# --- integrity ------------------------------------------------------------------------
+
+
+def _when(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+async def _integrity_list(
+    invocation: Invocation, runtime: Runtime, console: Console, settings: Settings
+) -> int:
+    del runtime
+    listing = await asyncio.to_thread(
+        quarantine_listing, settings.loaded.config, settings.workspace
+    )
+    if invocation.as_json:
+        _dump(
+            console,
+            {
+                "files": [record.to_json() for record in listing.files],
+                "dropped": listing.dropped,
+                "limit": listing.limit,
+            },
+        )
+        return _OK
+    if not listing.files:
+        console.line("no rejected versions are kept for this workspace")
+    else:
+        rows = [["ID", "PATH", "SIZE", "KEPT", "BY"]]
+        for record in listing.files:
+            rows.append(
+                [
+                    record.id,
+                    record.path,
+                    str(record.size),
+                    _when(record.kept_at_ms),
+                    record.tool or "-",
+                ]
+            )
+        _table(console, rows)
+    console.line(
+        f"the newest {listing.limit} are kept; {listing.dropped} older ones were dropped"
+        if listing.dropped
+        else f"the newest {listing.limit} are kept, oldest dropped first"
+    )
+    return _OK
+
+
+async def _integrity_show(
+    invocation: Invocation, runtime: Runtime, console: Console, settings: Settings
+) -> int:
+    del runtime
+    record, data = await asyncio.to_thread(
+        quarantined_version, settings.loaded.config, settings.workspace, invocation.names[0]
+    )
+    console.line(
+        clean_text(
+            f"{record.id}: {record.path}, {record.size} bytes, sha256 {record.sha256}, "
+            f"kept {_when(record.kept_at_ms)} ({record.reason or 'rejected'}"
+            f"{', ' + record.tool if record.tool else ''})"
+        )
+    )
+    console.line("")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        console.line(f"(binary content, {len(data)} bytes)")
+        return _OK
+    for line in text.splitlines()[:_PATCH_LINES]:
+        console.line(clean_text(line))
+    if len(text.splitlines()) > _PATCH_LINES:
+        console.err("atrox: the content was cut")
+    return _OK
+
+
+async def _integrity_restore(
+    invocation: Invocation, runtime: Runtime, console: Console, settings: Settings
+) -> int:
+    del runtime
+    record = await asyncio.to_thread(
+        restore_quarantined_version,
+        settings.loaded.config,
+        settings.workspace,
+        invocation.names[0],
+    )
+    console.line(
+        clean_text(
+            f"restored {record.path} from {record.id}; recorded in the audit log, and the "
+            "integrity check now takes this content as yours"
+        )
+    )
+    return _OK
+
+
 # --- memory ---------------------------------------------------------------------------
 
 
@@ -755,6 +854,9 @@ OPS_HANDLERS: Final[Mapping[str, Handler]] = MappingProxyType(
         "snapshots.list": _snapshots_list,
         "snapshots.diff": _snapshots_diff,
         "audit.verify": _audit_verify,
+        "integrity.list": _integrity_list,
+        "integrity.show": _integrity_show,
+        "integrity.restore": _integrity_restore,
         "memory.show": _memory_show,
         "memory.garden": _memory_garden,
         "skills.list": _skills_list,

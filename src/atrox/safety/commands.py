@@ -144,6 +144,7 @@ RULE_MEMORY_FILE: Final[str] = "builtin.memory-file"
 RULE_MEMORY_INBOX_READ: Final[str] = "builtin.memory-inbox-read"
 """A read of ``.agent/inbox`` (notes of tainted sessions nobody approved): asks."""
 RULE_HOST_EXECUTED_FILE: Final[str] = "builtin.host-executed-file"
+_GIT_CONFIG_PATHS: Final[tuple[str, ...]] = (".git/config", ".git/config.worktree")
 RULE_UNPARSEABLE_SHELL: Final[str] = "builtin.unparseable-shell"
 
 _SAFE_METHODS: Final[frozenset[str]] = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -702,11 +703,16 @@ class Finding:
         detail: What was seen, for the approval prompt and the audit log.
         argv: The command the finding is about (empty when it is about the whole
             line), so that a relaxation can be matched against that command.
+        paths: For ``builtin.host-executed-file``: the protected paths (or the
+            text naming them: a redirection target, a code argument, a directory
+            entered) the action writes. An approval of the action approves
+            changes to these, and only these (``atrox.safety.integrity``).
     """
 
     rule_id: str
     detail: str
     argv: tuple[str, ...] = ()
+    paths: tuple[str, ...] = ()
 
 
 def classify_command(source: str, *, trusted_hosts: tuple[str, ...] = ()) -> tuple[Finding, ...]:
@@ -884,7 +890,7 @@ def _redirect_findings(target: str, dynamic: bool) -> list[Finding]:
         return [Finding(RULE_REMOTE_SHELL, f"opens a network connection through {target}")]
     name = host_executed_in_text(target, short_names=True)
     if name is not None:
-        return [Finding(RULE_HOST_EXECUTED_FILE, f"writes {target} ({name})")]
+        return [Finding(RULE_HOST_EXECUTED_FILE, f"writes {target} ({name})", paths=(target,))]
     if _unknown(target, dynamic) and not _is_safe_target(target):
         return [_not_understood(f"writes to {target}, a file only known at run time")]
     return []
@@ -1051,7 +1057,11 @@ def _git_options(args: tuple[str, ...]) -> list[Finding]:
             protected = host_executed(value, directories=True)
             if protected is not None:
                 found.append(
-                    Finding(RULE_HOST_EXECUTED_FILE, f"git {option} enters {value} ({protected})")
+                    Finding(
+                        RULE_HOST_EXECUTED_FILE,
+                        f"git {option} enters {value} ({protected})",
+                        paths=(value,),
+                    )
                 )
     return found
 
@@ -1073,12 +1083,26 @@ def _git_command(rest: list[str]) -> list[Finding]:  # noqa: PLR0911 - one exit 
     for sequence in sorted(_GIT_CONFIG_CHANGES):
         if tuple(words[: len(sequence)]) == sequence:
             return [
-                Finding(RULE_HOST_EXECUTED_FILE, f"git {' '.join(sequence)} changes git config")
+                Finding(
+                    RULE_HOST_EXECUTED_FILE,
+                    f"git {' '.join(sequence)} changes git config",
+                    paths=_GIT_CONFIG_PATHS,
+                )
             ]
     if command == "config" and _git_config_writes(rest[1:]):
-        return [Finding(RULE_HOST_EXECUTED_FILE, "git config changes git config")]
+        return [
+            Finding(
+                RULE_HOST_EXECUTED_FILE, "git config changes git config", paths=_GIT_CONFIG_PATHS
+            )
+        ]
     if command in ("init", "clone") and any(a.startswith("--template") for a in rest[1:]):
-        return [Finding(RULE_HOST_EXECUTED_FILE, f"git {command} --template installs hooks")]
+        return [
+            Finding(
+                RULE_HOST_EXECUTED_FILE,
+                f"git {command} --template installs hooks",
+                paths=(".git/hooks",),
+            )
+        ]
     if command == "credential":
         return [Finding(RULE_SECRET_USE, "git credential reads or stores credentials")]
     if command not in _GIT_COMMANDS:
@@ -1697,7 +1721,7 @@ def _path_mentions(inv: Invocation) -> list[Finding]:
         found = host_executed_in_text(arg, short_names=short_names)
         if found is not None:
             shown = arg if len(arg) <= 80 else arg[:79] + "…"  # noqa: PLR2004 - display width
-            return [Finding(RULE_HOST_EXECUTED_FILE, f"{verb} {shown} ({found})")]
+            return [Finding(RULE_HOST_EXECUTED_FILE, f"{verb} {shown} ({found})", paths=(arg,))]
     return []
 
 
@@ -1711,7 +1735,11 @@ def _chdir_findings(name: str, args: tuple[str, ...]) -> list[Finding]:
         protected = host_executed(value, directories=True)
         if protected is not None:
             return [
-                Finding(RULE_HOST_EXECUTED_FILE, f"{name} {option} enters {value} ({protected})")
+                Finding(
+                    RULE_HOST_EXECUTED_FILE,
+                    f"{name} {option} enters {value} ({protected})",
+                    paths=(value,),
+                )
             ]
     return []
 

@@ -70,6 +70,7 @@ __all__ = [
     "memory_inbox",
     "memory_inbox_in_text",
     "path_components",
+    "path_pieces",
     "path_suffix_match",
 ]
 
@@ -88,6 +89,8 @@ _PROTECTED_DIRS: Final[frozenset[str]] = frozenset(
         ".zed",
         ".vs",
         ".buildkite",
+        ".lefthook",
+        ".mise",
     }
 )
 _PROTECTED_PAIRS: Final[frozenset[tuple[str, str]]] = frozenset(
@@ -111,9 +114,13 @@ _PROTECTED_FILES: Final[frozenset[str]] = frozenset(
         "azure-pipelines.yml",
         ".pre-commit-config.yaml",
         "lefthook.yml",
+        "lefthook.yaml",
         ".lefthook.yml",
+        "lefthook-local.yml",
         "mise.toml",
         ".mise.toml",
+        "mise.local.toml",
+        ".tool-versions",
         ".devcontainer.json",
         ".travis.yml",
         "bitbucket-pipelines.yml",
@@ -332,6 +339,11 @@ def memory_file_in_text(text: str) -> str | None:
 def memory_inbox_in_text(text: str, *, directories: bool = True) -> bool:
     """Whether ``text`` mentions ``.agent/inbox`` (or, with ``directories``, ``.agent``)."""
     return any(memory_inbox(piece, directories=directories) for piece in _pieces(text))
+
+
+def path_pieces(text: str) -> Iterator[str]:
+    """Yield the pieces of ``text`` that may be paths, as :func:`host_executed_in_text` cuts it."""
+    return _pieces(text)
 
 
 def _pieces(text: str) -> Iterator[str]:

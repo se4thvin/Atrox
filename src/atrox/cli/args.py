@@ -18,7 +18,8 @@ The grammar::
     atrox trust [DIR] | --list | --revoke [DIR]
     atrox doctor
     atrox eval run [--suite S] [--tasks T] [--repeat N] [--out DIR] | report R | compare A B
-    atrox mcp|hooks|plugin|undo|rewind|snapshots|audit|memory|skills ...   (atrox.cli.opsargs)
+    atrox mcp|hooks|plugin|undo|rewind|snapshots|audit|integrity|memory|skills ...
+        (atrox.cli.opsargs)
 
 The configuration options (``--model``, ``--sandbox`` ...) are accepted before and
 after a subcommand. They become the ``overrides`` of ``load_config``, the last and

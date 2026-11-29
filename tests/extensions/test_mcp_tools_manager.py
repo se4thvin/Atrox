@@ -1,8 +1,9 @@
 """The tool adapter and the manager, over scripted sessions."""
 
 import asyncio
+import gc
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 import pytest
@@ -569,6 +570,22 @@ BAD_DEFINITIONS = {
 }
 
 
+@pytest.fixture
+def no_cyclic_gc() -> Iterator[None]:
+    """No garbage collection while the bottomless schema runs to the recursion limit.
+
+    A collection there runs unrelated finalizers with no stack left, which then fail
+    as unraisable ``RecursionError`` s; when it happens depends on what ran before.
+    """
+    gc.collect()
+    gc.disable()
+    try:
+        yield
+    finally:
+        gc.enable()
+
+
+@pytest.mark.usefixtures("no_cyclic_gc")
 async def test_a_hostile_definition_disables_that_tool_only() -> None:
     warnings: list[tuple[str, str, dict[str, Any]]] = []
     fleet = Fleet(

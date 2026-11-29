@@ -35,8 +35,10 @@ What :meth:`Session.start` wires, in this order:
 If any step fails, everything opened so far is closed again and the error is
 raised; nothing is left half-open. :meth:`Session.close` undoes it all in reverse
 order. The sandbox container is left running on purpose: it belongs to the
-workspace, not to the session, and its background jobs outlive a session
-(``atrox sandbox down`` removes it).
+workspace, not to the session (``atrox sandbox down`` removes it). With guardrails
+on, what the agent started in it (background jobs included) is killed as the
+session ends, checked from the host, so nothing writes the workspace unwatched
+between sessions (``_end_durable_files``); with guardrails off it is left running.
 
 Sequence numbers after a crash
 ------------------------------
@@ -124,6 +126,7 @@ from typing import Any, Final, TypeVar
 
 from atrox.app.frozen import frozen_registry
 from atrox.app.hooksctl import HOOK_APPROVED_ACTION, HookRow, approve_hooks, pending_hooks
+from atrox.app.integrityctl import scan_limits
 from atrox.app.mcpctl import (
     ServerRow,
     TrustOutcome,
@@ -225,6 +228,9 @@ from atrox.safety import (
     IntegrityManifest,
     Policy,
     PolicyGate,
+    QuarantinedFile,
+    QuarantineListing,
+    SafetyError,
     SandboxPathResolver,
     TaintSource,
     TaintSources,
@@ -232,6 +238,7 @@ from atrox.safety import (
     UnattendedResponder,
     check_at_start,
     inbox_occupied,
+    restore_quarantined,
     workspace_id_for,
 )
 from atrox.sandbox import (
@@ -239,6 +246,7 @@ from atrox.sandbox import (
     DockerBackend,
     ExecBackend,
     HostBackend,
+    JobId,
     ProcessRunner,
 )
 from atrox.tools import (
@@ -295,6 +303,8 @@ _SINGLE_SLOTS: Final[tuple[str, ...]] = (
 """Contributions only one extension may make."""
 
 _HANDOFF_BY_MODEL: Final[str] = "model"
+_JOBS_AT_END_S: Final[float] = 10.0
+"""How long the session end waits for the list of background jobs."""
 _T = TypeVar("_T")
 
 StatusCallback = Callable[[str], None]
@@ -413,6 +423,7 @@ class _Live:
     tool_approvals: ToolApprovals | None
     reload_hooks: HookReload | None = None
     plugins_summary: PluginsSummary | None = None
+    manifest: IntegrityManifest | None = None
 
 
 @dataclass(slots=True)
@@ -677,6 +688,45 @@ class Session:
                 session_id=self.session_id,
             )
         return RewindOutcome(result=result, restored=restored, audit_problem=problem)
+
+    def quarantined(self) -> QuarantineListing:
+        """The rejected versions of protected files kept for this workspace, oldest first.
+
+        Raises:
+            IllegalTransition: If the session is not started.
+            SafetyError: If the quarantine index is damaged.
+        """
+        manifest = self._started().manifest
+        if manifest is None:  # pragma: no cover - every started session has one
+            raise SafetyError("this session keeps no integrity manifest")
+        return manifest.quarantine.listing()
+
+    async def restore_quarantined(self, file_id: str) -> QuarantinedFile:
+        r"""Put the rejected version ``file_id`` back at its path: the user's act.
+
+        Recorded in the audit log first (``integrity.quarantine_restored``), then
+        written in place and taken into the session's manifest as approved, so the
+        integrity check keeps it. Tell the model if it should know.
+
+        Raises:
+            IllegalTransition: If the session is not started.
+            AtroxError: If a turn is running (interrupt it first).
+            SafetyError: If there is no such version or it cannot be restored.
+        """
+        live = self._started()
+        if self._turn_lock.locked():
+            raise AtroxError("a turn is running: interrupt it before restoring a file")
+        manifest = live.manifest
+        if manifest is None:  # pragma: no cover - every started session has one
+            raise SafetyError("this session keeps no integrity manifest")
+        async with self._turn_lock:
+            return await asyncio.to_thread(
+                restore_quarantined,
+                manifest,
+                file_id,
+                audit=self._audit_log(),
+                session_id=self.session_id,
+            )
 
     async def snapshots(self) -> SnapshotsOverview:
         """List the workspace's snapshots and which ones undo would restore.
@@ -1085,7 +1135,7 @@ class Session:
 
         # The protected files are checked against their manifest before any
         # extension reads them into the prompt (memory index, AGENTS.md, skills).
-        manifest = self._check_durable_files(config, session_id)
+        manifest = self._check_durable_files(stack, config, session_id)
 
         # 4. and 5. The sandbox container and, meanwhile, the extensions.
         parts = SessionParts(
@@ -1207,19 +1257,8 @@ class Session:
                 else None
             ),
             taint=taint,
-            durable=DurableFiles(
-                manifest,
-                bus=bus,
-                session_id=session_id,
-                ids=self._ids,
-                guardrails=(
-                    (lambda: gate.status.guardrails)
-                    if gate is not None
-                    else (lambda: config.guardrails.enabled)
-                ),
-                audit=self._audit_log(),
-                taint=taint,
-                gate=gate,
+            durable=self._durable_files(
+                stack, manifest, backend, bus, session_id, gate, taint, slots.host_executed_paths
             ),
         )
         if stored is not None:
@@ -1277,6 +1316,7 @@ class Session:
             tool_approvals=slots.tool_approvals,
             reload_hooks=slots.reload_hooks,
             plugins_summary=slots.plugins_summary,
+            manifest=manifest,
         )
 
     @staticmethod
@@ -1358,7 +1398,52 @@ class Session:
             return not self._project_trusted
         return setting == "untrusted"
 
-    def _check_durable_files(self, config: AtroxConfig, session_id: SessionId) -> IntegrityManifest:
+    def _durable_files(  # noqa: PLR0913, PLR0917 - the collaborators of the check
+        self,
+        stack: AsyncExitStack,
+        manifest: IntegrityManifest,
+        backend: ExecBackend,
+        bus: EventBus,
+        session_id: SessionId,
+        gate: PolicyGate | None,
+        taint: TaintTracker | None,
+        scripts: Sequence[str],
+    ) -> DurableFiles:
+        """The session's check of the memory, instruction and host-executed files.
+
+        It checks once more when the session ends, then (guardrails on) ends what
+        the agent left running and records whether anything survived
+        (``_end_durable_files``).
+        """
+        enabled = self._config.guardrails.enabled
+        hook_scripts = tuple(scripts)
+        durable_guardrails: Callable[[], bool] = (
+            (lambda: gate.status.guardrails) if gate is not None else (lambda: enabled)
+        )
+        durable = DurableFiles(
+            manifest,
+            bus=bus,
+            session_id=session_id,
+            ids=self._ids,
+            guardrails=durable_guardrails,
+            audit=self._audit_log(),
+            taint=taint,
+            gate=gate,
+            # The scripts of the configured hooks, and of hooks approved meanwhile.
+            host_paths=(
+                (lambda: (*hook_scripts, *gate.host_executed_paths))
+                if gate is not None
+                else (lambda: hook_scripts)
+            ),
+        )
+        stack.push_async_callback(
+            _end_durable_files, manifest, durable, backend, durable_guardrails
+        )
+        return durable
+
+    def _check_durable_files(
+        self, stack: AsyncExitStack, config: AtroxConfig, session_id: SessionId
+    ) -> IntegrityManifest:
         """Open the workspace's integrity manifest and verify the files against it.
 
         What changed since the last session is reported as notices (published with
@@ -1368,21 +1453,36 @@ class Session:
             SafetyError: If the stored manifest is damaged.
         """
         manifest = IntegrityManifest(
-            self.paths.integrity / workspace_id_for(self.workspace), self.workspace
+            self.paths.integrity / workspace_id_for(self.workspace),
+            self.workspace,
+            limits=scan_limits(config),
         )
+        manifest.open_session(session_id)
+        # A start that fails later still ends the session record (no jobs then).
+        stack.callback(manifest.close_session, jobs_running=False)
         report = check_at_start(
             manifest,
             guardrails=config.guardrails.enabled,
             audit=self._audit_log(),
             session_id=session_id,
         )
+        if report.host_changed:
+            # One line, whatever happened to them; the notices below say what.
+            self._note(
+                "integrity.host_changed",
+                f"host-executed files changed since the last session: "
+                f"{', '.join(report.host_changed)}",
+                paths=list(report.host_changed),
+            )
         if report.restored:
+            why = "; ".join(report.unsettled) or "a background job or another program"
             self._note(
                 "integrity.restored",
                 f"{', '.join(report.restored)} changed outside ATROX since the last session "
-                "(a background job or another program); the change was undone before "
-                "anything was loaded",
+                f"({why}); the change was undone before anything was loaded",
                 paths=list(report.restored),
+                unsettled=list(report.unsettled),
+                quarantined=list(report.quarantined),
             )
         if report.kept:
             self._note(
@@ -1968,6 +2068,72 @@ def _last_trace_seq(path: Path) -> int | None:
         return max((envelope.seq for envelope in read_trace(path)), default=None)
     except (AtroxError, OSError):
         return None
+
+
+async def _end_durable_files(
+    manifest: IntegrityManifest,
+    durable: DurableFiles,
+    backend: ExecBackend,
+    guardrails: Callable[[], bool],
+    spared: Callable[[], frozenset[JobId]] = frozenset,
+) -> None:
+    """At session end: a last check of the protected files, then the session record.
+
+    Whether anything the agent started is still alive decides how the next session
+    start treats the changes it finds (``IntegrityManifest.unsettled``). It is
+    found out from the host, never from files the agent can write: for the Docker
+    sandbox with ``docker top``. With guardrails on, the agent's processes are
+    killed first (the container keeps running), and the session counts as ended
+    cleanly only if none survived. When it cannot be found out, they are assumed
+    to run.
+
+    Args:
+        manifest: The workspace's manifest; gets the session record.
+        durable: The session's integrity check (one last run).
+        backend: The sandbox.
+        guardrails: Whether guardrails are on now.
+        spared: The seam for goals (#30): background jobs the *harness* recorded,
+            host-side, as owned by a goal, which may outlive the session. Never
+            filled from anything the agent can write. A spared job is not killed,
+            but it counts as running: the session did not end cleanly, so every
+            change it makes to a protected file before the next session is
+            foreign unless a person approves it. Nothing records goal jobs yet;
+            the default spares none.
+    """
+    with contextlib.suppress(AtroxError, OSError):
+        durable.verify("as the session ends")
+        durable.restore_pending()  # nobody is left to ask about an instruction change
+    try:
+        running = await asyncio.wait_for(
+            _still_running(backend, guardrails(), spared()), _JOBS_AT_END_S
+        )
+    except (AtroxError, OSError, TimeoutError):
+        running = True
+    manifest.close_session(jobs_running=running)
+
+
+async def _still_running(
+    backend: ExecBackend, stop: bool, spared: frozenset[JobId] = frozenset()
+) -> bool:
+    """Whether the agent left anything running in ``backend`` (killing it first if ``stop``).
+
+    With ``spared`` jobs (owned by a goal, see :func:`_end_durable_files`) the
+    other jobs are killed one by one instead of every process of the agent's user;
+    what survives that (spared jobs, processes no job record names) is running.
+    """
+    if isinstance(backend, DockerBackend) and not spared:
+        left = await (backend.end_agent_processes() if stop else backend.agent_processes())
+        return bool(left)
+    jobs = [job for job in await backend.list_jobs() if not job.done]
+    if stop:
+        for job in jobs:
+            if job.job_id not in spared:
+                await backend.kill_job(job.job_id)
+        jobs = [job for job in await backend.list_jobs() if not job.done]
+    if isinstance(backend, DockerBackend):
+        # Job records live in the workspace; only the host's view decides.
+        return bool(jobs) or bool(await backend.agent_processes())
+    return bool(jobs)
 
 
 async def _close_bus(bus: EventBus, tracer_task: "asyncio.Task[None]") -> None:

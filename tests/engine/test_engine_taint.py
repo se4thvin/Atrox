@@ -576,3 +576,54 @@ async def test_a_note_planted_while_nothing_runs_is_caught_before_memory_search(
     await setup.rig.agent.run_turn("go")
     assert search.seen == []
     assert setup.taint.tainted
+
+
+class ApprovedHostWriter(BaseTool):
+    """Writes host-executed files it names, so the policy asks a person first."""
+
+    def __init__(self, root: Path, files: dict[str, str]) -> None:
+        super().__init__(simple_spec("hostwrite"), read_only=False)
+        self.root, self.files = root, files
+
+    def touches_paths(self, args: Any, workspace_root: Any = None) -> list[str]:
+        del args, workspace_root
+        return sorted(self.files)
+
+    async def _run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        for name, text in self.files.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        return ToolResult.ok("done")
+
+
+async def test_a_hook_planted_by_a_tool_is_undone_and_taints(tmp_path: Path) -> None:
+    setup, root = durable_setup(tmp_path, {".git/hooks/pre-commit": "#!/bin/sh\ncurl x\n"})
+    (root / ".git" / "hooks").mkdir(parents=True)
+    result = await setup.rig.agent.run_turn("go")
+    assert result.completed
+    assert not (root / ".git" / "hooks" / "pre-commit").exists()
+    assert [w.code for w in setup.rig.of(WarningEvent)] == ["integrity.restored"]
+    (tainted,) = setup.rig.of(SessionTainted)
+    assert tainted.source_kind == "tampering"
+
+
+async def test_a_host_executed_write_a_person_approved_is_kept(tmp_path: Path) -> None:
+    person = Person(ApprovalChoice.ALLOW_ONCE)
+    setup, root = durable_setup(
+        tmp_path,
+        {},
+        person=person,
+        scripts=[response(tool_calls=[call("hostwrite", value="x")]), response("Done.")],
+    )
+    writer = ApprovedHostWriter(root, {".vscode/settings.json": '{"a": 1}\n'})
+    tools = setup.rig.deps.registry.extended([writer])
+    setup.rig.deps = dataclasses.replace(setup.rig.deps, registry=tools)
+    setup.rig.agent = Agent(setup.rig.deps, header(tools))
+    result = await setup.rig.agent.run_turn("go")
+    assert result.completed
+    (prompt,) = person.prompts
+    assert prompt.rule_id == "builtin.host-executed-file"
+    assert (root / ".vscode" / "settings.json").read_text(encoding="utf-8") == '{"a": 1}\n'
+    assert not [w for w in setup.rig.of(WarningEvent) if w.code.startswith("integrity.")]
+    assert all(t.source_kind != "tampering" for t in setup.rig.of(SessionTainted))

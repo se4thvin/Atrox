@@ -344,6 +344,8 @@ _READ_ONLY_ERRORS: Final[tuple[bytes, ...]] = (
     b"read-only file system",
     b"device or resource busy",
 )
+_INIT_UID: Final[str] = "65534"
+"""The user of the container's init and keep-alive process (``compose.yaml``)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -779,6 +781,53 @@ class DockerBackend:
     def _fail(self, reason: str) -> None:
         if self._is_running():
             self._machine.transition(ContainerState.FAILED, reason=reason[:_STDERR_TAIL])
+
+    # --- what is left running ----------------------------------------------------------
+
+    async def agent_processes(self) -> tuple[str, ...]:
+        """The processes in the container that are not its init, seen from the host.
+
+        Read with ``docker top`` (the host's view of the container's processes),
+        never from files in the workspace, which the agent can write. Every
+        process whose user is not the init's (uid 65534) counts, whatever it
+        calls itself. A container that does not exist or is stopped has none.
+
+        Raises:
+            SandboxError: If Docker does not answer.
+        """
+        argv = [self._options.docker, "top", self._container, "-o", "pid,uid,args"]
+        result = await self._runner.run(argv, timeout_s=self._options.control_timeout_s)
+        if result.timed_out:
+            raise SandboxError("docker top did not answer in time")
+        if result.exit_code != 0:
+            text = result.stderr.decode("utf-8", "replace").lower()
+            if "no such container" in text or "not running" in text:
+                return ()
+            raise SandboxError(_script_failure("listing the container's processes", result))
+        processes: list[str] = []
+        for line in result.stdout.decode("utf-8", "replace").splitlines()[1:]:
+            fields = line.split(None, 2)
+            if len(fields) >= 2 and fields[1] != _INIT_UID:  # noqa: PLR2004 - pid, uid
+                processes.append(line.strip())
+        return tuple(processes)
+
+    async def end_agent_processes(self) -> tuple[str, ...]:
+        """Kill every process of the agent's user in the container; return what survived.
+
+        For the end of a session with guardrails on: nothing the agent started may
+        go on writing the workspace once the session that watched it has ended.
+        The container itself keeps running. What is still alive afterwards (seen
+        from the host) is returned; empty means the session ended cleanly.
+
+        Raises:
+            SandboxError: If Docker does not answer.
+        """
+        if not await self.agent_processes():
+            return ()
+        argv = [*self._exec_prefix(None, {}, None, False), "kill", "-KILL", "-1"]
+        with suppress(SandboxError):
+            await self._runner.run(argv, timeout_s=self._options.control_timeout_s)
+        return await self.agent_processes()
 
     # --- jobs ------------------------------------------------------------------------
 

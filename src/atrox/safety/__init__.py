@@ -13,8 +13,12 @@ the other L3 packages.
   real path locations.
 * :mod:`~atrox.safety.taint` - ``TaintTracker``: whether the session has read
   untrusted content (web, MCP servers, network fetches, an untrusted workspace).
-* :mod:`~atrox.safety.integrity` - ``DurableFiles``: the memory and instruction
-  files, verified after every tool call and restored when changed without leave.
+* :mod:`~atrox.safety.integrity` - ``DurableFiles``: the memory, instruction and
+  host-executed files (git config and hooks with git's indirection files, editor,
+  CI and agent configuration), verified before and after every tool call and
+  restored when changed without leave.
+* :mod:`~atrox.safety.quarantine` - ``Quarantine``: the rejected versions those
+  restores threw away, kept for the user (``atrox integrity``).
 * :mod:`~atrox.safety.snapshots` - ``SnapshotStore``: shadow-git snapshots of the
   workspace, restore, undo/rewind, retention.
 * :mod:`~atrox.safety.audit` - ``AuditLog``: the append-only, hash-chained audit log.
@@ -64,8 +68,10 @@ from atrox.safety.integrity import (
     MEMORY_PATHS,
     DurableFiles,
     IntegrityManifest,
+    ScanLimits,
     StartReport,
     check_at_start,
+    restore_quarantined,
 )
 from atrox.safety.paths import PathResolver, SandboxPathResolver, host_executed
 from atrox.safety.policy import (
@@ -86,6 +92,12 @@ from atrox.safety.policy import (
     PolicyStatus,
     SessionRule,
     UnattendedResponder,
+)
+from atrox.safety.quarantine import (
+    MAX_QUARANTINED,
+    Quarantine,
+    QuarantinedFile,
+    QuarantineListing,
 )
 from atrox.safety.rules import Action, Effect, Pattern, Rule, RuleSource, parse_pattern
 from atrox.safety.snapshots import (
@@ -127,6 +139,7 @@ __all__ = [
     "GENESIS_HASH",
     "INSTRUCTION_NAMES",
     "INSTRUCTION_PATHS",
+    "MAX_QUARANTINED",
     "MEMORY_PATHS",
     "RECOVERY_ACTION",
     "Action",
@@ -165,12 +178,16 @@ __all__ = [
     "PolicyDecision",
     "PolicyGate",
     "PolicyStatus",
+    "Quarantine",
+    "QuarantineListing",
+    "QuarantinedFile",
     "RestoreResult",
     "RetentionPolicy",
     "Rule",
     "RuleSource",
     "SafetyError",
     "SandboxPathResolver",
+    "ScanLimits",
     "SessionRule",
     "Snapshot",
     "SnapshotDiff",
@@ -196,6 +213,7 @@ __all__ = [
     "inbox_occupied",
     "parse_pattern",
     "read_only_refusal",
+    "restore_quarantined",
     "store_dir_for",
     "undo_targets",
     "workspace_id_for",
