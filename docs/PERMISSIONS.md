@@ -27,7 +27,7 @@ A denial goes back to the model as the result of the call, with the reason. Afte
 | `accept-edits` | As `default`, but file edits inside the workspace run without asking. |
 | `plan` | Read-only tools only. Everything else is denied, so the model presents a plan. |
 
-Set it in the user config (`permissions.mode`), with `ATROX_PERMISSIONS__MODE`, or at run time. Every change is a `policy.mode_changed` event and an audit record.
+Set it in the user config (`permissions.mode`), with `ATROX_PERMISSIONS__MODE`, with `atrox --permission-mode MODE`, or at run time. Every change is a `policy.mode_changed` event and an audit record.
 
 ## Configuration
 
@@ -63,7 +63,10 @@ Commands are matched on **words, not substrings**: `bash(git push:*)` does not m
 A command line can hold several commands (`a && b`, `$(c)`, `bash -c '...'`, `sudo ...`, `find -exec ...`):
 
 - A **deny** or **ask** rule fires if *any* of them matches, including the ones inside `bash -c`, after wrappers such as `sudo`/`env`/`timeout`/`xargs`, and whatever directory the program is called from.
-- An **allow** rule covers the line only if *every* command written in it is matched by some allow rule, exactly as written: no `VAR=value` in front, the program name spelled as in the rule, and a line that could be read completely.
+- An **allow** rule covers the line only if *every* command written in it is matched by some allow rule, exactly as written: no `VAR=value` (in front or on its own), the program name spelled as in the rule, no redirection that writes a file (`/dev/null` excepted), and a line that was understood completely (no function definition, `eval` and the like).
+- With the **host backend** an allow rule is narrower still, because there the allow list is all that stands between the model and your machine: the command may have no redirection at all and no value the shell works out (`$VAR`, `$(...)`, `{a,b}`, `*`). Anything else asks.
+
+Deny rules for `bash` match the words of a command; they are a convenience, not a wall. `bash(rm -rf:*)` does not match `rm -r -f` or `rm -fr`, and `read(**/.env)` does not stop `bash` from running `cat .env`. Use them to say what you do not want; rely on the sandbox for what must not happen.
 
 Path rules are checked against the path as written and against its real location after symbolic links are resolved in the sandbox. Deny and ask rules ignore case (the host file system may); allow rules need every path to match and never match a path whose real location is unknown.
 
@@ -73,8 +76,9 @@ Precedence is always deny, then ask, then allow, whatever the source of the rule
 
 `<project>/.atrox/config.toml` belongs to the repository, not to you.
 
-- **Untrusted project** (the default): its `[permissions]` section and `guardrails.mode` are ignored and reported.
+- **Untrusted project** (the default): its `[permissions]` section is ignored and reported.
 - **Trusted project:** its `deny`, `ask` and `allow` lists are *added* to yours (rule ids `project.deny.1` ...). They never replace your rules, and a project `allow` never overrides a deny rule, an ask rule or a built-in always-ask rule. `mode`, `relax`, `trusted_hosts` and `unattended` in a project file are always ignored.
+- **No project file, trusted or not,** sets `guardrails.mode`, `sandbox.backend` or `sandbox.network`. Whether anything stands between the model and your machine is yours to decide: in `~/.atrox/config.toml`, the environment, or on the command line. A project file that tries is reported (`atrox config show --sources`).
 
 ## Built-in always-ask rules
 
@@ -85,12 +89,12 @@ These ask with the exact payload, in every mode, even when an `allow` rule match
 | `builtin.git-remote-write` | `git push`, `send-pack`, `send-email`, `svn dcommit`, `lfs push`, `subtree push` |
 | `builtin.forge-write` | `gh` / `glab` / `hub` commands that are not plainly read-only: `pr create`, `issue comment`, `release upload`, `api` with a method or fields |
 | `builtin.http-write` | `curl` / `wget` / HTTPie / `xh` with a mutating method, a body or an upload, unless every target is loopback or in `trusted_hosts` |
-| `builtin.remote-shell` | `ssh`, `scp`, `sftp`, `ftp`, `telnet`, `rsync`/`rclone` to a remote, `nc` to another machine |
+| `builtin.remote-shell` | `ssh`, `scp`, `sftp`, `ftp`, `telnet`, `socat`, `rsync`/`rclone` to a remote, `nc` to another machine, a redirection to `/dev/tcp/...` |
 | `builtin.email` | `mail`, `sendmail`, `mutt`, `msmtp`, `swaks`, `curl smtp://` |
 | `builtin.package-publish` | `npm publish`, `twine upload`, `uv publish`, `cargo publish`, `gem push`, `docker push`, `mvn deploy` ... |
 | `builtin.deploy` | `kubectl apply`, `terraform apply`, `pulumi up`, `wrangler deploy` ... |
-| `builtin.host-executed-file` | Writes to files the **host** later runs: anything under `.git/`, `.vscode/`, `.idea/`, `.devcontainer/`, `.husky/`, `.circleci/`, `.atrox/`, `.claude/`, `.cursor/`, `.github/workflows/`, `.github/actions/`, and `.envrc`, `.mcp.json`, `.gitconfig`, `.gitmodules`, `.gitlab-ci.yml`, `Jenkinsfile`, `azure-pipelines.yml`, `.pre-commit-config.yaml`, `lefthook.yml`, `mise.toml`; also `git config` / `git remote` changes |
-| `builtin.unparseable-shell` | A command line the policy cannot read (unbalanced quotes), or a command whose name is only known at run time (`$CMD push`, `/usr/bin/gi[t] push`) |
+| `builtin.host-executed-file` | Writes to files the **host** later runs: anything under `.git/`, `.vscode/`, `.idea/`, `.devcontainer/`, `.husky/`, `.circleci/`, `.buildkite/`, `.atrox/`, `.claude/`, `.cursor/`, `.zed/`, `.vs/`, `.github/workflows/`, `.github/actions/`, `.gitea/workflows/`, `.forgejo/workflows/`, and `.envrc`, `.mcp.json`, `.gitconfig`, `.gitmodules`, `.devcontainer.json`, `.gitlab-ci.yml`, `.travis.yml`, `.drone.yml`, `.woodpecker.yml`, `bitbucket-pipelines.yml`, `Jenkinsfile`, `azure-pipelines.yml`, `.pre-commit-config.yaml`, `lefthook.yml`, `mise.toml`; also `git config` / `git remote` changes, and `cd`, `git -C`, `env -C` into such a directory |
+| `builtin.unparseable-shell` | Anything in a command line the policy does not understand with confidence; see "The shell classifier fails towards asking" below |
 | `builtin.secret-use` | Use of credentials (`gh auth token` ...) |
 | `builtin.outward-tool` | Tools that act outside the sandbox: every MCP tool, web tools |
 | `builtin.unresolved-path` | A write whose real location is outside the workspace or could not be checked |
@@ -102,6 +106,16 @@ They can be lifted only by:
 - a `[[permissions.relax]]` entry in **your** config;
 - for `builtin.outward-tool` only: naming the tool in **your** `allow` list (`mcp__github__get_*`), or answering "allow for this session" for that tool;
 - answering "allow for this session" for that exact call.
+
+## The shell classifier fails towards asking
+
+A shell command runs without a question only when every part of it that matters was understood. Everything else asks, as `builtin.unparseable-shell`, with the reason in the prompt:
+
+- **Constructs that hide what runs:** a function definition, `coproc`, `trap` with code, `eval`, `env -S`, `script -c`, a here-document whose body runs a command substitution, text piped into a shell or interpreter (`... | sh`, `curl ... | python`, also behind `sudo`), `bash -c "$X"`, `bash <(...)`, `source "$F"`.
+- **A command name only known at run time:** `$CMD push`, `git${IFS}push`, `"$@"`, `/usr/bin/gi[t] push`, `sudo $a`, `echo push | xargs git`.
+- **Unknown values where they decide what a sensitive program does:** git's options and subcommand (`git $a`, `git {push,origin}`, `git pus[h]`); any argument of `gh`/`glab`/`hub`, `curl`/`wget`/HTTPie and `sudo`; the subcommand words of the publish and deploy tools (`npm $a`, `kubectl $a`). Ordinary uses stay quiet: `git add src/*.py`, `git commit -m "$(...)"`, `uv run pytest tests/test_*.py`.
+- **Options that are not understood:** a curl long option outside the known list, including abbreviations (`--req`, `--dat`); `git -c`, `--config-env` and `GIT_CONFIG_*` outside a short harmless list such as `user.name` (they can define an alias that pushes).
+- **Writes whose target is only known at run time:** `echo x > $F`, `> ${F:-.envrc}`, `cd $D`, `cp x "$GIT_DIR/hooks/pre-commit"`. Targets under `/tmp/` or `$TMPDIR/` and `/dev/null` are exempt.
 
 ## Answering an approval request
 
@@ -118,13 +132,13 @@ An unanswered request is denied after `engine.approval_timeout_s`. In a run wher
 
 ## Guardrails master switch
 
-`atrox --no-guardrails`, `guardrails.mode = "off"` in the **user** config, or `ATROX_GUARDRAILS__MODE=off`. For abliterated models and fully trusted setups.
+`atrox --no-guardrails`, `guardrails.mode = "off"` in the **user** config, or `ATROX_GUARDRAILS__MODE=off`. For abliterated models and fully trusted setups. No project file can set it, trusted or not.
 
 With guardrails off the policy allows every action: no prompts, no rules, no always-ask classes, no taint gating.
 
 What stays on: the sandbox (unless you separately choose the host backend), snapshots and undo, the audit log (every call is still recorded, with rule `guardrails.off`; if a record cannot be written, an `error` event says so and the call still runs), the loop guard, and the step, token and time caps. The state is announced by a `policy.mode_changed` event with `guardrails: "off"` and a `warning` with code `guardrails.off`; front ends show a persistent "GUARDRAILS OFF" indicator, and every `tool.approved` carries `by: "guardrails_off"`.
 
-An untrusted project config cannot turn guardrails off, and the model cannot either.
+A project config cannot turn guardrails off or choose the host backend, whether you trusted the project or not, and the model cannot either.
 
 ## Audit
 
@@ -132,6 +146,8 @@ Every decision is appended to the hash-chained audit log under the ATROX home: t
 
 ## Limits
 
-The shell analysis reads text; it does not run a shell. It errs towards asking, and someone who tries can get around it: an alias or function, a script file, code in another language (`python -c`), a path assembled at run time, `cd` into a directory followed by a relative write. It makes the usual form of an outward action visible to you with its exact text. What contains a hijacked model is the sandbox, its network profile, and the absence of your credentials in it.
+The shell analysis reads text; it does not run a shell. It asks about what it does not understand, but some things it cannot see at all: an alias defined in a file, a script file (`bash push.sh`, `make push`), code in another language (`python -c "subprocess.run(['git','push'])"`, `awk 'BEGIN{system(...)}'`), a path assembled inside such code, and what `git pull`, `git checkout`, `tar xf` or `unzip` put on disk. `curl -G -d` and `curl -H @file` send data in a GET, which the open network allows anyway. It makes the usual form of an outward action visible to you with its exact text. What contains a hijacked model is the sandbox, its network profile, and the absence of your credentials in it.
+
+In a headless run (`atrox -p`) nobody can be asked, so a question is a denial: the model is told that the action needs a person. Pick the mode the task needs (`--permission-mode accept-edits` for a run that edits files), add `allow` rules, or set `permissions.unattended = "allow"` if you accept every question unseen.
 
 Path checks resolve symbolic links in the sandbox before deciding, but a link swapped in between the check and the write is not seen. Inside the container this gives the model nothing its shell does not already give it. With the host backend there is no container, so shell commands ask by default.

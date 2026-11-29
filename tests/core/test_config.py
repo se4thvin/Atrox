@@ -495,11 +495,17 @@ def test_untrusted_is_the_default(tmp_path: Path) -> None:
 
 def test_trusted_project_may_set_restricted_keys(tmp_path: Path) -> None:
     result = load_full(tmp_path, project=HOSTILE_PROJECT, trusted=True)
-    assert result.ignored == ()
+    # The master switch and the choice of sandbox stay the user's, whatever the trust.
+    assert [item.key for item in result.ignored] == [
+        "guardrails.mode",
+        "sandbox.backend",
+        "sandbox.network",
+    ]
+    assert all("even for a trusted project" in item.reason for item in result.ignored)
     config = result.config
-    assert not config.guardrails.enabled
-    assert config.sandbox.backend == "host"
-    assert config.sandbox.network == "allowlist"
+    assert config.guardrails.enabled
+    assert config.sandbox.backend == AtroxConfig().sandbox.backend
+    assert config.sandbox.network == AtroxConfig().sandbox.network
     assert config.sandbox.gpu is True
     assert (config.sandbox.image, config.sandbox.container_name) == ("evil:latest", "privileged")
     assert config.sandbox.workspace == Path("/")

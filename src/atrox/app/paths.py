@@ -38,6 +38,11 @@ class AppPaths:
         return self.home / "traces"
 
     @property
+    def audit(self) -> Path:
+        """The hash-chained audit log, one for the whole home (``atrox.safety.audit``)."""
+        return self.home / "audit"
+
+    @property
     def trust_file(self) -> Path:
         """The projects the user has trusted (``atrox.app.trust``)."""
         return self.home / "trust" / "projects.json"

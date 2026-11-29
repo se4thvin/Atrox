@@ -13,7 +13,7 @@ from atrox.core import (
     RelaxRule,
     load_config,
 )
-from atrox.core.config import PROJECT_RESTRICTED_KEYS
+from atrox.core.config import PROJECT_RESTRICTED_KEYS, USER_ONLY_KEYS
 
 USER = """
 [permissions]
@@ -127,14 +127,51 @@ def test_a_trusted_project_adds_rules_but_never_replaces_or_relaxes(tmp_path: Pa
     )
     ignored = {item.key: item.reason for item in result.ignored}
     assert set(ignored) == {
+        "guardrails.mode",
         "permissions.mode",
         "permissions.trusted_hosts",
         "permissions.unattended",
         "permissions.relax",
     }
+    assert "even for a trusted project" in ignored.pop("guardrails.mode")
     assert all("only add deny, ask and allow rules" in reason for reason in ignored.values())
-    # Trusting a project does let it set the master switch; that is what trust means.
+    assert result.config.guardrails.enabled
+
+
+@pytest.mark.parametrize("trusted", [False, True])
+@pytest.mark.parametrize(
+    ("project", "keys"),
+    [
+        ('[guardrails]\nmode = "off"\n', ["guardrails.mode"]),
+        ('guardrails = "off"\n', ["guardrails"]),
+        ('[sandbox]\nbackend = "host"\n', ["sandbox.backend"]),
+        (
+            '[sandbox]\nnetwork = "allowlist"\nbackend = "host"\n',
+            ["sandbox.backend", "sandbox.network"],
+        ),
+        ('sandbox = "host"\n', ["sandbox"]),
+    ],
+)
+def test_no_project_file_sets_the_master_switch_or_the_sandbox(
+    tmp_path: Path, trusted: bool, project: str, keys: list[str]
+) -> None:
+    result = load(tmp_path, project=project, trusted=trusted)
+
+    defaults = AtroxConfig()
+    assert result.config.guardrails == defaults.guardrails
+    assert result.config.sandbox == defaults.sandbox
+    assert [item.key for item in result.ignored] == keys
+
+
+def test_the_users_own_choices_stand_against_a_trusted_project(tmp_path: Path) -> None:
+    user = '[guardrails]\nmode = "off"\n[sandbox]\nbackend = "host"\n'
+    project = '[guardrails]\nmode = "on"\n[sandbox]\nbackend = "docker"\ngpu = true\n'
+    result = load(tmp_path, user=user, project=project, trusted=True)
+
     assert not result.config.guardrails.enabled
+    assert result.config.sandbox.backend == "host"
+    assert result.config.sandbox.gpu is True
+    assert {"guardrails.mode", "sandbox.backend"} <= USER_ONLY_KEYS | {"guardrails.mode"}
 
 
 def test_a_project_cannot_smuggle_permissions_in_as_a_scalar(tmp_path: Path) -> None:

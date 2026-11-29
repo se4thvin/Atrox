@@ -352,12 +352,23 @@ def _toml_value(key: str, value: object) -> str:
         return f"# {key} is not set"
     if isinstance(value, bool):
         return f"{key} = {'true' if value else 'false'}"
+    return f"{key} = {_toml_literal(value)}"
+
+
+def _toml_literal(value: object) -> str:
+    """Return ``value`` as a TOML value (arrays and inline tables included)."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
     if isinstance(value, int | float):
-        return f"{key} = {value}"
+        return str(value)
     if isinstance(value, list | tuple):
-        items = ", ".join(json.dumps(str(item), ensure_ascii=False) for item in value)
-        return f"{key} = [{items}]"
-    return f"{key} = {json.dumps(str(value), ensure_ascii=False)}"
+        return "[" + ", ".join(_toml_literal(item) for item in value) + "]"
+    if isinstance(value, dict):
+        items = (
+            f"{name} = {_toml_literal(item)}" for name, item in value.items() if item is not None
+        )
+        return "{ " + ", ".join(items) + " }"
+    return json.dumps(str(value), ensure_ascii=False)
 
 
 # --- trust ----------------------------------------------------------------------------
@@ -393,19 +404,34 @@ def trust_command(invocation: Invocation, runtime: Runtime, console: Console) ->
             env=runtime.env,
             project_content=content,
         )
+        after = load_config(
+            project_dir=target,
+            user_config=runtime.user_config,
+            env=runtime.env,
+            project_content=content,
+            project_trusted=True,
+        )
         values = _flatten(tomllib.loads(content.decode("utf-8")))
         entry = store.trust(target, format_ts(SystemClock().now()), fingerprint(content))
     except (AtroxError, OSError) as exc:
         console.error(str(exc))
         return _USAGE
     console.line(f"trusted: {entry.path}")
-    if before.ignored:
+    never = {item.key for item in after.ignored}
+    applied = [item for item in before.ignored if item.key not in never]
+    if applied:
         console.line("these settings of its .atrox/config.toml now apply:")
-        for item in before.ignored:
+        for item in applied:
             shown = json.dumps(values.get(item.key), ensure_ascii=False, default=str)
             console.line(clean_text(f"  {item.key} = {shown}"))
     else:
         console.line("its .atrox/config.toml has no security-sensitive settings right now")
+    if never:
+        # The master switch, the sandbox choice and the permission mode are the
+        # user's alone; trusting a project does not hand them over.
+        console.line("these stay ignored (set them in your own config or on the command line):")
+        for key in sorted(never):
+            console.line(clean_text(f"  {key}"))
     console.err(
         "atrox: trust holds for the file as it is now; if it changes, run `atrox trust` again"
     )

@@ -14,7 +14,7 @@ Integration point for the composition root (``atrox.app``)::
                       responder=tui_responder,          # None: unattended, denies
                       resolver=SandboxPathResolver(backend),
                       guardrails=config.guardrails.enabled)
-    await gate.announce()                               # status event + audit record
+    gate.announce_before_first_decision()               # status event + audit record
     deps = AgentDeps(..., approval=PolicyApprovalGate(gate))
 """
 

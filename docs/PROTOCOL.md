@@ -530,7 +530,7 @@ An approval request was answered.
 
 ### `policy.mode_changed`
 
-The permission mode or the guardrails master switch was set or changed. Published once when a session's policy starts (`previous` is `null`) and again on every change, so a front end can always show the current state. While `guardrails` is `"off"` every action is allowed without asking, and a front end shows a persistent "GUARDRAILS OFF" indicator; a `warning` with code `guardrails.off` is published as well, and each `tool.approved` carries `by: "guardrails_off"`.
+The permission mode or the guardrails master switch was set or changed. Published once with the starting state (`previous` is `null`; in a session it follows `session.started` and precedes the policy's first decision) and again on every change, so a front end can always show the current state. While `guardrails` is `"off"` every action is allowed without asking, and a front end shows a persistent "GUARDRAILS OFF" indicator; a `warning` with code `guardrails.off` is published as well, and each `tool.approved` carries `by: "guardrails_off"`.
 
 | Field | Type | Required | Description |
 |---|---|---|---|

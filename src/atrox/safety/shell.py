@@ -19,14 +19,27 @@ What it understands:
 * wrappers that run another command: ``sudo``, ``env``, ``timeout``, ``xargs``,
   ``nohup``, ``find -exec``, ``python -m``, ``uv run``, ``npx`` and the like.
 
+What it reports as a *problem* instead of guessing. A line with problems is not
+understood, and the policy asks about it:
+
+* syntax it cannot split (unbalanced quotes, nesting too deep);
+* constructs that hide what runs: a function definition, ``coproc``, ``trap`` with
+  code, ``eval``, ``env -S``, ``script -c``, a here-document whose body contains a
+  command substitution, text piped into a shell or an interpreter (also behind
+  ``sudo`` and the like);
+* code that is only known at run time: ``bash -c "$X"``, ``bash <(...)``,
+  ``source "$F"``.
+
 What it cannot do (so nothing here is a security boundary; the sandbox is):
 
-* Values are not known. ``$CMD push``, ``"$(which git)" push`` or an alias give a
-  command word this module cannot name. Such words are marked ``dynamic``.
+* Values are not known. ``$CMD push`` or ``"$(which git)" push`` give a word this
+  module cannot name. Such words are marked ``dynamic``; the classifier asks when
+  one stands where it matters.
 * Code in other languages is opaque: ``python -c``, ``node -e``, ``perl -e``,
-  ``awk``, a script file, ``make``. So is anything piped into a shell.
-* Functions and aliases defined earlier are not followed, and ``cd`` is not tracked.
-* Globs and brace expansion are not expanded here (path checks handle them).
+  ``awk``, a script file, ``make``.
+* Aliases are not followed, and ``cd`` is not tracked.
+* Globs and brace expansion are not expanded here (the classifier treats them as
+  unknown values where they matter).
 
 Where a wrapper's own options cannot be told from the wrapped command, every
 plausible start of the wrapped command is reported as a *derived* invocation, so
@@ -35,15 +48,20 @@ invocations may only make a decision stricter.
 """
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Final
 
 __all__ = [
+    "INTERPRETERS",
+    "STDIN_ARGUMENTS",
     "Invocation",
     "Redirect",
     "ShellAnalysis",
     "analyse",
     "command_name",
+    "is_interpreter",
     "split_words",
 ]
 
@@ -74,22 +92,24 @@ _ASSIGNMENT: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\[[^\
 _SKIP_KEYWORDS: Final[frozenset[str]] = frozenset(
     {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "time", "{", "}"}
 )
-_DATA_KEYWORDS: Final[frozenset[str]] = frozenset({"for", "select", "case", "function", "esac"})
-_ANSI_ESCAPES: Final[dict[str, str]] = {
-    "n": "\n",
-    "t": "\t",
-    "r": "\r",
-    "a": "\a",
-    "b": "\b",
-    "e": "\x1b",
-    "E": "\x1b",
-    "f": "\f",
-    "v": "\v",
-    "\\": "\\",
-    "'": "'",
-    '"': '"',
-    "?": "?",
-}
+_DATA_KEYWORDS: Final[frozenset[str]] = frozenset({"for", "select", "case", "esac"})
+_ANSI_ESCAPES: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "n": "\n",
+        "t": "\t",
+        "r": "\r",
+        "a": "\a",
+        "b": "\b",
+        "e": "\x1b",
+        "E": "\x1b",
+        "f": "\f",
+        "v": "\v",
+        "\\": "\\",
+        "'": "'",
+        '"': '"',
+        "?": "?",
+    }
+)
 _OCTAL_DIGITS: Final[int] = 3
 
 SHELLS: Final[frozenset[str]] = frozenset({"bash", "sh", "zsh", "dash", "ksh", "ash", "fish"})
@@ -143,6 +163,13 @@ WRAPPERS: Final[frozenset[str]] = frozenset(
 )
 """Programs that run the command given in their arguments."""
 _FIND_EXEC: Final[frozenset[str]] = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+INTERPRETERS: Final[frozenset[str]] = frozenset(
+    {"node", "nodejs", "deno", "perl", "ruby", "php", "lua", "Rscript", "osascript"}
+)
+"""Programs (besides the shells and ``python``) that run code from standard input."""
+_STDIN_ARGS: Final[frozenset[str]] = frozenset({"xargs", "parallel"})
+STDIN_ARGUMENTS: Final[str] = "<arguments from standard input>"
+"""Stands for the arguments ``xargs`` appends to a command; always marked dynamic."""
 _PYTHON: Final[re.Pattern[str]] = re.compile(r"^(python|pypy)[0-9.]*$")
 
 
@@ -330,6 +357,7 @@ def _lex(source: str) -> list[_Token]:
         if len(tokens) >= 1 and tokens[-1].kind == "redir" and tokens[-1].text in ("<<", "<<-"):
             pending.append((tokens[-1], tokens[-1].text == "<<-"))
             tokens[-1].body = ""
+            tokens[-1].quoted = token.quoted  # a quoted delimiter: the body is literal
             tokens[-1].subs.append(token.text)  # the delimiter, kept for _read_heredocs
         tokens.append(token)
     if pending:
@@ -600,7 +628,7 @@ def _skip_double_quoted(source: str, i: int) -> int:
 class _Pending:
     """The command being collected between two separators."""
 
-    __slots__ = ("assignments", "dynamic", "redirects", "swallow", "words")
+    __slots__ = ("assignments", "dynamic", "redirects", "skip_name", "swallow", "words")
 
     def __init__(self) -> None:
         self.assignments: list[str] = []
@@ -608,13 +636,14 @@ class _Pending:
         self.dynamic: list[bool] = []
         self.redirects: list[Redirect] = []
         self.swallow = False
+        self.skip_name = False
 
     @property
     def empty(self) -> bool:
         return not (self.assignments or self.words or self.redirects)
 
 
-def _read(  # noqa: PLR0912 - one branch per token kind and word role
+def _read(  # noqa: PLR0912, PLR0915 - one branch per token kind and word role
     source: str, depth: int, derived: bool, out: list[Invocation], problems: list[str]
 ) -> None:
     """Append the invocations of ``source`` (and of everything nested in it) to ``out``."""
@@ -636,6 +665,21 @@ def _read(  # noqa: PLR0912 - one branch per token kind and word role
         token = tokens[index]
         index += 1
         if token.kind == "op":
+            if (
+                token.text == "("
+                and len(current.words) == 1
+                and not current.assignments
+                and not current.redirects
+                and index < len(tokens)
+                and tokens[index].kind == "op"
+                and tokens[index].text == ")"
+            ):
+                # `name() { ... }`: the name is not a command, and what the function
+                # does when it is called later cannot be followed.
+                problems.append(f"defines the function {current.words[0]}")
+                current = _Pending()
+                index += 1
+                continue
             flushed = _flush(current, piped, feeder, depth, derived, out, problems)
             piped = token.text in ("|", "|&")
             feeder = flushed if piped else None
@@ -652,13 +696,28 @@ def _read(  # noqa: PLR0912 - one branch per token kind and word role
             )
             for sub in target.subs:
                 _read(sub, depth + 1, derived, out, problems)
+            if token.body is not None and not token.quoted:
+                # An unquoted delimiter: the shell expands `$(...)` in the body.
+                for sub in _substitutions_in(token.body):
+                    problems.append("a here-document runs commands in its body")
+                    _read(sub, depth + 1, derived, out, problems)
             continue
         for sub in token.subs:
             _read(sub, depth + 1, derived, out, problems)
         if current.swallow:
             continue
+        if current.skip_name:
+            current.skip_name = False
+            continue
         if not current.words:
             if not token.quoted and not token.dynamic:
+                if token.text == "function":
+                    problems.append("defines a function")
+                    current.skip_name = True
+                    continue
+                if token.text == "coproc":
+                    problems.append("starts a coprocess")
+                    continue
                 if token.text in _SKIP_KEYWORDS:
                     continue
                 if token.text in _DATA_KEYWORDS:
@@ -670,6 +729,18 @@ def _read(  # noqa: PLR0912 - one branch per token kind and word role
         current.words.append(token.text)
         current.dynamic.append(token.dynamic)
     _flush(current, piped, feeder, depth, derived, out, problems)
+
+
+def _substitutions_in(text: str) -> list[str]:
+    """Return the command substitutions the shell would run inside expanded ``text``."""
+    scratch: list[str] = []
+    probe = _Token("word", "")
+    try:
+        _double_quoted(text.replace('"', " ") + '"', 0, scratch, probe)
+    except _Unreadable:
+        # Cannot tell: report one unreadable substitution, so the line asks.
+        return ["'"] if ("$(" in text or "`" in text) else []
+    return probe.subs
 
 
 def _flush(  # noqa: PLR0913, PLR0917 - the parser's whole state
@@ -695,6 +766,7 @@ def _flush(  # noqa: PLR0913, PLR0917 - the parser's whole state
     _expand(invocation, depth, out, problems)
     if piped and feeder is not None and invocation.name in SHELLS:
         # `echo 'git push' | sh` and `cat <<EOF | bash`: the text fed in is code.
+        # (The line asks anyway; this names what the code would do.)
         if feeder.name in ("echo", "printf"):
             _read(" ".join(feeder.args), depth + 1, True, out, problems)
         for redirect in feeder.redirects:
@@ -708,10 +780,20 @@ def _flush(  # noqa: PLR0913, PLR0917 - the parser's whole state
 # --- looking inside shells and wrappers ------------------------------------------------
 
 
-def _expand(  # noqa: PLR0912 - one branch per kind of wrapper
+def is_interpreter(name: str) -> bool:
+    """Whether ``name`` is a program that runs code given on standard input."""
+    return name in SHELLS or name in INTERPRETERS or _PYTHON.match(name) is not None
+
+
+def _expand(  # noqa: PLR0912, PLR0915 - one branch per kind of wrapper
     inv: Invocation, depth: int, out: list[Invocation], problems: list[str]
 ) -> None:
-    """Append what ``inv`` would run in turn: code for a shell, a wrapped command."""
+    """Append what ``inv`` would run in turn: code for a shell, a wrapped command.
+
+    Constructs whose effect cannot be read from the text (code computed at run
+    time, code piped into an interpreter, ``eval``, ``trap``) are added to
+    ``problems``: a line with problems is never treated as understood.
+    """
     if not inv.argv or len(out) > MAX_INVOCATIONS:
         return
     if depth > MAX_DEPTH:
@@ -719,14 +801,35 @@ def _expand(  # noqa: PLR0912 - one branch per kind of wrapper
         return
     name = inv.name
     args = inv.args
+    dynamic = inv.dynamic[1:]
+
+    def code(position: int, what: str) -> None:
+        """Read ``args[position]`` as shell code handed to ``what``."""
+        if position >= len(args):
+            return
+        if position < len(dynamic) and dynamic[position]:
+            problems.append(f"the code for {what} is only known at run time")
+        _read(args[position], depth + 1, True, out, problems)
+
+    if inv.piped and is_interpreter(name) and _reads_program_from_stdin(inv):
+        problems.append(f"pipes text into {name}, which runs it as code")
     if name in SHELLS:
         _expand_shell(inv, depth, out, problems)
     elif name == "eval":
+        problems.append("eval runs text as code")
         _read(" ".join(args), depth + 1, True, out, problems)
+    elif name in ("source", "."):
+        if args and dynamic and dynamic[0]:
+            problems.append("sources a file that is only known at run time")
+    elif name == "trap":
+        words = [position for position, arg in enumerate(args) if not arg.startswith("-")]
+        if len(words) > 1 and args[words[0]] not in ("", "-"):
+            problems.append("trap runs code later")
+            code(words[0], "trap")
     elif name == "su":
         for position, arg in enumerate(args[:-1]):
             if arg in ("-c", "--command"):
-                _read(args[position + 1], depth + 1, True, out, problems)
+                code(position + 1, "su")
     elif name == "find":
         for position, arg in enumerate(args):
             if arg in _FIND_EXEC:
@@ -738,11 +841,31 @@ def _expand(  # noqa: PLR0912 - one branch per kind of wrapper
         if "-m" in args:
             _derive(inv, args.index("-m") + 2, len(inv.argv), depth, out, problems)
     elif name in WRAPPERS:
+        for position, arg in enumerate(args):
+            if name == "env" and arg in ("-S", "--split-string"):
+                problems.append("env -S runs a string as a command")
+                code(position + 1, "env -S")
+            elif name == "env" and arg.startswith(("--split-string=", "-S")):
+                problems.append("env -S runs a string as a command")
+                _read(
+                    arg.split("=", 1)[1] if "=" in arg else arg[2:], depth + 1, True, out, problems
+                )
+            elif name == "script" and arg in ("-c", "--command"):
+                problems.append("script -c runs a string as a command")
+                code(position + 1, "script -c")
         for start in range(1, len(inv.argv)):
             word = inv.argv[start]
             if word.startswith("-") or _ASSIGNMENT.match(word):
                 continue
-            _derive(inv, start, len(inv.argv), depth, out, problems)
+            _derive(inv, start, len(inv.argv), depth, out, problems, from_stdin=name in _STDIN_ARGS)
+
+
+def _reads_program_from_stdin(inv: Invocation) -> bool:
+    """Whether an interpreter is called so that its program comes from standard input."""
+    if inv.name in SHELLS:
+        kind, _ = _shell_code(inv)
+        return kind is None
+    return all(arg.startswith("-") for arg in inv.args)
 
 
 def _derive(  # noqa: PLR0913, PLR0917 - a slice of an invocation plus the parser's state
@@ -752,13 +875,20 @@ def _derive(  # noqa: PLR0913, PLR0917 - a slice of an invocation plus the parse
     depth: int,
     out: list[Invocation],
     problems: list[str],
+    *,
+    from_stdin: bool = False,
 ) -> None:
     argv = inv.argv[start:end]
     if not argv:
         return
+    flags = inv.dynamic[start:end]
+    if from_stdin:
+        # `xargs cmd`: further arguments come from standard input.
+        argv = (*argv, STDIN_ARGUMENTS)
+        flags = (*flags, True)
     inner = Invocation(
         argv=argv,
-        dynamic=inv.dynamic[start:end],
+        dynamic=flags,
         redirects=inv.redirects,
         piped=inv.piped,
         derived=True,
@@ -767,12 +897,18 @@ def _derive(  # noqa: PLR0913, PLR0917 - a slice of an invocation plus the parse
     _expand(inner, depth + 1, out, problems)
 
 
-def _expand_shell(inv: Invocation, depth: int, out: list[Invocation], problems: list[str]) -> None:
+def _shell_code(inv: Invocation) -> tuple[str | None, int]:
+    """Say where a shell's program comes from: ``("code"|"file", index into args)``.
+
+    ``(None, 0)`` when neither ``-c`` nor a script file is given: the shell then
+    reads its program from standard input.
+    """
     args = inv.args
     position = 0
     while position < len(args):
         arg = args[position]
         if arg == "--":
+            position += 1
             break
         if arg in _SHELL_VALUE_OPTIONS or arg in _SHELL_VALUE_LONG:
             position += 2
@@ -782,15 +918,34 @@ def _expand_shell(inv: Invocation, depth: int, out: list[Invocation], problems: 
             continue
         if arg.startswith(("-", "+")) and len(arg) > 1:
             if arg.startswith("-") and "c" in arg[1:]:
-                if position + 1 < len(args):
-                    _read(args[position + 1], depth + 1, True, out, problems)
-                return
+                return "code", position + 1
             position += 1
             continue
-        # A script file: its content is not visible here.
+        return "file", position
+    if position < len(args):
+        return "file", position
+    return None, 0
+
+
+def _expand_shell(inv: Invocation, depth: int, out: list[Invocation], problems: list[str]) -> None:
+    args = inv.args
+    dynamic = inv.dynamic[1:]
+    kind, position = _shell_code(inv)
+    if kind == "code":
+        if position < len(args):
+            if dynamic[position]:
+                problems.append(f"the code for {inv.name} -c is only known at run time")
+            _read(args[position], depth + 1, True, out, problems)
+        return
+    if kind == "file":
+        if dynamic[position]:
+            problems.append(f"{inv.name} runs a script that is only known at run time")
+        # A literal script file: its content is not visible here.
         return
     for redirect in inv.redirects:
         if redirect.op in ("<<", "<<-") and redirect.body is not None:
             _read(redirect.body, depth + 1, True, out, problems)
         elif redirect.op == "<<<":
+            if redirect.dynamic:
+                problems.append(f"the code for {inv.name} is only known at run time")
             _read(redirect.target, depth + 1, True, out, problems)

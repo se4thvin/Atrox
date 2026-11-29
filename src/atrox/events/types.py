@@ -846,7 +846,8 @@ class ApprovalResolved(Event):
 class PolicyModeChanged(Event):
     """The permission mode or the guardrails master switch was set or changed.
 
-    Published once when a session's policy starts (``previous`` is ``null``) and
+    Published once with the starting state (``previous`` is ``null``; in a session
+    it follows ``session.started`` and precedes the policy's first decision) and
     again on every change, so a front end can always show the current state; while
     ``guardrails`` is ``"off"`` it shows a persistent "GUARDRAILS OFF" indicator.
 

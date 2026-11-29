@@ -67,8 +67,24 @@ async function that receives the :class:`SessionParts` built so far (provider,
 backend, bus, configuration ...) and returns a :class:`Contribution`: tools to
 append to the registry, a compactor, an approval gate, the ``AGENTS.md`` and memory
 slots of the prompt prefix, and a function to call on close. That is the hook for
-MCP servers and skills (tools), compaction (it needs the provider), the policy
-engine (approval gate) and memory (prompt slots).
+MCP servers and skills (tools), compaction (it needs the provider) and memory
+(prompt slots).
+
+Permissions
+-----------
+
+Unless an extension brings its own approval gate, every tool call is decided by the
+policy engine (``atrox.safety``, ``docs/PERMISSIONS.md``): the session builds a
+:class:`~atrox.safety.Policy` from ``config.permissions`` and the trusted project's
+rules, a :class:`~atrox.safety.PolicyGate` that writes every decision to the audit
+log under ``<home>/audit``, and hands it to the engine. Who is asked is the
+``responder`` given to :func:`build_session`; without one (headless runs) whatever
+needs approval is denied with a message that says so (``permissions.unattended``
+can turn that into an approval). With guardrails off the same gate allows
+everything and still audits. The starting state is available at once as
+:attr:`Session.policy` and is published as ``policy.mode_changed`` just before the
+gate's first decision (``session.started`` stays the first event of a session);
+later changes are published as they happen.
 
 The session's own lifecycle is a state machine (:class:`SessionState`).
 """
@@ -98,6 +114,7 @@ from atrox.core import (
     IgnoredSetting,
     IllegalTransition,
     Message,
+    ProjectPermissions,
     ProviderConfig,
     ProviderError,
     ProviderUnavailable,
@@ -115,6 +132,7 @@ from atrox.engine import (
     ApprovalGate,
     Compactor,
     LoopState,
+    PolicyApprovalGate,
     PromptSlot,
     SessionHeader,
     SessionLog,
@@ -126,6 +144,15 @@ from atrox.engine import (
 from atrox.events import ErrorEvent, EventBus, Subscription, WarningEvent, format_ts
 from atrox.providers import ModelProfile, Provider, build_provider
 from atrox.providers.health import ServerProbe, probe_server, start_hint
+from atrox.safety import (
+    ApprovalResponder,
+    AuditLog,
+    Policy,
+    PolicyGate,
+    SandboxPathResolver,
+    UnattendedResponder,
+    workspace_id_for,
+)
 from atrox.sandbox import (
     AsyncioProcessRunner,
     DockerBackend,
@@ -308,6 +335,7 @@ class _Live:
     trace_path: Path | None
     session_path: Path
     resumed: bool
+    policy: PolicyGate | None
 
 
 @dataclass(slots=True)
@@ -346,8 +374,12 @@ class Session:
         env: Mapping[str, str],
         extensions: Sequence[Extension],
         wiring: Wiring,
+        project_permissions: ProjectPermissions | None = None,
+        responder: ApprovalResponder | None = None,
     ) -> None:
         """Remember what to build. Use :func:`build_session` instead."""
+        self._project_permissions: Final[ProjectPermissions | None] = project_permissions
+        self._responder: Final[ApprovalResponder | None] = responder
         self.workspace: Final[Path] = workspace
         self.paths: Final[AppPaths] = AppPaths.from_config(config)
         self._config: Final[AtroxConfig] = config
@@ -377,6 +409,16 @@ class Session:
     def state(self) -> SessionState:
         """The current lifecycle state."""
         return self._machine.state
+
+    @property
+    def policy(self) -> PolicyGate | None:
+        """The session's policy gate once started: mode, master switch, status.
+
+        ``None`` before ``start`` and when an extension supplied its own approval
+        gate. A front end reads ``policy.status.indicator`` for the persistent
+        "GUARDRAILS OFF" label and calls ``policy.set_mode`` to change the mode.
+        """
+        return self._live.policy if self._live is not None else None
 
     @property
     def machine(self) -> StateMachine[SessionState]:
@@ -656,6 +698,7 @@ class Session:
                 workspace, shown_directory=f"{backend.workspace_root}/{DEFAULT_SPILL_DIR}"
             )
         )
+        gate, approval = self._approval(slots.approval, config, backend, bus, session_id)
         deps = AgentDeps(
             provider=provider,
             registry=registry,
@@ -672,8 +715,7 @@ class Session:
             config=config.engine,
             context=context,
             profile=profile,
-            # Guardrails off: nothing may deny a call. (Recovery features stay on.)
-            approval=slots.approval if config.guardrails.enabled else None,
+            approval=approval,
             compactor=slots.compactor,
         )
         if stored is not None:
@@ -713,6 +755,55 @@ class Session:
             trace_path=trace_path,
             session_path=store.path(session_id),
             resumed=resumed,
+            policy=gate,
+        )
+
+    def _approval(
+        self,
+        contributed: ApprovalGate | None,
+        config: AtroxConfig,
+        backend: ExecBackend,
+        bus: EventBus,
+        session_id: SessionId,
+    ) -> tuple[PolicyGate | None, ApprovalGate | None]:
+        """Return the session's policy gate (if it has one) and the engine's approval gate."""
+        if contributed is not None:
+            # An extension's own gate. Guardrails off: nothing may deny a call.
+            return None, contributed if config.guardrails.enabled else None
+        gate = self._open_policy(config, backend, bus, session_id)
+        # `session.started` must stay the first event, so the starting state is
+        # published just before the gate's first decision. The session's own
+        # notice says "guardrails off" (and more, such as the host backend).
+        gate.announce_before_first_decision(warn=False)
+        return gate, PolicyApprovalGate(gate)
+
+    def _open_policy(
+        self, config: AtroxConfig, backend: ExecBackend, bus: EventBus, session_id: SessionId
+    ) -> PolicyGate:
+        """Build the policy gate: rules, audit log, responder, path resolver.
+
+        Raises:
+            ConfigError: If a permission rule in the configuration is not valid.
+        """
+        # A backend handed in (tests, embedders) is taken to isolate; the host
+        # backend this session builds itself does not.
+        on_host = isinstance(backend, HostBackend)
+        policy = Policy(config.permissions, self._project_permissions, sandboxed=not on_host)
+        responder = (
+            self._responder
+            if self._responder is not None
+            else UnattendedResponder(config.permissions.unattended)
+        )
+        return PolicyGate(
+            policy,
+            audit=AuditLog(
+                self.paths.audit, clock=self._clock, workspace_id=workspace_id_for(self.workspace)
+            ),
+            bus=bus,
+            session_id=session_id,
+            responder=responder,
+            resolver=SandboxPathResolver(backend),
+            guardrails=config.guardrails.enabled,
         )
 
     def _note_configuration(self) -> None:
@@ -1011,6 +1102,8 @@ def build_session(  # noqa: PLR0913 - independent keyword options
     env: Mapping[str, str] | None = None,
     extensions: Sequence[Extension] = (),
     wiring: Wiring | None = None,
+    project_permissions: ProjectPermissions | None = None,
+    responder: ApprovalResponder | None = None,
 ) -> Session:
     """Describe a session for ``config``; nothing is opened until it is started.
 
@@ -1026,6 +1119,11 @@ def build_session(  # noqa: PLR0913 - independent keyword options
         extensions: Functions that add tools, a compactor, an approval gate or
             prompt slots; see the module docstring.
         wiring: Replacements for what would be constructed (tests).
+        project_permissions: The permission rules of a trusted project file
+            (``LoadedConfig.project_permissions``).
+        responder: Puts approval requests before a person (the TUI). ``None``
+            for a run where nobody can be asked: what needs approval is then
+            denied, or approved if ``permissions.unattended`` says so.
 
     Returns:
         The session, in state ``NEW``. ``await session.start()`` wires it.
@@ -1038,6 +1136,8 @@ def build_session(  # noqa: PLR0913 - independent keyword options
         env=os.environ if env is None else env,
         extensions=extensions,
         wiring=wiring if wiring is not None else Wiring(),
+        project_permissions=project_permissions,
+        responder=responder,
     )
 
 

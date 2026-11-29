@@ -204,6 +204,14 @@ def _add_config_options(parser: argparse.ArgumentParser) -> None:
         "policy checks. The sandbox stays on unless --sandbox host is given too",
     )
     group.add_argument(
+        "--permission-mode",
+        choices=("default", "accept-edits", "plan"),
+        default=suppress,
+        help="what runs without asking (permissions.mode): default asks before file "
+        "edits, accept-edits lets edits inside the workspace through, plan allows "
+        "read-only tools only. In a headless run a question is a denial",
+    )
+    group.add_argument(
         "--trust-project",
         action="store_true",
         default=suppress,
@@ -400,6 +408,8 @@ def config_overrides(namespace: argparse.Namespace) -> dict[str, Any]:
         put("engine", "max_steps", values["max_steps"])
     if values.get("no_guardrails"):
         put("guardrails", "mode", "off")
+    if "permission_mode" in values:
+        put("permissions", "mode", values["permission_mode"])
     return dict(overrides)
 
 

@@ -203,6 +203,10 @@ async def _run_job(
         ignored=settings.loaded.ignored,
         env=runtime.env,
         wiring=runtime.wiring,
+        project_permissions=settings.loaded.project_permissions,
+        # Headless: nobody can be asked. What needs approval is denied with a
+        # message telling the model so (`permissions.unattended` can change that).
+        responder=None,
     )
     result: TurnResult | None = None
     started = False

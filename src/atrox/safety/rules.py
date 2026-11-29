@@ -22,9 +22,13 @@ Pattern syntax
     found inside ``bash -c``, after ``sudo``/``env``/``timeout``, in ``find -exec``,
     and whatever directory the program is called from (``/usr/bin/git``).
     An **allow** rule covers a line only if *every* command written in it is
-    matched by some allow rule, as written: no variable assignments in front, the
-    command word spelled exactly as in the rule, and a line the reader could split
-    completely. See :mod:`atrox.safety.shell` for what the reader understands.
+    matched by some allow rule, as written: no variable assignments (in front or
+    on their own), the command word spelled exactly as in the rule, no redirection
+    that writes a file (``/dev/null`` excepted), and a line the reader understood
+    completely (no function definition, ``eval`` and the like). On the host
+    backend an allow rule is narrower still: no redirection at all and no value
+    the shell works out (``$VAR``, ``$(...)``, ``{a,b}``, ``*``); such a command
+    asks. See :mod:`atrox.safety.shell` for what the reader understands.
 
 ``tool(glob)`` - for every other tool
     A glob over the workspace-relative paths the call touches: ``read(**/.env)``,
@@ -53,6 +57,7 @@ asks and can allow ordinary calls, nothing more.
 
 import fnmatch
 import hashlib
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -86,6 +91,7 @@ DEFAULT_SHELL_TOOLS: Final[frozenset[str]] = frozenset({"bash"})
 _HOST_PREFIX: Final[str] = "host:"
 _PREFIX_SUFFIX: Final[str] = ":*"
 _WILDCARDS: Final[frozenset[str]] = frozenset("*?[")
+_BRACE: Final[re.Pattern[str]] = re.compile(r"\{[^{}]*(,|\.\.)[^{}]*\}")
 PatternKind = Literal["any", "command", "path", "host"]
 
 
@@ -195,20 +201,29 @@ class Subject:
         shell: The analysed command line of a shell tool, else ``None``.
         hosts: Hosts of the ``http``/``https`` URLs among the string arguments
             (``None`` for a URL whose host cannot be read).
+        host: Whether shell commands run on the host instead of in a container;
+            allow rules are then matched more narrowly.
     """
 
     action: Action
     shell: ShellAnalysis | None = None
     hosts: tuple[str | None, ...] = ()
+    host: bool = False
 
     @classmethod
-    def of(cls, action: Action, shell_tools: frozenset[str] = DEFAULT_SHELL_TOOLS) -> "Subject":
+    def of(
+        cls,
+        action: Action,
+        shell_tools: frozenset[str] = DEFAULT_SHELL_TOOLS,
+        *,
+        host: bool = False,
+    ) -> "Subject":
         """Work out the facts for ``action``."""
         shell: ShellAnalysis | None = None
         if action.kind == "tool_call" and action.tool in shell_tools:
             command = action.arguments.get("command")
             shell = analyse(command if isinstance(command, str) else "")
-        return cls(action=action, shell=shell, hosts=tuple(_hosts(action.arguments)))
+        return cls(action=action, shell=shell, hosts=tuple(_hosts(action.arguments)), host=host)
 
     @property
     def all_paths(self) -> tuple[str, ...]:
@@ -314,21 +329,52 @@ def parse_rules(
 # --- matching -----------------------------------------------------------------------
 
 
-def invocation_matches(pattern: Pattern, invocation: Invocation, *, strict: bool) -> bool:
+def _plain_enough(invocation: Invocation, *, host: bool) -> bool:
+    """Whether an allow rule may cover ``invocation`` at all.
+
+    Always: no assignments in front, a command word that is known, and no
+    redirection that writes a file (``echo x >> ~/.bashrc`` is not ``echo``). On the
+    host backend, where the allow list is all that stands between the model and
+    the machine, also: no redirection of any kind and no value the shell works out
+    (expansion, command substitution, brace expansion, glob).
+    """
+    if invocation.assignments or (invocation.dynamic and invocation.dynamic[0]):
+        return False
+    for redirect in invocation.redirects:
+        duplicates = redirect.op in (">&", "<&") and (
+            redirect.target.isdigit() or redirect.target == "-"
+        )
+        if duplicates or (redirect.target == "/dev/null" and not redirect.dynamic):
+            continue
+        if host or redirect.writes:
+            return False
+    if not host:
+        return True
+    return not any(invocation.dynamic) and not any(
+        _WILDCARDS.intersection(word) or _BRACE.search(word) for word in invocation.argv
+    )
+
+
+def invocation_matches(
+    pattern: Pattern, invocation: Invocation, *, strict: bool, host: bool = False
+) -> bool:
     """Whether a ``command`` pattern matches one command.
 
     Args:
         pattern: A pattern of kind ``command``.
         invocation: The command.
         strict: ``True`` for an allow rule: the command word must be spelled as in
-            the rule and known (not an expansion), with no assignments in front.
-            ``False`` for deny/ask: the program's directory is ignored.
+            the rule and known (not an expansion), with no assignments in front
+            and no redirection that writes a file. ``False`` for deny/ask: the
+            program's directory is ignored.
+        host: With ``strict``: the command runs on the host, so it must also have
+            no redirection and no unknown value at all.
     """
     argv = invocation.argv
     words = pattern.words
     if not argv or len(argv) < len(words) or (not pattern.prefix and len(argv) != len(words)):
         return False
-    if strict and (invocation.assignments or (invocation.dynamic and invocation.dynamic[0])):
+    if strict and not _plain_enough(invocation, host=host):
         return False
     head = argv[0] if strict else invocation.name
     if not (fnmatch.fnmatchcase(head, words[0]) or argv[0] == words[0]):
@@ -358,11 +404,13 @@ def pattern_matches(pattern: Pattern, subject: Subject, *, strict: bool) -> bool
             return False
         if not strict:
             return any(invocation_matches(pattern, inv, strict=False) for inv in shell.invocations)
-        written = [inv for inv in shell.written if inv.argv]
+        written = shell.written
         return (
             shell.readable
             and bool(written)
-            and all(invocation_matches(pattern, inv, strict=True) for inv in written)
+            and all(
+                invocation_matches(pattern, inv, strict=True, host=subject.host) for inv in written
+            )
         )
     if pattern.kind == "path":
         paths = subject.all_paths
@@ -416,13 +464,20 @@ def allow_rule_for(rules: Sequence[Rule], subject: Subject) -> Rule | None:
     whole = next((rule for rule in applicable if rule.pattern.kind == "any"), None)
     if whole is not None:
         return whole
-    written = [inv for inv in shell.written if inv.argv]
+    # Every written command counts, also a bare `VAR=x` or `> file`: those match no
+    # rule, so `PATH=./x; ls` is not covered by `bash(ls:*)`.
+    written = shell.written
     if not shell.readable or not written:
         return None
     first: Rule | None = None
     for invocation in written:
         match = next(
-            (r for r in applicable if invocation_matches(r.pattern, invocation, strict=True)), None
+            (
+                r
+                for r in applicable
+                if invocation_matches(r.pattern, invocation, strict=True, host=subject.host)
+            ),
+            None,
         )
         if match is None:
             return None

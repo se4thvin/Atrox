@@ -8,13 +8,15 @@ one of them is a way out of the sandbox, so it always needs a person
 
 * anything under ``.git/`` (hooks, config, and every other internal file: nothing
   but git itself has a reason to write there), ``.vscode/``, ``.idea/``,
-  ``.devcontainer/``, ``.husky/``, ``.circleci/``, ``.atrox/``, ``.claude/``,
-  ``.cursor/``;
-* ``.github/workflows/`` and ``.github/actions/``;
+  ``.devcontainer/``, ``.husky/``, ``.circleci/``, ``.buildkite/``, ``.atrox/``,
+  ``.claude/``, ``.cursor/``, ``.zed/``, ``.vs/``;
+* ``.github/workflows/``, ``.github/actions/``, ``.gitea/workflows/``,
+  ``.forgejo/workflows/``;
 * the files ``.envrc``, ``.mcp.json``, ``.gitconfig``, ``.gitmodules``,
-  ``.gitlab-ci.yml``, ``Jenkinsfile``, ``azure-pipelines.yml``,
-  ``.pre-commit-config.yaml``, ``lefthook.yml``, ``.lefthook.yml``, ``mise.toml``,
-  ``.mise.toml``;
+  ``.devcontainer.json``, ``.gitlab-ci.yml``, ``.travis.yml``, ``.drone.yml``,
+  ``.woodpecker.yml``, ``bitbucket-pipelines.yml``, ``Jenkinsfile``,
+  ``azure-pipelines.yml``, ``.pre-commit-config.yaml``, ``lefthook.yml``,
+  ``.lefthook.yml``, ``mise.toml``, ``.mise.toml``;
 
 at any depth (a nested repository counts). Names are compared the way a
 case-insensitive host file system would: ignoring case, trailing dots and spaces,
@@ -60,10 +62,18 @@ _PROTECTED_DIRS: Final[frozenset[str]] = frozenset(
         ".atrox",
         ".claude",
         ".cursor",
+        ".zed",
+        ".vs",
+        ".buildkite",
     }
 )
 _PROTECTED_PAIRS: Final[frozenset[tuple[str, str]]] = frozenset(
-    {(".github", "workflows"), (".github", "actions")}
+    {
+        (".github", "workflows"),
+        (".github", "actions"),
+        (".gitea", "workflows"),
+        (".forgejo", "workflows"),
+    }
 )
 _PROTECTED_FILES: Final[frozenset[str]] = frozenset(
     {
@@ -79,6 +89,11 @@ _PROTECTED_FILES: Final[frozenset[str]] = frozenset(
         ".lefthook.yml",
         "mise.toml",
         ".mise.toml",
+        ".devcontainer.json",
+        ".travis.yml",
+        "bitbucket-pipelines.yml",
+        ".woodpecker.yml",
+        ".drone.yml",
     }
 )
 # Sorted, so the name reported for a glob that fits several is always the same.

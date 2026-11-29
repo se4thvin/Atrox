@@ -52,6 +52,12 @@ Example ``config.toml``::
     [context]
     window_tokens = 65536
 
+Three settings are the user's alone and are never applied from a project file,
+trusted or not (:data:`USER_ONLY_KEYS`): the guardrails master switch
+(``guardrails``), ``sandbox.backend`` and ``sandbox.network``. They decide whether
+anything stands between the model and the machine; a project file that sets them is
+reported in ``LoadedConfig.ignored``.
+
 Permission rules (``[permissions]``, read by ``atrox.safety``) are the one section
 that is never merged from the project file, because a merge would let a repository
 replace the user's ``deny`` list. An untrusted project's ``[permissions]`` is skipped
@@ -95,6 +101,7 @@ __all__ = [
     "MAX_TIMEOUT_S",
     "PROJECT_RESTRICTED_KEYS",
     "SOURCE_DEFAULT",
+    "USER_ONLY_KEYS",
     "AtroxConfig",
     "CliConfig",
     "ContextConfig",
@@ -177,8 +184,21 @@ PROJECT_RESTRICTED_KEYS: Final[frozenset[str]] = frozenset(
 """Dotted keys an untrusted project file may not set. A key covers everything below
 it (``paths`` covers ``paths.home``)."""
 
+USER_ONLY_KEYS: Final[frozenset[str]] = frozenset(
+    {"guardrails", "sandbox.backend", "sandbox.network"}
+)
+"""Dotted keys no project file may set, trusted or not: the guardrails master switch
+and the choice of sandbox. They decide whether anything stands between the model and
+the machine, so only the user's own file, the environment and the command line set
+them. (Trusting a project means running its tools and settings *inside* that choice.)
+A key covers everything below it."""
+
 _USER_ONLY_REASON: Final[str] = (
     "a project config may only add deny, ask and allow rules; set this in the user config"
+)
+_USER_ONLY_KEY_REASON: Final[str] = (
+    "only the user config, the environment or the command line may set this, "
+    "even for a trusted project"
 )
 _UNTRUSTED_REASON: Final[str] = (
     "security-sensitive setting in an untrusted project config; "
@@ -836,6 +856,8 @@ def load_config(  # noqa: PLR0913 - one keyword per source
     if not project_trusted:
         project = _without_restricted(project, "", dropped)
     project_rules, user_only = _split_project_permissions(project)
+    never: list[str] = []
+    project = _without_keys(project, "", USER_ONLY_KEYS, never)
     _merge(merged, project)
     _note_sources(set_by, project, str(project_config))
     names: dict[str, str] = {}
@@ -870,6 +892,10 @@ def load_config(  # noqa: PLR0913 - one keyword per source
     skipped.extend(
         IgnoredSetting(key=key, source=str(project_config), reason=_USER_ONLY_REASON)
         for key in user_only
+    )
+    skipped.extend(
+        IgnoredSetting(key=key, source=str(project_config), reason=_USER_ONLY_KEY_REASON)
+        for key in never
     )
     ignored = tuple(sorted(skipped, key=lambda item: item.key))
     sources = {key: _source_of(key, set_by) for key in _leaves_of(config.model_dump(mode="python"))}
@@ -918,6 +944,30 @@ def _source_of(key: str, set_by: Mapping[str, str]) -> str:
         if source is not None:
             return source
     return SOURCE_DEFAULT
+
+
+def _without_keys(
+    table: Mapping[str, Any], prefix: str, keys: frozenset[str], dropped: list[str]
+) -> dict[str, Any]:
+    """Return ``table`` without ``keys`` (and what lies below them); names go to ``dropped``.
+
+    As in :func:`_without_restricted`, a plain value sitting where a table with one
+    of the keys belongs (``sandbox = "host"``) is dropped too.
+    """
+    kept: dict[str, Any] = {}
+    for name, value in table.items():
+        key = f"{prefix}{name}"
+        if any(key == k or key.startswith(f"{k}.") for k in keys):
+            # An empty table sets nothing (the untrusted filter may have emptied it).
+            if value != {}:
+                dropped.extend(_leaves(value, key))
+        elif isinstance(value, dict):
+            kept[name] = _without_keys(value, f"{key}.", keys, dropped)
+        elif any(k.startswith(f"{key}.") for k in keys):
+            dropped.append(key)
+        else:
+            kept[name] = value
+    return kept
 
 
 def _split_project_permissions(project: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:

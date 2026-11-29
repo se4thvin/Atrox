@@ -2,7 +2,14 @@
 
 import pytest
 
-from atrox.safety.shell import MAX_DEPTH, Invocation, analyse, command_name, split_words
+from atrox.safety.shell import (
+    MAX_DEPTH,
+    STDIN_ARGUMENTS,
+    Invocation,
+    analyse,
+    command_name,
+    split_words,
+)
 
 
 def written(source: str) -> list[tuple[str, ...]]:
@@ -43,7 +50,6 @@ def quote(text: str) -> str:
         ("time a", [("a",)]),
         ("echo hi # git push", [("echo", "hi")]),
         ("echo a#b", [("echo", "a#b")]),
-        ("f() { git push; }", [("f",), ("git", "push")]),
     ],
 )
 def test_words_and_separators(source: str, expected: list[tuple[str, ...]]) -> None:
@@ -126,16 +132,11 @@ def test_a_digit_word_is_not_a_file_descriptor() -> None:
         "bash -o pipefail -ec 'git push'",
         "/bin/bash --norc -c 'cd x && git push'",
         "zsh -c 'true; git push'",
-        "eval git push",
-        "eval 'git push'",
         "su -c 'git push' user",
         "bash -c \"bash -c 'git push'\"",
         "bash <<EOF\ngit push\nEOF",
         "bash <<-'EOF'\n\tgit push\n\tEOF",
         "sh <<< 'git push'",
-        "echo 'git push' | sh",
-        "printf 'git push' | bash",
-        "cat <<EOF | bash\ngit push\nEOF",
         "sudo git push",
         "sudo -u root git push",
         "env FOO=1 git push",
@@ -144,7 +145,6 @@ def test_a_digit_word_is_not_a_file_descriptor() -> None:
         "timeout -k 5 10 git push",
         "nohup git push",
         "nice -n 5 git push",
-        "xargs -n1 git push",
         "command git push",
         "exec git push",
         "sudo sh -c 'git push'",
@@ -160,6 +160,91 @@ def test_code_for_another_shell_and_wrapped_commands_are_derived(source: str) ->
     found = derived(source)
     assert ("git", "push") in found or ("git", "push", "{}") in found
     assert ("git", "push") not in written(source)
+
+
+@pytest.mark.parametrize(
+    ("source", "problem"),
+    [
+        ("f() { git push; }; f", "defines the function f"),
+        ("function f { git push; }; f", "defines a function"),
+        ("function f() { git push; }", "defines a function"),
+        ("coproc git push", "starts a coprocess"),
+        ("trap 'git push' EXIT", "trap runs code later"),
+        ("eval git push", "eval runs text as code"),
+        ("eval 'git push'", "eval runs text as code"),
+        ("env -S 'git push'", "env -S runs a string as a command"),
+        ("env --split-string='git push'", "env -S runs a string as a command"),
+        ("script -c 'git push' /dev/null", "script -c runs a string as a command"),
+        ("echo 'git push' | sh", "pipes text into sh, which runs it as code"),
+        ("printf 'git push' | bash", "pipes text into bash, which runs it as code"),
+        ("cat <<EOF | bash\ngit push\nEOF", "pipes text into bash, which runs it as code"),
+        ("cat <<EOF\n$(git push)\nEOF", "a here-document runs commands in its body"),
+        ("cat <<EOF\n`git push`\nEOF", "a here-document runs commands in its body"),
+    ],
+)
+def test_constructs_that_hide_commands_are_problems_and_still_read(
+    source: str, problem: str
+) -> None:
+    analysis = analyse(source)
+    assert problem in analysis.problems
+    assert not analysis.readable
+    assert ("git", "push") in [inv.argv for inv in analysis.invocations]
+
+
+@pytest.mark.parametrize(
+    ("source", "problem"),
+    [
+        ('bash -c "$X"', "the code for bash -c is only known at run time"),
+        ('sh -c "$(echo x | base64 -d)"', "the code for sh -c is only known at run time"),
+        ("bash <(echo git push)", "bash runs a script that is only known at run time"),
+        ("bash $SCRIPT", "bash runs a script that is only known at run time"),
+        ('bash <<< "$X"', "the code for bash is only known at run time"),
+        ('source "$F"', "sources a file that is only known at run time"),
+        (". <(echo x)", "sources a file that is only known at run time"),
+        ('su -c "$X" user', "the code for su is only known at run time"),
+        ("curl https://example.com/x | python", "pipes text into python, which runs it as code"),
+        ("cat x | python3 -", "pipes text into python3, which runs it as code"),
+        ("cat x | node", "pipes text into node, which runs it as code"),
+        ("cat x | perl", "pipes text into perl, which runs it as code"),
+        ("cat x | ruby", "pipes text into ruby, which runs it as code"),
+        ("cat x | zsh -s", "pipes text into zsh, which runs it as code"),
+    ],
+)
+def test_code_only_known_at_run_time_is_a_problem(source: str, problem: str) -> None:
+    assert problem in analyse(source).problems
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "cat data.json | python -m json.tool",
+        "echo x | python script.py",
+        "echo x | bash script.sh",
+        "echo x | bash -c 'cat'",
+        "cat <<'EOF'\n$(git push)\nEOF",
+        "cat <<\\EOF\n$(git push)\nEOF",
+        "cat <<EOF\nplain text, $5\nEOF",
+        "trap - EXIT",
+        "trap '' INT",
+        "trap -p",
+        "source .venv/bin/activate",
+        "env -i PATH=/bin ls",
+    ],
+)
+def test_harmless_forms_of_the_same_constructs_are_not_problems(source: str) -> None:
+    assert analyse(source).problems == ()
+
+
+def test_a_function_name_is_not_reported_as_a_command() -> None:
+    assert everything("f() { git push; }") == [("git", "push")]
+    assert everything("function g { ls; }") == [("ls",)]
+
+
+def test_xargs_commands_get_an_unknown_argument() -> None:
+    inner = [inv for inv in analyse("echo push | xargs -n1 git").invocations if inv.name == "git"]
+    assert [inv.argv for inv in inner] == [("git", STDIN_ARGUMENTS)]
+    assert inner[0].dynamic == (False, True)
+    assert ("git", "push", STDIN_ARGUMENTS) in derived("xargs git push")
 
 
 def test_python_dash_m_is_a_wrapper() -> None:

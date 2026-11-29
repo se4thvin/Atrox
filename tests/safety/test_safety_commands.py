@@ -140,14 +140,14 @@ HARMLESS = [
     "python -c 'print(1)'",
     "python script.py",
     "cd src && ls",
-    "echo x > $OUT",
+    "echo x > /tmp/$OUT",
     "tar czf out.tgz src",
     "$HOME/bin/tool --flag",
     '"$(npm bin)/eslint" src',
     "[ -f a.txt ] && echo yes",
     "[[ -n $X ]] && echo yes",
     "echo $(date) *.py",
-    "sudo -u $USER ls",
+    "sudo -u root ls",
 ]
 
 
@@ -389,6 +389,10 @@ ALWAYS_ASK = [
     ("/usr/bin/gi? push", RULE_UNPARSEABLE_SHELL),
     ("{git,} push", RULE_UNPARSEABLE_SHELL),
     ("x=git; $x push", RULE_UNPARSEABLE_SHELL),
+    ("echo x > $OUT", RULE_UNPARSEABLE_SHELL),
+    ("echo x > /tmp/../$OUT", RULE_UNPARSEABLE_SHELL),
+    ("sudo -u $USER ls", RULE_UNPARSEABLE_SHELL),
+    ("echo x > /dev/udp/example.com/53", RULE_REMOTE_SHELL),
     # unreadable
     ("echo 'unbalanced", RULE_UNPARSEABLE_SHELL),
     ("git push 'origin", RULE_UNPARSEABLE_SHELL),

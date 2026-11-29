@@ -33,29 +33,61 @@ rule id                        what it catches
                                ``python -c "open('.git/hooks/x','w')"``), ``cd`` into
                                such a directory, and ``git config``/``git remote``
                                changes
-``builtin.unparseable-shell``  a line this reader cannot split (unbalanced quotes,
-                               nesting too deep), and a command whose *name* is only
-                               known at run time: an expansion (``$CMD push``,
-                               ``git${IFS}push``, ``"$@"``) or a glob
-                               (``/usr/bin/gi[t] push``)
+``builtin.unparseable-shell``  anything this reader does not understand with
+                               confidence (see below)
 ============================== ======================================================
 
-**Limits.** This is text analysis, not a shell. It errs towards asking, and it can
-be evaded by anyone who tries: a variable as the command word, an alias, a script
-file, code in another language, a path assembled at run time, a ``cd`` followed by a
-relative write. The findings make the *usual* form of an outward action visible to
-the user with its exact text; they are not what contains a hijacked model. The
+**Fail towards asking.** A command runs without a question only when every part of
+it that matters was understood. ``builtin.unparseable-shell`` is the finding for
+everything else:
+
+* a line the reader cannot split, or one with a construct that hides what runs
+  (function definitions, ``eval``, ``trap``, ``coproc``, ``env -S``, text piped into
+  a shell or interpreter, a here-document that runs commands; see
+  :mod:`atrox.safety.shell`);
+* a command *name* only known at run time: an expansion (``$CMD push``,
+  ``git${IFS}push``, ``"$@"``), a brace expansion, a glob (``/usr/bin/gi[t]``), also
+  after a wrapper (``sudo $a``) and for arguments ``xargs`` appends
+  (``echo push | xargs git``);
+* an unknown value (expansion, command substitution, brace expansion, and where it
+  can change the meaning a glob) among the words that decide what a sensitive
+  program does: git's options and subcommand (``git $a``, ``git pus[h]``), every
+  argument of ``gh``/``glab``/``hub``, ``curl``/``wget``/HTTPie and ``sudo``, the
+  subcommand words of the publish and deploy tools (``npm $a``, ``kubectl $a``);
+* an option of a sensitive program that is not understood: an unknown or
+  abbreviated curl long option (``--req``, ``--dat``), ``git -c``/``--config-env``
+  and ``GIT_CONFIG_*`` variables outside a short harmless list (they can define an
+  alias that pushes);
+* a write whose target is only known at run time: a redirection (``> $F``,
+  ``> ${F:-.envrc}``), a ``cd`` (``cd $D``), an argument of a command that writes
+  files (``cp x "$GIT_DIR/hooks/pre-commit"``). Targets under ``/tmp/`` or
+  ``$TMPDIR/`` and the ``/dev/null`` family are exempt.
+
+**Limits.** This is text analysis, not a shell. It can still be evaded by an alias
+defined in a file, a script file, code in another language, or a path assembled
+inside such code. The findings make the *usual* form of an outward action visible
+to the user with its exact text; they are not what contains a hijacked model. The
 sandbox, its network profile and the absence of credentials in it are.
 """
 
+import fnmatch
 import ipaddress
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import Final
 from urllib.parse import urlsplit
 
-from atrox.safety.paths import host_executed_in_text
-from atrox.safety.shell import SHELLS, WRAPPERS, Invocation, ShellAnalysis, analyse
+from atrox.safety.paths import host_executed, host_executed_in_text
+from atrox.safety.shell import (
+    SHELLS,
+    WRAPPERS,
+    Invocation,
+    ShellAnalysis,
+    analyse,
+    is_interpreter,
+)
 
 __all__ = [
     "RULE_DEPLOY",
@@ -94,7 +126,52 @@ _HTTP_METHODS: Final[frozenset[str]] = frozenset(
 _URL: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _REMOTE_SPEC: Final[re.Pattern[str]] = re.compile(r"^[^/.\s:][^/\s:]*:")
 _WINDOW: Final[int] = 4
-_NAME_GLOB: Final[frozenset[str]] = frozenset("*?[{")
+_GLOB_CHARS: Final[frozenset[str]] = frozenset("*?[")
+_BRACE: Final[re.Pattern[str]] = re.compile(r"\{[^{}]*(,|\.\.)[^{}]*\}")
+_SAFE_TARGETS: Final[frozenset[str]] = frozenset(
+    {"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"}
+)
+_SAFE_PREFIXES: Final[tuple[str, ...]] = ("/tmp/", "$TMPDIR/", "${TMPDIR}/")
+_NETWORK_DEVICES: Final[tuple[str, ...]] = ("/dev/tcp/", "/dev/udp/")
+_CHDIR_OPTIONS: Final[frozenset[str]] = frozenset(
+    {"-C", "-D", "--chdir", "--directory", "--cwd", "--project", "--working-directory"}
+)
+_FILE_WRITERS: Final[frozenset[str]] = frozenset(
+    {
+        "cp",
+        "mv",
+        "install",
+        "ln",
+        "tee",
+        "sponge",
+        "dd",
+        "touch",
+        "chmod",
+        "chown",
+        "truncate",
+        "rsync",
+        "tar",
+        "unzip",
+    }
+)
+_GIT_HARMLESS_CONFIG: Final[frozenset[str]] = frozenset(
+    {
+        "user.name",
+        "user.email",
+        "color.ui",
+        "core.quotepath",
+        "core.autocrlf",
+        "core.filemode",
+        "init.defaultbranch",
+        "commit.gpgsign",
+        "tag.gpgsign",
+        "advice.detachedhead",
+        "safe.directory",
+    }
+)
+_GIT_GROUPS: Final[frozenset[str]] = frozenset(
+    {"remote", "submodule", "lfs", "svn", "subtree", "p4", "maintenance", "config", "push"}
+)
 
 _GIT_VALUE_OPTIONS: Final[frozenset[str]] = frozenset(
     {
@@ -185,9 +262,7 @@ _FORGE_READ_VERBS: Final[frozenset[str]] = frozenset(
         "help",
     }
 )
-_API_FIELD_FLAGS: Final[frozenset[str]] = frozenset(
-    {"-f", "-F", "--field", "--raw-field", "--input"}
-)
+_API_FIELD_PREFIXES: Final[tuple[str, ...]] = ("-f", "-F", "--field", "--raw-field", "--input")
 _HUB_WRITES: Final[frozenset[str]] = frozenset(
     {"pull-request", "fork", "create", "delete", "push", "release", "issue", "gist", "api", "sync"}
 )
@@ -208,6 +283,35 @@ _CURL_DATA_LONG: Final[frozenset[str]] = frozenset(
     }
 )
 _CURL_MAIL_LONG: Final[frozenset[str]] = frozenset({"--mail-rcpt", "--mail-from"})
+_CURL_HARMLESS_FLAGS: Final[frozenset[str]] = frozenset(
+    {
+        "--silent",
+        "--show-error",
+        "--location",
+        "--fail",
+        "--fail-with-body",
+        "--insecure",
+        "--compressed",
+        "--head",
+        "--include",
+        "--verbose",
+        "--http1.1",
+        "--http2",
+        "--ipv4",
+        "--ipv6",
+        "--no-progress-meter",
+        "--progress-bar",
+        "--remote-name",
+        "--remote-header-name",
+        "--create-dirs",
+        "--globoff",
+        "--no-buffer",
+        "--no-keepalive",
+        "--tlsv1.2",
+        "--tlsv1.3",
+        "--netrc",
+    }
+)
 _CURL_HARMLESS_LONG_WITH_VALUE: Final[frozenset[str]] = frozenset(
     {
         "--header",
@@ -235,7 +339,7 @@ _HTTPIE_BODY_FLAGS: Final[frozenset[str]] = frozenset({"-f", "--form", "--multip
 _HTTPIE_ITEM: Final[re.Pattern[str]] = re.compile(r"^[^=:@]*(:=@|:=|=@|@|=)(?!=)")
 
 _REMOTE_ALWAYS: Final[frozenset[str]] = frozenset(
-    {"ssh", "scp", "sftp", "ftp", "lftp", "telnet", "mosh", "autossh", "sshpass"}
+    {"ssh", "scp", "sftp", "ftp", "lftp", "telnet", "mosh", "autossh", "sshpass", "socat"}
 )
 _NETCAT: Final[frozenset[str]] = frozenset({"nc", "ncat", "netcat"})
 _RCLONE_READ: Final[frozenset[str]] = frozenset(
@@ -245,7 +349,7 @@ _EMAIL: Final[frozenset[str]] = frozenset(
     {"mail", "mailx", "sendmail", "mutt", "neomutt", "msmtp", "ssmtp", "swaks"}
 )
 
-_PUBLISH: Final[dict[str, frozenset[tuple[str, ...]]]] = {
+_PUBLISH_TABLE: Final[dict[str, frozenset[tuple[str, ...]]]] = {
     "npm": frozenset(
         {
             ("publish",),
@@ -284,7 +388,8 @@ _PUBLISH: Final[dict[str, frozenset[tuple[str, ...]]]] = {
     "vsce": frozenset({("publish",)}),
     "ovsx": frozenset({("publish",)}),
 }
-_DEPLOY: Final[dict[str, frozenset[tuple[str, ...]]]] = {
+_PUBLISH: Final[Mapping[str, frozenset[tuple[str, ...]]]] = MappingProxyType(_PUBLISH_TABLE)
+_DEPLOY_TABLE: Final[dict[str, frozenset[tuple[str, ...]]]] = {
     "kubectl": frozenset(
         (verb,)
         for verb in (
@@ -319,6 +424,7 @@ _DEPLOY: Final[dict[str, frozenset[tuple[str, ...]]]] = {
     "serverless": frozenset({("deploy",), ("remove",)}),
     "cdk": frozenset({("deploy",), ("destroy",)}),
 }
+_DEPLOY: Final[Mapping[str, frozenset[tuple[str, ...]]]] = MappingProxyType(_DEPLOY_TABLE)
 
 _READ_ONLY_COMMANDS: Final[frozenset[str]] = frozenset(
     {
@@ -371,6 +477,28 @@ _FIND_ACTIONS: Final[frozenset[str]] = frozenset(
     {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
 )
 _TEE: Final[frozenset[str]] = frozenset({"tee", "sponge"})
+_STRICT_ARGUMENTS: Final[frozenset[str]] = frozenset(
+    {"gh", "glab", "hub", "curl", "wget", "sudo", "doas", *_HTTPIE}
+)
+"""Programs for which an unknown value in *any* argument asks."""
+_SENSITIVE_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "git",
+        "eval",
+        "gradle",
+        "gradlew",
+        "rsync",
+        "rclone",
+        *_STRICT_ARGUMENTS,
+        *_REMOTE_ALWAYS,
+        *_NETCAT,
+        *_EMAIL,
+        *_PUBLISH,
+        *_DEPLOY,
+        *SHELLS,
+    }
+)
+"""Every program the classifier has a rule for: a glob that can name one asks."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -408,7 +536,9 @@ def classify_shell(
     findings: list[Finding] = []
     if not analysis.readable:
         problems = "; ".join(analysis.problems)
-        findings.append(Finding(RULE_UNPARSEABLE_SHELL, f"cannot read the command: {problems}"))
+        findings.append(
+            Finding(RULE_UNPARSEABLE_SHELL, f"cannot be read with confidence: {problems}")
+        )
     for invocation in analysis.invocations:
         findings.extend(
             replace(finding, argv=invocation.argv)
@@ -424,19 +554,16 @@ def _classify(inv: Invocation, trusted_hosts: tuple[str, ...]) -> list[Finding]:
     found: list[Finding] = []
     for redirect in inv.redirects:
         if redirect.writes:
-            name = host_executed_in_text(redirect.target)
-            if name is not None:
-                found.append(Finding(RULE_HOST_EXECUTED_FILE, f"writes {redirect.target} ({name})"))
+            found.extend(_redirect_findings(redirect.target, redirect.dynamic))
+    for assignment in inv.assignments:
+        if assignment.startswith("GIT_CONFIG"):
+            found.append(_not_understood(f"{assignment.split('=')[0]} changes what git does"))
     if not inv.argv:
         return found
     name, args = inv.name, inv.args
-    if not inv.derived and _name_is_computed(inv):
-        found.append(
-            Finding(
-                RULE_UNPARSEABLE_SHELL,
-                f"the command name {inv.argv[0]} is only known at run time",
-            )
-        )
+    if _name_is_computed(inv):
+        found.append(_not_understood(f"the command name {inv.argv[0]} is only known at run time"))
+    found.extend(_unknown_values(inv))
     if name == "git":
         found.extend(_git(args))
     elif name in ("gh", "glab"):
@@ -464,17 +591,112 @@ def _classify(inv: Invocation, trusted_hosts: tuple[str, ...]) -> list[Finding]:
         found.append(Finding(RULE_EMAIL, f"{name} sends email"))
     else:
         found.extend(_tables(name, args))
+    if any(arg.startswith("GIT_CONFIG") and "=" in arg for arg in args):
+        found.append(_not_understood("GIT_CONFIG_* changes what git does"))
     found.extend(_path_mentions(inv))
     return found
 
 
+def _not_understood(detail: str) -> Finding:
+    return Finding(RULE_UNPARSEABLE_SHELL, detail)
+
+
+def _unknown(word: str, dynamic: bool, *, globs: bool = True) -> bool:
+    """Whether the shell, not the text, decides what ``word`` is."""
+    if dynamic or _BRACE.search(word) is not None:
+        return True
+    return globs and bool(_GLOB_CHARS.intersection(word))
+
+
+def _is_safe_target(target: str) -> bool:
+    """Whether a write target is harmless whatever its unknown parts turn out to be."""
+    if target in _SAFE_TARGETS:
+        return True
+    return target.startswith(_SAFE_PREFIXES) and ".." not in target.split("/")
+
+
+def _redirect_findings(target: str, dynamic: bool) -> list[Finding]:
+    """Findings for a redirection that writes to ``target``."""
+    if target.startswith(_NETWORK_DEVICES):
+        return [Finding(RULE_REMOTE_SHELL, f"opens a network connection through {target}")]
+    name = host_executed_in_text(target)
+    if name is not None:
+        return [Finding(RULE_HOST_EXECUTED_FILE, f"writes {target} ({name})")]
+    if _unknown(target, dynamic) and not _is_safe_target(target):
+        return [_not_understood(f"writes to {target}, a file only known at run time")]
+    return []
+
+
 def _name_is_computed(inv: Invocation) -> bool:
-    """Whether the shell works out the command's name itself: an expansion or a glob."""
+    """Whether the shell works out the command's name itself.
+
+    For a command written in the line: any expansion, brace expansion or glob in
+    the name. For a guess at where a wrapper's command starts (``sudo -u root
+    cmd``), a glob counts only if it can name a program the classifier has a rule
+    for, so that ``uv run pytest tests/*.py`` does not ask and ``sudo gi[t] push``
+    does.
+    """
     name = inv.name
     if name in ("[", "[["):
         return False
-    expanded = bool(inv.dynamic) and inv.dynamic[0] and ("$" in name or "`" in name)
-    return expanded or bool(_NAME_GLOB.intersection(name))
+    if bool(inv.dynamic) and inv.dynamic[0] and ("$" in name or "`" in name):
+        return True
+    if _BRACE.search(name) is not None:
+        return True
+    if not _GLOB_CHARS.intersection(name):
+        return False
+    if not inv.derived:
+        return True
+    return any(fnmatch.fnmatchcase(known, name) for known in _SENSITIVE_NAMES)
+
+
+def _unknown_values(inv: Invocation) -> list[Finding]:
+    """Findings for unknown values among the words that decide what ``inv`` does."""
+    name, args = inv.name, inv.args
+    flags = inv.dynamic[1:] if inv.dynamic else (False,) * len(args)
+    pairs = list(zip(args, flags, strict=False))
+    culprit: str | None = None
+    if name in _STRICT_ARGUMENTS:
+        # URLs and API paths are full of `?`: a glob there is not an unknown value.
+        globs = name in ("sudo", "doas")
+        culprit = next((a for a, d in pairs if _unknown(a, d, globs=globs)), None)
+    elif name == "git":
+        culprit = _git_unknown(pairs)
+    elif name in _PUBLISH or name in _DEPLOY or name in ("gradle", "gradlew"):
+        window = [(a, d) for a, d in pairs if not a.startswith("-")][:_WINDOW]
+        culprit = next((a for i, (a, d) in enumerate(window) if _unknown(a, d, globs=i == 0)), None)
+    elif name in ("cd", "pushd"):
+        culprit = next((a for a, d in pairs if _unknown(a, d) and not _is_safe_target(a)), None)
+    elif name in _FILE_WRITERS or (name in ("sed", "perl") and not _reads_only(name, args)):
+        culprit = next(
+            (a for a, d in pairs if _unknown(a, d, globs=False) and not _is_safe_target(a)), None
+        )
+    if culprit is None:
+        return []
+    return [_not_understood(f"{name}: {culprit} is only known at run time")]
+
+
+def _git_unknown(pairs: list[tuple[str, bool]]) -> str | None:
+    """Return the unknown word in git's options, subcommand or (for groups) verb."""
+    position = 0
+    while position < len(pairs):
+        arg, dynamic = pairs[position]
+        if _unknown(arg, dynamic):
+            return arg
+        if arg in _GIT_VALUE_OPTIONS:
+            if position + 1 < len(pairs) and _unknown(*pairs[position + 1]):
+                return pairs[position + 1][0]
+            position += 2
+        elif arg.startswith("-"):
+            position += 1
+        else:
+            break
+    if position >= len(pairs):
+        return None
+    if pairs[position][0] in _GIT_GROUPS:
+        # `git remote $verb`, `git config $key $value`, `git push $remote`.
+        return next((a for a, d in pairs[position + 1 :] if _unknown(a, d, globs=False)), None)
+    return None
 
 
 def _positionals(args: tuple[str, ...]) -> list[str]:
@@ -530,10 +752,46 @@ def _git_subcommand(args: tuple[str, ...]) -> list[str]:
     return []
 
 
+def _git_options(args: tuple[str, ...]) -> list[Finding]:
+    """Findings for git's own options: one-shot configuration and directories."""
+    found: list[Finding] = []
+    position = 0
+    while position < len(args):
+        arg = args[position]
+        if not arg.startswith("-"):
+            break
+        option, _, inline = arg.partition("=")
+        value = inline
+        if option in _GIT_VALUE_OPTIONS and "=" not in arg:
+            value = args[position + 1] if position + 1 < len(args) else ""
+            position += 1
+        elif arg.startswith("-c") and not arg.startswith("--") and len(arg) > 2:  # noqa: PLR2004
+            option, value = "-c", arg[2:]
+        position += 1
+        if option in ("-c", "--config-env"):
+            key = value.split("=", 1)[0].lower()
+            if key not in _GIT_HARMLESS_CONFIG:
+                found.append(
+                    _not_understood(f"git {option} {key} changes what the git command does")
+                )
+        elif option in ("-C", "--work-tree"):
+            protected = host_executed(value, directories=True)
+            if protected is not None:
+                found.append(
+                    Finding(RULE_HOST_EXECUTED_FILE, f"git {option} enters {value} ({protected})")
+                )
+    return found
+
+
 def _git(args: tuple[str, ...]) -> list[Finding]:
+    options = _git_options(args)
     rest = _git_subcommand(args)
     if not rest:
-        return []
+        return options
+    return [*options, *_git_command(rest)]
+
+
+def _git_command(rest: list[str]) -> list[Finding]:
     words = [rest[0], *_positionals(tuple(rest[1:]))]
     for sequence in sorted(_GIT_REMOTE_WRITE):
         if tuple(words[: len(sequence)]) == sequence:
@@ -590,7 +848,8 @@ def _forge(name: str, args: tuple[str, ...]) -> list[Finding]:  # noqa: PLR0911 
         writes = (
             method.upper() not in _SAFE_METHODS
             if method is not None
-            else any(a in _API_FIELD_FLAGS or a.startswith("--input=") for a in args)
+            # `-f k=v`, `-fk=v`, `--field=k=v`, `--input f`: a field makes it a POST.
+            else any(a.startswith(_API_FIELD_PREFIXES) for a in args)
         )
         return [Finding(RULE_FORGE_WRITE, f"{name} api (write)")] if writes else []
     if verb is None or verb in _FORGE_READ_VERBS:
@@ -678,6 +937,7 @@ def _http_finding(tool: str, what: str, targets: list[str]) -> Finding:
 def _curl(args: tuple[str, ...], trusted: tuple[str, ...]) -> list[Finding]:  # noqa: PLR0912, PLR0915 - curl's option forms
     method: str | None = None
     body = upload_or_mail = as_query = config = False
+    not_understood: str | None = None
     targets: list[str] = []
     position = 0
     while position < len(args):
@@ -709,6 +969,10 @@ def _curl(args: tuple[str, ...], trusted: tuple[str, ...]) -> list[Finding]:  # 
                 config = True
             elif option == "--url":
                 targets.append(value)
+            elif not takes and option not in _CURL_HARMLESS_FLAGS and option != "--get":
+                # curl accepts any unique prefix of a long option (`--req`, `--dat`),
+                # and this list is not all of curl: what is not known may write.
+                not_understood = not_understood or option
             continue
         if arg.startswith("-") and len(arg) > 1:
             letters = arg[1:]
@@ -734,7 +998,10 @@ def _curl(args: tuple[str, ...], trusted: tuple[str, ...]) -> list[Finding]:  # 
                 break
             continue
         targets.append(arg)
-    writes = method.upper() not in _SAFE_METHODS if method is not None else body and not as_query
+    # A body is sent whatever `-X` says; only `-G` turns it into a query string.
+    writes = (method is not None and method.upper() not in _SAFE_METHODS) or (body and not as_query)
+    if not_understood is not None:
+        return [_not_understood(f"curl {not_understood} is not an option this reader knows")]
     if not (writes or upload_or_mail or config):
         return []
     if any(target.lower().startswith(("smtp://", "smtps://")) for target in targets):
@@ -742,7 +1009,10 @@ def _curl(args: tuple[str, ...], trusted: tuple[str, ...]) -> list[Finding]:  # 
     hosts = [url_host(target) for target in targets]
     if targets and all(_host_exempt(host, trusted) for host in hosts):
         return []
-    what = (method or ("upload" if upload_or_mail else "POST")).upper()
+    safe_with_body = method is not None and method.upper() in _SAFE_METHODS
+    what = (
+        "POST" if safe_with_body else method or ("upload" if upload_or_mail else "POST")
+    ).upper()
     if config:
         what = "with a config file"
     return [_http_finding("curl", what, list(targets))]
@@ -821,10 +1091,16 @@ def _path_mentions(inv: Invocation) -> list[Finding]:
     if name in ("cd", "pushd"):
         candidates = args
         verb = "enters"
-    elif name in _READ_ONLY_COMMANDS or name in SHELLS or name in WRAPPERS:
-        # Read-only, or its inner command is reported as an invocation of its own.
-        return []
-    elif name in ("eval", "su") or _reads_only(name, args):
+    elif name in WRAPPERS:
+        # The inner command is reported as an invocation of its own; what is the
+        # wrapper's alone is the directory it changes to (`env -C`, `sudo -D`).
+        return _chdir_findings(name, args)
+    elif (
+        name in _READ_ONLY_COMMANDS
+        or name in SHELLS
+        or name in ("eval", "su")
+        or _reads_only(name, args)
+    ):
         return []
     elif name == "git":
         rest = _git_subcommand(args)
@@ -835,9 +1111,28 @@ def _path_mentions(inv: Invocation) -> list[Finding]:
     else:
         candidates = args
         verb = "writes" if name in _TEE else "touches"
-    for arg in candidates:
+    texts = list(candidates)
+    if is_interpreter(name):
+        # `python - <<EOF ... EOF`: the program text is in the here-document.
+        texts.extend(r.body for r in inv.redirects if r.body is not None)
+    for arg in texts:
         found = host_executed_in_text(arg)
         if found is not None:
             shown = arg if len(arg) <= 80 else arg[:79] + "…"  # noqa: PLR2004 - display width
             return [Finding(RULE_HOST_EXECUTED_FILE, f"{verb} {shown} ({found})")]
+    return []
+
+
+def _chdir_findings(name: str, args: tuple[str, ...]) -> list[Finding]:
+    """Findings for a wrapper's change-directory option that enters a protected place."""
+    for position, arg in enumerate(args):
+        option, _, inline = arg.partition("=")
+        if option not in _CHDIR_OPTIONS:
+            continue
+        value = inline if "=" in arg else (args[position + 1] if position + 1 < len(args) else "")
+        protected = host_executed(value, directories=True)
+        if protected is not None:
+            return [
+                Finding(RULE_HOST_EXECUTED_FILE, f"{name} {option} enters {value} ({protected})")
+            ]
     return []

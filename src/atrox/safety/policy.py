@@ -49,7 +49,6 @@ limits are not part of the policy at all.
 """
 
 import asyncio
-import contextlib
 import fnmatch
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -330,7 +329,7 @@ class Policy:
 
     def subject(self, action: Action) -> Subject:
         """Work out the facts rules match on for ``action``."""
-        return Subject.of(action, self._shell_tools)
+        return Subject.of(action, self._shell_tools, host=not self._sandboxed)
 
     def evaluate(  # noqa: PLR0911 - the decision ladder, one exit per step
         self,
@@ -755,7 +754,7 @@ class PolicyGate:
             guardrails: ``False`` when the master switch is off
                 (``GuardrailsConfig.enabled``). Only the user's own configuration
                 or command line can say so; the config loader drops the key from
-                an untrusted project file.
+                every project file, trusted or not.
             mode: The permission mode to start in; ``None`` uses the policy's.
         """
         self._policy: Final[Policy] = policy
@@ -770,6 +769,9 @@ class PolicyGate:
         self._guardrails: Literal["on", "off"] = "on" if guardrails else "off"
         self._session: Final[list[SessionRule]] = []
         self._asked: Final[dict[str, PolicyDecision]] = {}
+        # The `warn` argument of an announcement still to be made (see
+        # `announce_before_first_decision`); empty when none is pending.
+        self._pending_announcement: Final[list[bool]] = []
 
     # --- state ----------------------------------------------------------------------------
 
@@ -783,12 +785,32 @@ class PolicyGate:
         """The approvals given for this session so far."""
         return tuple(self._session)
 
-    async def announce(self) -> None:
-        """Publish and audit the starting state; call once when the session starts."""
-        await self._changed(None, None, "config")
+    async def announce(self, *, warn: bool = True) -> None:
+        """Publish and audit the starting state; call once when the session starts.
+
+        Args:
+            warn: Whether to publish the ``guardrails.off`` warning too when the
+                master switch is off. A composition root that publishes its own
+                (with more to say, such as the host backend) passes ``False``.
+        """
+        self._pending_announcement.clear()
+        await self._changed(None, None, "config", warn=warn)
+
+    def announce_before_first_decision(self, *, warn: bool = True) -> None:
+        """Have the starting state announced just before the first decision or change.
+
+        For a session whose event stream must begin with ``session.started``: the
+        announcement then follows it, and still precedes everything this gate decides.
+        """
+        self._pending_announcement[:] = [warn]
+
+    async def _announce_if_pending(self) -> None:
+        if self._pending_announcement:
+            await self.announce(warn=self._pending_announcement[0])
 
     async def set_mode(self, mode: PermissionMode, *, by: str = "user") -> None:
         """Change the permission mode; the change is published and audited."""
+        await self._announce_if_pending()
         previous = self._mode
         if mode is previous:
             return
@@ -801,6 +823,7 @@ class PolicyGate:
         The change is published and audited. Turning guardrails on again keeps the
         session approvals given before.
         """
+        await self._announce_if_pending()
         previous = self._guardrails
         current: Literal["on", "off"] = "on" if enabled else "off"
         if current == previous:
@@ -813,6 +836,8 @@ class PolicyGate:
         previous_mode: PermissionMode | None,
         previous_guardrails: Literal["on", "off"] | None,
         by: str,
+        *,
+        warn: bool = True,
     ) -> None:
         self._bus.publish(
             PolicyModeChanged(
@@ -823,7 +848,7 @@ class PolicyGate:
                 by=by,
             )
         )
-        if self._guardrails == "off" and previous_guardrails != "off":
+        if warn and self._guardrails == "off" and previous_guardrails != "off":
             self._bus.publish(
                 WarningEvent(
                     code="guardrails.off",
@@ -859,6 +884,7 @@ class PolicyGate:
             Allow or deny if the policy settles it; ask if a person must decide
             (then call :meth:`resolve`).
         """
+        await self._announce_if_pending()
         if self._guardrails == "on":
             action = await self._with_real_paths(action)
         decision = self._policy.evaluate(
@@ -897,7 +923,7 @@ class PolicyGate:
             response = await self._responder.respond(prompt)
         except asyncio.CancelledError:
             # No await here: the cancellation must go on. The append is short.
-            with contextlib.suppress(SafetyError):
+            try:
                 self._audit.append(
                     **self._fields(
                         action,
@@ -912,6 +938,8 @@ class PolicyGate:
                         },
                     )
                 )
+            except SafetyError as exc:
+                self._audit_failed(exc)
             raise
         extra: dict[str, Any] = {"approval_id": approval_id, "choice": response.choice.value}
         if response.choice is ApprovalChoice.DENY:
