@@ -149,11 +149,15 @@ def test_sessions_fork(tmp_path: Path) -> None:
 
 def test_config_show_prints_valid_toml_of_the_effective_configuration(tmp_path: Path) -> None:
     cli = Cli(tmp_path)
-    cli.write_user_config('[provider]\nbase_url = "http://localhost:8080/v1"\n')
+    cli.write_user_config(
+        '[provider]\nbase_url = "http://localhost:8080/v1"\n'
+        '[tool_search]\nalways_load = ["mcp__github__get_*", "mcp__docs__*"]\n'
+    )
 
     assert cli("config", "show", "--model", "from-flag", "--max-steps", "7") == 0
 
     shown = tomllib.loads(cli.out)
+    assert shown["tool_search"]["always_load"] == ["mcp__github__get_*", "mcp__docs__*"]
     assert shown["provider"]["base_url"] == "http://localhost:8080/v1"
     assert shown["provider"]["model"] == "from-flag"
     assert shown["provider"]["timeouts"]["read_s"] == 300.0
@@ -202,11 +206,12 @@ def test_config_show_sources_names_where_each_value_comes_from(tmp_path: Path) -
     assert ignored[2].startswith(f"#   sandbox.backend  from {project}: ")
     assert ignored[3] == "# Set them in the user config, or trust the project: atrox trust"
 
-    # Trusted, the same settings apply and nothing is ignored.
+    # Trusted or not, a project file sets neither the master switch nor the sandbox.
     assert cli("config", "show", "--sources", "--trust-project") == 0
     assert "[trusted for this run: --trust-project]" in cli.out
-    assert "Ignored settings" not in cli.out
-    assert tomllib.loads(cli.out)["guardrails"] == {"mode": "off"}
+    assert "even for a trusted project" in cli.out
+    assert tomllib.loads(cli.out)["guardrails"] == {"mode": "on"}
+    assert tomllib.loads(cli.out)["sandbox"]["backend"] == "docker"
 
 
 def test_config_show_warns_about_ignored_settings_and_missing_files(tmp_path: Path) -> None:

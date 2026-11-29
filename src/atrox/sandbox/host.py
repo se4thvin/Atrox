@@ -16,9 +16,9 @@ that does not say ``backend = "host"``.
 
 Callers use the same paths as with the Docker backend: ``/workspace/...`` (or a
 relative path) is mapped onto the host workspace directory. Commands themselves see
-the real host paths and run in the host's shell (``/bin/sh -c`` on POSIX,
-PowerShell on Windows), so a command line written for the container may not work
-here unchanged.
+the real host paths and run in the host's shell (``bash -o pipefail -c`` on POSIX,
+as in the container, or ``/bin/sh -c`` where there is no bash; PowerShell on
+Windows), so a command line written for the container may not work here unchanged.
 
 Background jobs keep their state in ``<workspace>/.agent/jobs/<id>/`` like the
 Docker backend's. Each job runs under a small supervisor process that holds a lock
@@ -29,6 +29,7 @@ trying the lock, which cannot be fooled by a recycled process id.
 import asyncio
 import os
 import shlex
+import shutil
 import signal
 import sys
 from collections.abc import AsyncGenerator, Callable, Mapping
@@ -143,7 +144,9 @@ sys.stdout.write(str(child.pid))
 
 
 def _default_shell() -> tuple[str, ...]:
-    shell: tuple[str, ...] = ("/bin/sh", "-c")
+    # Like the Docker backend: a pipeline fails when any command in it fails.
+    bash = shutil.which("bash")
+    shell: tuple[str, ...] = ("/bin/sh", "-c") if bash is None else (bash, "-o", "pipefail", "-c")
     if sys.platform == "win32":
         shell = ("powershell.exe", "-NoProfile", "-NonInteractive", "-Command")
     return shell
@@ -154,7 +157,9 @@ class HostOptions:
     """Tunable behaviour of :class:`HostBackend`.
 
     Attributes:
-        shell: Prefix that turns a command string into an argument vector.
+        shell: Prefix that turns a command string into an argument vector. On
+            POSIX the default is bash with ``pipefail`` (``/bin/sh`` if the host has
+            no bash), on Windows PowerShell.
         default_timeout_s: Timeout for commands that do not give one.
         kill_grace_s: Seconds a killed job gets to exit after SIGTERM (POSIX).
         max_output_bytes: Cap on captured bytes per output stream.

@@ -6,11 +6,13 @@ The agent loop, tool dispatch, loop guards and the session store.
 * ``prompt``: the frozen prompt prefix and the default system prompt.
 * ``history``: the append-only history.
 * ``approval``: the ``ApprovalGate`` protocol and the allow-everything default.
+* ``policy``: ``PolicyApprovalGate``, the bridge to the policy engine in ``atrox.safety``.
 * ``dispatch``: tool calls through approval, execution and the output pipeline.
 * ``guard``: loop guard, repeated-text detection, verify tracking, model notes.
 * ``sessions``: the append-only JSONL session store (create, resume, fork).
 * ``compaction``: the ``Compactor`` and ``Masker`` hooks the context layer plugs into.
 * ``context_hooks``: :class:`ContextHooks`, which plugs ``atrox.context`` into them.
+* ``memory``: the ``SessionMemory`` hook the memory layer plugs into.
 * ``loop``: :class:`Agent`, which ties them together.
 
 The names below are the public API of the layer; import them from ``atrox.engine``.
@@ -38,6 +40,8 @@ from atrox.engine.dispatch import (
     DEFAULT_VERBATIM_TOOLS,
     TIME_LIMIT_TEXT,
     CallOutcome,
+    CallRouter,
+    RoutedCall,
     ToolDispatcher,
 )
 from atrox.engine.guard import (
@@ -59,6 +63,8 @@ from atrox.engine.history import (
     open_tool_calls,
 )
 from atrox.engine.loop import Agent, AgentDeps, TurnEndReason, TurnResult
+from atrox.engine.memory import HandoffReason, ModelAsker, SessionMemory, where_note
+from atrox.engine.policy import PolicyApprovalGate
 from atrox.engine.prompt import (
     DEFAULT_SYSTEM_PROMPT,
     EmptySlot,
@@ -107,6 +113,7 @@ __all__ = [
     "ApprovalRequest",
     "ApprovalVerdict",
     "CallOutcome",
+    "CallRouter",
     "CompactionRequest",
     "CompactionResult",
     "CompactionTrigger",
@@ -115,17 +122,22 @@ __all__ = [
     "EmptySlot",
     "GuardAction",
     "GuardFinding",
+    "HandoffReason",
     "History",
     "HistorySizer",
     "LoopGuard",
     "LoopState",
     "MaskResult",
     "Masker",
+    "ModelAsker",
+    "PolicyApprovalGate",
     "PromptPrefix",
     "PromptSlot",
     "RepetitionDetector",
+    "RoutedCall",
     "SessionHeader",
     "SessionLog",
+    "SessionMemory",
     "SessionStore",
     "StaticSlot",
     "StoredSession",
@@ -141,4 +153,5 @@ __all__ = [
     "new_loop_machine",
     "new_tool_call_machine",
     "open_tool_calls",
+    "where_note",
 ]

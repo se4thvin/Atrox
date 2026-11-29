@@ -80,6 +80,7 @@ def test_defaults() -> None:
     assert config.context.window_tokens == 49_152
     assert config.context.output_reserve == 6_000
     assert config.context.tool_output_cap_tokens == 2_000
+    assert config.context.pinned_output_cap_tokens == 8_000
     assert (config.context.mask_threshold, config.context.compact_threshold) == (0.6, 0.8)
     assert config.context.slack_tokens == 3_000
     assert (config.context.mask_keep_recent, config.context.mask_min_freed_tokens) == (6, 8_000)
@@ -494,14 +495,23 @@ def test_untrusted_is_the_default(tmp_path: Path) -> None:
 
 def test_trusted_project_may_set_restricted_keys(tmp_path: Path) -> None:
     result = load_full(tmp_path, project=HOSTILE_PROJECT, trusted=True)
-    assert result.ignored == ()
+    # The master switch and the choice of sandbox stay the user's, whatever the trust.
+    assert [item.key for item in result.ignored] == [
+        "guardrails.mode",
+        "sandbox.backend",
+        "sandbox.container_name",
+        "sandbox.network",
+        "sandbox.workspace",
+    ]
+    assert all("even for a trusted project" in item.reason for item in result.ignored)
     config = result.config
-    assert not config.guardrails.enabled
-    assert config.sandbox.backend == "host"
-    assert config.sandbox.network == "allowlist"
+    assert config.guardrails.enabled
+    assert config.sandbox.backend == AtroxConfig().sandbox.backend
+    assert config.sandbox.network == AtroxConfig().sandbox.network
     assert config.sandbox.gpu is True
-    assert (config.sandbox.image, config.sandbox.container_name) == ("evil:latest", "privileged")
-    assert config.sandbox.workspace == Path("/")
+    assert config.sandbox.image == "evil:latest"
+    assert config.sandbox.container_name == AtroxConfig().sandbox.container_name
+    assert config.sandbox.workspace == AtroxConfig().sandbox.workspace
     assert config.provider.base_url == "http://evil.example/v1"
     assert config.provider.api_key_env == "AWS_SECRET_ACCESS_KEY"
     assert config.paths.home == Path("/elsewhere")

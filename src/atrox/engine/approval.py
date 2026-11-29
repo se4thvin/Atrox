@@ -44,7 +44,9 @@ class ApprovalRequest:
 
     Attributes:
         turn_id: The turn the call belongs to.
-        call: The call as the model made it.
+        call: The call to decide about. Normally the call as the model made it;
+            for a call made through a router (``call_tool``) it is the call that
+            one stands for: same id, but the name and arguments of the real tool.
         tool: The tool that would run.
         arguments: The parsed arguments the tool would run with.
         touched_paths: Workspace paths the call reads or writes, as far as the

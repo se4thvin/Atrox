@@ -41,6 +41,7 @@ from atrox.events.types import (
     ModelTimings,
     ModelToolCallComplete,
     ModelToolCallDelta,
+    PolicyModeChanged,
     SessionEnded,
     SessionStarted,
     StateChanged,
@@ -183,6 +184,9 @@ def sample_events() -> tuple[Event, ...]:
         SessionEnded(reason="completed"),
         TraceTruncated(limit_bytes=268435456),
         CompactionProgress(phase="summarising", summary_tokens=600),
+        # New samples go at the end, so the documented examples before them keep
+        # their `seq` and `ts`.
+        PolicyModeChanged(mode="default", guardrails="on", by="config"),
     )
 
 

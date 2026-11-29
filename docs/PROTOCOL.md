@@ -101,6 +101,7 @@ So a consumer may see **gaps in `seq`** (deltas merged or dropped for it) but ne
 | [`context.compaction_failed`](#contextcompaction_failed) | lifecycle | Compaction failed. |
 | [`approval.requested`](#approvalrequested) | lifecycle | The harness needs a person to decide something. |
 | [`approval.resolved`](#approvalresolved) | lifecycle | An approval request was answered. |
+| [`policy.mode_changed`](#policymode_changed) | lifecycle | The permission mode or the guardrails master switch was set or changed. |
 | [`memory.written`](#memorywritten) | lifecycle | The harness wrote a memory file under `.agent/`. |
 | [`goal.started`](#goalstarted) | lifecycle | Work on a long-horizon goal began in this session. |
 | [`goal.progress`](#goalprogress) | lifecycle | A goal reported progress or changed status. |
@@ -164,7 +165,7 @@ A turn ended.
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `turn_id` | string | yes | Id of the turn. |
-| `reason` | string | yes | Why: `"completed"` (the model replied without a tool call), `"interrupted"`, `"error"`, `"step_limit"`, `"token_limit"`, `"time_limit"`, `"loop_guard"`, `"no_progress"` (the model kept answering with nothing usable), `"context_overflow"` or `"provider_unavailable"`. |
+| `reason` | string | yes | Why: `"completed"` (the model replied without a tool call), `"denial_limit"` (3 tool calls in a row or 20 in the turn were denied), `"interrupted"`, `"error"`, `"step_limit"`, `"token_limit"`, `"time_limit"`, `"loop_guard"`, `"no_progress"` (the model kept answering with nothing usable), `"context_overflow"` or `"provider_unavailable"`. |
 | `steps` | integer | yes | Number of model requests made in the turn. |
 | `detail` | string \| null | no | Optional human-readable explanation of `reason`. |
 
@@ -186,9 +187,10 @@ A request was sent to the model.
 | `model` | string | yes | Name of the model called. |
 | `message_count` | integer | yes | Number of messages sent. |
 | `tool_count` | integer | yes | Number of tool definitions sent. |
+| `purpose` | string | no | What the request is for: `"turn"` (a step of the agent loop) or `"handoff"` (the harness asks the model for the `progress.md` update before a compaction or at session end; the answer is not part of the history, and `step` is the step the request follows). |
 
 ```json
-{"attempt":1,"message_count":3,"model":"qwen3.8-27b","protocol_version":1,"seq":6,"session_id":"ses_01JDV5Q8K0000000000000000A","step":1,"tool_count":9,"ts":"2026-11-28T12:00:01.250000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"model.request_started"}
+{"attempt":1,"message_count":3,"model":"qwen3.8-27b","protocol_version":1,"purpose":"turn","seq":6,"session_id":"ses_01JDV5Q8K0000000000000000A","step":1,"tool_count":9,"ts":"2026-11-28T12:00:01.250000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"model.request_started"}
 ```
 
 ### `model.text_delta`
@@ -267,9 +269,10 @@ A request that failed, was cancelled or was aborted by the harness still gets th
 | `content` | array of [content parts](#nested-objects) | no | The complete response: its text, reasoning and tool-call parts in the order the model produced them. |
 | `usage` | [`Usage`](#usage) | yes | Token counts, including tokens served from the prompt cache. |
 | `timings` | [`ModelTimings`](#modeltimings) | yes | Durations of the request. |
+| `purpose` | string | no | What the request was for, as in `model.request_started`. |
 
 ```json
-{"content":[{"redacted_data":null,"signature":null,"text":"Run the tests first.","type":"reasoning"},{"text":"Running the tests.","type":"text"},{"arguments":"{\"command\":\"pytest -q\"}","id":"call_01JDV5Q8K0000000000000000C","name":"bash","parsed":{"command":"pytest -q"},"type":"tool_call"}],"finish_reason":"tool_calls","protocol_version":1,"seq":11,"session_id":"ses_01JDV5Q8K0000000000000000A","step":1,"timings":{"first_token_ms":950,"server_generation_ms":1200,"server_prompt_ms":900,"total_ms":2150},"ts":"2026-11-28T12:00:02.500000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"model.response_complete","usage":{"cache_creation_input_tokens":null,"cached_input_tokens":4800,"input_tokens":6000,"output_tokens":40,"reasoning_tokens":6}}
+{"content":[{"redacted_data":null,"signature":null,"text":"Run the tests first.","type":"reasoning"},{"text":"Running the tests.","type":"text"},{"arguments":"{\"command\":\"pytest -q\"}","id":"call_01JDV5Q8K0000000000000000C","name":"bash","parsed":{"command":"pytest -q"},"type":"tool_call"}],"finish_reason":"tool_calls","protocol_version":1,"purpose":"turn","seq":11,"session_id":"ses_01JDV5Q8K0000000000000000A","step":1,"timings":{"first_token_ms":950,"server_generation_ms":1200,"server_prompt_ms":900,"total_ms":2150},"ts":"2026-11-28T12:00:02.500000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"model.response_complete","usage":{"cache_creation_input_tokens":null,"cached_input_tokens":4800,"input_tokens":6000,"output_tokens":40,"reasoning_tokens":6}}
 ```
 
 ## Events: tool call lifecycle
@@ -282,11 +285,12 @@ The engine accepted a tool call from the model and is about to check policy.
 |---|---|---|---|
 | `turn_id` | string | yes | Id of the turn. |
 | `tool_call_id` | string | yes | Id of the call. |
-| `name` | string | yes | Name of the tool. |
+| `name` | string | yes | Name of the tool, as the model called it. |
 | `arguments` | object \| null | no | The parsed arguments, or `null` if they could not be parsed. |
+| `routed_name` | string \| null | no | For a call made through a router (`call_tool`): the name of the tool it stands for. `null` for a direct call, and for a routed call that names no known tool. |
 
 ```json
-{"arguments":{"command":"pytest -q"},"name":"bash","protocol_version":1,"seq":12,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:02.750000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"tool.requested"}
+{"arguments":{"command":"pytest -q"},"name":"bash","protocol_version":1,"routed_name":null,"seq":12,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:02.750000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"tool.requested"}
 ```
 
 ### `tool.awaiting_approval`
@@ -342,10 +346,11 @@ A tool started running.
 |---|---|---|---|
 | `turn_id` | string | yes | Id of the turn. |
 | `tool_call_id` | string | yes | Id of the call. |
-| `name` | string | yes | Name of the tool. |
+| `name` | string | yes | Name of the tool, as the model called it. |
+| `routed_name` | string \| null | no | For a call made through a router (`call_tool`): the name of the tool it stands for. `null` for a direct call, and for a routed call that names no known tool. |
 
 ```json
-{"name":"bash","protocol_version":1,"seq":18,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:04.250000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"tool.started"}
+{"name":"bash","protocol_version":1,"routed_name":null,"seq":18,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:04.250000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"tool.started"}
 ```
 
 ### `tool.output_chunk`
@@ -373,16 +378,18 @@ A tool call finished and its result is about to be appended to history.
 |---|---|---|---|
 | `turn_id` | string | yes | Id of the turn. |
 | `tool_call_id` | string | yes | Id of the call. |
-| `name` | string | yes | Name of the tool. |
+| `name` | string | yes | Name of the tool, as the model called it. |
 | `is_error` | boolean | yes | Whether the call failed (the model sees the error text). |
 | `content` | string | yes | The result as shown to the model, after the output cap. |
 | `capped` | boolean | no | Whether `content` was shortened by the output pipeline. |
 | `raw_output_path` | string \| null | no | Where the full, uncapped output was saved, if it was. |
 | `exit_code` | integer \| null | no | Exit status, for tools that run a process. |
 | `duration_ms` | integer | yes | How long the tool ran. |
+| `pinned` | boolean | no | Whether the tool marked the result as lasting guidance (the instructions of a skill): it had the larger output cap and is never replaced by a stub. |
+| `routed_name` | string \| null | no | For a call made through a router (`call_tool`): the name of the tool it stands for. `null` for a direct call, and for a routed call that names no known tool. |
 
 ```json
-{"capped":false,"content":"12 passed\n","duration_ms":830,"exit_code":0,"is_error":false,"name":"bash","protocol_version":1,"raw_output_path":".agent/logs/out/call_01JDV5Q8K0000000000000000C.log","seq":20,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:04.750000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"tool.completed"}
+{"capped":false,"content":"12 passed\n","duration_ms":830,"exit_code":0,"is_error":false,"name":"bash","pinned":false,"protocol_version":1,"raw_output_path":".agent/logs/out/call_01JDV5Q8K0000000000000000C.log","routed_name":null,"seq":20,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:04.750000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"tool.completed"}
 ```
 
 ## Events: state
@@ -499,7 +506,7 @@ The harness needs a person to decide something.
 | `approval_id` | string | yes | Id of the request; `approval.resolved` carries the same value. |
 | `kind` | string | yes | What is asked: `"tool_call"`, `"memory_write"`, `"plugin_install"` and so on. |
 | `summary` | string | yes | One line describing the action. |
-| `payload` | object | no | The exact action to be approved, as JSON data. |
+| `payload` | object | no | The exact action to be approved, as JSON data. For a tool call: `name`, the unchanged `arguments`, and the `rule` and `reason` that make the policy ask. |
 | `tool_call_id` | string \| null | no | The tool call this is about, if any. |
 
 ```json
@@ -519,6 +526,22 @@ An approval request was answered.
 
 ```json
 {"approval_id":"apr_1","by":"user","decision":"approved","protocol_version":1,"reason":null,"seq":15,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:03.500000Z","type":"approval.resolved"}
+```
+
+### `policy.mode_changed`
+
+The permission mode or the guardrails master switch was set or changed. Published once with the starting state (`previous` is `null`; in a session it follows `session.started` and precedes the policy's first decision) and again on every change, so a front end can always show the current state. While `guardrails` is `"off"` every action is allowed without asking, and a front end shows a persistent "GUARDRAILS OFF" indicator; a `warning` with code `guardrails.off` is published as well, and each `tool.approved` carries `by: "guardrails_off"`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `mode` | string | yes | The permission mode now in force: `"default"`, `"accept-edits"` or `"plan"`. |
+| `guardrails` | `"on"` \| `"off"` | yes | `"on"`, or `"off"` when the master switch lets every action through without asking. |
+| `previous` | string \| null | no | The mode before the change; `null` for the first event. |
+| `previous_guardrails` | `"on"` \| `"off"` \| null | no | The guardrails state before the change; `null` for the first event. |
+| `by` | string | yes | Who set it: `"config"` (start-up) or `"user"`. |
+
+```json
+{"by":"config","guardrails":"on","mode":"default","previous":null,"previous_guardrails":null,"protocol_version":1,"seq":38,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:09.250000Z","type":"policy.mode_changed"}
 ```
 
 ## Events: memory
@@ -648,7 +671,7 @@ The loop guard saw the agent repeating itself.
 
 Something unexpected happened that the harness handled.
 
-Codes published by the agent loop: `engine.recovery_nudge` (a response had no answer and no tool call; the model was asked again), `engine.verify_nudge` (the model finished after editing files without checking them and was reminded once), `engine.constrained_retry` (repeated unusable calls of one tool; the next response is constrained to a valid call), `engine.constrained_unsupported` (the server refused such a request; not tried again in this session) and `session.tools_changed` (a resumed session runs with other tools than it was started with).
+Codes published by the agent loop: `engine.recovery_nudge` (a response had no answer and no tool call; the model was asked again), `engine.verify_nudge` (the model finished after editing files without checking them and was reminded once), `engine.constrained_retry` (repeated unusable calls of one tool; the next response is constrained to a valid call), `engine.constrained_unsupported` (the server refused such a request; not tried again in this session), `session.tools_changed` (a resumed session runs with other tools than it was started with), `memory.failed` (a memory file could not be read or written; the turn went on), `memory.invalid_notes` (at session start: files in `.agent/notes/` do not parse and are left out of the index) and `memory.handoff_fallback` (the model's `progress.md` update was missing or unusable, so the harness wrote the entry from the action log).
 
 Codes published by the composition root (`atrox.app`) at the start of a session's first turn, for things found while the session was being set up: `config.ignored_setting` (a security-sensitive setting of an untrusted project file was not applied; `details` has `key`, `source`, `reason`), `guardrails.off` (guardrails are switched off for this session), `sandbox.host` (commands run on the host, without the sandbox), `provider.model_not_listed`, `provider.model_not_loaded`, `context.window_lowered` (the configured context window is larger than the one the model is loaded with; `details` has `configured` and `loaded`), `session.torn_line`, `session.workspace_changed` and `session.model_changed` (a resumed session continues after a crash, in another directory, or with another model).
 
@@ -816,3 +839,7 @@ Further fields of a `"record":"session"` line:
 | 1 | `session.started`: added the optional fields `parent_relation` and `resumed`; `parent_session_id` now names the parent of a fork or a subagent only (a resumed session has no parent). `turn.ended`: added the optional field `detail` and new values of `reason`. |
 | 1 | Readers are stricter: a declared integer or boolean must have exactly that JSON type. Writers always wrote them that way. |
 | 1 | Added the event type `context.compaction_progress`. |
+| 1 | `tool.completed`: added the optional field `pinned`. |
+| 1 | `model.request_started` and `model.response_complete`: added the optional field `purpose` (`"turn"` by default). Warning codes `memory.failed` and `memory.handoff_fallback`. |
+| 1 | `tool.requested`, `tool.started` and `tool.completed`: added the optional field `routed_name` (the real tool behind a `call_tool` call); `name` stays the name the model called. Error codes `tool.router_failed`; `tool.crashed` details name the routed tool in `tool` and the called one in `called_as`. |
+| 1 | Added the event type `policy.mode_changed`. `turn.ended`: new `reason` value `denial_limit`. `approval.requested`: the `payload` of a tool call also carries `rule` and `reason`. |

@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from atrox.core import SandboxConfig, SystemClock, ToolResult
+from atrox.providers import estimate_output_tokens
 from atrox.sandbox import DockerBackend, JobId, JobState, compose_down, compose_up
 from atrox.tools import (
     ERROR_INVALID_ARGUMENTS,
@@ -85,6 +86,48 @@ async def test_bash_reports_the_exit_code_and_both_streams(ctx: ToolContext) -> 
     assert result.metadata["timed_out"] is False
 
 
+async def test_bash_pipeline_reports_a_failing_command(ctx: ToolContext) -> None:
+    assert (await _call(ctx, "bash", command="false | tail -1")).content == "[exit 1]\n[no output]"
+    failed = await _call(ctx, "bash", command="(echo 2 failed; exit 3) | tail -n 5 | grep failed")
+    assert failed.content == "[exit 3]\n2 failed"
+    assert failed.metadata["exit_code"] == 3
+    # The last failing command wins; a pipeline of successes is still a success.
+    assert (await _call(ctx, "bash", command="exit 3 | exit 4 | true")).metadata["exit_code"] == 4
+    assert await _ok(ctx, "bash", command="echo ok | tail -1") == "ok"
+    # Only the tool's own shell has the option: a script it starts keeps its own semantics.
+    assert await _ok(ctx, "bash", command="sh -c 'false | cat'; bash -c 'false | cat'") == (
+        "[no output]"
+    )
+
+    cut = await _call(ctx, "bash", command="seq 1 1000000 | head -n 1")
+    assert cut.metadata["exit_code"] == 141
+    assert cut.content.startswith("[exit 141]\n[141 = a command in a pipeline was stopped")
+    assert cut.content.endswith("\n1")
+
+
+async def test_bash_pipefail_holds_for_background_jobs_and_timeouts(ctx: ToolContext) -> None:
+    job = await _call(ctx, "bash", command="false | tail -1", run_in_background=True)
+    status = await ctx.backend.wait_job(JobId(job.metadata["job_id"]), 20)
+    assert (status.state, status.exit_code) == (JobState.EXITED, 1)
+
+    slow = await _call(ctx, "bash", command="(echo up; sleep 32.9) | tail -1", timeout_s=1)
+    assert slow.is_error
+    assert slow.metadata["timed_out"] is True
+    assert "[exit" not in slow.content
+    assert await _sh(ctx, "pgrep -f 'sleep 32[.]9' || true") == ""
+
+
+async def test_bash_has_the_common_command_line_tools(ctx: ToolContext) -> None:
+    tools = "xxd file tree less bc zip unzip sqlite3 ps pkill killall lsof patch rsync"
+    missing = await _ok(
+        ctx, "bash", command=f"for t in {tools}; do command -v $t >/dev/null || echo $t; done"
+    )
+    assert missing == "[no output]"
+    assert await _ok(ctx, "bash", command="printf 'AB' | xxd -p; echo '6*7' | bc") == "4142\n42"
+    assert await _ok(ctx, "bash", command="sqlite3 :memory: 'select 1+1'") == "2"
+    assert "ELF" in await _ok(ctx, "bash", command="file -bL /bin/bash")
+
+
 async def test_bash_timeout_kills_the_command(ctx: ToolContext) -> None:
     result = await _call(ctx, "bash", command="echo started; sleep 31.7; echo done", timeout_s=1)
     assert result.is_error
@@ -109,6 +152,27 @@ async def test_bash_background_job_can_be_followed_with_read(ctx: ToolContext) -
 
 
 # --- write, read, edit --------------------------------------------------------------
+
+
+async def test_read_pages_through_a_dense_file_without_losing_a_line(ctx: ToolContext) -> None:
+    await _sh(ctx, "mkdir -p dense && seq 100000001 100000400 | paste -d' ' - - - - > dense/n.txt")
+    budget = ctx.limits.read_page_tokens
+    seen: list[str] = []
+    offset = 1
+    while True:
+        page = await _call(ctx, "read", path="dense/n.txt", offset=offset)
+        assert estimate_output_tokens(page.content) <= budget
+        lines = page.content.split("\n")
+        if page.metadata["complete"]:
+            seen += lines
+            break
+        offset = page.metadata["end_line"] + 1
+        assert lines[-1].endswith(f"; continue with offset={offset}]")
+        seen += lines[:-1]
+    assert offset > 1
+    assert "\n".join(line.split("\t", 1)[1] for line in seen) + "\n" == await _sh(
+        ctx, "cat dense/n.txt"
+    )
 
 
 async def test_write_read_edit_round_trip(ctx: ToolContext) -> None:
@@ -414,4 +478,5 @@ async def test_invalid_unicode_is_refused_before_anything_runs(ctx: ToolContext)
         assert result.is_error
         assert result.metadata["error_kind"] == ERROR_INVALID_ARGUMENTS
         assert "broken character" in result.content
-    assert await _sh(ctx, "ls uni 2>/dev/null | wc -l") == "0\n"
+    # `ls` fails (no such directory), and with pipefail so would a pipeline through it.
+    assert await _sh(ctx, "{ ls uni 2>/dev/null || true; } | wc -l") == "0\n"

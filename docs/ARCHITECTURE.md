@@ -71,7 +71,7 @@ src/atrox/
 These come from research reports 02 and 06 and protect the llama.cpp prompt cache on hybrid models, where any change to earlier tokens forces a full re-read.
 
 1. **History is append-only** between compactions. Never edit, reorder or re-serialise earlier messages.
-2. **The prompt prefix is frozen per session:** system prompt, tool definitions (fixed order), AGENTS.md and memory index. No timestamps or changing values in it. Deferred tools are appended, never inserted.
+2. **The prompt prefix is frozen per session:** system prompt, tool definitions (fixed order), AGENTS.md and memory index. No timestamps or changing values in it. The request's tool list never changes during a session: deferred tools are found with `tool_search` (definitions come back as a tool result) and invoked through the always-loaded `call_tool` router, because chat templates render tool definitions at the start of the prompt.
 3. **Deterministic serialisation:** stable key order, no floats with varying precision, same whitespace every time.
 4. **Every tool result passes through the tier-0 output pipeline** before it reaches history (cap + spill to file).
 5. **Never depend on hosted-only features** (server-side tool search, prompt-caching headers, Responses API) for core behaviour; they may be optional optimisations.

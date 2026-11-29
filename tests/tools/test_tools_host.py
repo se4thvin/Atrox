@@ -67,6 +67,12 @@ async def test_bash_runs_in_the_host_workspace(ctx: ToolContext, backend: HostBa
     assert failed.content == "[exit 2]\n[stderr]\nno"
 
 
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not installed")
+async def test_bash_pipeline_reports_a_failing_command(ctx: ToolContext) -> None:
+    assert (await _call(ctx, "bash", command="false | tail -1")).content == "[exit 1]\n[no output]"
+    assert await _ok(ctx, "bash", command="echo ok | tail -1") == "ok"
+
+
 async def test_boundary_checks_hold_on_the_host(ctx: ToolContext, tmp_path: Path) -> None:
     outside = tmp_path.parent / f"{tmp_path.name}-outside"
     outside.mkdir()

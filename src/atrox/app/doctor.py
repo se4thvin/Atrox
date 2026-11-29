@@ -120,7 +120,7 @@ def _check_config(loaded: LoadedConfig | None, error: str | None) -> CheckResult
             "set them in the user config, or run `atrox trust` if you trust this project",
         )
     guardrails = (
-        "; guardrails on (no policy engine yet: the sandbox is the only boundary)"
+        f"; guardrails on (permission mode {loaded.config.permissions.mode})"
         if loaded.config.guardrails.enabled
         else "; GUARDRAILS OFF"
     )

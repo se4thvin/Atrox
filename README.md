@@ -44,7 +44,7 @@ The interactive terminal UI is not there yet.
 
 ## Docs
 
-- [Design](docs/DESIGN.md) · [Architecture](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md)
+- [Design](docs/DESIGN.md) · [Architecture](docs/ARCHITECTURE.md) · [Permissions](docs/PERMISSIONS.md) · [Contributing](CONTRIBUTING.md)
 
 ## License
 

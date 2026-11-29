@@ -13,6 +13,7 @@ from atrox.core import (
     LoadedConfig,
     McpConfig,
     ToolsConfig,
+    ToolSearchConfig,
     TracingConfig,
     load_config,
 )
@@ -54,6 +55,11 @@ def test_new_sections_have_defaults() -> None:
     assert (config.tools.read_default_lines, config.tools.glob_limit) == (2000, 200)
     assert config.mcp == McpConfig()
     assert (config.mcp.connect_timeout_s, config.mcp.call_timeout_s) == (30.0, 60.0)
+    assert config.tool_search == ToolSearchConfig()
+    assert (config.tool_search.enabled, config.tool_search.always_load) == (True, ())
+    assert (config.tool_search.small_source_max_tools, config.tool_search.max_results) == (3, 5)
+    assert config.tool_search.catalogue_max_tokens == 1000
+    assert config.tool_search.result_max_tokens < config.context.tool_output_cap_tokens
     assert config.tracing == TracingConfig()
     assert (config.tracing.enabled, config.tracing.max_bytes) == (True, 256 * 1024 * 1024)
     assert config.cli == CliConfig()
@@ -76,6 +82,10 @@ def test_new_sections_have_defaults() -> None:
         (McpConfig, {"call_timeout_s": 0}),
         (McpConfig, {"connect_timeout_s": float("nan")}),
         (McpConfig, {"servers": {}}),
+        (ToolSearchConfig, {"catalogue_max_tokens": 0}),
+        (ToolSearchConfig, {"max_results": 20}),  # above max_results_limit
+        (ToolSearchConfig, {"small_source_max_tools": -1}),
+        (ToolSearchConfig, {"always_load": "mcp__github__*"}),
         (TracingConfig, {"max_bytes": 0}),
         (CliConfig, {"format": "yaml"}),
         (CliConfig, {"color": "sometimes"}),
@@ -99,6 +109,13 @@ def test_new_sections_load_from_files_and_environment(tmp_path: Path) -> None:
     assert config.tracing.enabled is False
 
 
+def test_tool_search_section_loads_lists_and_is_shown_as_toml(tmp_path: Path) -> None:
+    user = '[tool_search]\nalways_load = ["mcp__github__get_*"]\nsmall_source_max_tools = 0\n'
+    config = _load(tmp_path, user=user).config
+    assert config.tool_search.always_load == ("mcp__github__get_*",)
+    assert config.tool_search.small_source_max_tools == 0
+
+
 def test_unknown_key_in_a_new_section_is_an_error(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match=r"tools\.bash_timeout"):
         _load(tmp_path, user="[tools]\nbash_timeout = 5\n")
@@ -113,6 +130,7 @@ def test_an_untrusted_project_cannot_stretch_time_limits_or_hide_the_trace(
         "tools.helper_timeout_s",
         "tools.max_text_file_bytes",
         "mcp",
+        "tool_search",
         "tracing",
     } <= PROJECT_RESTRICTED_KEYS
     project = """
@@ -123,6 +141,9 @@ def test_an_untrusted_project_cannot_stretch_time_limits_or_hide_the_trace(
 
         [mcp]
         call_timeout_s = 86400
+
+        [tool_search]
+        enabled = false
 
         [tracing]
         enabled = false
@@ -135,12 +156,14 @@ def test_an_untrusted_project_cannot_stretch_time_limits_or_hide_the_trace(
     assert config.tools.bash_max_timeout_s == 600.0
     assert config.tools.max_text_file_bytes == 16 * 1024 * 1024
     assert config.mcp == McpConfig()
+    assert config.tool_search.enabled is True
     assert config.tracing.enabled is True
     # Ordinary settings of the same file still apply.
     assert config.tools.read_default_lines == 500
     assert config.cli.show_reasoning is True
     assert [item.key for item in loaded.ignored] == [
         "mcp.call_timeout_s",
+        "tool_search.enabled",
         "tools.bash_max_timeout_s",
         "tools.max_text_file_bytes",
         "tracing.enabled",

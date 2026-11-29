@@ -5,6 +5,7 @@ from pathlib import PurePosixPath
 from typing import Any, Final
 
 from atrox.core.messages import ToolResult, ToolSpec
+from atrox.providers import estimate_output_tokens
 from atrox.sandbox.backend import WORKSPACE_ROOT
 from atrox.tools._files import load_text_file
 from atrox.tools._paths import relative_or_none, resolve_path
@@ -17,8 +18,9 @@ _SPEC: Final[ToolSpec] = ToolSpec(
     name="read",
     description=(
         "Read a text file. Each line is returned as `<line number><tab><text>`; the "
-        "number and tab are not part of the file. Returns at most 2000 lines per call; "
-        "for a longer file continue with `offset`. Images and binary files cannot be read."
+        "number and tab are not part of the file. Returns one page per call, sized to "
+        "fit the output limit; if the file continues, the last line gives the `offset` "
+        "to continue with. Images and binary files cannot be read."
     ),
     parameters={
         "type": "object",
@@ -45,8 +47,14 @@ _SPEC: Final[ToolSpec] = ToolSpec(
 class ReadTool(BaseTool):
     """Returns a page of a text file with ``cat -n`` style line numbers.
 
-    Lines longer than ``limits.read_max_line_chars`` are cut with a marker. The page
-    itself is not shortened further; that is the output pipeline's job.
+    A page is sized to pass the tier-0 output pipeline whole: it ends at the
+    requested ``limit`` or, earlier, at the last line with which the numbered page
+    is still within ``limits.read_page_tokens`` (counted with
+    ``providers.estimate_output_tokens``, the pipeline's own estimate). A page that
+    does not reach the end of the file ends with a line that gives the next
+    ``offset``, so the model pages on instead of receiving a page with its middle
+    cut out. Lines longer than ``limits.read_max_line_chars`` are cut with a marker;
+    a line that alone is larger than a page is cut further.
     """
 
     def __init__(self) -> None:
@@ -79,16 +87,65 @@ class ReadTool(BaseTool):
                 f"offset {offset} is past the end of {target.display} ({total} lines)."
             )
 
-        end = min(total, offset - 1 + limit)
-        cap = limits.read_max_line_chars
+        last = min(total, offset - 1 + limit)
+        budget = limits.read_page_tokens
+        # Room for the closing line, at its longest, on every page that needs one.
+        closing = estimate_output_tokens(_closing(total, total, total, by_size=True)) + 1
         page: list[str] = []
-        for number in range(offset, end + 1):
+        used = 0
+        end = offset - 1
+        for number in range(offset, last + 1):
+            room = budget - used - (closing if number < total else 0)
             line = lines[number - 1]
-            if len(line) > cap:
-                line = f"{line[:cap]}... [line cut, {len(line)} chars in total]"
-            page.append(f"{number}\t{line}")
+            keep = min(len(line), limits.read_max_line_chars)
+            text = _numbered(number, line, keep)
+            # The estimate of a text is at most the sum over its lines plus one per
+            # newline, so adding line by line never under-counts the page.
+            cost = estimate_output_tokens(text) + 1
+            if cost > room:
+                if page:
+                    break
+                text, cost = _fitted(number, line, keep, room)
+            page.append(text)
+            used += cost
+            end = number
+        by_size = end < last
         if end < total:
-            page.append(f"[lines {offset}-{end} of {total}; continue with offset={end + 1}]")
+            page.append(_closing(offset, end, total, by_size=by_size))
         return ToolResult.ok(
-            "\n".join(page), **metadata, start_line=offset, end_line=end, complete=end >= total
+            "\n".join(page),
+            **metadata,
+            start_line=offset,
+            end_line=end,
+            complete=end >= total,
+            size_limited=by_size,
         )
+
+
+def _numbered(number: int, line: str, keep: int) -> str:
+    """Return ``line`` as a page line, cut to ``keep`` characters if it is longer."""
+    if len(line) > keep:
+        line = f"{line[:keep]}... [line cut, {len(line)} chars in total]"
+    return f"{number}\t{line}"
+
+
+def _fitted(number: int, line: str, keep: int, room: int) -> tuple[str, int]:
+    """Cut ``line`` to fewer than ``keep`` characters, until it costs at most ``room``.
+
+    Returns:
+        The page line and its cost. With no room at all the line is cut to its
+        marker, which may cost more than ``room``: a page always shows its line.
+    """
+    while True:
+        text = _numbered(number, line, keep)
+        cost = estimate_output_tokens(text) + 1
+        if cost <= room or keep == 0:
+            return text, cost
+        # In proportion to the overshoot, and by at least one character.
+        keep = min(keep - 1, keep * max(room, 0) // cost)
+
+
+def _closing(start: int, end: int, total: int, *, by_size: bool) -> str:
+    """Return the last line of a page that does not reach the end of the file."""
+    why = ", page ended early to fit the output limit" if by_size else ""
+    return f"[lines {start}-{end} of {total}{why}; continue with offset={end + 1}]"

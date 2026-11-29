@@ -149,7 +149,12 @@ async def test_asking_a_person_parks_the_loop_until_they_approve() -> None:
     assert rig.sandbox.backend.calls == []
     requested = rig.of(ApprovalRequested)[0]
     assert (requested.kind, requested.summary) == ("tool_call", "bash: command=rm -rf build")
-    assert requested.payload == {"name": "bash", "arguments": {"command": "rm -rf build"}}
+    assert requested.payload == {
+        "name": "bash",
+        "arguments": {"command": "rm -rf build"},
+        "rule": "ask.shell",
+        "reason": None,
+    }
     assert requested.approval_id == gate.asked[0]
     assert rig.of(ToolCallAwaitingApproval)[0].approval_id == requested.approval_id
     gate.answer.set_result(ApprovalVerdict.allow(by="user"))

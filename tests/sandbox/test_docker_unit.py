@@ -668,6 +668,8 @@ async def test_run_builds_a_hardened_docker_exec(config: SandboxConfig, sim: Doc
         "--kill-after=2.000",
         "30.000",
         "bash",
+        "-o",
+        "pipefail",
         "-c",
         "echo $A | wc",
     )
@@ -894,6 +896,8 @@ async def test_start_job_runs_detached_under_a_job_marker(
         "/workspace/.agent/jobs/job-ID1",
         "make test",
         "bash",
+        "-o",
+        "pipefail",
         "-c",
         "make test",
     )

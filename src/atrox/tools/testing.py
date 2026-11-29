@@ -157,6 +157,10 @@ class FakeSandbox:
         argv = list(call.cmd)
         if argv[:3] == ["sh", "-c", PROBE_SCRIPT]:
             return self._probe(call.cwd, argv[4])
+        if argv[:4] == ["realpath", "-z", "-m", "--"]:
+            # What the policy's path resolver asks: the real location of each path.
+            reals = (self._real(posixpath.join(call.cwd, argument)) for argument in argv[4:])
+            return _result("".join(real + "\0" for real in reals))
         if argv[0] == "rg":
             if not self.has_ripgrep:
                 return _result(

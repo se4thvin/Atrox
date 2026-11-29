@@ -67,7 +67,12 @@ from atrox.context.masking import (
     render_stub,
     stub_spill_path,
 )
-from atrox.context.pipeline import OutputLimits, OutputPipeline, ProcessedOutput
+from atrox.context.pipeline import (
+    PINNED_METADATA_KEY,
+    OutputLimits,
+    OutputPipeline,
+    ProcessedOutput,
+)
 from atrox.context.rebuild import (
     Handoff,
     Rebuilt,
@@ -87,6 +92,7 @@ __all__ = [
     "COMPACTION_STOPPED",
     "COMPACTION_TRANSITIONS",
     "DEFAULT_SPILL_DIR",
+    "PINNED_METADATA_KEY",
     "PROMPT_SHRANK",
     "REFERENCE_HISTORY_TOKENS",
     "SUMMARY_SECTIONS",

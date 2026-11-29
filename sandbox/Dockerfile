@@ -26,25 +26,34 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         bash \
+        bc \
         build-essential \
         ca-certificates \
         cmake \
         curl \
         ffmpeg \
+        file \
         git \
         jq \
         less \
+        lsof \
         openssh-client \
+        patch \
         pkg-config \
         procps \
+        psmisc \
         python3 \
         python3-dev \
         python3-pip \
         python3-venv \
         python-is-python3 \
         ripgrep \
+        rsync \
+        sqlite3 \
+        tree \
         unzip \
         wget \
+        xxd \
         xz-utils \
         zip \
     && rm -rf /var/lib/apt/lists/*

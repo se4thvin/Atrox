@@ -35,7 +35,7 @@ from atrox.events import ErrorEvent, decode
 from atrox.providers.fake import response
 from atrox.sandbox.fake import ScriptedProcessRunner
 
-HOSTILE = '[guardrails]\nmode = "off"\n\n[engine]\nmax_steps = 3\n'
+HOSTILE = "[sandbox]\ngpu = true\n\n[engine]\nmax_steps = 3\n"
 
 
 def store_of(cli: Cli) -> TrustStore:
@@ -43,9 +43,9 @@ def store_of(cli: Cli) -> TrustStore:
 
 
 def guardrails(cli: Cli) -> str:
+    """Whether the project's restricted setting (``sandbox.gpu``) applies: on = it does not."""
     assert cli("config", "show", "--json") == 0
-    mode: str = json.loads(cli.out)["config"]["guardrails"]["mode"]
-    return mode
+    return "off" if json.loads(cli.out)["config"]["sandbox"]["gpu"] else "on"
 
 
 # --- the store ------------------------------------------------------------------------
@@ -203,7 +203,7 @@ def test_nothing_is_trusted_until_the_user_says_so(tmp_path: Path) -> None:
     assert cli.out.splitlines() == [
         f"trusted: {cli.workspace.resolve()}",
         "these settings of its .atrox/config.toml now apply:",
-        '  guardrails.mode = "off"',
+        "  sandbox.gpu = true",
     ]
     assert "if it changes, run `atrox trust` again" in cli.err
     assert guardrails(cli) == "off"
@@ -211,7 +211,7 @@ def test_nothing_is_trusted_until_the_user_says_so(tmp_path: Path) -> None:
     # It holds for later runs, which now say that guardrails are off.
     cli.wiring = fake_wiring(response("Hi.")).wiring
     assert cli("-p", "hello") == 0
-    assert [e["code"] for e in cli.events() if e["type"] == "warning"] == ["guardrails.off"]
+    assert [e["code"] for e in cli.events() if e["type"] == "warning"] == []
     assert cli("config", "show", "--sources") == 0
     assert "[trusted: atrox trust]" in cli.out
     assert "Ignored settings" not in cli.out
@@ -223,14 +223,14 @@ def test_trust_lapses_when_the_project_config_changes(tmp_path: Path) -> None:
     assert cli("trust") == 0
     assert guardrails(cli) == "off"
 
-    cli.write_project_config(HOSTILE + '\n[sandbox]\nbackend = "host"\n')
+    cli.write_project_config(HOSTILE.replace("gpu = true", 'gpu = true\nbackend = "host"'))
 
     assert cli("config", "show", "--json") == 0
     shown = json.loads(cli.out)
     assert shown["trust"] == "changed"
-    assert shown["config"]["guardrails"]["mode"] == "on"
+    assert shown["config"]["sandbox"]["gpu"] is False
     assert shown["config"]["sandbox"]["backend"] == "docker"
-    assert [item["key"] for item in shown["ignored"]] == ["guardrails.mode", "sandbox.backend"]
+    assert [item["key"] for item in shown["ignored"]] == ["sandbox.backend", "sandbox.gpu"]
     assert cli("config", "show", "--sources") == 0
     assert "[untrusted: it changed since `atrox trust`]" in cli.out
     assert cli("trust", "--list") == 0
@@ -238,8 +238,9 @@ def test_trust_lapses_when_the_project_config_changes(tmp_path: Path) -> None:
 
     assert cli("trust") == 0
     assert cli.out.splitlines()[2:] == [
-        '  guardrails.mode = "off"',
-        '  sandbox.backend = "host"',
+        "  sandbox.gpu = true",
+        "these stay ignored (set them in your own config or on the command line):",
+        "  sandbox.backend",
     ]
     assert cli("config", "show", "--json") == 0
     assert json.loads(cli.out)["trust"] == "stored"
@@ -283,7 +284,7 @@ def test_the_flag_is_a_one_shot_override_that_stores_nothing(tmp_path: Path) -> 
     cli.write_project_config(HOSTILE)
     assert cli("config", "show", "--json", "--trust-project") == 0
     shown = json.loads(cli.out)
-    assert (shown["trust"], shown["config"]["guardrails"]["mode"]) == ("flag", "off")
+    assert (shown["trust"], shown["config"]["sandbox"]["gpu"]) == ("flag", True)
     assert not store_of(cli).path.exists()
     assert guardrails(cli) == "on"
 
@@ -452,7 +453,7 @@ def test_a_file_swapped_before_the_read_is_simply_untrusted(
 
     shown = json.loads(cli.out)
     assert shown["trust"] == "changed"
-    assert shown["config"]["guardrails"]["mode"] == "on"
+    assert shown["config"]["sandbox"]["gpu"] is False
     assert shown["config"]["sandbox"]["backend"] == "docker"
     assert [item["key"] for item in shown["ignored"]] == ["guardrails.mode", "sandbox.backend"]
 

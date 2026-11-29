@@ -64,6 +64,26 @@ async def test_non_zero_exit_is_not_an_error_and_leads_the_output(
     assert result.metadata["timed_out"] is False
 
 
+async def test_a_pipeline_cut_short_by_its_reader_is_explained(
+    sandbox: FakeSandbox, ctx: ToolContext
+) -> None:
+    # With pipefail, `producer | head` exits with 128 + SIGPIPE when the producer is cut off.
+    sandbox.backend.on("seq 1 1000000 | head -1", fake_result(stdout="1\n", exit_code=141))
+    result = await BashTool().run({"command": "seq 1 1000000 | head -1"}, ctx)
+    assert not result.is_error
+    assert result.content == (
+        "[exit 141]\n"
+        "[141 = a command in a pipeline was stopped because the next one (e.g. `head`) "
+        "stopped reading; usually not a failure]\n"
+        "1"
+    )
+    assert result.metadata["exit_code"] == 141
+
+
+def test_description_mentions_pipefail() -> None:
+    assert "`pipefail` is on" in BashTool().spec.description
+
+
 async def test_stderr_alone_on_success_is_not_an_error(
     sandbox: FakeSandbox, ctx: ToolContext
 ) -> None:

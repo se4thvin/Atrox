@@ -350,3 +350,25 @@ def test_the_fingerprint_covers_the_tools_but_not_their_annotations() -> None:
     assert build_prefix((annotated,), system_prompt="p").fingerprint() == base
     assert build_prefix((reworded,), system_prompt="p").fingerprint() != base
     assert build_prefix((plain, simple_spec("b")), system_prompt="p").fingerprint() != base
+
+
+def test_the_skills_slot_sits_between_the_instructions_and_the_memory_index() -> None:
+    specs = (simple_spec("probe"),)
+
+    full = build_prefix(
+        specs,
+        system_prompt="Be brief.",
+        agents_md=StaticSlot("Use tabs."),
+        memory_index=StaticSlot("- notes/build.md: how to build"),
+        skills=StaticSlot("- pdf-forms: Fills PDF forms."),
+    )
+
+    assert full.system.text == (
+        "Be brief.\n\n"
+        "# Project instructions (AGENTS.md)\n\nUse tabs.\n\n"
+        "# Skills\n\n- pdf-forms: Fills PDF forms.\n\n"
+        "# Memory index\n\n- notes/build.md: how to build\n"
+    )
+    assert build_prefix(specs, system_prompt="Be brief.", skills=EmptySlot()).system.text == (
+        "Be brief.\n"
+    )

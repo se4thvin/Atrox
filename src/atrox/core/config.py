@@ -51,6 +51,33 @@ Example ``config.toml``::
 
     [context]
     window_tokens = 65536
+
+Three settings are the user's alone and are never applied from a project file,
+trusted or not (:data:`USER_ONLY_KEYS`): the guardrails master switch
+(``guardrails``), ``sandbox.backend``, ``sandbox.network``, ``sandbox.workspace`` and
+``sandbox.container_name``. They decide whether
+anything stands between the model and the machine; a project file that sets them is
+reported in ``LoadedConfig.ignored``.
+
+Permission rules (``[permissions]``, read by ``atrox.safety``) are the one section
+that is never merged from the project file, because a merge would let a repository
+replace the user's ``deny`` list. An untrusted project's ``[permissions]`` is skipped
+like any restricted key. A trusted project's ``deny``/``ask``/``allow`` lists are
+returned separately in ``LoadedConfig.project_permissions`` and are *added* to the
+user's rules with less authority (they cannot relax a built-in always-ask rule); its
+other ``permissions`` keys are ignored and reported. Example, user file::
+
+    [permissions]
+    mode = "default"                       # default | accept-edits | plan
+    deny = ["read(**/.env)", "bash(rm -rf /:*)"]
+    ask = ["bash(docker:*)"]
+    allow = ["bash(npm test:*)", "mcp__github__get_*"]
+    trusted_hosts = ["api.internal.example"]
+    unattended = "deny"                    # answer when nobody can be asked
+
+    [[permissions.relax]]                  # switch a built-in always-ask rule off ...
+    rule = "builtin.git-remote-write"
+    match = "bash(git push origin:*)"      # ... for the calls this pattern matches
 """
 
 import os
@@ -75,6 +102,7 @@ __all__ = [
     "MAX_TIMEOUT_S",
     "PROJECT_RESTRICTED_KEYS",
     "SOURCE_DEFAULT",
+    "USER_ONLY_KEYS",
     "AtroxConfig",
     "CliConfig",
     "ContextConfig",
@@ -84,9 +112,13 @@ __all__ = [
     "LoadedConfig",
     "McpConfig",
     "PathsConfig",
+    "PermissionsConfig",
+    "ProjectPermissions",
     "ProviderConfig",
+    "RelaxRule",
     "SandboxConfig",
     "TimeoutsConfig",
+    "ToolSearchConfig",
     "ToolsConfig",
     "TracingConfig",
     "load_config",
@@ -144,13 +176,38 @@ PROJECT_RESTRICTED_KEYS: Final[frozenset[str]] = frozenset(
         "tools.helper_timeout_s",
         "tools.max_text_file_bytes",
         "mcp",
+        "tool_search",
         "tracing",
         "paths",
+        "permissions",
     }
 )
 """Dotted keys an untrusted project file may not set. A key covers everything below
 it (``paths`` covers ``paths.home``)."""
 
+USER_ONLY_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "guardrails",
+        "sandbox.backend",
+        "sandbox.network",
+        "sandbox.workspace",
+        "sandbox.container_name",
+    }
+)
+"""Dotted keys no project file may set, trusted or not: the guardrails master switch
+and the choice of sandbox (backend, network, the directory it mounts and the
+container it uses). They decide whether anything stands between the model and
+the machine, so only the user's own file, the environment and the command line set
+them. (Trusting a project means running its tools and settings *inside* that choice.)
+A key covers everything below it."""
+
+_USER_ONLY_REASON: Final[str] = (
+    "a project config may only add deny, ask and allow rules; set this in the user config"
+)
+_USER_ONLY_KEY_REASON: Final[str] = (
+    "only the user config, the environment or the command line may set this, "
+    "even for a trusted project"
+)
 _UNTRUSTED_REASON: Final[str] = (
     "security-sensitive setting in an untrusted project config; "
     "set it in the user config or trust the project"
@@ -293,6 +350,10 @@ class ContextConfig(_Section):
         slack_tokens: Tokens kept free for estimation error (the harness has no
             tokenizer) and for what a chat template adds.
         tool_output_cap_tokens: Largest tool result that enters history (tier 0).
+        pinned_output_cap_tokens: Largest *pinned* tool result that enters history:
+            a result its tool marks as lasting guidance (``pinned`` in the result
+            metadata, e.g. the instructions of a skill). Such a result is also
+            never masked (tier 1). Never less than ``tool_output_cap_tokens``.
         mask_threshold: Fraction of the history budget at which old tool results are
             masked (tier 1).
         compact_threshold: Fraction of the history budget at which the history is
@@ -323,6 +384,7 @@ class ContextConfig(_Section):
     output_reserve: int = Field(default=6_000, gt=0)
     slack_tokens: int = Field(default=3_000, ge=0)
     tool_output_cap_tokens: int = Field(default=2_000, gt=0)
+    pinned_output_cap_tokens: int = Field(default=8_000, gt=0)
     mask_threshold: float = Field(default=0.6, gt=0, le=1, allow_inf_nan=False)
     compact_threshold: float = Field(default=0.8, gt=0, le=1, allow_inf_nan=False)
     compact_target: float = Field(default=0.5, gt=0, le=1, allow_inf_nan=False)
@@ -428,6 +490,10 @@ class ToolsConfig(_Section):
             tools run in the sandbox.
         read_default_lines: Lines ``read`` returns when no ``limit`` is given.
         read_max_line_chars: Longest line ``read`` shows before cutting it.
+        read_page_tokens: Largest ``read`` result, in estimated tokens; ``read``
+            returns fewer lines to stay within it. Keep it below
+            ``context.tool_output_cap_tokens``, or the output pipeline cuts pages
+            in the middle.
         max_text_file_bytes: Largest file ``read`` and ``edit`` load.
         grep_default_limit: Result lines ``grep`` returns when no ``limit`` is given.
         grep_max_limit: Largest ``limit`` ``grep`` accepts. Must not be below
@@ -448,6 +514,7 @@ class ToolsConfig(_Section):
     helper_timeout_s: float = Field(default=30.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
     read_default_lines: int = Field(default=2000, gt=0, le=MAX_TOOL_LINES)
     read_max_line_chars: int = Field(default=2000, gt=0, le=MAX_TOOL_LINES)
+    read_page_tokens: int = Field(default=1800, gt=0, le=MAX_TOOL_LINES)
     max_text_file_bytes: int = Field(default=16 * 1024 * 1024, gt=0, le=MAX_TEXT_FILE_BYTES)
     grep_default_limit: int = Field(default=100, gt=0, le=MAX_TOOL_LINES)
     grep_max_limit: int = Field(default=1000, gt=0, le=MAX_TOOL_LINES)
@@ -491,6 +558,52 @@ class McpConfig(_Section):
     request_timeout_s: float = Field(default=30.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
     shutdown_timeout_s: float = Field(default=15.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
     input_timeout_s: float = Field(default=300.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+
+
+class ToolSearchConfig(_Section):
+    """Which extension tools are deferred behind ``tool_search`` (``[tool_search]``).
+
+    Read by ``atrox.extensions.toolsearch``. The built-in tools are always loaded;
+    this section is about the tools of MCP servers and plugins.
+
+    Attributes:
+        enabled: With ``false`` nothing is deferred: every tool definition is sent
+            with every request and there is no ``tool_search``.
+        always_load: Tool-name patterns (``*`` and ``?`` wildcards, e.g.
+            ``mcp__github__get_*``) that are always loaded. A server's own
+            ``alwaysLoad`` flag has the same effect for all of its tools.
+        small_source_max_tools: A server or plugin offering at most this many
+            tools has all of them loaded. ``0`` switches the rule off.
+        catalogue_max_tokens: Largest catalogue of deferred tools in the prompt
+            prefix. Beyond it, sources are shortened to names, then to counts.
+        summary_chars: Longest one-line summary of a tool in the catalogue.
+        max_results: Definitions ``tool_search`` returns when the model does not
+            say. Must not exceed ``max_results_limit``.
+        max_results_limit: Largest ``max_results`` the model may ask for.
+        result_max_tokens: Largest ``tool_search`` result. Keep it below
+            ``context.tool_output_cap_tokens``, or the output pipeline cuts
+            results in the middle.
+        pinned_max_tokens: Total size of the ``tool_search`` results of a session
+            that are pinned, that is, kept out of tier-1 masking so the
+            definitions stay readable. Results beyond the total are ordinary
+            tool results. ``0`` pins nothing.
+    """
+
+    enabled: bool = True
+    always_load: tuple[str, ...] = ()
+    small_source_max_tools: int = Field(default=3, ge=0, le=MAX_TOOL_LINES)
+    catalogue_max_tokens: int = Field(default=1000, gt=0, le=MAX_TOOL_LINES)
+    summary_chars: int = Field(default=80, ge=20, le=MAX_TOOL_LINES)
+    max_results: int = Field(default=5, gt=0, le=MAX_TOOL_LINES)
+    max_results_limit: int = Field(default=10, gt=0, le=MAX_TOOL_LINES)
+    result_max_tokens: int = Field(default=1500, gt=0, le=MAX_TOOL_LINES)
+    pinned_max_tokens: int = Field(default=3000, ge=0, le=MAX_TOOL_LINES)
+
+    @model_validator(mode="after")
+    def _check_order(self) -> "ToolSearchConfig":
+        if self.max_results > self.max_results_limit:
+            raise ValueError("max_results must not exceed max_results_limit")
+        return self
 
 
 class TracingConfig(_Section):
@@ -543,6 +656,58 @@ class GuardrailsConfig(_Section):
         return self.mode == "on"
 
 
+class RelaxRule(_Section):
+    """Switches a built-in always-ask rule off, wholly or for matching calls.
+
+    Attributes:
+        rule: Id of the built-in rule, e.g. ``builtin.git-remote-write``.
+        match: A rule pattern (``bash(git push origin:*)``, ``mcp__mail__send``);
+            the built-in rule is relaxed only for calls it matches. ``None``
+            relaxes the rule for every call.
+    """
+
+    rule: str = Field(pattern=r"^builtin\.[a-z0-9-]+$")
+    match: str | None = Field(default=None, min_length=1)
+
+
+class ProjectPermissions(_Section):
+    """Permission rules a *trusted* project file adds to the user's.
+
+    Attributes:
+        deny: Patterns of calls that are refused.
+        ask: Patterns of calls a person must approve.
+        allow: Patterns of calls that run without asking. They never override a
+            built-in always-ask rule or a ``deny``/``ask`` rule.
+    """
+
+    deny: tuple[str, ...] = ()
+    ask: tuple[str, ...] = ()
+    allow: tuple[str, ...] = ()
+
+
+class PermissionsConfig(ProjectPermissions):
+    """The user's permission rules and mode (``[permissions]``; see ``atrox.safety``).
+
+    Precedence is deny, then ask, then allow, in every mode. The pattern syntax is
+    documented in ``atrox.safety.rules``.
+
+    Attributes:
+        mode: ``default`` asks before file edits and unlisted tools;
+            ``accept-edits`` lets file edits inside the workspace through;
+            ``plan`` allows read-only tools only.
+        relax: Built-in always-ask rules the user switches off.
+        trusted_hosts: Hosts (``api.example.com``, ``*.example.com``) that
+            mutating HTTP requests may go to without asking.
+        unattended: What is answered when a call needs approval and nobody can be
+            asked (headless runs): ``deny`` (default) or ``allow``.
+    """
+
+    mode: Literal["default", "accept-edits", "plan"] = "default"
+    relax: tuple[RelaxRule, ...] = ()
+    trusted_hosts: tuple[str, ...] = ()
+    unattended: Literal["deny", "allow"] = "deny"
+
+
 class PathsConfig(_Section):
     """Where ATROX keeps its own files.
 
@@ -569,9 +734,11 @@ class AtroxConfig(_Section):
         engine: Agent loop limits.
         tools: Limits of the built-in tools.
         mcp: Time limits of MCP server connections.
+        tool_search: Which extension tools are deferred behind ``tool_search``.
         tracing: The run tracer.
         cli: Defaults of the command line.
         guardrails: The guardrails master switch.
+        permissions: The user's permission rules and mode.
         paths: File locations.
     """
 
@@ -581,9 +748,11 @@ class AtroxConfig(_Section):
     engine: EngineConfig = EngineConfig()
     tools: ToolsConfig = ToolsConfig()
     mcp: McpConfig = McpConfig()
+    tool_search: ToolSearchConfig = ToolSearchConfig()
     tracing: TracingConfig = TracingConfig()
     cli: CliConfig = CliConfig()
     guardrails: GuardrailsConfig = GuardrailsConfig()
+    permissions: PermissionsConfig = PermissionsConfig()
     paths: PathsConfig = Field(default_factory=PathsConfig)
 
 
@@ -620,6 +789,8 @@ class LoadedConfig:
         project_config: The project file that was looked for (it may not exist);
             ``None`` when it is the user file.
         project_trusted: Whether the project file was applied in full.
+        project_permissions: The ``deny``/``ask``/``allow`` rules of a trusted
+            project file. Empty for an untrusted project.
     """
 
     config: AtroxConfig
@@ -628,6 +799,7 @@ class LoadedConfig:
     user_config: Path | None = None
     project_config: Path | None = None
     project_trusted: bool = False
+    project_permissions: ProjectPermissions = field(default_factory=ProjectPermissions)
 
 
 def load_config(  # noqa: PLR0913 - one keyword per source
@@ -696,6 +868,9 @@ def load_config(  # noqa: PLR0913 - one keyword per source
     dropped: list[str] = []
     if not project_trusted:
         project = _without_restricted(project, "", dropped)
+    project_rules, user_only = _split_project_permissions(project)
+    never: list[str] = []
+    project = _without_keys(project, "", USER_ONLY_KEYS, never)
     _merge(merged, project)
     _note_sources(set_by, project, str(project_config))
     names: dict[str, str] = {}
@@ -715,10 +890,27 @@ def load_config(  # noqa: PLR0913 - one keyword per source
             for error in exc.errors(include_url=False)
         )
         raise ConfigError(f"invalid configuration:\n{problems}") from exc
-    ignored = tuple(
+    try:
+        project_permissions = ProjectPermissions.model_validate(project_rules)
+    except ValidationError as exc:
+        problems = "\n".join(
+            f"  permissions.{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+            for error in exc.errors(include_url=False)
+        )
+        raise ConfigError(f"{project_config}: invalid configuration:\n{problems}") from exc
+    skipped = [
         IgnoredSetting(key=key, source=str(project_config), reason=_UNTRUSTED_REASON)
-        for key in sorted(dropped)
+        for key in dropped
+    ]
+    skipped.extend(
+        IgnoredSetting(key=key, source=str(project_config), reason=_USER_ONLY_REASON)
+        for key in user_only
     )
+    skipped.extend(
+        IgnoredSetting(key=key, source=str(project_config), reason=_USER_ONLY_KEY_REASON)
+        for key in never
+    )
+    ignored = tuple(sorted(skipped, key=lambda item: item.key))
     sources = {key: _source_of(key, set_by) for key in _leaves_of(config.model_dump(mode="python"))}
     return LoadedConfig(
         config=config,
@@ -727,6 +919,7 @@ def load_config(  # noqa: PLR0913 - one keyword per source
         user_config=user_config,
         project_config=None if same_file else project_config,
         project_trusted=project_trusted,
+        project_permissions=project_permissions,
     )
 
 
@@ -764,6 +957,52 @@ def _source_of(key: str, set_by: Mapping[str, str]) -> str:
         if source is not None:
             return source
     return SOURCE_DEFAULT
+
+
+def _without_keys(
+    table: Mapping[str, Any], prefix: str, keys: frozenset[str], dropped: list[str]
+) -> dict[str, Any]:
+    """Return ``table`` without ``keys`` (and what lies below them); names go to ``dropped``.
+
+    As in :func:`_without_restricted`, a plain value sitting where a table with one
+    of the keys belongs (``sandbox = "host"``) is dropped too.
+    """
+    kept: dict[str, Any] = {}
+    for name, value in table.items():
+        key = f"{prefix}{name}"
+        if any(key == k or key.startswith(f"{k}.") for k in keys):
+            # An empty table sets nothing (the untrusted filter may have emptied it).
+            if value != {}:
+                dropped.extend(_leaves(value, key))
+        elif isinstance(value, dict):
+            kept[name] = _without_keys(value, f"{key}.", keys, dropped)
+        elif any(k.startswith(f"{key}.") for k in keys):
+            dropped.append(key)
+        else:
+            kept[name] = value
+    return kept
+
+
+def _split_project_permissions(project: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Take ``permissions`` out of a project table (it is never merged).
+
+    Returns:
+        The ``deny``/``ask``/``allow`` lists found, and the dotted names of the
+        other ``permissions`` keys, which only the user's own file may set.
+    """
+    section = project.pop("permissions", None)
+    if section is None:
+        return {}, []
+    if not isinstance(section, dict):
+        return {}, ["permissions"]
+    rules = {key: value for key, value in section.items() if key in ProjectPermissions.model_fields}
+    user_only = [
+        leaf
+        for key, value in section.items()
+        if key not in rules
+        for leaf in _leaves(value, f"permissions.{key}")
+    ]
+    return rules, user_only
 
 
 def _same_file(first: Path, second: Path) -> bool:

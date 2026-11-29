@@ -6,6 +6,7 @@ Commands are argument vectors so the tests do not depend on the host's shell.
 
 import asyncio
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -163,7 +164,17 @@ async def test_run_with_a_command_string_uses_the_configured_shell(tmp_path: Pat
     assert _same(call.cwd, tmp_path)
     assert call.env is not None
     assert call.env.get("PATH") == os.environ.get("PATH")
-    assert HostOptions().shell[0] in {"/bin/sh", "powershell.exe"}
+
+
+def test_default_shell_is_bash_with_pipefail_where_there_is_a_bash() -> None:
+    shell = HostOptions().shell
+    if sys.platform == "win32":
+        assert shell[0] == "powershell.exe"
+    elif shutil.which("bash") is None:
+        assert shell == ("/bin/sh", "-c")
+    else:
+        assert Path(shell[0]).name == "bash"
+        assert shell[1:] == ("-o", "pipefail", "-c")
 
 
 async def test_timeout_kills_the_process_tree(backend: HostBackend, tmp_path: Path) -> None:

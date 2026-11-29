@@ -96,6 +96,7 @@ __all__ = [
     "ModelTimings",
     "ModelToolCallComplete",
     "ModelToolCallDelta",
+    "PolicyModeChanged",
     "SessionEnded",
     "SessionStarted",
     "StateChanged",
@@ -226,6 +227,7 @@ class TurnEnded(Event):
         type: ``"turn.ended"``.
         turn_id: Id of the turn.
         reason: Why: ``"completed"`` (the model replied without a tool call),
+            ``"denial_limit"`` (too many tool calls were denied),
             ``"interrupted"``, ``"error"``, ``"step_limit"``, ``"token_limit"``,
             ``"time_limit"``, ``"loop_guard"``, ``"no_progress"`` (the model kept
             answering with nothing usable), ``"context_overflow"`` or
@@ -255,6 +257,10 @@ class ModelRequestStarted(Event):
         model: Name of the model called.
         message_count: Number of messages sent.
         tool_count: Number of tool definitions sent.
+        purpose: What the request is for: ``"turn"`` (a step of the agent loop) or
+            ``"handoff"`` (the harness asks the model for the ``progress.md``
+            update before a compaction or at session end; the answer is not part
+            of the history, and ``step`` is the step the request follows).
     """
 
     type: Literal["model.request_started"] = "model.request_started"
@@ -264,6 +270,7 @@ class ModelRequestStarted(Event):
     model: str
     message_count: StrictInt = Field(ge=0)
     tool_count: StrictInt = Field(ge=0)
+    purpose: str = "turn"
 
 
 class ModelTextDelta(Event):
@@ -470,6 +477,7 @@ class ModelResponseComplete(Event):
             the order the model produced them.
         usage: Token counts, including tokens served from the prompt cache.
         timings: Durations of the request.
+        purpose: What the request was for, as in ``model.request_started``.
     """
 
     type: Literal["model.response_complete"] = "model.response_complete"
@@ -479,6 +487,7 @@ class ModelResponseComplete(Event):
     content: tuple[ContentPart, ...] = ()
     usage: Usage
     timings: ModelTimings
+    purpose: str = "turn"
 
     @property
     def message(self) -> AssistantMessage:
@@ -498,8 +507,11 @@ class ToolCallRequested(Event):
         type: ``"tool.requested"``.
         turn_id: Id of the turn.
         tool_call_id: Id of the call.
-        name: Name of the tool.
+        name: Name of the tool, as the model called it.
         arguments: The parsed arguments, or ``null`` if they could not be parsed.
+        routed_name: For a call made through a router (``call_tool``): the name of
+            the tool it stands for. ``null`` for a direct call, and for a routed
+            call that names no known tool.
     """
 
     type: Literal["tool.requested"] = "tool.requested"
@@ -507,6 +519,7 @@ class ToolCallRequested(Event):
     tool_call_id: ToolCallId
     name: str
     arguments: dict[str, Any] | None = None
+    routed_name: str | None = None
 
 
 class ToolCallAwaitingApproval(Event):
@@ -571,13 +584,17 @@ class ToolCallStarted(Event):
         type: ``"tool.started"``.
         turn_id: Id of the turn.
         tool_call_id: Id of the call.
-        name: Name of the tool.
+        name: Name of the tool, as the model called it.
+        routed_name: For a call made through a router (``call_tool``): the name of
+            the tool it stands for. ``null`` for a direct call, and for a routed
+            call that names no known tool.
     """
 
     type: Literal["tool.started"] = "tool.started"
     turn_id: TurnId
     tool_call_id: ToolCallId
     name: str
+    routed_name: str | None = None
 
 
 class ToolOutputChunk(Event):
@@ -624,13 +641,19 @@ class ToolCallCompleted(Event):
         type: ``"tool.completed"``.
         turn_id: Id of the turn.
         tool_call_id: Id of the call.
-        name: Name of the tool.
+        name: Name of the tool, as the model called it.
         is_error: Whether the call failed (the model sees the error text).
         content: The result as shown to the model, after the output cap.
         capped: Whether ``content`` was shortened by the output pipeline.
         raw_output_path: Where the full, uncapped output was saved, if it was.
         exit_code: Exit status, for tools that run a process.
         duration_ms: How long the tool ran.
+        pinned: Whether the tool marked the result as lasting guidance (the
+            instructions of a skill): it had the larger output cap and is never
+            replaced by a stub.
+        routed_name: For a call made through a router (``call_tool``): the name of
+            the tool it stands for. ``null`` for a direct call, and for a routed
+            call that names no known tool.
     """
 
     type: Literal["tool.completed"] = "tool.completed"
@@ -643,6 +666,8 @@ class ToolCallCompleted(Event):
     raw_output_path: str | None = None
     exit_code: StrictInt | None = None
     duration_ms: StrictInt = Field(ge=0)
+    pinned: StrictBool = False
+    routed_name: str | None = None
 
 
 # --- state --------------------------------------------------------------------------
@@ -816,6 +841,34 @@ class ApprovalResolved(Event):
     decision: Literal["approved", "denied"]
     by: str
     reason: str | None = None
+
+
+class PolicyModeChanged(Event):
+    """The permission mode or the guardrails master switch was set or changed.
+
+    Published once with the starting state (``previous`` is ``null``; in a session
+    it follows ``session.started`` and precedes the policy's first decision) and
+    again on every change, so a front end can always show the current state; while
+    ``guardrails`` is ``"off"`` it shows a persistent "GUARDRAILS OFF" indicator.
+
+    Attributes:
+        type: ``"policy.mode_changed"``.
+        mode: The permission mode now in force: ``"default"``, ``"accept-edits"``
+            or ``"plan"``.
+        guardrails: ``"on"``, or ``"off"`` when the master switch lets every
+            action through without asking.
+        previous: The mode before the change; ``null`` for the first event.
+        previous_guardrails: The guardrails state before the change; ``null`` for
+            the first event.
+        by: Who set it: ``"config"`` (start-up) or ``"user"``.
+    """
+
+    type: Literal["policy.mode_changed"] = "policy.mode_changed"
+    mode: str
+    guardrails: Literal["on", "off"]
+    previous: str | None = None
+    previous_guardrails: Literal["on", "off"] | None = None
+    by: str
 
 
 class MemoryWritten(Event):
@@ -1056,6 +1109,7 @@ KnownEvent: TypeAlias = Annotated[
     | CompactionProgress
     | ApprovalRequested
     | ApprovalResolved
+    | PolicyModeChanged
     | MemoryWritten
     | GoalStarted
     | GoalProgress
