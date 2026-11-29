@@ -231,15 +231,39 @@ async def run_instruction(  # noqa: PLR0913 - independent keyword options
         error = f"{type(exc).__name__}: {exc}"
     finally:
         duration = clock.monotonic() - begun
-        outcome = await _finish(
-            session if started is not None else None,
-            spill,
-            shell,
-            result,
-            _Ending(end_reason, error, workdir, duration, started),
+        cleanup = asyncio.ensure_future(
+            _finish(
+                session if started is not None else None,
+                spill,
+                shell,
+                result,
+                _Ending(end_reason, error, workdir, duration, started),
+            )
         )
+        outcome = await _settle(cleanup, on_outcome)
+    return outcome
+
+
+async def _settle(
+    cleanup: "asyncio.Future[TbenchOutcome]",
+    on_outcome: Callable[[TbenchOutcome], None] | None,
+) -> TbenchOutcome:
+    """Wait for the clean-up, report the outcome, and return it.
+
+    The clean-up runs as a task of its own: in a task that is being cancelled,
+    the session's clean-up (task groups, timeouts) would see the cancellation
+    again and stop half-way. A cancellation that arrives during the clean-up
+    still waits for it and reports the outcome, then goes on.
+    """
+    try:
+        outcome = await asyncio.shield(cleanup)
+    except asyncio.CancelledError:
+        outcome = await cleanup
         if on_outcome is not None:
             on_outcome(outcome)
+        raise
+    if on_outcome is not None:
+        on_outcome(outcome)
     return outcome
 
 

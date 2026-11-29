@@ -10,7 +10,7 @@ import pytest
 from tbench_fakes import Call, FakeContainer, Out
 
 from atrox.app import Wiring
-from atrox.core import ConfigError, Usage
+from atrox.core import ConfigError, SystemClock, Usage
 from atrox.evals.tbench import (
     TbenchOutcome,
     agent_overrides,
@@ -170,7 +170,8 @@ async def test_a_container_that_cannot_be_probed_is_an_error_outcome(tmp_path: P
 
 
 async def test_a_cancelled_turn_still_reports_what_it_did(tmp_path: Path) -> None:
-    provider = ScriptedProvider([(Delay(3600.0),)])
+    # The provider really sleeps (a Delay without a clock would fail the turn at once).
+    provider = ScriptedProvider([(Delay(3600.0),)], clock=SystemClock())
     seen: list[TbenchOutcome] = []
     task = asyncio.ensure_future(
         run_instruction(
@@ -190,6 +191,65 @@ async def test_a_cancelled_turn_still_reports_what_it_did(tmp_path: Path) -> Non
         await task
     assert [outcome.end_reason for outcome in seen] == ["cancelled"]
     assert seen[0].session_id is not None
+
+
+class GatedContainer(FakeContainer):
+    """Holds the spill clean-up (``rmdir``) until ``gate`` is set."""
+
+    def __init__(self, **fields: Any) -> None:
+        super().__init__(**fields)
+        self.gate = asyncio.Event()
+        self.waiting = asyncio.Event()
+
+    async def exec(
+        self,
+        command: str,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        timeout_sec: int | None = None,
+    ) -> Out:
+        if "rmdir" in command:
+            self.waiting.set()
+            await self.gate.wait()
+        return await super().exec(command, cwd, env, timeout_sec)
+
+
+async def test_a_cancellation_during_the_clean_up_still_reports_the_outcome(
+    tmp_path: Path,
+) -> None:
+    long = "".join(f"line {n}\n" for n in range(5000))
+
+    def answer(call: Call) -> Out | None:
+        return Out(stdout=long) if "seq" in call.command else None
+
+    container = GatedContainer(handler=answer)
+    provider = ScriptedProvider(
+        [
+            response(tool_calls=[bash("seq 5000")]),
+            response(tool_calls=[bash("tail .agent/logs/out/*.log")]),
+            response("Done."),
+        ]
+    )
+    seen: list[TbenchOutcome] = []
+    task = asyncio.ensure_future(
+        run_instruction(
+            "Count.",
+            container,
+            config=config_for(tmp_path),
+            workspace=tmp_path / "workspace",
+            env={},
+            wiring=Wiring(provider=provider),
+            on_outcome=seen.append,
+        )
+    )
+    await container.waiting.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    container.gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert [outcome.end_reason for outcome in seen] == ["completed"]
+    assert not any(path.startswith("/app/.agent") for path in container.files)
 
 
 def test_the_outcome_fills_harbors_context() -> None:
