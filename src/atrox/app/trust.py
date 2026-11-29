@@ -163,7 +163,8 @@ class TrustStore:
     def _read(self) -> dict[str, TrustedProject]:
         try:
             raw = self.path.read_bytes()
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
+            # No store (or no directory it could be in): nothing is trusted.
             return {}
         except OSError as exc:
             raise ConfigError(f"{self.path}: cannot read the trust store: {exc}") from exc
