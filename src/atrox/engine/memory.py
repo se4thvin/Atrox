@@ -31,6 +31,10 @@ The session's goal (:attr:`SessionMemory.goal`) is written into the session file
 with every turn record, and given back to the memory of a resumed or forked
 session (``Agent(..., goal=stored.goal)``).
 
+When the session is announced, the loop publishes what
+:meth:`SessionMemory.startup_problems` reports (files in ``notes/`` that do not
+parse) as ``warning`` events with code ``memory.invalid_notes``.
+
 Memory never ends a turn: a failure of any of these calls is published as a
 ``warning`` event (code ``memory.failed``) and the loop goes on. A handoff that
 had to be written by the harness because the model's answer was unusable is
@@ -80,6 +84,10 @@ class SessionMemory(Protocol):
 
     def restore_goal(self, goal: str) -> None:
         """Take over the goal of a resumed or forked session, unless one is set already."""
+        ...
+
+    def startup_problems(self) -> Sequence[str]:
+        """Return what was wrong with memory when the session started, one line each."""
         ...
 
     def turn_block(self, user_text: str | None = None, *, after_compaction: bool = False) -> str:

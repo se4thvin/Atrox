@@ -10,6 +10,7 @@ section 7). Independent of the other L3 packages.
 * ``index``: the generated ``MEMORY.md``.
 * ``actionlog``: the append-only daily action log.
 * ``progress``: ``progress.md``, the handoff between sessions.
+* ``locking``: cross-process locks for the files several sessions write.
 * ``search``: literal search over notes, handoff and log.
 * ``session``: :class:`MemorySession`, one session's view (frozen index block,
   per-turn block, action record, handoff, taint).
@@ -26,6 +27,7 @@ from atrox.memory.errors import (
     MemoryPathError,
     MemoryStoreError,
     NoteValidationError,
+    UnreadableNoteError,
 )
 from atrox.memory.garden import FileEdit, GardenReport, Proposal, apply_report, garden
 from atrox.memory.index import active_notes, render_index
@@ -114,6 +116,7 @@ __all__ = [
     "Proposal",
     "TaintState",
     "Todo",
+    "UnreadableNoteError",
     "WriteOutcome",
     "active_notes",
     "always_loaded_block",

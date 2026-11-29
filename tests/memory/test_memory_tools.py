@@ -410,6 +410,7 @@ async def test_search_runs_ripgrep_in_the_sandbox_when_there_is_one(tmp_path: Pa
         "--fixed-strings",
         "--ignore-case",
         "--no-ignore",
+        "--text",
         "--sort",
         "path",
         "--glob",
@@ -516,3 +517,56 @@ async def test_real_ripgrep_gives_the_same_answer_as_the_built_in_scan(tmp_path:
                     "ripgrep",
                     "scan",
                 )
+
+
+# --- review of PR 49: a file that does not parse is never replaced --------------------
+
+
+async def test_a_note_file_that_does_not_parse_is_refused_and_counts_against_the_limits(
+    tmp_path: Path,
+) -> None:
+    earlier, _ = make_session(tmp_path, session_id="ses_before")
+    earlier.write_note(draft("fact"))
+    path = agent_file(tmp_path, "notes/fact.md")
+    path.write_bytes(
+        path.read_bytes().replace(b"source: agent\n", b"source: agent\npriority: high\n")
+    )
+    before = path.read_bytes()
+    session, _ = make_session(tmp_path, limits=MemoryLimits(session_writes=3))
+    assert len(session.startup_problems()) == 1
+
+    replaced = await write(session, id="fact", body="A rewrite.")
+    superseding = await write(session, id="newer", supersedes="fact")
+
+    for result in (replaced, superseding):
+        assert result.is_error
+        assert result.metadata["error_kind"] == "memory_conflict"
+        assert "`.agent/notes/fact.md` exists but is not a valid note" in result.content
+        assert "use a different id" in result.content
+    assert path.read_bytes() == before
+    assert not agent_file(tmp_path, "notes/newer.md").exists()
+    # Both attempts counted: one write is left, then the session's limit is reached.
+    assert not (await write(session, id="fresh-1")).is_error
+    last = await write(session, id="fresh-2")
+    assert last.is_error
+    assert "which is the limit" in last.content
+
+
+async def test_attempts_on_unparseable_notes_run_into_the_rewrite_cap(tmp_path: Path) -> None:
+    earlier, _ = make_session(tmp_path, session_id="ses_before")
+    for number in range(4):
+        earlier.write_note(draft(f"fact-{number}"))
+    # A schema change in a later version: none of the stored notes parses any more.
+    limits = MemoryLimits(title_max_chars=5, session_rewrites=2)
+    session, _ = make_session(tmp_path, limits=limits)
+    stored = {p.name: p.read_bytes() for p in agent_file(tmp_path, "notes").iterdir()}
+
+    results = [
+        await write(session, id=f"fact-{number}", title="New", body="rewritten")
+        for number in range(4)
+    ]
+
+    assert all(result.is_error for result in results)
+    assert "is not a valid note" in results[0].content
+    assert "memory is not rewritten in bulk" in results[2].content
+    assert {p.name: p.read_bytes() for p in agent_file(tmp_path, "notes").iterdir()} == stored

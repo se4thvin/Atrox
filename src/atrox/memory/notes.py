@@ -102,7 +102,9 @@ _SECRETS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
     (
         "a password or token assignment",
         re.compile(
-            r"(?i)\b(?:password|passwd|secret|api[_-]?key|token)\b\s*[:=]\s*['\"]?[^\s'\"]{12,}"
+            r"(?i)\b(?:password|passwd|secret|api[_-]?key|token)\b\s*[:=]\s*['\"]?"
+            # The value has to look like a secret: long, with letters and digits.
+            r"(?=[^\s'\"]*[0-9])(?=[^\s'\"]*[A-Za-z])[^\s'\"]{12,}"
         ),
     ),
 )

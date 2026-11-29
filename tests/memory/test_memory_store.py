@@ -18,6 +18,7 @@ from atrox.memory import (
     MemoryStoreError,
     Note,
     NoteValidationError,
+    UnreadableNoteError,
     parse_note,
     render_index,
     render_note,
@@ -124,7 +125,7 @@ def test_a_linked_note_file_is_neither_read_nor_overwritten(tmp_path: Path) -> N
 
     with pytest.raises(MemoryPathError):
         store.read_text("notes/leak.md")
-    with pytest.raises(MemoryPathError):
+    with pytest.raises(UnreadableNoteError):
         store.write(draft("leak"), session=SESSION)
     assert secret.read_text(encoding="utf-8") == "host secret"
     scan = store.scan()
@@ -545,3 +546,36 @@ def test_rejecting_deletes_the_inbox_note(tmp_path: Path) -> None:
         store.approve("from-web")
     with pytest.raises(MemoryPathError):
         store.approve("../notes/x")
+
+
+# --- review of PR 49: a file that does not parse is never replaced --------------------
+
+
+def test_a_file_that_does_not_parse_is_never_overwritten(tmp_path: Path) -> None:
+    store, clock = make_store(tmp_path)
+    store.write(draft("fact", body="The original."), session="ses_one")
+    path = agent_file(tmp_path, "notes/fact.md")
+    path.write_bytes(path.read_bytes().replace(b"source: agent\n", b"source: agent\nnote: mine\n"))
+    before = path.read_bytes()
+    clock.advance(3600)
+
+    with pytest.raises(UnreadableNoteError, match="unknown frontmatter line") as caught:
+        store.write(draft("fact", body="A replacement."), session="ses_two")
+    with pytest.raises(UnreadableNoteError):
+        store.write(draft("other", supersedes="fact"), session="ses_two")
+
+    assert isinstance(caught.value, MemoryConflictError)
+    assert path.read_bytes() == before
+    assert store.scan().notes == ()
+    assert not agent_file(tmp_path, "notes/other.md").exists()
+    # A file named like the note but holding another id is protected the same way.
+    store.write(draft("good"), session="ses_two")
+    agent_file(tmp_path, "notes/alias.md").write_bytes(
+        agent_file(tmp_path, "notes/good.md").read_bytes()
+    )
+    with pytest.raises(UnreadableNoteError):
+        store.write(draft("alias"), session="ses_two")
+    # Once the user has repaired the file, it is a note again and can be replaced.
+    path.write_bytes(before.replace(b"note: mine\n", b""))
+    outcome = store.write(draft("fact", body="A replacement."), session="ses_two")
+    assert (outcome.action, outcome.note.created) == ("replaced", STAMP)

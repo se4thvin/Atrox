@@ -761,6 +761,10 @@ class Agent:
                 resumed=self._resumed,
             )
         )
+        memory = self._deps.memory
+        if memory is not None:
+            for problem in memory.startup_problems():
+                self._publish(WarningEvent(code="memory.invalid_notes", message=problem))
         if self._tools != header.prefix.tools:
             self._bus.publish(
                 WarningEvent(
@@ -1500,11 +1504,11 @@ class Agent:
         call = outcome.call
         args: Mapping[str, Any] = call.parsed if call.parsed is not None else {}
         files: Sequence[str] = ()
-        if not outcome.malformed and call.name in self._deps.registry:
-            files = self._deps.registry.get(call.name).touches_paths(
-                args, self._deps.tool_context.workspace_root
-            )
         try:
+            if not outcome.malformed and call.name in self._deps.registry:
+                files = self._deps.registry.get(call.name).touches_paths(
+                    args, self._deps.tool_context.workspace_root
+                )
             memory.record_action(call.name, args, outcome.result, files)
         except (AtroxError, OSError) as exc:
             self._memory_failed("the action log could not be written", exc)

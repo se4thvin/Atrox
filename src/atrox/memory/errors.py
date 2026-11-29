@@ -10,6 +10,7 @@ __all__ = [
     "MemoryPathError",
     "MemoryStoreError",
     "NoteValidationError",
+    "UnreadableNoteError",
 ]
 
 
@@ -27,6 +28,15 @@ class MemoryNotFoundError(MemoryStoreError):
 
 class MemoryConflictError(MemoryStoreError):
     """A write contradicts the notes on disk (superseded target, cycle, changed file)."""
+
+
+class UnreadableNoteError(MemoryConflictError):
+    """A file stands where a note would be written, and it is not a valid note.
+
+    The file is never overwritten: what cannot be parsed cannot be judged, and a
+    schema or limit change must not turn every existing note into something a
+    session may silently replace.
+    """
 
 
 class NoteValidationError(MemoryStoreError):

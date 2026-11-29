@@ -124,6 +124,7 @@ async def ripgrep_files(
         "--fixed-strings",
         "--ignore-case",
         "--no-ignore",
+        "--text",
         "--sort",
         "path",
         "--glob",

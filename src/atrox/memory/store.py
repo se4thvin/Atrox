@@ -6,7 +6,8 @@ enforces what the model is not trusted to keep up (``docs/DESIGN.md`` section 7)
 * **One fact per file, schema-checked.** A write is a whole, valid
   :class:`~atrox.memory.notes.NoteDraft` or it is refused.
 * **Replace by id.** Writing an id that exists replaces that note's content; the
-  harness keeps ``created`` and stamps ``updated``. There is no append.
+  harness keeps ``created`` and stamps ``updated``. There is no append. A file
+  that stands there but does not parse is never replaced: the write is refused.
 * **Superseded, not deleted.** A note written with ``supersedes`` leaves the old
   note on disk with ``status: superseded``; it drops out of the index but can
   still be searched and read.
@@ -34,6 +35,7 @@ from atrox.memory.errors import (
     MemoryPathError,
     MemoryStoreError,
     NoteValidationError,
+    UnreadableNoteError,
 )
 from atrox.memory.index import render_index, superseded_ids
 from atrox.memory.layout import (
@@ -102,6 +104,13 @@ class NoteScan:
     def by_id(self) -> dict[str, Note]:
         """Return the valid notes keyed by id."""
         return {note.id: note for note in self.notes}
+
+    def unreadable(self) -> dict[str, str]:
+        """Return ``{id the file name claims: problem}`` for the files that are not valid notes."""
+        return {
+            item.path.rsplit("/", 1)[-1].removesuffix(_SUFFIX): item.problem
+            for item in self.invalid
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,6 +243,8 @@ class MemoryStore:
 
         Raises:
             NoteValidationError: If the draft breaks the schema.
+            UnreadableNoteError: If a file that is not a valid note stands where
+                this note, or the one it supersedes, would be. It is not replaced.
             MemoryConflictError: If the note to replace was itself superseded, or
                 ``supersedes`` names a missing or already superseded note, or
                 would close a cycle.
@@ -250,6 +261,14 @@ class MemoryStore:
 
             scan = self._scan(NOTES_DIR)
             notes = scan.by_id()
+            for note_id in (checked.id, checked.supersedes):
+                problem = scan.unreadable().get(note_id)
+                if problem is not None:
+                    raise UnreadableNoteError(
+                        f"`{AGENT_DIR}/{NOTES_DIR}/{note_id}{_SUFFIX}` exists but is not a valid "
+                        f"note ({problem}). It was left as it is: use a different id for your "
+                        "note, and tell the user that the garden command lists such files"
+                    )
             replaced = superseded_ids(scan.notes)
             existing = notes.get(checked.id)
             if checked.id in replaced:
