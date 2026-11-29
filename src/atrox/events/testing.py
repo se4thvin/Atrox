@@ -51,6 +51,9 @@ from atrox.events.types import (
     StateChanged,
     SteeringDelivered,
     SteeringQueued,
+    SubagentEnded,
+    SubagentEvent,
+    SubagentStarted,
     ToolCallApproved,
     ToolCallAwaitingApproval,
     ToolCallCompleted,
@@ -70,6 +73,8 @@ SAMPLE_SESSION_ID: Final[SessionId] = SessionId("ses_01JDV5Q8K0000000000000000A"
 _TURN: Final[TurnId] = TurnId("turn_01JDV5Q8K0000000000000000B")
 _CALL: Final[ToolCallId] = ToolCallId("call_01JDV5Q8K0000000000000000C")
 _GOAL: Final[GoalId] = GoalId("goal_01JDV5Q8K0000000000000000D")
+_EXPLORE_CALL: Final[ToolCallId] = ToolCallId("call_01JDV5Q8K0000000000000000E")
+_CHILD: Final[SessionId] = SessionId("ses_01JDV5Q8K0000000000000000F")
 _START: Final[datetime] = datetime(2026, 11, 28, 12, 0, 0, tzinfo=UTC)
 _STEP: Final[timedelta] = timedelta(milliseconds=250)
 
@@ -218,6 +223,40 @@ def sample_events() -> tuple[Event, ...]:
             source="mcp__github__get_issue",
             detail="output of the MCP server 'github', which is not marked trusted",
             tool_call_id=_CALL,
+        ),
+        SubagentStarted(
+            tool_call_id=_EXPLORE_CALL,
+            child_session_id=_CHILD,
+            agent="explore",
+            task="Where is the retry delay configured?",
+        ),
+        SubagentEvent(
+            tool_call_id=_EXPLORE_CALL,
+            child_session_id=_CHILD,
+            envelope={
+                "arguments": {"pattern": "retry"},
+                "name": "grep",
+                "protocol_version": 1,
+                "routed_name": None,
+                "seq": 4,
+                "session_id": _CHILD,
+                "tool_call_id": "call_1",
+                "ts": "2026-11-28T12:00:10.400000Z",
+                "turn_id": "turn_01JDV5Q8K0000000000000000G",
+                "type": "tool.requested",
+            },
+        ),
+        SubagentEnded(
+            tool_call_id=_EXPLORE_CALL,
+            child_session_id=_CHILD,
+            agent="explore",
+            reason="completed",
+            steps=4,
+            tool_calls=5,
+            input_tokens=21000,
+            output_tokens=900,
+            report_tokens=310,
+            duration_ms=64000,
         ),
     )
 

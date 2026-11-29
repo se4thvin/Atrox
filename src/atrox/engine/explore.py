@@ -1,0 +1,907 @@
+"""The ``explore`` subagent: a read-only helper with a fresh context.
+
+On a small context window (49K tokens on a local 27B model) a few exploratory
+reads and greps fill the main agent's history. :class:`ExploreTool` gives the
+main agent a way out (``docs/DESIGN.md`` section 4): it hands a question to a
+child :class:`~atrox.engine.loop.Agent` that starts from an empty history, works
+with read-only tools only, and returns a short report (``explore.report_max_tokens``,
+1K by default). Only the report enters the main agent's history; everything the
+helper read stays in its own session.
+
+What the child gets
+-------------------
+
+* **Its own frozen prefix:** :data:`EXPLORE_SYSTEM_PROMPT`, the project's
+  AGENTS.md only if ``explore.agents_md`` is on, no skills, no memory index. It is
+  built once per session, so every exploration of a session sends the same bytes.
+* **Read-only tools:** the session's ``read``, ``grep`` and ``glob``, and ``bash``
+  wrapped in :class:`ReadOnlyBash`, which runs only command lines that
+  ``atrox.safety.read_only_refusal`` accepts. Tools that are not read-only are
+  left out. There is no ``explore`` tool in the child: **no nesting**.
+* **The same model client and sandbox** as the parent. On a single-slot server the
+  parent waits while the child works (the parent's request is over before its
+  tools run), and explorations run one at a time (``explore.concurrency``; a
+  hosted provider can allow more).
+* **The same approval gate,** behind :class:`ExploreGate`: a call that is not
+  read-only is denied before the session's gate is asked, and a call the gate
+  would put before a person is denied as well (the helper cannot ask; the main
+  agent can). Denials, rules and audit records are the parent's.
+* **Its own caps:** steps (``explore.max_steps``, and the tool's ``max_steps``
+  argument can only lower it), tokens and wall-clock time. With a context
+  factory (``ExploreDeps.context_hooks``) its history is masked and compacted like
+  any session's.
+* **No memory, hooks or verify nudge.**
+
+A child session is stored like any session (``parent_session_id`` = the parent,
+``parent_relation`` = ``"subagent"``), so it can be read afterwards.
+
+The report
+----------
+
+The prompt asks for an answer with ``path:line`` evidence, well under the cap. If
+the child stops for a cap (steps, tokens, time, repeated denials, loop guard,
+no progress, context overflow) before it answered, it gets one more turn in which
+every tool call is denied and it is told to write the report from what it has;
+that turn is bounded by its own time limit. If there is still no report, the
+harness writes one: why it stopped and which calls it made. Whatever the text, the
+harness enforces the cap (:func:`cap_report`) and marks the result *pinned*, so
+tier-1 masking never replaces it by a stub.
+
+Events
+------
+
+The child publishes on a bus of its own (its own ``session_id`` and ``seq``). Its
+events reach the parent's bus wrapped in ``subagent.event``, between
+``subagent.started`` and ``subagent.ended`` (``docs/PROTOCOL.md``); stream deltas
+and ``state.changed`` are not passed on.
+
+Taint
+-----
+
+The helper reads the workspace, which may hold untrusted content. When the report
+is handed back, every call the child ran is passed to ``ExploreDeps.taint``
+(:class:`TaintRelay`, the parent's taint tracker) as if the parent had made it, so
+the parent is tainted exactly when the child read something that taints. The
+parent's own ``explore`` call counts as trusted in the taint classification
+(``atrox.safety.taint.DEFAULT_TRUSTED_TOOLS``); the relay accounts for what the
+child saw. The parent's taint also gates the child: its calls go through the
+parent's gate, which knows the session's taint.
+
+Prompt cache
+------------
+
+The helper's requests have their own prefix. On a single-slot llama.cpp server
+(LM Studio) they push the parent's prompt out of the slot, so the parent's next
+request may have to read its whole context again: about 0.9 s per 1K tokens on a
+27B model on one consumer GPU, against about 0.2 s when the cache holds. LM Studio
+often restores the parent's prompt from its own prompt cache instead (measured in
+issue #27: 4 of 6 times), but not reliably. So an exploration pays when it keeps
+more out of the parent's history than a few reads would; the tool description
+tells the model to use it for questions that need three or more searches and
+reads, not for one file or one grep.
+
+Cancellation
+------------
+
+Interrupting the parent cancels the running call: the child's turn ends as
+``interrupted`` (its history stays valid), its session is closed, its bus too, and
+``subagent.ended`` says ``interrupted``. Nothing of the child outlives the call.
+"""
+
+import asyncio
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import PurePosixPath
+from typing import Any, Final, Protocol
+
+from atrox.context import PINNED_METADATA_KEY, OutputPipeline
+from atrox.core import (
+    BusClosedError,
+    Clock,
+    ContextConfig,
+    EngineConfig,
+    ExploreConfig,
+    IdGenerator,
+    SessionId,
+    StateMachine,
+    ToolResult,
+    ToolSpec,
+)
+from atrox.engine._async import DeadlineExceeded, run_with_deadline
+from atrox.engine.approval import (
+    ApprovalGate,
+    ApprovalOutcome,
+    ApprovalRequest,
+    ApprovalVerdict,
+)
+from atrox.engine.context_hooks import ContextHooks
+from atrox.engine.loop import Agent, AgentDeps, TurnResult
+from atrox.engine.prompt import PromptSlot, build_prefix
+from atrox.engine.sessions import SessionHeader, SessionStore
+from atrox.engine.states import LoopState
+from atrox.events import (
+    Envelope,
+    Event,
+    EventBus,
+    StateChanged,
+    SubagentEnded,
+    SubagentEvent,
+    SubagentStarted,
+    ToolCallStarted,
+    format_ts,
+    to_wire,
+)
+from atrox.providers import ModelProfile, Provider, estimate_text_tokens
+from atrox.safety import read_only_refusal
+from atrox.sandbox import WORKSPACE_ROOT
+from atrox.tools import (
+    ERROR_INVALID_ARGUMENTS,
+    BaseTool,
+    Tool,
+    ToolContext,
+    ToolFailure,
+    ToolRegistry,
+)
+
+__all__ = [
+    "EXPLORE_MACHINE_NAME",
+    "EXPLORE_SYSTEM_PROMPT",
+    "EXPLORE_TOOL_NAME",
+    "EXPLORE_TRANSITIONS",
+    "ExploreDeps",
+    "ExploreGate",
+    "ExploreState",
+    "ExploreTool",
+    "ReadOnlyBash",
+    "TaintRelay",
+    "cap_report",
+    "new_explore_machine",
+]
+
+EXPLORE_TOOL_NAME: Final[str] = "explore"
+"""Name of the tool the main agent calls."""
+
+EXPLORE_MACHINE_NAME: Final[str] = "explore"
+"""Name of the exploration state machine in ``state.changed`` events (child bus)."""
+
+EXPLORE_SYSTEM_PROMPT: Final[str] = """\
+You are the explore helper of ATROX, a coding agent. The main agent sent you one \
+question about the project in /workspace. Find the answer in the files and report \
+back. You can only look: `read`, `grep` and `glob` work on files, and `bash` runs \
+read-only commands (ls, find, wc, head, tail, cat, tree, du). Nothing can be \
+changed, installed, run or fetched, so do not try.
+
+# How to work
+- Search broadly first: `glob` for file names, `grep` for names, error messages and \
+config keys. Then `read` only the parts that matter, with `offset` and `limit`; do \
+not read large files whole.
+- Follow the trail: definition, callers, tests, configuration.
+- You have few steps and a small context. Make several calls in one step when they \
+do not depend on each other. Never repeat a call. Stop as soon as you can answer.
+- If something does not exist or cannot be found, say so: that is an answer too.
+
+# Report
+When you know enough, reply without a tool call. That reply is all the main agent \
+sees of your work: it cannot see your searches, so the reply must stand on its own. \
+Keep it under 500 words, in this form:
+
+## Answer
+The direct answer, in one to five sentences.
+
+## Evidence
+- `path/to/file.py:42` - what is there and why it matters (one line each, most \
+important first, at most 10)
+
+## Notes
+What is uncertain, what you could not find, what to look at next. Leave it out if \
+there is nothing.
+
+Cite path:line for every claim. Quote code only where the exact text matters, a \
+few lines at most. Never paste whole files.
+"""
+"""The helper's system prompt: role, read-only tools, search strategy, report format."""
+
+_NOTE: Final[str] = "[system note]"
+_MAX_TASK_CHARS: Final[int] = 4_000
+_MAX_PATHS: Final[int] = 20
+_MAX_EVENT_TASK_CHARS: Final[int] = 300
+_MAX_LISTED_CALLS: Final[int] = 12
+_MAX_SUMMARY_CHARS: Final[int] = 160
+_MS_PER_S: Final[int] = 1000
+# Longest the final "write your report now" turn may take.
+_REPORT_TURN_S: Final[float] = 120.0
+_CUT_NOTE: Final[str] = "[report cut by the harness to its size limit]"
+# The turn ends after which the helper is asked once more for its report.
+_REPORT_AFTER: Final[frozenset[str]] = frozenset(
+    {
+        "step_limit",
+        "token_limit",
+        "time_limit",
+        "denial_limit",
+        "loop_guard",
+        "no_progress",
+        "context_overflow",
+        "completed",  # completed with an empty answer
+    }
+)
+_SHELL_TOOL: Final[str] = "bash"
+_SHELL_PARAMETERS: Final[tuple[str, ...]] = ("command", "timeout_s")
+
+
+# --- the exploration's state machine ------------------------------------------------
+
+
+class ExploreState(Enum):
+    """Where one exploration is.
+
+    * ``EXPLORING``: the helper works; read-only calls may run.
+    * ``REPORTING``: a cap stopped it before it answered; it is asked for the
+      report and every tool call is denied.
+    * ``FINISHED``: over (report handed back, or the call was cancelled).
+    """
+
+    EXPLORING = "exploring"
+    REPORTING = "reporting"
+    FINISHED = "finished"
+
+
+EXPLORE_TRANSITIONS: Final[Mapping[ExploreState, frozenset[ExploreState]]] = {
+    ExploreState.EXPLORING: frozenset({ExploreState.REPORTING, ExploreState.FINISHED}),
+    ExploreState.REPORTING: frozenset({ExploreState.FINISHED}),
+    ExploreState.FINISHED: frozenset(),
+}
+
+
+def new_explore_machine() -> StateMachine[ExploreState]:
+    """Return a new exploration machine in ``EXPLORING``."""
+    return StateMachine(ExploreState.EXPLORING, EXPLORE_TRANSITIONS, name=EXPLORE_MACHINE_NAME)
+
+
+# --- collaborators ------------------------------------------------------------------
+
+
+class TaintRelay(Protocol):
+    """Where the calls the helper ran are reported, so the parent is tainted by them.
+
+    ``atrox.safety.TaintTracker.observe`` (and the engine's ``SessionTaint``) has
+    this shape; the parent session's tracker is passed in.
+    """
+
+    def observe(
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        *,
+        tool_call_id: str | None = None,
+        paths: Sequence[str] = (),
+    ) -> object:
+        """Take note of one call that ran in the helper."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class ExploreDeps:
+    """What :class:`ExploreTool` needs; built by the composition root.
+
+    Attributes:
+        provider: The model client (the parent's).
+        bus: The parent session's event bus.
+        clock: Time source for caps and durations.
+        ids: Generator of the child sessions' and turns' ids.
+        pipeline: The tier-0 output pipeline for the helper's tool results.
+        tools: The tools the helper may use. Only read-only ones are kept;
+            ``bash`` is wrapped in :class:`ReadOnlyBash`.
+        parent_session_id: The parent session (named in the child's header).
+        model: Name of the model, for the child's header.
+        settings: Caps, report size and concurrency.
+        engine: The parent's loop settings; the child's caps replace its limits.
+        context: The context budget of the child.
+        profile: The model profile.
+        approval: The parent's approval gate; ``None`` allows every read-only call.
+        store: Where child sessions are stored; ``None`` keeps them in memory.
+        workspace: The workspace as the agent sees it, for the child's header.
+        agents_md: The project instructions, used if ``settings.agents_md``.
+        context_hooks: Builds the masking and compaction hooks of one child,
+            given its bus (the hooks' manager is closed with the child); ``None``
+            runs the child without.
+        taint: The parent's taint tracker (see :class:`TaintRelay`); ``None``
+            when the session tracks no taint.
+    """
+
+    provider: Provider
+    bus: EventBus
+    clock: Clock
+    ids: IdGenerator
+    pipeline: OutputPipeline
+    tools: Sequence[Tool]
+    parent_session_id: SessionId
+    model: str
+    settings: ExploreConfig = field(default_factory=ExploreConfig)
+    engine: EngineConfig = field(default_factory=EngineConfig)
+    context: ContextConfig = field(default_factory=ContextConfig)
+    profile: ModelProfile | None = None
+    approval: ApprovalGate | None = None
+    store: SessionStore | None = None
+    workspace: str | None = None
+    agents_md: PromptSlot | None = None
+    context_hooks: Callable[[EventBus], ContextHooks] | None = None
+    taint: TaintRelay | None = None
+
+
+# --- the helper's bash --------------------------------------------------------------
+
+
+class ReadOnlyBash(BaseTool):
+    """``bash`` restricted to read-only command lines (``atrox.safety.read_only_refusal``).
+
+    Advertised under the same name, without ``run_in_background``. It is marked
+    read-only because it refuses every line the allow-list does not accept; the
+    policy still sees the call as a ``bash`` call and applies its rules to the
+    command, and the sandbox is still the boundary.
+    """
+
+    def __init__(self, inner: Tool) -> None:
+        """Wrap ``inner``, the session's ``bash`` tool."""
+        properties = inner.spec.parameters.get("properties", {})
+        spec = ToolSpec(
+            name=inner.spec.name,
+            description=(
+                "Run a read-only command in the workspace and return its output: ls, "
+                "find (without -exec or -delete), wc, head, tail, cat, tree, du, stat, "
+                "file, diff, sed -n, cut, tr, and grep/rg. Pipes and && work. Anything "
+                "that writes files, sets variables, runs programs or scripts, or uses "
+                "the network is refused. Every call starts in the workspace root."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    name: properties[name] for name in _SHELL_PARAMETERS if name in properties
+                },
+                "required": ["command"],
+                "additionalProperties": False,
+            },
+        )
+        super().__init__(spec, read_only=True, is_outward_facing=False)
+        self._inner: Final[Tool] = inner
+
+    def refusal(self, args: Mapping[str, Any]) -> str | None:
+        """Return why a call with ``args`` may not run, or ``None`` if it may."""
+        command = args.get("command")
+        if not isinstance(command, str):
+            return None  # the schema check reports it
+        why = read_only_refusal(command)
+        if why is None:
+            return None
+        return (
+            f"Refused: the explore helper runs read-only commands only, and {why}. "
+            "Use `read`, `grep` or `glob`, or a read-only command such as ls, find, "
+            "wc or head."
+        )
+
+    def touches_paths(
+        self, args: Mapping[str, Any], workspace_root: PurePosixPath = WORKSPACE_ROOT
+    ) -> list[str]:
+        """Return what the wrapped tool says (unknown for a shell)."""
+        return self._inner.touches_paths(args, workspace_root)
+
+    async def _run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        refusal = self.refusal(args)
+        if refusal is not None:
+            raise ToolFailure(refusal, ERROR_INVALID_ARGUMENTS)
+        return await self._inner.run(args, ctx)
+
+
+# --- the helper's gate --------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _Allowed:
+    """A call the gate let through: what the taint relay and the fallback report need."""
+
+    tool: str
+    arguments: Mapping[str, Any]
+    paths: tuple[str, ...]
+    summary: str
+
+
+class ExploreGate:
+    """The helper's approval gate: read-only calls only, and nobody is asked.
+
+    Every call that is not read-only (or a ``bash`` line that is not) is denied
+    here; the others go to the parent's gate, whose deny rules, audit log and
+    always-ask rules apply as for the parent's own calls. A call that gate would
+    put before a person is denied: the helper cannot ask, the main agent can.
+    While the exploration is ``REPORTING`` every call is denied.
+    """
+
+    def __init__(self, inner: ApprovalGate | None, machine: StateMachine[ExploreState]) -> None:
+        """Wrap ``inner`` (the parent's gate; ``None`` allows) for one exploration."""
+        self._inner: Final[ApprovalGate | None] = inner
+        self._machine: Final[StateMachine[ExploreState]] = machine
+        self._allowed: Final[dict[str, _Allowed]] = {}
+
+    def allowed(self, tool_call_id: str) -> "_Allowed | None":
+        """Return the call with this id if the gate allowed it."""
+        return self._allowed.get(tool_call_id)
+
+    async def check(self, request: ApprovalRequest) -> ApprovalVerdict:
+        """Decide about one of the helper's calls; never asks."""
+        if self._machine.state is not ExploreState.EXPLORING:
+            return ApprovalVerdict.deny(
+                "Exploring is over: do not call tools. Write your report now.",
+                rule="explore.reporting",
+            )
+        tool = request.tool
+        if not tool.read_only:
+            return ApprovalVerdict.deny(
+                f"The explore helper may only use read-only tools; `{request.call.name}` "
+                "is not one.",
+                rule="explore.read_only",
+            )
+        if isinstance(tool, ReadOnlyBash):
+            refusal = tool.refusal(request.arguments)
+            if refusal is not None:
+                return ApprovalVerdict.deny(refusal, rule="explore.read_only_command")
+        verdict = (
+            ApprovalVerdict.allow(rule="explore.read_only")
+            if self._inner is None
+            else await self._inner.check(request)
+        )
+        if verdict.outcome is ApprovalOutcome.ASK:
+            return ApprovalVerdict.deny(
+                "This call needs a person's approval, and the explore helper cannot ask "
+                f"for it ({verdict.reason or verdict.rule}). Leave it out; mention it in "
+                "your report if it matters.",
+                rule=verdict.rule,
+            )
+        if verdict.outcome is ApprovalOutcome.ALLOW:
+            self._allowed[request.call.id] = _Allowed(
+                tool=request.call.name,
+                arguments=dict(request.arguments),
+                paths=request.touched_paths,
+                summary=request.summary,
+            )
+        return verdict
+
+    async def wait(self, request: ApprovalRequest, approval_id: str) -> ApprovalVerdict:
+        """Deny: :meth:`check` never asks, so nothing waits for a person."""
+        del request, approval_id
+        return ApprovalVerdict.deny("the explore helper does not ask for approval")
+
+
+# --- events -------------------------------------------------------------------------
+
+
+class _ChildBus(EventBus):
+    """The helper's bus: every envelope is also handed to ``forward``, in ``seq`` order.
+
+    The bus's own subscribers never publish while an event is delivered, so each
+    ``publish`` returns before the next one starts and forwarding follows ``seq``.
+    """
+
+    def __init__(
+        self, session_id: SessionId, clock: Clock, forward: Callable[[Envelope], None]
+    ) -> None:
+        super().__init__(session_id, clock)
+        self._forward: Final[Callable[[Envelope], None]] = forward
+
+    def publish(self, event: Event) -> Envelope:
+        """Publish ``event`` on this bus, then forward its envelope."""
+        envelope = super().publish(event)
+        self._forward(envelope)
+        return envelope
+
+
+@dataclass(slots=True)
+class _Tally:
+    """What one exploration used, over its turns."""
+
+    steps: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    started_calls: list[str] = field(default_factory=list)
+
+    def add(self, result: TurnResult) -> None:
+        self.steps += result.steps
+        self.input_tokens += result.input_tokens
+        self.output_tokens += result.output_tokens
+
+
+# --- the tool -----------------------------------------------------------------------
+
+
+class ExploreTool(BaseTool):
+    """The ``explore`` tool: runs the read-only helper and returns its report.
+
+    One instance per session. It holds the helper's frozen prefix and tool set,
+    and a semaphore of ``explore.concurrency`` slots; each call builds a fresh
+    child agent, session and bus. See the module docstring.
+    """
+
+    def __init__(self, deps: ExploreDeps) -> None:
+        """Create the tool for one session."""
+        settings = deps.settings
+        super().__init__(_spec(settings), read_only=True)
+        self._deps: Final[ExploreDeps] = deps
+        self._registry: Final[ToolRegistry] = ToolRegistry(_child_tools(deps.tools))
+        self._prefix = build_prefix(
+            self._registry.specs(),
+            system_prompt=EXPLORE_SYSTEM_PROMPT,
+            agents_md=deps.agents_md if settings.agents_md else None,
+        )
+        self._slots: Final[asyncio.Semaphore] = asyncio.Semaphore(settings.concurrency)
+
+    @property
+    def child_tools(self) -> tuple[str, ...]:
+        """Names of the tools the helper gets, in the order it sees them."""
+        return self._registry.names
+
+    @property
+    def child_system_prompt(self) -> str:
+        """The helper's whole system message (prompt and slots)."""
+        return self._prefix.system.text
+
+    async def _run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        task = str(args["task"]).strip()
+        if not task:
+            raise ToolFailure("`task` is empty: say what the helper should find out.")
+        if len(task) > _MAX_TASK_CHARS:
+            raise ToolFailure(
+                f"`task` is {len(task)} characters long; keep it under {_MAX_TASK_CHARS}."
+            )
+        raw_paths = args.get("paths") or []
+        paths = tuple(str(path).strip() for path in raw_paths if str(path).strip())
+        if len(paths) > _MAX_PATHS:
+            raise ToolFailure(f"give at most {_MAX_PATHS} `paths`.")
+        limit = self._deps.settings.max_steps
+        asked = args.get("max_steps")
+        steps = limit if asked is None else max(2, min(int(asked), limit))
+        async with self._slots:
+            return await self._explore(task, paths, steps, ctx)
+
+    async def _explore(  # noqa: PLR0915 - one exploration, start to clean-up
+        self, task: str, paths: tuple[str, ...], steps: int, ctx: ToolContext
+    ) -> ToolResult:
+        deps = self._deps
+        clock, parent_bus = deps.clock, deps.bus
+        child_id = deps.ids.session_id()
+        call_id = ctx.tool_call_id
+        tally = _Tally()
+
+        def forward(envelope: Envelope) -> None:
+            event = envelope.event
+            if isinstance(event, ToolCallStarted):
+                tally.started_calls.append(event.tool_call_id)
+            if event.STREAM_DELTA or isinstance(event, StateChanged):
+                return
+            _publish(
+                parent_bus,
+                SubagentEvent(
+                    tool_call_id=call_id, child_session_id=child_id, envelope=to_wire(envelope)
+                ),
+            )
+
+        machine = new_explore_machine()
+        bus = _ChildBus(child_id, clock, forward)
+        machine.subscribe(bus.state_observer(EXPLORE_MACHINE_NAME))
+        gate = ExploreGate(deps.approval, machine)
+        hooks = deps.context_hooks(bus) if deps.context_hooks is not None else None
+        header = SessionHeader(
+            session_id=child_id,
+            created_at=format_ts(clock.now()),
+            model=deps.model,
+            prefix=self._prefix,
+            profile=deps.profile.name if deps.profile is not None else None,
+            workspace=deps.workspace,
+            parent_session_id=deps.parent_session_id,
+            parent_relation="subagent",
+        )
+        agent: Agent | None = None
+        reason = "error"
+        report = ""
+        report_tokens = 0
+        truncated = False
+        started = clock.monotonic()
+        _publish(
+            parent_bus,
+            SubagentStarted(
+                tool_call_id=call_id,
+                child_session_id=child_id,
+                agent=EXPLORE_TOOL_NAME,
+                task=_shorten(task, _MAX_EVENT_TASK_CHARS),
+            ),
+        )
+        try:
+            log = deps.store.create(header) if deps.store is not None else None
+            agent = Agent(self._child_deps(bus, gate, hooks, steps, ctx), header, log=log)
+            first = await agent.run_turn(_first_message(task, paths, steps))
+            tally.add(first)
+            reason = first.reason
+            text = first.text.strip() if first.completed else ""
+            if not text and first.reason in _REPORT_AFTER:
+                machine.transition(ExploreState.REPORTING, reason=first.reason)
+                text = await self._report_turn(agent, first, tally)
+            machine.transition(ExploreState.FINISHED, reason=reason)
+            if text:
+                report, truncated = cap_report(text, deps.settings.report_max_tokens)
+                report_tokens = estimate_text_tokens(report)
+            self._relay_taint(gate, tally)
+            return _result(
+                report or _fallback_report(first, gate, tally),
+                reported=bool(report),
+                reason=reason,
+                tally=tally,
+                child_id=child_id,
+                report_tokens=report_tokens,
+                truncated=truncated,
+            )
+        except asyncio.CancelledError:
+            reason = "interrupted"
+            raise
+        finally:
+            if machine.can(ExploreState.FINISHED):
+                machine.transition(ExploreState.FINISHED, reason=reason)
+            try:
+                if agent is not None and agent.state is not LoopState.CLOSED:
+                    agent.close(reason)
+            finally:
+                if hooks is not None:
+                    hooks.manager.close()
+                bus.close()
+                _publish(
+                    parent_bus,
+                    SubagentEnded(
+                        tool_call_id=call_id,
+                        child_session_id=child_id,
+                        agent=EXPLORE_TOOL_NAME,
+                        reason=reason,
+                        steps=tally.steps,
+                        tool_calls=len(tally.started_calls),
+                        input_tokens=tally.input_tokens,
+                        output_tokens=tally.output_tokens,
+                        report_tokens=report_tokens,
+                        truncated=truncated,
+                        duration_ms=round(max(0.0, clock.monotonic() - started) * _MS_PER_S),
+                    ),
+                )
+
+    async def _report_turn(self, agent: Agent, first: TurnResult, tally: _Tally) -> str:
+        """Ask the helper once more, with every tool denied, for the report it owes."""
+        seconds = min(_REPORT_TURN_S, self._deps.settings.max_seconds)
+        try:
+            second = await run_with_deadline(
+                self._deps.clock, agent.run_turn(_report_now(first)), seconds
+            )
+        except DeadlineExceeded:
+            return ""
+        tally.add(second)
+        return second.text.strip() if second.completed else ""
+
+    def _child_deps(
+        self,
+        bus: EventBus,
+        gate: ExploreGate,
+        hooks: ContextHooks | None,
+        steps: int,
+        ctx: ToolContext,
+    ) -> AgentDeps:
+        deps, settings = self._deps, self._deps.settings
+        config = deps.engine.model_copy(
+            update={
+                "max_steps": steps,
+                "max_turn_tokens": settings.max_tokens,
+                "max_turn_seconds": settings.max_seconds,
+                "tool_timeout_s": min(deps.engine.tool_timeout_s, settings.max_seconds),
+                "verify_nudge": False,
+            }
+        )
+        return AgentDeps(
+            provider=deps.provider,
+            registry=self._registry,
+            tool_context=ToolContext(
+                backend=ctx.backend,
+                clock=ctx.clock,
+                limits=ctx.limits,
+                workspace_root=ctx.workspace_root,
+            ),
+            pipeline=deps.pipeline,
+            bus=bus,
+            clock=deps.clock,
+            ids=deps.ids,
+            config=config,
+            context=deps.context,
+            profile=deps.profile,
+            approval=gate,
+            compactor=hooks,
+            masker=hooks,
+            sizer=hooks,
+        )
+
+    def _relay_taint(self, gate: ExploreGate, tally: _Tally) -> None:
+        """Report the calls the helper ran to the parent's taint tracker."""
+        relay = self._deps.taint
+        if relay is None:
+            return
+        for call_id in tally.started_calls:
+            allowed = gate.allowed(call_id)
+            if allowed is not None:
+                relay.observe(
+                    allowed.tool, allowed.arguments, tool_call_id=call_id, paths=allowed.paths
+                )
+
+
+# --- helpers ------------------------------------------------------------------------
+
+
+def _spec(settings: ExploreConfig) -> ToolSpec:
+    """The ``explore`` tool definition (part of the parent's frozen prefix)."""
+    return ToolSpec(
+        name=EXPLORE_TOOL_NAME,
+        description=(
+            "Hand a question about this project to a read-only helper agent and get "
+            f"back a short report (answer plus path:line evidence, under ~"
+            f"{settings.report_max_tokens} tokens). The helper starts with a fresh "
+            "context and its own read, grep, glob and read-only bash, so the files it "
+            "reads do not fill yours. Use it for open questions that need three or "
+            "more searches and reads across files (where is X defined and used, how "
+            "does Y work, which files handle Z). Do not use it for one known file or a "
+            "single grep: do that yourself, it is much faster. A call takes a while "
+            "(often minutes) and the helper cannot see this conversation, edit files "
+            "or run code, so put everything it needs into `task`. Ask one focused "
+            "question per call."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "task": {
+                    "type": "string",
+                    "description": (
+                        "The question, self-contained: what to find out, the names, "
+                        "error messages or behaviour to look for, and what the answer "
+                        "should contain."
+                    ),
+                },
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional: files or directories to start from.",
+                },
+                "max_steps": {
+                    "type": "integer",
+                    "minimum": 2,
+                    "maximum": settings.max_steps,
+                    "description": (
+                        f"Optional: most steps the helper may take (default and "
+                        f"maximum {settings.max_steps}). Fewer for a narrow question."
+                    ),
+                },
+            },
+            "required": ["task"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def _child_tools(tools: Sequence[Tool]) -> tuple[Tool, ...]:
+    """The helper's tools: the read-only ones, ``bash`` restricted, no ``explore``."""
+    chosen: list[Tool] = []
+    for tool in tools:
+        name = tool.spec.name
+        if isinstance(tool, ExploreTool) or name == EXPLORE_TOOL_NAME:
+            continue  # no nesting
+        if name == _SHELL_TOOL and not isinstance(tool, ReadOnlyBash):
+            chosen.append(ReadOnlyBash(tool))
+        elif tool.read_only:
+            chosen.append(tool)
+    return tuple(chosen)
+
+
+def _first_message(task: str, paths: tuple[str, ...], steps: int) -> str:
+    """The helper's task, as its first user message."""
+    parts = [f"Question from the main agent:\n\n{task}"]
+    if paths:
+        parts.append("Start from: " + ", ".join(f"`{path}`" for path in paths))
+    parts.append(
+        f"You have {steps} steps; a step is one reply of yours. Use at most {steps - 1} "
+        "for tool calls, then reply with the report. Report earlier if you can."
+    )
+    return "\n\n".join(parts)
+
+
+def _report_now(first: TurnResult) -> str:
+    """The message of the extra turn that asks for the report."""
+    why = {
+        "step_limit": "you used all your steps",
+        "token_limit": "you used your token budget",
+        "time_limit": "your time is up",
+        "context_overflow": "your context is full",
+        "completed": "your last reply was empty",
+    }.get(first.reason, "you were stopped")
+    return (
+        f"{_NOTE} Exploring is over ({why}). Do not call any tools: every call is "
+        "refused now. Write your report from what you have found so far, in the report "
+        "format, and say what you could not check."
+    )
+
+
+def cap_report(
+    text: str, max_tokens: int, *, estimate: Callable[[str], int] = estimate_text_tokens
+) -> tuple[str, bool]:
+    """Cut ``text`` to at most about ``max_tokens`` tokens.
+
+    A report within the limit comes back unchanged. A longer one is cut at the last
+    line break that fits (or mid-line if a line break would lose more than half)
+    and ends with a note that the harness cut it.
+
+    Returns:
+        The report and whether it was cut.
+    """
+    if estimate(text) <= max_tokens:
+        return text, False
+    budget = max(0, max_tokens - estimate(_CUT_NOTE) - 1)
+    low, high = 0, len(text)
+    while low < high:  # the longest prefix within the budget
+        middle = (low + high + 1) // 2
+        if estimate(text[:middle]) <= budget:
+            low = middle
+        else:
+            high = middle - 1
+    kept = text[:low]
+    line_end = kept.rfind("\n")
+    if line_end > len(kept) // 2:
+        kept = kept[:line_end]
+    return f"{kept.rstrip()}\n{_CUT_NOTE}", True
+
+
+def _fallback_report(first: TurnResult, gate: ExploreGate, tally: _Tally) -> str:
+    """The report the harness writes when the helper wrote none."""
+    detail = f": {first.detail}" if first.detail else ""
+    lines = [f"The explore helper stopped without a report ({first.reason}{detail})."]
+    made = [gate.allowed(call_id) for call_id in tally.started_calls]
+    summaries = [_shorten(call.summary, _MAX_SUMMARY_CHARS) for call in made if call is not None]
+    if summaries:
+        lines.append(f"It ran {len(summaries)} tool calls:")
+        lines.extend(f"- {summary}" for summary in summaries[:_MAX_LISTED_CALLS])
+        if len(summaries) > _MAX_LISTED_CALLS:
+            lines.append(f"- ... and {len(summaries) - _MAX_LISTED_CALLS} more")
+    lines.append("Look yourself, or call explore again with a narrower task.")
+    return "\n".join(lines)
+
+
+def _result(  # noqa: PLR0913 - the facts of one finished exploration
+    text: str,
+    *,
+    reported: bool,
+    reason: str,
+    tally: _Tally,
+    child_id: SessionId,
+    report_tokens: int,
+    truncated: bool,
+) -> ToolResult:
+    """The tool result: the report, a one-line footer, pinned metadata."""
+    footer = f"[explore: {reason}, {tally.steps} steps, {len(tally.started_calls)} tool calls]"
+    metadata: dict[str, Any] = {
+        PINNED_METADATA_KEY: True,
+        "explore_session_id": str(child_id),
+        "explore_reason": reason,
+        "report_tokens": report_tokens,
+        "report_truncated": truncated,
+    }
+    content = f"{text}\n\n{footer}"
+    if reported:
+        return ToolResult.ok(content, **metadata)
+    return ToolResult.error(content, error_kind="no_report", **metadata)
+
+
+def _publish(bus: EventBus, event: Event) -> None:
+    """Publish on the parent's bus; a closed bus (session over) is no reason to fail."""
+    try:
+        bus.publish(event)
+    except BusClosedError:
+        return
+
+
+def _shorten(text: str, limit: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"

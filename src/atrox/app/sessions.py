@@ -34,8 +34,10 @@ class SessionSummary:
         modified: When its file was last written.
         model: The model it was started with.
         workspace: The project directory it was started in, if recorded.
-        parent_session_id: The session it was forked from, if any.
+        parent_session_id: The session it was forked from, or that started it
+            as a subagent; ``None`` for a session of its own.
         size_bytes: Size of the session file.
+        parent_relation: ``"fork"`` or ``"subagent"``; ``None`` without a parent.
     """
 
     session_id: SessionId
@@ -45,14 +47,20 @@ class SessionSummary:
     workspace: str | None
     parent_session_id: SessionId | None
     size_bytes: int
+    parent_relation: str | None = None
 
 
-def list_sessions(paths: AppPaths, *, workspace: Path | None = None) -> tuple[SessionSummary, ...]:
+def list_sessions(
+    paths: AppPaths, *, workspace: Path | None = None, subagents: bool = False
+) -> tuple[SessionSummary, ...]:
     """Return the stored sessions, most recently used first.
 
     Args:
         paths: Where ATROX keeps its files.
         workspace: Only sessions started in this directory; ``None`` lists all.
+        subagents: Whether to list the sessions of subagents (``explore``) too.
+            They are left out by default: they cannot be resumed, and the latest
+            session of a workspace is the one the user worked in.
 
     A session whose header cannot be read is left out: one damaged file must not
     hide the others.
@@ -65,6 +73,8 @@ def list_sessions(paths: AppPaths, *, workspace: Path | None = None) -> tuple[Se
             header = store.header(session_id)
             stat = store.path(session_id).stat()
         except (SessionError, OSError):
+            continue
+        if not subagents and header.parent_relation == "subagent":
             continue
         if wanted is not None and (
             header.workspace is None or workspace_key(header.workspace) != wanted
@@ -79,6 +89,7 @@ def list_sessions(paths: AppPaths, *, workspace: Path | None = None) -> tuple[Se
                 workspace=header.workspace,
                 parent_session_id=header.parent_session_id,
                 size_bytes=stat.st_size,
+                parent_relation=header.parent_relation,
             )
         )
     # Ids sort by creation time, which breaks ties between equal modification times.

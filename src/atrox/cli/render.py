@@ -13,6 +13,9 @@ callables, so they are tested without a terminal and can replay a stored trace.
     > bash python hello.py
       ok (0.4 s, exit 0)
       | hello                                   <- capped preview of the result
+    > explore Where is hello printed?
+        . grep hello                            <- the explore helper's own calls
+      ok (21.0 s)
     The script prints "hello".
     -- done: 3 steps, 6,594 in / 212 out tokens, 14.2 s
 
@@ -32,6 +35,7 @@ from datetime import datetime
 from typing import Any, Final
 
 from atrox.cli.console import Style
+from atrox.core import ProtocolError
 from atrox.events import (
     ApprovalRequested,
     CompactionCompleted,
@@ -45,6 +49,7 @@ from atrox.events import (
     ModelTextDelta,
     ModelToolCallComplete,
     SessionStarted,
+    SubagentEvent,
     ToolCallCompleted,
     ToolCallDenied,
     ToolCallRequested,
@@ -52,6 +57,7 @@ from atrox.events import (
     TurnEnded,
     TurnStarted,
     WarningEvent,
+    decode,
     encode,
 )
 
@@ -73,7 +79,15 @@ Write = Callable[[str], None]
 # C0 and C1 control characters except tab and newline, and DEL.
 _CONTROL: Final[re.Pattern[str]] = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 # The argument that says most about a call, by preference.
-_KEY_ARGUMENTS: Final[tuple[str, ...]] = ("command", "path", "file_path", "pattern", "query", "url")
+_KEY_ARGUMENTS: Final[tuple[str, ...]] = (
+    "command",
+    "path",
+    "file_path",
+    "pattern",
+    "query",
+    "url",
+    "task",
+)
 _MS_PER_S: Final[float] = 1000.0
 
 
@@ -197,6 +211,8 @@ class TextRenderer:
             self._turn_ended(event, envelope.ts)
         elif isinstance(event, SessionStarted):
             self._session_started(envelope, event)
+        elif isinstance(event, SubagentEvent):
+            self._subagent_event(event)
         else:
             self._handle_note(event)
 
@@ -238,6 +254,18 @@ class TextRenderer:
         elif event.parent_relation:
             facts.append(f"{event.parent_relation} of {event.parent_session_id}")
         self._note(self._style.dim("session " + " | ".join(facts)))
+
+    def _subagent_event(self, event: SubagentEvent) -> None:
+        """Show a subagent's tool calls (``explore``) as dim lines under its own call."""
+        try:
+            inner = decode(json.dumps(event.envelope)).event
+        except ProtocolError:
+            return
+        if isinstance(inner, ToolCallRequested):
+            summary = summarize_arguments(inner.arguments, self._width)
+            self._line(self._style.dim(f"    . {clean_text(inner.name)} {summary}".rstrip()))
+        elif isinstance(inner, ToolCallDenied):
+            self._line(self._style.dim(f"      denied: {clean_text(inner.reason)}"))
 
     def _tool_started(self, event: ToolCallStarted) -> None:
         summary = self._summaries.get(event.tool_call_id, "")

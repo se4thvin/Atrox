@@ -126,6 +126,7 @@ __all__ = [
     "host_matches",
     "memory_access",
     "network_fetch",
+    "read_only_refusal",
     "url_host",
 ]
 
@@ -1773,3 +1774,73 @@ def _recursive_flag(arg: str, name: str) -> bool:
         and not arg.startswith("--")
         and ("r" in arg or "R" in arg or "a" in arg)
     )
+
+
+# --- read-only command lines (the explore subagent's `bash`) -------------------------
+
+_READ_ONLY_EXTRA: Final[frozenset[str]] = frozenset({"cd", "pushd", "popd", "cut", "tr"})
+"""Programs that only change the shell's own state or filter their input; allowed
+in a read-only line on top of :data:`_READ_ONLY_COMMANDS`."""
+_WRITING_OPTIONS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {
+        # `rg --pre CMD` runs CMD on every file it searches.
+        "rg": ("--pre",),
+        # `tree -o FILE` writes its listing to FILE.
+        "tree": ("-o",),
+        # `file -C` compiles a magic file and writes it.
+        "file": ("-C", "--compile"),
+    }
+)
+"""Options that make a program on the read-only list write a file or run another."""
+
+
+def read_only_refusal(source: str) -> str | None:
+    """Return why ``source`` is not a read-only command line, or ``None`` if it is one.
+
+    A line is read-only when the shell reader understands all of it and every
+    command in it (also inside ``$(...)``, pipes and lists) is a program that only
+    reads (``ls``, ``cat``, ``grep``, ``wc``, ``head`` ... and ``find``/``sed`` in a
+    form that changes nothing), with no output redirection to a file (``/dev/null``
+    and the standard streams are fine), no variable
+    assignment, no computed command name and none of the options that make a
+    reader write or run something. Anything else is refused, including every
+    interpreter, package manager, ``git`` (its repository configuration can run
+    programs) and the network tools.
+
+    This is an allow-list for the explore subagent's ``bash``. It does not replace
+    the policy, which still decides about every call, nor the sandbox.
+    """
+    if not source.strip():
+        return "the command is empty"
+    analysis = analyse(source)
+    if not analysis.readable:
+        return f"the command cannot be read with confidence ({'; '.join(analysis.problems)})"
+    for inv in analysis.invocations:
+        refusal = _read_only_invocation(inv)
+        if refusal is not None:
+            return refusal
+    return None
+
+
+def _read_only_invocation(inv: Invocation) -> str | None:  # noqa: PLR0911 - one exit per reason
+    """Return why one command of a line is not read-only, or ``None``."""
+    for redirect in inv.redirects:
+        if redirect.writes and (redirect.dynamic or redirect.target not in _SAFE_TARGETS):
+            return f"`{redirect.op} {redirect.target}` writes a file"
+    if inv.assignments:
+        return f"`{inv.assignments[0]}` sets a variable"
+    if not inv.argv:
+        return None
+    if _name_is_computed(inv):
+        return f"the command name `{inv.argv[0]}` is only known at run time"
+    name, args = inv.name, inv.args
+    if name not in _READ_ONLY_COMMANDS and name not in _READ_ONLY_EXTRA:
+        if _reads_only(name, args):
+            return None
+        if name in ("find", "sed"):
+            return f"`{name}` is used in a form that changes files or runs commands"
+        return f"`{name}` is not one of the read-only commands"
+    for option in _WRITING_OPTIONS.get(name, ()):
+        if any(arg == option or arg.startswith(f"{option}=") for arg in args):
+            return f"`{name} {option}` writes a file or runs a command"
+    return None

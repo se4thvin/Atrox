@@ -1,5 +1,6 @@
 """The JSONL and the text renderer, fed hand-made event streams."""
 
+import json
 from datetime import UTC, datetime, timedelta
 
 from cli_fixtures import Stream
@@ -24,6 +25,8 @@ from atrox.events import (
     SessionEnded,
     SessionStarted,
     StateChanged,
+    SubagentEvent,
+    SubagentStarted,
     ToolCallCompleted,
     ToolCallDenied,
     ToolCallRequested,
@@ -32,6 +35,7 @@ from atrox.events import (
     TurnStarted,
     WarningEvent,
     decode,
+    encode,
 )
 from atrox.events.testing import sample_envelopes
 
@@ -408,3 +412,47 @@ def test_style_wraps_text_in_escape_sequences() -> None:
     assert on.dim("x") == "\x1b[2mx\x1b[0m"
     assert on.dim("") == ""
     assert off.bold("x") == off.green("x") == "x"
+
+
+def test_a_subagents_tool_calls_are_shown_under_its_call() -> None:
+    child = SessionId("ses_child")
+
+    def nested(event: Event, seq: int) -> SubagentEvent:
+        line = Envelope(session_id=child, seq=seq, ts=START, event=event)
+        return SubagentEvent(
+            tool_call_id=ToolCallId("c1"),
+            child_session_id=child,
+            envelope=json.loads(encode(line)),
+        )
+
+    text, _ = render(
+        requested("c1", "explore", task="Where is retry?"),
+        ToolCallStarted(turn_id=TURN, tool_call_id=ToolCallId("c1"), name="explore"),
+        SubagentStarted(
+            tool_call_id=ToolCallId("c1"), child_session_id=child, agent="explore", task="x"
+        ),
+        nested(requested("k1", "grep", pattern="retry"), 3),
+        nested(
+            ToolCallDenied(
+                turn_id=TURN, tool_call_id=ToolCallId("k2"), by="policy", reason="read-only only"
+            ),
+            4,
+        ),
+        SubagentEvent(tool_call_id=None, child_session_id=child, envelope={"type": 3}),
+        ToolCallCompleted(
+            turn_id=TURN,
+            tool_call_id=ToolCallId("c1"),
+            name="explore",
+            is_error=False,
+            content="## Answer",
+            duration_ms=21000,
+        ),
+    )
+
+    lines = text.splitlines()
+    assert lines[:4] == [
+        "> explore Where is retry?",
+        "    . grep retry",
+        "      denied: read-only only",
+        "  ok (21.0 s)",
+    ]

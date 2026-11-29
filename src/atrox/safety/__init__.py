@@ -51,7 +51,7 @@ from atrox.safety.audit import (
     Json,
     VerifyReport,
 )
-from atrox.safety.commands import Finding, classify_command
+from atrox.safety.commands import Finding, classify_command, read_only_refusal
 from atrox.safety.integrity import (
     FILE_CHANGE_KIND,
     INSTRUCTION_NAMES,
@@ -189,6 +189,7 @@ __all__ = [
     "host_executed",
     "inbox_occupied",
     "parse_pattern",
+    "read_only_refusal",
     "store_dir_for",
     "undo_targets",
     "workspace_id_for",

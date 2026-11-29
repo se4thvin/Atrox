@@ -57,7 +57,7 @@ approval is requested, ``Notification`` runs alongside the wait.
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Final, Protocol, runtime_checkable
 
 from atrox.context import PINNED_METADATA_KEY, OutputPipeline
@@ -738,7 +738,9 @@ class ToolDispatcher:
         timeout_s = self._config.tool_timeout_s
         try:
             raw = await run_with_deadline(
-                self._clock, tool.run(record.arguments, self._context), timeout_s
+                self._clock,
+                tool.run(record.arguments, replace(self._context, tool_call_id=call.id)),
+                timeout_s,
             )
         except DeadlineExceeded:
             raw = ToolResult.error(
