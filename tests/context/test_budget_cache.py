@@ -10,6 +10,7 @@ from atrox.context import (
     CacheMonitor,
     ContextBudget,
     UsageCalibration,
+    default_summary_tokens,
 )
 from atrox.core import ContextConfig
 from atrox.events import CompactionCompleted, ContextMaskApplied, WarningEvent
@@ -31,8 +32,8 @@ def test_the_default_budget_is_the_split_of_the_design() -> None:
         budget.prefix_tokens + budget.output_reserve + budget.slack_tokens + budget.history_tokens
         == budget.window_tokens
     )
-    # 60 % and 80 % of the history budget.
-    assert budget.mask_at == budget.history_tokens * 6 // 10
+    # 50 % and 80 % of the history budget.
+    assert budget.mask_at == budget.history_tokens // 2
     assert budget.compact_at == budget.history_tokens * 8 // 10
     # A compacted history may use half of it.
     assert budget.compact_target == budget.history_tokens // 2
@@ -40,10 +41,13 @@ def test_the_default_budget_is_the_split_of_the_design() -> None:
     # At or above the reference budget the configured sizes apply unscaled.
     assert budget.history_tokens >= REFERENCE_HISTORY_TOKENS
     assert budget.keep_recent_tokens == 6_000
-    # Masking must free a quarter of the history budget, or 8K if that is more.
-    assert budget.mask_min_freed == budget.history_tokens // 4 > 8_000
-    assert (budget.user_messages_tokens, budget.summary_tokens) == (4_000, 1_500)
+    # Masking must free 18 % of the history budget, or 5K if that is more.
+    assert budget.mask_min_freed == budget.history_tokens * 18 // 100 > 5_000
+    # The summary size is derived from the window: 49K / 16, within half the reserve.
+    assert (budget.user_messages_tokens, budget.summary_tokens) == (4_000, 3_000)
     assert budget.request_limit == budget.history_tokens + 3_000
+    # 2 % of the window is kept free on every request.
+    assert budget.prompt_margin == 49_152 * 2 // 100
 
 
 def test_a_smaller_window_scales_the_sizes_but_not_the_summary() -> None:
@@ -52,11 +56,17 @@ def test_a_smaller_window_scales_the_sizes_but_not_the_summary() -> None:
 
     history = 32_768 - 2_200 - 6_000 - 3_000
     assert budget.history_tokens == history
-    assert budget.mask_min_freed == history // 4
-    assert budget.mask_min_freed > 8_000 * history // REFERENCE_HISTORY_TOKENS
+    # 18 % of this budget is more than the scaled 5K.
+    assert budget.mask_min_freed == history * 18 // 100
+    assert budget.mask_min_freed > 5_000 * history // REFERENCE_HISTORY_TOKENS
     assert budget.keep_recent_tokens == 6_000 * history // REFERENCE_HISTORY_TOKENS
     assert budget.user_messages_tokens == 4_000 * history // REFERENCE_HISTORY_TOKENS
-    assert budget.summary_tokens == 1_500
+    # Not scaled with the history: derived from the window (32K / 16).
+    assert budget.summary_tokens == 2_000
+    configured = ContextBudget.from_config(
+        config.model_copy(update={"summary_max_tokens": 1_500}), prefix_tokens=2_200
+    )
+    assert configured.summary_tokens == 1_500
     # What a compaction keeps stays well below the mask threshold, so the next
     # threshold is not reached at once.
     kept = budget.keep_recent_tokens + budget.user_messages_tokens + budget.summary_tokens
@@ -84,7 +94,7 @@ def test_a_prefix_that_fills_the_window_leaves_no_history_and_nothing_is_due() -
 
 @pytest.mark.parametrize(
     ("tokens", "mask", "compact"),
-    [(5_999, False, False), (6_000, True, False), (7_999, True, False), (8_000, True, True)],
+    [(4_999, False, False), (5_000, True, False), (7_999, True, False), (8_000, True, True)],
 )
 def test_thresholds_are_inclusive(tokens: int, mask: bool, compact: bool) -> None:
     budget = ContextBudget.for_history(ContextConfig(), 10_000)
@@ -123,26 +133,93 @@ def test_estimates_pass_through_until_the_server_reports_usage() -> None:
     assert not calibration.calibrated
 
 
-def test_estimates_are_scaled_by_the_latest_reported_ratio() -> None:
-    calibration = UsageCalibration()
+def test_estimates_are_scaled_by_the_largest_recent_ratio() -> None:
+    calibration = UsageCalibration(window=3)
     calibration.observe(10_000, 15_000)
 
     assert calibration.calibrated
     assert calibration.ratio == (15_000, 10_000)
     assert calibration.adjust(4_000) == 6_000
     assert calibration.adjust(1) == 2  # rounded up
-    # The latest report wins; a ratio below one is used too.
+    # A smaller ratio later does not lower the scale while the larger one is recent.
     calibration.observe(10_000, 8_000)
-    assert calibration.adjust(4_000) == 3_200
+    assert calibration.ratio == (15_000, 10_000)
+    calibration.observe(10_000, 9_000)
+    assert calibration.adjust(4_000) == 6_000
+    # Once it is older than the window, the largest of the recent ones applies;
+    # a ratio below one is used too.
+    calibration.observe(10_000, 8_500)
+    assert calibration.ratio == (9_000, 10_000)
+    assert calibration.adjust(4_000) == 3_600
+
+
+def test_the_recorded_underestimate_is_covered_by_the_window_and_the_margin() -> None:
+    # The long-horizon run of issue #81: the latest ratio said 43.2K, the server
+    # counted 47.6K. Larger ratios had been seen a few requests before.
+    calibration = UsageCalibration()
+    for estimated, reported in ((29_403, 32_923), (31_000, 34_100), (38_856, 42_090)):
+        calibration.observe(estimated, reported)
+    budget = ContextBudget.from_config(ContextConfig(), prefix_tokens=3_170)
+
+    # 32_923 / 29_403 is the largest ratio, about 1.12.
+    assert calibration.ratio == (32_923, 29_403)
+    assert not budget.fits(calibration.adjust(40_000))
+    assert budget.fits(calibration.adjust(35_000))
 
 
 def test_an_implausible_ratio_is_clamped() -> None:
-    calibration = UsageCalibration()
+    calibration = UsageCalibration(window=1)
 
     calibration.observe(1_000, 100_000)
     assert calibration.adjust(100) == 400
     calibration.observe(100_000, 10)
     assert calibration.adjust(100) == 50
+
+
+# --- what may be sent ---------------------------------------------------------------
+
+
+def test_a_request_fits_only_with_its_output_limit_and_the_margin() -> None:
+    budget = ContextBudget.from_config(ContextConfig(), prefix_tokens=3_000)
+    margin = budget.prompt_margin
+
+    # A loop request may use the whole output reserve.
+    assert budget.fits(budget.prompt_limit - margin)
+    assert not budget.fits(budget.prompt_limit - margin + 1)
+    # A request with a smaller output limit (the summary, the handoff) may be longer,
+    # but never so long that prompt, margin and output exceed the window.
+    assert budget.fits(49_152 - margin - 700, max_output_tokens=700)
+    assert not budget.fits(49_152 - margin - 699, max_output_tokens=700)
+
+
+def test_the_margin_is_never_below_its_floor() -> None:
+    small = ContextBudget.from_config(
+        ContextConfig(window_tokens=8_000, output_reserve=2_000, slack_tokens=500),
+        prefix_tokens=500,
+    )
+    off = ContextBudget.from_config(ContextConfig(prompt_margin_fraction=0), prefix_tokens=500)
+
+    assert small.prompt_margin == 256
+    assert off.prompt_margin == 256
+
+
+@pytest.mark.parametrize(
+    ("window", "reserve", "expected"),
+    [
+        (49_152, 6_000, 3_000),
+        (32_768, 4_096, 2_000),
+        (32_768, 6_000, 2_000),
+        (16_384, 6_000, 1_000),
+        (8_192, 1_000, 1_000),
+        (200_000, 32_000, 4_000),
+        (1_000_000, 64_000, 4_000),
+        (131_072, 6_000, 3_000),
+    ],
+)
+def test_the_default_summary_size_follows_window_and_reserve(
+    window: int, reserve: int, expected: int
+) -> None:
+    assert default_summary_tokens(window, reserve) == expected
 
 
 # --- cache monitor ------------------------------------------------------------------

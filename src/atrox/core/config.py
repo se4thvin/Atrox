@@ -375,7 +375,10 @@ class ContextConfig(_Section):
             metadata, e.g. the instructions of a skill). Such a result is also
             never masked (tier 1). Never less than ``tool_output_cap_tokens``.
         mask_threshold: Fraction of the history budget at which old tool results are
-            masked (tier 1).
+            masked (tier 1). Half by default: on a 32-49K window, masking first at
+            60 % with a quarter of the budget to free (or 8K) fired in 4 of 16
+            recorded long sessions; at 50 % with 18 % (or 5K) in 9, and the
+            sessions ran longer before their first compaction.
         compact_threshold: Fraction of the history budget at which the history is
             compacted (tier 2). Must be greater than ``mask_threshold``.
         compact_target: Fraction of the history budget a compacted history may
@@ -383,7 +386,9 @@ class ContextConfig(_Section):
             being accepted, because a history that stays near the threshold
             would be compacted again every few steps. Must be smaller than
             ``compact_threshold``.
-        mask_keep_recent: Number of most recent tool results masking never touches.
+        mask_keep_recent: Number of most recent tool results masking never touches,
+            as long as they fit ``compact_keep_recent_tokens`` (scaled like it;
+            the newest two are always kept).
         mask_min_freed_tokens: Masking only happens if it frees at least this many
             tokens; it invalidates the server's prompt cache, so a small gain is
             not worth it.
@@ -397,7 +402,14 @@ class ContextConfig(_Section):
             keeps word for word.
         user_messages_max_tokens: Most tokens of later user messages that compaction
             keeps word for word (the original task is always kept).
-        summary_max_tokens: Largest handoff summary compaction asks for.
+        summary_max_tokens: Largest handoff summary compaction asks for. ``None``
+            (the default) takes it from the model profile, or, if the profile
+            has none, derives it from the window and the output reserve
+            (``atrox.context.default_summary_tokens``: 3,000 for 49K).
+        prompt_margin_fraction: Fraction of the window every model request
+            leaves free on top of its calibrated prompt size and its output
+            limit (at least 256 tokens), so that an estimate that is still a
+            little low never makes a request too long for the server.
     """
 
     window_tokens: int = Field(default=49_152, gt=0)
@@ -405,16 +417,17 @@ class ContextConfig(_Section):
     slack_tokens: int = Field(default=3_000, ge=0)
     tool_output_cap_tokens: int = Field(default=2_000, gt=0)
     pinned_output_cap_tokens: int = Field(default=8_000, gt=0)
-    mask_threshold: float = Field(default=0.6, gt=0, le=1, allow_inf_nan=False)
+    mask_threshold: float = Field(default=0.5, gt=0, le=1, allow_inf_nan=False)
     compact_threshold: float = Field(default=0.8, gt=0, le=1, allow_inf_nan=False)
     compact_target: float = Field(default=0.5, gt=0, le=1, allow_inf_nan=False)
     mask_keep_recent: int = Field(default=6, ge=1)
-    mask_min_freed_tokens: int = Field(default=8_000, ge=0)
-    mask_min_freed_fraction: float = Field(default=0.25, ge=0, le=1, allow_inf_nan=False)
+    mask_min_freed_tokens: int = Field(default=5_000, ge=0)
+    mask_min_freed_fraction: float = Field(default=0.18, ge=0, le=1, allow_inf_nan=False)
     mask_min_interval_requests: int = Field(default=10, ge=0)
     compact_keep_recent_tokens: int = Field(default=6_000, gt=0)
     user_messages_max_tokens: int = Field(default=4_000, gt=0)
-    summary_max_tokens: int = Field(default=1_500, gt=0)
+    summary_max_tokens: int | None = Field(default=None, gt=0)
+    prompt_margin_fraction: float = Field(default=0.02, ge=0, lt=0.5, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _check_budget(self) -> "ContextConfig":

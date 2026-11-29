@@ -14,6 +14,17 @@ not paraphrased again and again until they are wrong.
 them, not longer than the cap) and returns it in one fixed layout, whatever
 heading style the model used. A summary that does not pass is a failed
 compaction; the history stays as it was.
+
+**A cut-off end is repaired, not rejected.** A local model often writes more than
+it was asked for, and the reply stops at the output limit somewhere in the last
+sections. The first three sections (:data:`REQUIRED_SECTIONS`: the goal, what is
+done, where things stand) are what a handoff cannot do without; the others are
+useful but optional. A reply that lost only a *trailing* run of optional sections
+is repaired: each missing section is taken over from the summary being updated
+when there is one, otherwise marked as not written, and when the reply ended at
+the output limit its last section is marked as cut off. A missing required
+section, or an optional one missing in the middle (not a cut but an ignored
+instruction), still fails.
 """
 
 import re
@@ -24,6 +35,7 @@ from atrox.context.estimate import TokenEstimator
 from atrox.core import CompactionError
 
 __all__ = [
+    "REQUIRED_SECTIONS",
     "SUMMARY_SECTIONS",
     "Summary",
     "parse_summary",
@@ -40,6 +52,12 @@ SUMMARY_SECTIONS: Final[tuple[str, ...]] = (
     "Key references",
 )
 """The headings of a handoff summary, in order."""
+
+REQUIRED_SECTIONS: Final[int] = 3
+"""How many of the first :data:`SUMMARY_SECTIONS` a summary cannot do without.
+
+Goal, Done and Current state. A reply that lost any of the others at its end is
+repaired instead of rejected (see the module docstring)."""
 
 _GUIDANCE: Final[tuple[str, ...]] = (
     "What the user wants and what counts as finished, in the user's own words where "
@@ -87,6 +105,11 @@ _WORDS_PER_TOKEN: Final[tuple[int, int]] = (3, 5)
 # is the real bound, this one only catches a server that ignored it.
 _SIZE_TOLERANCE: Final[int] = 2
 _MIN_CHARS: Final[int] = 40
+_CUT_OFF: Final[str] = "(cut off here by the output limit)"
+_NOT_WRITTEN: Final[str] = "(not written: the reply was cut off before this section)"
+_CARRIED: Final[str] = (
+    "(carried over from the previous summary: the reply was cut off before this section)"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,9 +119,16 @@ class Summary:
     Attributes:
         bodies: The text of each section, in the order of
             :data:`SUMMARY_SECTIONS`.
+        repaired: Titles of the sections the reply did not have and that were
+            filled in (taken over from the previous summary or marked as not
+            written), in order; empty for a complete reply.
+        cut_off: Whether the reply ended at the output limit (its last section
+            is then marked as cut off).
     """
 
     bodies: tuple[str, ...]
+    repaired: tuple[str, ...] = ()
+    cut_off: bool = False
 
     @property
     def text(self) -> str:
@@ -174,26 +204,8 @@ def _clean(lines: list[str]) -> str:
     return "\n".join(lines).strip()
 
 
-def parse_summary(text: str, *, max_tokens: int, estimate_tokens: TokenEstimator) -> Summary:
-    """Validate a summary the model wrote and return it in the fixed layout.
-
-    Headings are recognised in the usual styles (``## Goal``, ``**Goal**``,
-    ``Goal:``, ``1. Goal``) and under a few other names (``Progress`` for
-    ``Done``). Text before the first heading is dropped. If a section appears
-    twice, the texts are joined.
-
-    Args:
-        text: The model's answer.
-        max_tokens: The size cap that was asked for.
-        estimate_tokens: Estimates the tokens of a text.
-
-    Returns:
-        The summary.
-
-    Raises:
-        CompactionError: A section is missing, the sections are all empty, or
-            the summary is far over the cap.
-    """
+def _sections(text: str) -> dict[int, list[str]]:
+    """Return the lines of every section ``text`` has, by section index."""
     found: dict[int, list[str]] = {}
     current: list[str] | None = None
     for line in text.replace("\r\n", "\n").split("\n"):
@@ -204,18 +216,78 @@ def parse_summary(text: str, *, max_tokens: int, estimate_tokens: TokenEstimator
                 current.append(opened[1])
         elif current is not None:
             current.append(line.rstrip())
-    missing = [title for index, title in enumerate(SUMMARY_SECTIONS) if index not in found]
-    if missing:
-        raise CompactionError(
-            "the summary is missing the section"
-            + ("s " if len(missing) > 1 else " ")
-            + ", ".join(missing)
-        )
-    bodies = tuple(_clean(found[index]) for index in range(len(SUMMARY_SECTIONS)))
-    real = [body for body in bodies if body and body.lower() != _EMPTY_BODY]
+    return found
+
+
+def _missing_error(missing: list[str]) -> CompactionError:
+    return CompactionError(
+        "the summary is missing the section"
+        + ("s " if len(missing) > 1 else " ")
+        + ", ".join(missing)
+    )
+
+
+def parse_summary(
+    text: str,
+    *,
+    max_tokens: int,
+    estimate_tokens: TokenEstimator,
+    previous: str | None = None,
+    cut_off: bool = False,
+) -> Summary:
+    """Validate a summary the model wrote and return it in the fixed layout.
+
+    Headings are recognised in the usual styles (``## Goal``, ``**Goal**``,
+    ``Goal:``, ``1. Goal``) and under a few other names (``Progress`` for
+    ``Done``). Text before the first heading is dropped. If a section appears
+    twice, the texts are joined.
+
+    A reply that lacks only a trailing run of optional sections (those after
+    the first :data:`REQUIRED_SECTIONS`) is repaired: a missing section is
+    taken over from ``previous`` where that has text for it, otherwise marked
+    as not written. With ``cut_off`` the last section the reply has is marked
+    as cut off by the output limit.
+
+    Args:
+        text: The model's answer.
+        max_tokens: The size cap that was asked for.
+        estimate_tokens: Estimates the tokens of a text.
+        previous: The summary being updated (in the fixed layout), if any.
+        cut_off: Whether the reply ended at the output limit.
+
+    Returns:
+        The summary; :attr:`Summary.repaired` names what was filled in.
+
+    Raises:
+        CompactionError: A required section is missing, an optional one is
+            missing in the middle, the sections are all empty, or the summary
+            is far over the cap.
+    """
+    found = _sections(text)
+    count = len(SUMMARY_SECTIONS)
+    missing = [index for index in range(count) if index not in found]
+    if missing and (missing[0] < REQUIRED_SECTIONS or missing != list(range(missing[0], count))):
+        raise _missing_error([SUMMARY_SECTIONS[index] for index in missing])
+    cleaned = [_clean(found[index]) if index in found else "" for index in range(count)]
+    real = [body for body in cleaned if body and body.lower() != _EMPTY_BODY]
     if sum(len(body) for body in real) < _MIN_CHARS:
         raise CompactionError("the summary has no content")
-    summary = Summary(tuple("" if body.lower() == _EMPTY_BODY else body for body in bodies))
+    bodies = ["" if body.lower() == _EMPTY_BODY else body for body in cleaned]
+    if cut_off:
+        last = max(found)
+        bodies[last] = f"{bodies[last]}\n{_CUT_OFF}" if bodies[last] else _CUT_OFF
+    earlier = _sections(previous) if previous else {}
+    for index in missing:
+        carried = _clean(earlier.get(index, []))
+        if carried and carried.lower() != _EMPTY_BODY:
+            bodies[index] = f"{carried}\n{_CARRIED}"
+        else:
+            bodies[index] = _NOT_WRITTEN
+    summary = Summary(
+        tuple(bodies),
+        repaired=tuple(SUMMARY_SECTIONS[index] for index in missing),
+        cut_off=cut_off,
+    )
     size = estimate_tokens(summary.text)
     if size > max_tokens * _SIZE_TOLERANCE:
         raise CompactionError(

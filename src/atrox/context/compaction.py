@@ -20,7 +20,9 @@ Compaction (``docs/DESIGN.md`` section 6) is an explicit state machine::
   tools, so the server reuses its cached prompt and only reads the instruction.
   Thinking is off for this one request. If the history already opens with a
   summary, the model is asked to update it. The answer is validated
-  (:func:`atrox.context.summary.parse_summary`).
+  (:func:`atrox.context.summary.parse_summary`); one that lost only its last,
+  optional sections (typically cut at the output limit) is repaired and a
+  ``context.summary_repaired`` warning says what was filled in.
 * **rebuilding**: the new history is put together
   (:func:`atrox.context.rebuild.rebuild_history`): original task, later user
   messages, summary, harness-tracked facts, the most recent turns.
@@ -28,8 +30,10 @@ Compaction (``docs/DESIGN.md`` section 6) is an explicit state machine::
   the provider's error) is raised and the history stays as it was.
 
 When the request itself does not fit (the trigger was the server's "context
-length exceeded", or the summary request is refused for that reason), the
-model is shown a reduced history instead: old tool results masked and, if that
+length exceeded", the summary request is refused for that reason, or its
+calibrated size with the prompt margin and its output limit is over the window,
+:meth:`atrox.context.budget.ContextBudget.fits`), the model is shown a reduced
+history instead: old tool results masked and, if that
 is not enough, the oldest turns left out. That costs a full prompt read, which
 cannot be avoided at that point.
 
@@ -66,7 +70,7 @@ engine calls it, at the safe point before a model request, and in
 import asyncio
 from collections.abc import Mapping, Sequence
 from contextlib import aclosing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Final, Literal, Protocol
 
@@ -110,6 +114,8 @@ from atrox.events import (
     WarningEvent,
 )
 from atrox.providers import (
+    Finish,
+    FinishReason,
     Provider,
     StreamSettings,
     TextDelta,
@@ -122,6 +128,7 @@ __all__ = [
     "COMPACTION_MACHINE_NAME",
     "COMPACTION_STOPPED",
     "COMPACTION_TRANSITIONS",
+    "SUMMARY_REPAIRED",
     "CompactionJob",
     "CompactionOutcome",
     "CompactionSettings",
@@ -139,6 +146,7 @@ COMPACTION_STOPPED: Final[str] = "context.compaction_stopped"
 """Error code: compaction failed too often in a row and is no longer attempted."""
 
 HOOK_FAILED: Final[str] = "context.pre_compaction_hook_failed"
+SUMMARY_REPAIRED: Final[str] = "context.summary_repaired"
 EVENTS_MISSED: Final[str] = "context.events_missed"
 
 # Requests that ended without a usable usage report.
@@ -327,6 +335,7 @@ class ContextManager:
             keep_recent=self._config.mask_keep_recent,
             keep_recent_errors=self._settings.keep_recent_errors,
             shell_tools=self._settings.facts.shell_tools,
+            read_tools=self._settings.facts.read_tools,
         )
         self._machine: Final[StateMachine[CompactionState]] = new_compaction_machine()
         self._machine.subscribe(bus.state_observer(COMPACTION_MACHINE_NAME))
@@ -479,9 +488,8 @@ class ContextManager:
         since = self._requests_since_mask
         if since is not None and since < self._config.mask_min_interval_requests:
             return None
-        outcome = mask_tool_results(
-            history, count=self._count, policy=self._policy, ledger=self._ledger
-        )
+        policy = replace(self._policy, keep_recent_tokens=budget.keep_recent_tokens)
+        outcome = mask_tool_results(history, count=self._count, policy=policy, ledger=self._ledger)
         if outcome.masked_results == 0:
             return None
         if self.used_tokens(outcome.freed_tokens) < budget.mask_min_freed:
@@ -559,7 +567,9 @@ class ContextManager:
         if self._hook is not None:
             self._progress("preparing")
             await self._run_hook(PreCompactionInfo(job.trigger, job.history, before, number))
-        summary = await self._summarise(job, budget, update=previous is not None)
+        summary = await self._summarise(
+            job, budget, previous=previous.summary if previous is not None else None
+        )
         self._machine.transition(CompactionState.REBUILDING)
         self._progress("rebuilding", self._estimate(summary))
         earlier = previous.facts if previous is not None else HarnessFacts()
@@ -611,35 +621,82 @@ class ContextManager:
                 )
             )
 
-    async def _summarise(self, job: CompactionJob, budget: ContextBudget, *, update: bool) -> str:
-        """Ask the model for the summary and return it validated."""
+    async def _summarise(
+        self, job: CompactionJob, budget: ContextBudget, *, previous: str | None
+    ) -> str:
+        """Ask the model for the summary and return it validated (and repaired)."""
         instruction = summary_instruction(
-            update=update,
+            update=previous is not None,
             max_tokens=budget.summary_tokens,
             note_prefix=self._settings.note_prefix,
         )
         # The whole history first (the cached prompt is reused), a reduced one if
         # that does not fit. After a server-side overflow the whole one is known
-        # not to fit.
-        inputs = [] if job.trigger == "context_exceeded" else [job.history]
+        # not to fit, and so is one whose calibrated size is over the window.
+        inputs: list[tuple[Message, ...]] = []
+        if job.trigger != "context_exceeded":
+            whole_request = _with_instruction(job.history, instruction)
+            if self._fits(budget, whole_request):
+                inputs.append(whole_request)
         overflow: ContextLengthExceeded | None = None
         for attempt in range(2):
             whole = attempt < len(inputs)
-            history = inputs[attempt] if whole else self._reduced(job, budget)
+            request = (
+                inputs[attempt]
+                if whole
+                else _with_instruction(self._reduced(job, budget), instruction)
+            )
             self._progress("summarising", detail=None if whole else "reduced history")
+            if not whole and not self._fits(budget, request):
+                overflow = ContextLengthExceeded(
+                    "the reduced summary request is still over the window; it was not sent"
+                )
+                break
             try:
-                text = await self._ask(job, _with_instruction(history, instruction), budget)
+                text, cut_off = await self._ask(job, request, budget)
             except ContextLengthExceeded as exc:
                 overflow = exc
                 if attempt >= len(inputs):
                     break
                 continue
-            return parse_summary(
-                text, max_tokens=budget.summary_tokens, estimate_tokens=self._estimate
-            ).text
+            summary = parse_summary(
+                text,
+                max_tokens=budget.summary_tokens,
+                estimate_tokens=self._estimate,
+                previous=previous,
+                cut_off=cut_off,
+            )
+            if summary.repaired or summary.cut_off:
+                self._report_repair(summary.repaired, cut_off=summary.cut_off)
+            return summary.text
         raise CompactionError(
             "the history does not fit the context window even with old tool results "
             f"masked and the oldest turns left out ({overflow})"
+        )
+
+    def _fits(self, budget: ContextBudget, request: Sequence[Message]) -> bool:
+        """Whether a summary request of this history may be sent (calibrated, with margin)."""
+        numerator, denominator = _OUTPUT_MARGIN
+        prompt = self.used_tokens(budget.prefix_tokens + self._count(request))
+        return budget.fits(prompt, budget.summary_tokens * numerator // denominator)
+
+    def _report_repair(self, repaired: tuple[str, ...], *, cut_off: bool) -> None:
+        what = (
+            f"filled in the missing section{'s' if len(repaired) > 1 else ''} "
+            + ", ".join(repaired)
+            if repaired
+            else "marked its last section as cut off"
+        )
+        self._bus.publish(
+            WarningEvent(
+                code=SUMMARY_REPAIRED,
+                message=(
+                    "the handoff summary "
+                    + ("ended at the output limit" if cut_off else "was incomplete")
+                    + f"; the harness {what}"
+                ),
+                details={"repaired_sections": list(repaired), "cut_off": cut_off},
+            )
         )
 
     def _reduced(self, job: CompactionJob, budget: ContextBudget) -> tuple[Message, ...]:
@@ -659,7 +716,8 @@ class ContextManager:
 
     async def _ask(
         self, job: CompactionJob, history: Sequence[Message], budget: ContextBudget
-    ) -> str:
+    ) -> tuple[str, bool]:
+        """Send the summary request; return the text and whether it hit the output limit."""
         numerator, denominator = _OUTPUT_MARGIN
         settings = StreamSettings(
             max_output_tokens=budget.summary_tokens * numerator // denominator,
@@ -667,6 +725,7 @@ class ContextManager:
         )
         pieces: list[str] = []
         calls = 0
+        cut_off = False
         size = reported = 0
         # The tools are sent as always: leaving them out would change the start of
         # the prompt and throw the server's cache away.
@@ -683,6 +742,8 @@ class ContextManager:
                         self._progress("summarising", size)
                 elif isinstance(item, ToolCallComplete):
                     calls += 1
+                elif isinstance(item, Finish):
+                    cut_off = item.reason is FinishReason.LENGTH
         text = "".join(pieces)
         if not text.strip():
             raise CompactionError(
@@ -690,7 +751,7 @@ class ContextManager:
                 if calls
                 else "the model wrote no summary"
             )
-        return text
+        return text, cut_off
 
     def _rebuild(
         self,

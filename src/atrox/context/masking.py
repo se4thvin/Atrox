@@ -4,11 +4,28 @@
 only if it frees enough tokens to be worth a cache break, every tool result older
 than the last few is replaced by a stub such as::
 
-    [output of bash pytest -q: 312 lines, exit 1 → .agent/logs/out/out_123.log]
+    [output of bash pytest -q: 312 lines, exit 1; key lines: FAILED tests/test_a.py::test_x
+    | 1 failed, 40 passed → .agent/logs/out/out_123.log]
+    [output of read src/app.py: 212 lines; lines 1-212 of 212; outline: class App l.14,
+    def main l.190 → .agent/logs/out/out_124.log]
+
+(each on one line).
+
+**The stub keeps what was learnt.** A stub that only names a file makes the model
+read everything again after a masking (seen in the long-horizon evaluations: 30
+re-reads and no edit in 47 steps). So a stub also carries a short *note* the
+harness takes from the output itself (:func:`output_note`): for a file read, the
+lines shown and an outline (the classes, functions and headings with their line
+numbers), so that the model can page to the part it needs; for a command, its key
+lines (failed tests, the test summary, the last error). The note is deterministic,
+one line, and bounded (:data:`MAX_NOTE_CHARS`); the compaction handoff lists the
+same notes under the files already inspected (:mod:`atrox.context.facts`).
 
 What is never touched: tool *calls*, assistant text and reasoning, user messages
-(so the last user message is always intact), the most recent results, the most
-recent *error* results (errors are signal), results that are already stubs, and
+(so the last user message is always intact), the most recent results (the last
+``keep_recent``, and of those only as many as fit ``keep_recent_tokens``, the
+newest two always), the most recent *error* results (errors are signal), results
+that are already stubs, and
 *pinned* results: those a tool marked as lasting guidance (the instructions of a
 skill; ``atrox.context.pipeline.PINNED_METADATA_KEY``). Which results are pinned
 is known from the ledger only, so in a resumed session results pinned before the
@@ -37,12 +54,13 @@ import hashlib
 import re
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Final
 
 from atrox.core import AssistantMessage, Message, ToolCallPart, ToolMessage
 
 __all__ = [
+    "MAX_NOTE_CHARS",
     "MaskOutcome",
     "MaskPolicy",
     "OutputFacts",
@@ -52,6 +70,7 @@ __all__ = [
     "is_stub",
     "mask_tool_results",
     "output_facts",
+    "output_note",
     "render_stub",
     "stub_spill_path",
 ]
@@ -61,6 +80,7 @@ TokenCounter = Callable[[Sequence[Message]], int]
 
 _STUB: Final[re.Pattern[str]] = re.compile(
     r"\[output of (?P<label>[^\n\]]*): (?P<lines>\d+) lines?(?:, exit (?P<exit>-?\d+))?"
+    r"(?:; (?P<note>[^\n\]→]*?))?"
     r"(?: → (?P<path>[^\n\]]+)|, not saved[^\n\]]*)\]"
 )
 # The tier-0 footer (atrox.context.pipeline._footer).
@@ -75,6 +95,39 @@ _SPACE: Final[re.Pattern[str]] = re.compile(r"\s+")
 _LABEL_KEYS: Final[tuple[str, ...]] = ("command", "cmd", "pattern", "query", "path", "file_path")
 _LEDGER_SIZE: Final[int] = 4096
 
+MAX_NOTE_CHARS: Final[int] = 240
+"""Longest note a stub carries (:func:`output_note`)."""
+# The newest results masking always keeps, whatever ``keep_recent_tokens`` says.
+_KEEP_ALWAYS: Final[int] = 2
+# A numbered line of the read tool (atrox.tools.read): `12<TAB>text`.
+_NUMBERED: Final[re.Pattern[str]] = re.compile(r"^(?P<number>\d+)\t(?P<text>.*)$")
+# The read tool's closing line of a page.
+_PAGE: Final[re.Pattern[str]] = re.compile(
+    r"^\[lines (?P<start>\d+)-(?P<end>\d+) of (?P<total>\d+)"
+)
+# Definitions worth an outline entry, in several languages; group `name` is shown
+# after the keyword in group `kind`.
+_DEFINITION: Final[re.Pattern[str]] = re.compile(
+    r"^(?P<indent>[ \t]*)(?:export[ \t]+)?(?:pub(?:\([^)]*\))?[ \t]+)?(?:async[ \t]+)?"
+    r"(?P<kind>def|class|function|func|fn|struct|enum|trait|interface|impl|type)"
+    r"[ \t]+(?:\([^)]*\)[ \t]*)?(?P<name>[A-Za-z_$][\w$]*)"
+)
+_HEADING_LINE: Final[re.Pattern[str]] = re.compile(
+    r"^(?P<marks>#{1,3})[ \t]+(?P<name>\S.*?)[ \t#]*$"
+)
+# Lines of a command's output that say how it went.
+_KEY_LINE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:FAILED |ERROR )"
+    r"|^=+ .*\b(?:passed|failed|errors?|skipped|no tests ran)\b.* =+$"
+    r"|^(?:Ran \d+ tests?|FAILED \(|OK(?: \(|$))"
+    r"|^(?:E\s+)?\s*(?:[A-Za-z_][\w.]*(?:Error|Exception)|Traceback \(most recent call last\)):?"
+    r"|^(?:error|fatal|E\d{3,4})(?:\[[^\]]*\])?:",
+    re.MULTILINE,
+)
+_MAX_OUTLINE_ENTRIES: Final[int] = 12
+_MAX_KEY_LINES: Final[int] = 4
+_KEY_LINE_CHARS: Final[int] = 90
+
 
 @dataclass(frozen=True, slots=True)
 class OutputFacts:
@@ -87,12 +140,15 @@ class OutputFacts:
             it; ``None`` if it was not saved.
         pinned: Whether the tool marked the result as lasting guidance
             (``atrox.context.pipeline.PINNED_METADATA_KEY``); masking leaves it.
+        note: What a stub keeps of the output (:func:`output_note`); ``None``
+            if there is nothing worth keeping.
     """
 
     lines: int | None = None
     exit_code: int | None = None
     spill_path: str | None = None
     pinned: bool = False
+    note: str | None = None
 
 
 class ToolOutputLedger:
@@ -151,17 +207,26 @@ class MaskPolicy:
 
     Attributes:
         keep_recent: The most recent tool results that are never masked.
+        keep_recent_tokens: Most tokens of those most recent results that are
+            kept; older ones beyond it are masked although they are among the
+            last ``keep_recent`` (the newest two are always kept). ``None`` for
+            no token bound. A window of 32K cannot keep six results of 2K each
+            and still mask anything worth a cache break.
         keep_recent_errors: The most recent *error* results that are never
             masked, wherever they are.
         max_label_chars: Longest "tool and arguments" label in a stub.
         shell_tools: Tools whose result is a command's output; without a ledger
             entry their exit code is read from the result text.
+        read_tools: Tools whose result is a numbered page of a file; their stub
+            keeps an outline of it.
     """
 
     keep_recent: int = 6
+    keep_recent_tokens: int | None = None
     keep_recent_errors: int = 3
     max_label_chars: int = 80
     shell_tools: frozenset[str] = frozenset({"bash"})
+    read_tools: frozenset[str] = frozenset({"read"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,6 +312,7 @@ def output_facts(
             lines=int(stub.group("lines")),
             exit_code=int(code) if code is not None else None,
             spill_path=stub.group("path"),
+            note=stub.group("note") or None,
         )
     footer = _FOOTER.search(text)
     lines = int(footer.group("lines")) if footer is not None else len(text.splitlines())
@@ -266,17 +332,107 @@ def output_facts(
     return OutputFacts(lines=lines, exit_code=exit_code, spill_path=path, pinned=pinned)
 
 
+def _clip_note(text: str, limit: int) -> str:
+    """One line, no characters the stub syntax uses, at most ``limit`` characters."""
+    flat = _SPACE.sub(" ", text).strip()
+    flat = flat.replace("]", ")").replace("[", "(").replace("→", "->")
+    return flat if len(flat) <= limit else flat[: max(1, limit - 3)].rstrip() + "..."
+
+
+def _outline(text: str) -> str | None:
+    """The lines a read page shows and its definitions: ``lines 1-120 of 300; outline: ...``."""
+    entries: list[str] = []
+    first: int | None = None
+    last: int | None = None
+    page: str | None = None
+    for line in text.splitlines():
+        numbered = _NUMBERED.match(line)
+        if numbered is None:
+            closing = _PAGE.match(line)
+            if closing is not None:
+                page = (
+                    f"lines {closing.group('start')}-{closing.group('end')} "
+                    f"of {closing.group('total')}"
+                )
+            continue
+        number = int(numbered.group("number"))
+        first = number if first is None else first
+        last = number
+        body = numbered.group("text")
+        definition = _DEFINITION.match(body)
+        if definition is not None:
+            # Nested definitions (methods) only while there is room for them.
+            if definition.group("indent") and len(entries) >= _MAX_OUTLINE_ENTRIES // 2:
+                continue
+            entries.append(f"{definition.group('kind')} {definition.group('name')} l.{number}")
+        else:
+            heading = _HEADING_LINE.match(body)
+            if heading is not None:
+                entries.append(f"{heading.group('marks')} {heading.group('name')} l.{number}")
+        if len(entries) >= _MAX_OUTLINE_ENTRIES:
+            break
+    if first is None:
+        return None
+    parts = [page if page is not None else f"lines {first}-{last}"]
+    if entries:
+        parts.append("outline: " + ", ".join(entries))
+    return "; ".join(parts)
+
+
+def _key_lines(text: str) -> str | None:
+    """The lines of a command's output that say how it went, the last few."""
+    found = [match.group(0) for match in re.finditer(r"^.*$", text, re.MULTILINE)]
+    keys = [line.strip() for line in found if _KEY_LINE.search(line)]
+    if not keys:
+        return None
+    chosen = list(dict.fromkeys(keys))[-_MAX_KEY_LINES:]
+    return "key lines: " + " | ".join(_clip_note(line, _KEY_LINE_CHARS) for line in chosen)
+
+
+def output_note(
+    call: ToolCallPart | None,
+    text: str,
+    *,
+    shell_tools: frozenset[str] = frozenset({"bash"}),
+    read_tools: frozenset[str] = frozenset({"read"}),
+) -> str | None:
+    """What a stub keeps of a tool output, as one bounded line; ``None`` for nothing.
+
+    For a file read (``read_tools``): the lines it showed and an outline of the
+    classes, functions and Markdown headings in them, with line numbers. For a
+    command (``shell_tools``): its key lines, such as failed tests, the test
+    summary and error lines. The same output always gives the same note.
+
+    Args:
+        call: The call the output answers.
+        text: The output as it is in the history (not a stub).
+        shell_tools: Tools whose output is a command's.
+        read_tools: Tools whose output is a numbered page of a file.
+    """
+    if call is None or is_stub(text):
+        return None
+    if call.name in read_tools:
+        note = _outline(text)
+    elif call.name in shell_tools:
+        note = _key_lines(text)
+    else:
+        note = None
+    return _clip_note(note, MAX_NOTE_CHARS) if note else None
+
+
 def render_stub(label: str, facts: OutputFacts) -> str:
     """Render the one-line stub that stands for a masked tool result.
 
     Args:
         label: Tool and arguments, from :func:`call_label`.
-        facts: Lines, exit code and spill path of the output.
+        facts: Lines, exit code, note and spill path of the output.
     """
     lines = facts.lines if facts.lines is not None else 0
     text = f"[output of {label}: {lines} line{'' if lines == 1 else 's'}"
     if facts.exit_code is not None:
         text += f", exit {facts.exit_code}"
+    if facts.note:
+        text += f"; {_clip_note(facts.note, MAX_NOTE_CHARS)}"
     if facts.spill_path is None:
         return text + ", not saved; run the call again if you need it]"
     return f"{text} → {facts.spill_path}]"
@@ -294,6 +450,25 @@ def _calls_by_result(messages: Sequence[Message]) -> dict[int, ToolCallPart]:
             if call is not None:
                 found[index] = call
     return found
+
+
+def _recent(
+    history: Sequence[Message], results: list[int], policy: MaskPolicy, count: TokenCounter
+) -> set[int]:
+    """The indices of the most recent results masking keeps."""
+    if policy.keep_recent <= 0:
+        return set()
+    recent = results[-policy.keep_recent :]
+    if policy.keep_recent_tokens is None:
+        return set(recent)
+    kept: set[int] = set()
+    used = 0
+    for position, index in enumerate(reversed(recent)):
+        used += count((history[index],))
+        if position >= _KEEP_ALWAYS and used > policy.keep_recent_tokens:
+            break
+        kept.add(index)
+    return kept
 
 
 def mask_tool_results(
@@ -326,7 +501,7 @@ def mask_tool_results(
         for index in results
         if isinstance(message := history[index], ToolMessage) and message.is_error
     ]
-    protected = set(results[-policy.keep_recent :]) if policy.keep_recent > 0 else set()
+    protected = _recent(history, results, policy, count)
     if policy.keep_recent_errors > 0:
         protected.update(errors[-policy.keep_recent_errors :])
     calls = _calls_by_result(history)
@@ -343,7 +518,8 @@ def mask_tool_results(
         facts = output_facts(message, call, ledger=ledger, shell_tools=policy.shell_tools)
         if facts.pinned:
             continue
-        stub = render_stub(call_label(call, policy.max_label_chars), facts)
+        note = output_note(call, text, shell_tools=policy.shell_tools, read_tools=policy.read_tools)
+        stub = render_stub(call_label(call, policy.max_label_chars), replace(facts, note=note))
         if len(stub.encode("utf-8")) >= len(text.encode("utf-8")):
             continue
         masked[index] = ToolMessage.from_text(message.tool_call_id, stub, is_error=message.is_error)

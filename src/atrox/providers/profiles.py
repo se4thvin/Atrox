@@ -161,6 +161,12 @@ class ModelProfile:
             reasoning went over budget or degenerated, tried in order and only
             when lower than the effort that overran. A model whose effort levels
             make no difference should list only ``OFF``.
+        summary_max_tokens: Size of the handoff summary a compaction asks this
+            model for, when ``context.summary_max_tokens`` does not set it;
+            ``None`` derives it from the context window
+            (``atrox.context.default_summary_tokens``). A model that writes
+            long summaries needs the room: one cut at the output limit loses
+            its last sections.
     """
 
     name: str
@@ -187,6 +193,7 @@ class ModelProfile:
     reasoning_budget_tokens: int | None = None
     reasoning_budget_seconds: float | None = None
     reasoning_retry_efforts: tuple[ThinkingEffort, ...] = (ThinkingEffort.LOW, ThinkingEffort.OFF)
+    summary_max_tokens: int | None = None
 
     def sampling(self, effort: ThinkingEffort | None) -> SamplingParams:
         """Return the sampling defaults that go with a thinking effort."""
@@ -253,6 +260,9 @@ QWEN3: Final[ModelProfile] = ModelProfile(
     reasoning_budget_tokens=8_192,
     reasoning_budget_seconds=300.0,
     reasoning_retry_efforts=(ThinkingEffort.OFF,),
+    # A 27B Qwen3.8 wrote 1,900-2,100 token summaries against a 1,500 cap: 9 of
+    # 18 were cut at the output limit (1,875) and rejected; with 3,000 all held.
+    summary_max_tokens=3_000,
 )
 """The Qwen3.x family: tuned sampling, thinking kept in history, XML call repair."""
 

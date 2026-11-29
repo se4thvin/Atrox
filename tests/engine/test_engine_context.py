@@ -13,6 +13,7 @@ from collections.abc import AsyncGenerator, Sequence
 from pathlib import Path
 from typing import Any, Final
 
+import pytest
 from engine_fixtures import (
     CREATED_AT,
     MODEL,
@@ -320,10 +321,11 @@ async def test_old_tool_results_are_masked_in_one_batch_at_the_threshold() -> No
 
     assert result.completed
     (applied,) = rig.of(ContextMaskApplied)
-    # 19 results in the history: all but the last 6 are masked, once.
-    assert applied.masked_results == 13
+    # 19 results in the history: all but the most recent are masked, once. Of the
+    # last six only five fit the recent-results budget of this small window.
+    assert applied.masked_results == 14
     assert applied.tokens_after < applied.tokens_before
-    assert stubs(rig.requests()[0]) == 13
+    assert stubs(rig.requests()[0]) == 14
     first = rig.requests()[0][3]
     assert isinstance(first, ToolMessage)
     assert first.text == (
@@ -357,9 +359,11 @@ async def test_stubs_name_the_spilled_file_of_outputs_seen_in_this_session() -> 
 
 
 async def test_the_history_is_compacted_at_the_threshold_and_the_turn_goes_on() -> None:
-    history = worked(40)
+    # Over the compaction threshold, and small enough that the summary request (the
+    # history and the instruction) still fits the window with its margin.
+    history = worked(25)
     rig = make_rig(
-        [response(SUMMARY), response(tool_calls=[fetch(41)]), response("Done.")],
+        [response(SUMMARY), response(tool_calls=[fetch(26)]), response("Done.")],
         context=SMALL,
         extra_tools=[FetchTool()],
     )
@@ -617,8 +621,8 @@ async def test_a_long_session_goes_through_several_compactions_and_stays_in_budg
 
 async def test_masking_is_rare_on_a_32k_window() -> None:
     # Every masking is a full prompt re-read on a hybrid local model (35 to 45 s at
-    # 40K tokens), so it may only happen when it frees a quarter of the history
-    # budget, and never within ten requests of the last one.
+    # 40K tokens), so it may only happen when it frees enough of the history
+    # budget (18 %, issue #81), and never within ten requests of the last one.
     items = 250
     model = WorkloadModel(items)
     context = ContextConfig(window_tokens=32_768)
@@ -653,9 +657,11 @@ async def test_masking_is_rare_on_a_32k_window() -> None:
     # ... never two rewrites of the history within ten requests ...
     gaps = [later - earlier for earlier, later in itertools.pairwise(rewrites)]
     assert min(gaps) >= context.mask_min_interval_requests
-    # ... and each one frees at least a quarter of the history budget.
+    # ... and each one frees at least the minimum gain.
+    minimum = manager.budget(budget).mask_min_freed
+    assert minimum >= budget * 18 // 100
     assert all(
-        manager.used_tokens(mask.tokens_before - mask.tokens_after) >= budget // 4 for mask in masks
+        manager.used_tokens(mask.tokens_before - mask.tokens_after) >= minimum for mask in masks
     )
     assert manager.cache.stats.unexpected_breaks == 0
     assert max(model.reported) <= context.window_tokens - context.output_reserve
@@ -719,3 +725,50 @@ async def test_a_task_too_long_to_compact_fails_once_and_nothing_goes_over_the_l
     assert max(model.reported) <= SMALL.window_tokens - SMALL.output_reserve
     # The turn ended because the next request would have been over, not after it was.
     assert result.steps == len(model.reported) < 20
+
+
+# --- issue #81: a margin on every request -----------------------------------------------
+
+
+class ScaledSizer:
+    """A server that counts ``factor`` times the harness's estimate (changeable)."""
+
+    def __init__(self, factor: float = 1.0) -> None:
+        self.factor = factor
+
+    def used_tokens(self, estimated_tokens: int) -> int:
+        return int(estimated_tokens * self.factor)
+
+
+async def test_a_prompt_inside_the_margin_is_not_sent() -> None:
+    history = worked(15)
+    rig = make_rig([response("Done.")], context=SMALL, extra_tools=[FetchTool()], history=history)
+    prefix = rig.provider.count_tokens((rig.agent.prefix.system,), rig.agent.prefix.tools)
+    estimate = prefix + rig.provider.count_tokens(history, ())
+    budget = ContextBudget.from_config(SMALL, prefix_tokens=prefix)
+    # Scaled so the next prompt lands between the limit minus the margin and the limit.
+    target = budget.prompt_limit - budget.prompt_margin // 2
+    rig.deps = dataclasses.replace(rig.deps, sizer=ScaledSizer(target / (estimate + 20)))
+    rig.agent = Agent(rig.deps, rig.header, history=history)
+
+    result = await rig.agent.run_turn("carry on")
+
+    assert result.reason == "context_overflow"
+    assert rig.provider.calls == []
+    error = rig.of(ErrorEvent)[0]
+    assert f"a margin of {budget.prompt_margin} kept free" in error.message
+
+
+async def test_a_handoff_request_that_would_not_fit_is_not_sent() -> None:
+    sizer = ScaledSizer()
+    rig = make_rig([response("Done.")], context=SMALL, extra_tools=[FetchTool()])
+    rig.deps = dataclasses.replace(rig.deps, sizer=sizer)
+    rig.agent = Agent(rig.deps, rig.header)
+    await rig.agent.run_turn("hello")
+    calls = len(rig.provider.calls)
+    sizer.factor = 100.0
+
+    with pytest.raises(ContextLengthExceeded, match="handoff request"):
+        await rig.agent._ask_model("Update progress.md.")
+
+    assert len(rig.provider.calls) == calls

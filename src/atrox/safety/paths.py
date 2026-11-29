@@ -215,11 +215,11 @@ def _normal(component: str) -> str:
     return name or component.lower()
 
 
-def _could_be(component: str, name: str) -> bool:
-    """Whether ``component`` (possibly a glob) can name ``name``."""
+def _could_be(component: str, name: str, *, globs: bool = True) -> bool:
+    """Whether ``component`` (possibly a glob, if ``globs``) can name ``name``."""
     if component == name:
         return True
-    if not _GLOB_CHARS.intersection(component):
+    if not globs or not _GLOB_CHARS.intersection(component):
         return False
     # Only a glob that starts with a literal dot is taken to mean a protected name:
     # a shell glob does not match a leading dot otherwise, and treating every `*`
@@ -229,7 +229,9 @@ def _could_be(component: str, name: str) -> bool:
     return fnmatch.fnmatchcase(name, component)
 
 
-def host_executed(path: str, *, directories: bool = False, short_names: bool = True) -> str | None:
+def host_executed(
+    path: str, *, directories: bool = False, short_names: bool = True, globs: bool = True
+) -> str | None:
     """Return why ``path`` is a host-executed file, or ``None`` if it is not.
 
     Args:
@@ -240,6 +242,9 @@ def host_executed(path: str, *, directories: bool = False, short_names: bool = T
         short_names: Also match any component that looks like a Windows 8.3
             short name (``VSCODE~1``, ``WORKFL~1``). Callers turn it off for text
             where ``~1`` means something else (git revisions such as ``HEAD~1``).
+        globs: Read ``*``, ``?`` and ``[`` as shell glob characters (a component
+            such as ``.*`` could then name ``.git``). Off for program text,
+            where they are regular expressions or a program's own patterns.
 
     Returns:
         The matched name (``".git"``, ``".github/workflows"``, ``".envrc"``).
@@ -249,36 +254,43 @@ def host_executed(path: str, *, directories: bool = False, short_names: bool = T
         return SHORT_NAME
     for index, part in enumerate(parts):
         for name in _SINGLE_NAMES:
-            if _could_be(part, name):
+            if _could_be(part, name, globs=globs):
                 return name
         for parent, child in _PAIRS:
-            if not _could_be(part, parent):
+            if not _could_be(part, parent, globs=globs):
                 continue
-            if index + 1 < len(parts) and _could_be(parts[index + 1], child):
+            if index + 1 < len(parts) and _could_be(parts[index + 1], child, globs=globs):
                 return f"{parent}/{child}"
-    if directories and parts and any(_could_be(parts[-1], parent) for parent in _PAIR_PARENTS):
+    if (
+        directories
+        and parts
+        and any(_could_be(parts[-1], parent, globs=globs) for parent in _PAIR_PARENTS)
+    ):
         return parts[-1]
     return None
 
 
-def host_executed_in_text(text: str, *, short_names: bool = False) -> str | None:
+def host_executed_in_text(
+    text: str, *, short_names: bool = False, globs: bool = True
+) -> str | None:
     """Return the first host-executed path mentioned anywhere in ``text``, if any.
 
     ``text`` is one shell word or a piece of code (``open('.git/hooks/x', 'w')``,
     ``of=.envrc``, ``.git/{hooks,info}/x``): it is cut at quotes, brackets and
-    ``=``/``,``/``:`` and every piece is checked as a path.
+    ``=``/``,``/``:`` and every piece is checked as a path. For program text
+    pass ``globs=False``: ``re.match(r"(.*)")`` names no protected file.
     """
     for expanded in _expand_braces(text):
         for piece in _TEXT_SPLIT.split(expanded):
             if not piece:
                 continue
-            found = host_executed(piece, directories=True, short_names=short_names)
+            found = host_executed(piece, directories=True, short_names=short_names, globs=globs)
             if found is not None:
                 return found
     return None
 
 
-def _memory_component(component: str, name: str, *, parent: bool) -> bool:
+def _memory_component(component: str, name: str, *, parent: bool, globs: bool = True) -> bool:
     """Whether ``component`` can name ``name`` inside (or, for ``parent``, as) ``.agent``.
 
     A glob counts when it matches; for the directory itself only a glob with a
@@ -289,17 +301,20 @@ def _memory_component(component: str, name: str, *, parent: bool) -> bool:
     if component == name or (short is not None and short.match(component) is not None):
         return True
     if parent:
-        return _could_be(component, name)
-    return bool(_GLOB_CHARS.intersection(component)) and fnmatch.fnmatchcase(name, component)
+        return _could_be(component, name, globs=globs)
+    return (
+        globs and bool(_GLOB_CHARS.intersection(component)) and fnmatch.fnmatchcase(name, component)
+    )
 
 
-def memory_file(path: str, *, directories: bool = False) -> str | None:
+def memory_file(path: str, *, directories: bool = False, globs: bool = True) -> str | None:
     """Return which protected memory file or directory ``path`` lies in, or ``None``.
 
     Args:
         path: A path, relative or absolute; it may contain shell glob characters.
         directories: Also match ``.agent`` itself: moving, deleting or linking the
             directory reaches the protected files.
+        globs: Read glob characters as such (off for program text).
 
     Returns:
         The matched name as the layout spells it (``".agent/notes"``,
@@ -307,41 +322,44 @@ def memory_file(path: str, *, directories: bool = False) -> str | None:
     """
     parts = path_components(path)
     for index, part in enumerate(parts):
-        if not _memory_component(part, _MEMORY_DIR, parent=True):
+        if not _memory_component(part, _MEMORY_DIR, parent=True, globs=globs):
             continue
         if index + 1 == len(parts):
             if directories:
                 return _MEMORY_DIR
             continue
         for name, shown in _MEMORY_PROTECTED:
-            if _memory_component(parts[index + 1], name, parent=False):
+            if _memory_component(parts[index + 1], name, parent=False, globs=globs):
                 return f"{_MEMORY_DIR}/{shown}"
     return None
 
 
-def memory_inbox(path: str, *, directories: bool = False) -> bool:
+def memory_inbox(path: str, *, directories: bool = False, globs: bool = True) -> bool:
     """Whether ``path`` lies in ``.agent/inbox`` (or, with ``directories``, is ``.agent``).
 
     A read of ``.agent`` itself (a recursive search started there) reaches the inbox.
     """
-    return memory_file(path, directories=directories) in (
+    return memory_file(path, directories=directories, globs=globs) in (
         f"{_MEMORY_DIR}/{_MEMORY_INBOX}",
         *((_MEMORY_DIR,) if directories else ()),
     )
 
 
-def memory_file_in_text(text: str) -> str | None:
-    """Return the first protected memory path (or ``.agent`` itself) mentioned in ``text``."""
+def memory_file_in_text(text: str, *, globs: bool = True) -> str | None:
+    """Return the first protected memory path (or ``.agent`` itself) mentioned in ``text``.
+
+    ``globs=False`` for program text (see :func:`host_executed_in_text`).
+    """
     for piece in _pieces(text):
-        found = memory_file(piece, directories=True)
+        found = memory_file(piece, directories=True, globs=globs)
         if found is not None:
             return found
     return None
 
 
-def memory_inbox_in_text(text: str, *, directories: bool = True) -> bool:
+def memory_inbox_in_text(text: str, *, directories: bool = True, globs: bool = True) -> bool:
     """Whether ``text`` mentions ``.agent/inbox`` (or, with ``directories``, ``.agent``)."""
-    return any(memory_inbox(piece, directories=directories) for piece in _pieces(text))
+    return any(memory_inbox(piece, directories=directories, globs=globs) for piece in _pieces(text))
 
 
 def path_pieces(text: str) -> Iterator[str]:

@@ -1505,9 +1505,11 @@ class Agent:
     def _history_tokens(self) -> int:
         return self._provider.count_tokens(self._history.messages, ())
 
-    def _prompt_tokens(self) -> int:
-        """The size of the next prompt as the server is expected to count it."""
+    def _prompt_tokens(self, extra: tuple[Message, ...] = ()) -> int:
+        """The size of the next prompt (plus ``extra``) as the server is expected to count it."""
         estimated = self._prefix_tokens + self._history_tokens()
+        if extra:
+            estimated += self._provider.count_tokens(extra, ())
         sizer = self._deps.sizer
         return estimated if sizer is None else sizer.used_tokens(estimated)
 
@@ -1529,19 +1531,21 @@ class Agent:
             stopped = await self._compact(turn, compactor, "threshold")
             if stopped is not None:
                 return stopped
-        limit = self._budget.prompt_limit
+        budget = self._budget
         tokens = self._prompt_tokens()
-        if tokens <= limit:
+        if budget.fits(tokens):
             return None
-        # Never sent: a server may truncate an over-long prompt without a word.
+        # Never sent: a server may truncate an over-long prompt without a word. The
+        # estimate is calibrated by the sizer, and the margin covers what is left.
         stopped = await self._on_context_overflow(
             turn,
             ContextLengthExceeded(
-                f"the prompt is about {tokens} tokens, the most that fits is {limit}; "
-                "the request was not sent"
+                f"the prompt is about {tokens} tokens, the most that fits is "
+                f"{budget.prompt_limit - budget.prompt_margin} (a margin of "
+                f"{budget.prompt_margin} kept free); the request was not sent"
             ),
         )
-        if stopped is None and self._prompt_tokens() > limit:
+        if stopped is None and not budget.fits(self._prompt_tokens()):
             return self._overflow_end(" and is still too large after compaction")
         return stopped
 
@@ -2141,10 +2145,19 @@ class Agent:
         and its tokens are added to the turn in progress.
 
         Raises:
+            ContextLengthExceeded: The request would not fit the window (with the
+                prompt margin and its output limit); it is not sent.
             ProviderError: The request failed.
             DeadlineExceeded: No answer within ``HANDOFF_TIMEOUT_S``.
         """
-        messages = (*self.request_messages(), UserMessage.from_text(prompt))
+        question = UserMessage.from_text(prompt)
+        tokens = self._prompt_tokens((question,))
+        if not self._budget.fits(tokens, HANDOFF_MAX_OUTPUT_TOKENS):
+            raise ContextLengthExceeded(
+                f"the handoff request would be about {tokens} tokens, more than fits with "
+                f"its output limit and a margin of {self._budget.prompt_margin}; it was not sent"
+            )
+        messages = (*self.request_messages(), question)
         settings = StreamSettings(
             max_output_tokens=HANDOFF_MAX_OUTPUT_TOKENS,
             thinking=ThinkingEffort.OFF,

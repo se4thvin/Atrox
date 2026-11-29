@@ -5,8 +5,14 @@ lists (which files were changed, what was installed, where the todo list stands)
 These are read from the tool calls in the history instead and put next to the
 summary when the history is rebuilt:
 
-* **files changed** and **files read**: the ``path`` argument of successful
-  ``write`` / ``edit`` and ``read`` calls;
+* **files changed**: the ``path`` argument of successful ``write`` / ``edit``
+  calls;
+* **files already inspected**: the ``path`` of successful ``read`` calls, with
+  the note a mask stub keeps (:func:`atrox.context.masking.output_note`: the lines
+  shown and an outline with line numbers), and files a successful shell command
+  printed (``cat``, ``head``, ``tail``, ``nl``, ``sed -n``). After a compaction a
+  model that is not told what it has already read reads everything again; with
+  the list and the outlines it can page to what it needs;
 * **packages installed**: parsed from successful shell commands
   (``pip install``, ``uv add``, ``apt-get install``, ``npm install``, ...);
 * **todo list**: the list of the last successful ``todo`` call;
@@ -32,13 +38,25 @@ from atrox.context.masking import (
     ToolOutputLedger,
     call_label,
     output_facts,
+    output_note,
 )
 from atrox.core import AssistantMessage, Message, ToolCallPart, ToolMessage
 
-__all__ = ["FactRules", "HarnessFacts", "extract_facts", "installed_packages"]
+__all__ = ["FactRules", "HarnessFacts", "extract_facts", "installed_packages", "printed_files"]
 
 _CHANGED_TITLE: Final[str] = "Files changed (written or edited), most recent last:"
-_READ_TITLE: Final[str] = "Files read, most recent last:"
+_READ_TITLE: Final[str] = (
+    "Files already inspected, most recent last (path | what was seen). Do not read them "
+    "again in full: read only the lines you need (read with offset and limit, or grep):"
+)
+# The title before #81; still read back from the handoff of an older session.
+_OLD_READ_TITLE: Final[str] = "Files read, most recent last:"
+_NOTE_SEPARATOR: Final[str] = " | "
+# Programs that print the files they are given, and their options that take a value.
+_PRINTERS: Final[frozenset[str]] = frozenset({"cat", "head", "tail", "nl", "less", "more", "sed"})
+_PRINTER_VALUE_FLAGS: Final[frozenset[str]] = frozenset({"-n", "-c", "--lines", "--bytes"})
+# Paths that are not workspace files: spilled outputs (listed separately), devices.
+_NOT_INSPECTED: Final[tuple[str, ...]] = ("/dev/", "/proc/", ".agent/logs/")
 _PACKAGES_TITLE: Final[str] = "Packages installed:"
 _TODOS_TITLE: Final[str] = "Todo list (as last set with the todo tool):"
 _OUTPUTS_TITLE: Final[str] = (
@@ -170,7 +188,7 @@ class FactRules:
         path_keys: Argument names that hold the path.
         command_keys: Argument names that hold the command line.
         max_files_changed: Most changed files listed.
-        max_files_read: Most read files listed.
+        max_files_read: Most inspected files listed.
         max_packages: Most packages listed.
         max_todos: Most todo items listed.
         max_outputs: Most saved outputs listed.
@@ -183,7 +201,7 @@ class FactRules:
     path_keys: tuple[str, ...] = ("path", "file_path")
     command_keys: tuple[str, ...] = ("command", "cmd")
     max_files_changed: int = 60
-    max_files_read: int = 20
+    max_files_read: int = 30
     max_packages: int = 80
     max_todos: int = 30
     max_outputs: int = 12
@@ -196,6 +214,28 @@ def _latest(items: Iterable[str], most: int) -> tuple[str, ...]:
         ordered.pop(item, None)
         ordered[item] = None
     kept = tuple(ordered)
+    return kept[-most:] if most > 0 else ()
+
+
+def _path_of(entry: str) -> str:
+    """The path of a ``path | note`` entry."""
+    return entry.split(_NOTE_SEPARATOR, 1)[0]
+
+
+def _latest_files(items: Iterable[str], most: int) -> tuple[str, ...]:
+    """Like :func:`_latest`, but one entry per path: the newest, with its note.
+
+    An entry without a note does not replace the note of an earlier one for the
+    same path (a ``cat`` after a ``read`` keeps the outline).
+    """
+    ordered: dict[str, str] = {}
+    for item in items:
+        path = _path_of(item)
+        earlier = ordered.pop(path, None)
+        if earlier is not None and _NOTE_SEPARATOR not in item:
+            item = earlier  # noqa: PLW2901 - the earlier entry keeps its note
+        ordered[path] = item
+    kept = tuple(ordered.values())
     return kept[-most:] if most > 0 else ()
 
 
@@ -214,7 +254,9 @@ class HarnessFacts:
 
     Attributes:
         files_changed: Paths written or edited, most recent last.
-        files_read: Paths read and not changed, most recent last.
+        files_read: Files inspected and not changed, most recent last, as
+            ``path`` or ``path | note`` (what the harness kept of the output:
+            lines shown and an outline).
         packages: Installed packages as ``manager: package``, in install order.
         todos: The task list, one rendered item per entry (``[x] text``).
         outputs: Saved tool outputs as ``path (tool and arguments)``, most
@@ -242,13 +284,14 @@ class HarnessFacts:
         """
         rules = rules if rules is not None else FactRules()
         changed = _latest((*self.files_changed, *newer.files_changed), rules.max_files_changed)
+        written = set(changed)
         return HarnessFacts(
             files_changed=changed,
-            files_read=_latest(
+            files_read=_latest_files(
                 (
-                    path
-                    for path in (*self.files_read, *newer.files_read)
-                    if path not in set(changed)
+                    entry
+                    for entry in (*self.files_read, *newer.files_read)
+                    if _path_of(entry) not in written
                 ),
                 rules.max_files_read,
             ),
@@ -289,9 +332,11 @@ class HarnessFacts:
         Lines that are not a known title or an item under one are ignored, so a
         damaged block gives fewer facts, never an error.
         """
+        read: list[str] = []
         lists: dict[str, list[str]] = {
             _CHANGED_TITLE: [],
-            _READ_TITLE: [],
+            _READ_TITLE: read,
+            _OLD_READ_TITLE: read,
             _PACKAGES_TITLE: [],
             _TODOS_TITLE: [],
             _OUTPUTS_TITLE: [],
@@ -347,6 +392,56 @@ def _packages_of(words: Sequence[str], installer: _Installer) -> list[str]:
     return found
 
 
+def _commands(command: str) -> Iterable[list[str]]:
+    """The words of each command of a line, without wrappers and assignments in front."""
+    for segment in _SEPARATOR.split(command):
+        words = _words(segment)
+        while words and (words[0] in _WRAPPERS or _ASSIGNMENT.fullmatch(words[0])):
+            words = words[1:]
+        if words:
+            words[0] = words[0].rsplit("/", 1)[-1]
+            yield words
+
+
+def printed_files(command: str) -> tuple[str, ...]:
+    """Return the files a shell command line prints: ``cat a.py``, ``sed -n 1,80p b.py``.
+
+    Only ``cat``, ``head``, ``tail``, ``nl``, ``less``, ``more`` and ``sed -n``
+    count; option values, redirections, devices and the spilled outputs under
+    ``.agent/logs/`` are left out. Words with shell expansions are skipped.
+    """
+    found: list[str] = []
+    for words in _commands(command):
+        name, args = words[0], words[1:]
+        if name not in _PRINTERS or (name == "sed" and "-n" not in args):
+            continue
+        script_pending = name == "sed"
+        index = 0
+        while index < len(args):
+            word = args[index]
+            index += 1
+            if _REDIRECT.fullmatch(word):
+                break
+            if word in _PRINTER_VALUE_FLAGS and name != "sed":
+                index += 1
+                continue
+            if name == "sed" and word in ("-e", "--expression", "-f", "--file"):
+                index += 1
+                script_pending = False
+                continue
+            if word.startswith(("-", "+")):
+                continue
+            if script_pending:
+                script_pending = False  # sed's script: `1,80p`
+                continue
+            if any(char in word for char in "$`*?[{") or any(
+                marker in word for marker in _NOT_INSPECTED
+            ):
+                continue
+            found.append(word)
+    return tuple(dict.fromkeys(found))
+
+
 def installed_packages(command: str) -> tuple[str, ...]:
     """Return what a shell command line installs, as ``manager: package`` entries.
 
@@ -362,13 +457,7 @@ def installed_packages(command: str) -> tuple[str, ...]:
         The entries in the order they appear; empty if nothing is installed.
     """
     entries: list[str] = []
-    for segment in _SEPARATOR.split(command):
-        words = _words(segment)
-        while words and (words[0] in _WRAPPERS or _ASSIGNMENT.fullmatch(words[0])):
-            words = words[1:]
-        if not words:
-            continue
-        words[0] = words[0].rsplit("/", 1)[-1]
+    for words in _commands(command):
         for installer in _INSTALLERS:
             program = next(
                 (p for p in installer.program if tuple(words[: len(p)]) == p),
@@ -436,12 +525,18 @@ def extract_facts(
     rules = rules if rules is not None else FactRules()
     outputs: list[str] = []
     successful: list[ToolCallPart] = []
+    notes: dict[str, str] = {}
     for message, call in _answered_calls(messages):
         facts = output_facts(message, call, ledger=ledger, shell_tools=rules.shell_tools)
         if facts.spill_path is not None:
             outputs.append(f"{facts.spill_path} ({call_label(call)})")
         if not message.is_error and facts.exit_code in (None, 0):
             successful.append(call)
+            note = facts.note or output_note(
+                call, message.text, shell_tools=rules.shell_tools, read_tools=rules.read_tools
+            )
+            if note and call.name in rules.read_tools:
+                notes[call.id] = note
     paths = {
         call.id: _argument(call, rules.path_keys)
         for call in successful
@@ -461,9 +556,9 @@ def extract_facts(
                 if call.name in rules.write_tools and (path := paths[call.id]) is not None
             ),
             files_read=tuple(
-                path
+                entry
                 for call in successful
-                if call.name in rules.read_tools and (path := paths[call.id]) is not None
+                for entry in _inspected(call, paths.get(call.id), notes.get(call.id), rules)
             ),
             packages=tuple(
                 package
@@ -477,6 +572,20 @@ def extract_facts(
         ),
         rules,
     )
+
+
+def _inspected(
+    call: ToolCallPart, path: str | None, note: str | None, rules: FactRules
+) -> tuple[str, ...]:
+    """The ``path`` or ``path | note`` entries a successful call adds to the files inspected."""
+    if call.name in rules.read_tools:
+        if path is None:
+            return ()
+        return (f"{path}{_NOTE_SEPARATOR}{note}" if note else path,)
+    if call.name in rules.shell_tools:
+        command = _argument(call, rules.command_keys)
+        return printed_files(command) if command is not None else ()
+    return ()
 
 
 def _answered_calls(messages: Sequence[Message]) -> list[tuple[ToolMessage, ToolCallPart]]:

@@ -248,8 +248,8 @@ def test_no_masking_below_the_threshold() -> None:
     history = session(12)
     tokens = count(history)
 
-    # 60 % of the budget is just above the history.
-    assert bench.manager.mask(history, tokens, tokens * 10 // 6 + 10) is None
+    # 50 % of the budget is just above the history.
+    assert bench.manager.mask(history, tokens, tokens * 2 + 10) is None
 
 
 def test_no_masking_if_it_frees_too_little() -> None:
@@ -272,7 +272,9 @@ def test_masking_happens_at_the_threshold_when_it_frees_enough() -> None:
     outcome = bench.manager.mask(history, tokens, budget)
 
     assert outcome is not None
-    assert outcome.masked_results == 24
+    # 30 results: the last six are more than the 6K kept for recent results, so
+    # only the newest five stay.
+    assert outcome.masked_results == 25
     assert (
         bench.manager.used_tokens(outcome.freed_tokens)
         >= bench.manager.budget(budget).mask_min_freed
@@ -284,9 +286,11 @@ def test_masking_happens_at_the_threshold_when_it_frees_enough() -> None:
 def test_the_minimum_gain_is_respected_exactly() -> None:
     history = session(30, output_lines=120)
     tokens = count(history)
-    freed = mask_tool_results(history, count=count).freed_tokens
     budget = 33_000
-    assert tokens >= budget * 6 // 10
+    # The manager keeps the recent results that fit the (here unscaled) 6K.
+    policy = MaskPolicy(keep_recent_tokens=6_000)
+    freed = mask_tool_results(history, count=count, policy=policy).freed_tokens
+    assert tokens >= budget // 2
 
     enough = make_bench(config=ContextConfig(mask_min_freed_tokens=freed))
     too_much = make_bench(config=ContextConfig(mask_min_freed_tokens=freed + 1))
@@ -298,11 +302,11 @@ def test_the_minimum_gain_is_respected_exactly() -> None:
 def test_server_reported_usage_moves_the_threshold() -> None:
     history = session(30, output_lines=120)
     tokens = count(history)
-    budget = tokens * 2  # 50 % by the estimate: not due
+    budget = tokens * 5 // 2  # 40 % by the estimate: not due
 
     bench = make_bench(config=ContextConfig(mask_min_freed_tokens=0))
     assert bench.manager.mask(history, tokens, budget) is None
-    # The server counts 1.5 times what the harness estimates: now it is 75 %.
+    # The server counts 1.5 times what the harness estimates: now it is 60 %.
     bench.report(estimated=10_000, reported=15_000)
     assert bench.manager.mask(history, tokens, budget) is not None
 
@@ -358,9 +362,9 @@ def test_masking_must_free_the_configured_fraction_of_the_budget() -> None:
     assert half.manager.budget(tokens).mask_min_freed == tokens // 2
     assert half.manager.mask(history, tokens, tokens) is not None
     assert most.manager.mask(history, tokens, tokens) is None
-    # The default is a quarter of the history budget, or the scaled 8K if that is more.
+    # The default is 18 % of the history budget, or the scaled 5K if that is more.
     default = make_bench().manager.budget(20_000)
-    assert default.mask_min_freed == 5_000 > 8_000 * 20_000 // 33_000
+    assert default.mask_min_freed == 3_600 > 5_000 * 20_000 // 33_000
 
 
 def test_no_second_masking_within_the_minimum_number_of_requests() -> None:
