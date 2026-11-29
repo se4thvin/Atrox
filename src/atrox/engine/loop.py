@@ -91,7 +91,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Final, Literal, TypeVar
 
-from atrox.context import OutputPipeline
+from atrox.context import ContextBudget, OutputPipeline
 from atrox.core import (
     AssistantContentPart,
     AssistantMessage,
@@ -124,6 +124,8 @@ from atrox.engine.compaction import (
     CompactionResult,
     CompactionTrigger,
     Compactor,
+    HistorySizer,
+    Masker,
 )
 from atrox.engine.dispatch import (
     CANCELLED_TEXT,
@@ -155,6 +157,7 @@ from atrox.events import (
     CompactionFailed,
     CompactionStarted,
     ContextBudgetUpdated,
+    ContextMaskApplied,
     ErrorEvent,
     Event,
     EventBus,
@@ -257,6 +260,11 @@ class AgentDeps:
         approval: Decides whether tool calls may run; ``None`` allows everything.
         compactor: Shrinks a history that no longer fits (the hook described in
             ``atrox.engine.compaction``); ``None`` means an overflow ends the turn.
+        masker: Replaces old tool results by stubs (same module); ``None`` means
+            tool results stay as they are until a compaction.
+        sizer: Scales token estimates by server-reported usage for the check
+            that no over-long prompt is sent (same module); ``None`` means
+            the estimates are used as they are.
         verify: Tracks edits that were not checked; ``None`` uses the default
             (after ``edit``/``write``, a ``bash`` call or a ``read`` of the file).
         verbatim_tools: Tools whose output the pipeline must not clean.
@@ -274,6 +282,8 @@ class AgentDeps:
     profile: ModelProfile | None = None
     approval: ApprovalGate | None = None
     compactor: Compactor | None = None
+    masker: Masker | None = None
+    sizer: HistorySizer | None = None
     verify: VerifyTracker | None = None
     verbatim_tools: frozenset[str] = DEFAULT_VERBATIM_TOOLS
 
@@ -488,6 +498,9 @@ class Agent:
         self._turn: _Turn | None = None
         self._prefix_tokens: Final[int] = self._provider.count_tokens(
             (self.prefix.system,), self._tools
+        )
+        self._budget: Final[ContextBudget] = ContextBudget.from_config(
+            deps.context, prefix_tokens=self._prefix_tokens
         )
         # Set to "off" for the session when the server refuses a constrained request.
         self._constrained_retry: Literal["off", "response_format"] = _constrained_mode(
@@ -1019,23 +1032,85 @@ class Agent:
     # --- compaction hook (atrox.engine.compaction) --------------------------------------
 
     def _history_budget(self) -> int:
-        context = self._deps.context
-        return max(0, context.window_tokens - context.output_reserve - self._prefix_tokens)
+        return self._budget.history_tokens
+
+    def _history_tokens(self) -> int:
+        return self._provider.count_tokens(self._history.messages, ())
+
+    def _prompt_tokens(self) -> int:
+        """The size of the next prompt as the server is expected to count it."""
+        estimated = self._prefix_tokens + self._history_tokens()
+        sizer = self._deps.sizer
+        return estimated if sizer is None else sizer.used_tokens(estimated)
 
     async def _compact_if_due(self, turn: _Turn) -> _End | None:
-        """At the safe point: compact when the compactor says the history is too big.
+        """At the safe point: mask, compact if due, and refuse to send an overflow.
 
         Returns:
             The end of the turn if compaction was interrupted or ran into the time
-            cap; ``None`` otherwise (compacted, failed harmlessly, or not due).
+            cap, or if the history does not fit the window and could not be made
+            to; ``None`` otherwise (compacted, failed harmlessly, or not due).
         """
+        self._mask_if_due()
         compactor = self._deps.compactor
-        if compactor is None or turn.compaction_failures >= _MAX_COMPACTION_FAILURES:
+        if (
+            compactor is not None
+            and turn.compaction_failures < _MAX_COMPACTION_FAILURES
+            and compactor.due(self._history_tokens(), self._history_budget())
+        ):
+            stopped = await self._compact(turn, compactor, "threshold")
+            if stopped is not None:
+                return stopped
+        limit = self._budget.prompt_limit
+        tokens = self._prompt_tokens()
+        if tokens <= limit:
             return None
-        tokens = self._provider.count_tokens(self._history.messages, ())
-        if not compactor.due(tokens, self._history_budget()):
-            return None
-        return await self._compact(turn, compactor, "threshold")
+        # Never sent: a server may truncate an over-long prompt without a word.
+        stopped = await self._on_context_overflow(
+            turn,
+            ContextLengthExceeded(
+                f"the prompt is about {tokens} tokens, the most that fits is {limit}; "
+                "the request was not sent"
+            ),
+        )
+        if stopped is None and self._prompt_tokens() > limit:
+            return self._overflow_end(" and is still too large after compaction")
+        return stopped
+
+    def _mask_if_due(self) -> None:
+        """At the safe point: let the masker replace old tool results by stubs."""
+        masker = self._deps.masker
+        if masker is None:
+            return
+        history = self._history.messages
+        before = self._provider.count_tokens(history, ())
+        try:
+            result = masker.mask(history, before, self._history_budget())
+        except Exception as exc:
+            # A boundary like the compactor: reported, and the turn goes on.
+            self._publish_error("context.mask_failed", exc)
+            return
+        if result is None:
+            return
+        messages = tuple(result.messages)
+        if len(messages) != len(history) or open_tool_calls(messages):
+            self._publish(
+                WarningEvent(
+                    code="context.mask_rejected",
+                    message="the masked history is not valid; the history was left as it was",
+                )
+            )
+            return
+        self._history.replace(messages)
+        if self._log is not None:
+            self._log.append_compaction(messages)
+        self._publish(
+            ContextMaskApplied(
+                masked_results=result.masked_results,
+                tokens_before=before,
+                tokens_after=self._provider.count_tokens(messages, ()),
+            )
+        )
 
     async def _on_context_overflow(self, turn: _Turn, exc: ContextLengthExceeded) -> _End | None:
         """Handle a request that no longer fits the context window.
@@ -1054,16 +1129,18 @@ class Agent:
                 return stopped
             if turn.compaction_failures == 0:
                 return None
+        return self._overflow_end(
+            " and could not be compacted"
+            if compactor is not None
+            else "; start a new session or fork this one from an earlier message"
+        )
+
+    def _overflow_end(self, why: str) -> _End:
         return _End(
             "context_overflow",
             LoopState.FAILED,
             "the conversation no longer fits the model's context window "
-            f"({self._deps.context.window_tokens} tokens configured)"
-            + (
-                " and could not be compacted"
-                if compactor is not None
-                else "; start a new session or fork this one from an earlier message"
-            ),
+            f"({self._deps.context.window_tokens} tokens configured){why}",
         )
 
     async def _compact(

@@ -93,7 +93,7 @@ Budget for a 49K window (scaled by profile): frozen prefix (system + tools + AGE
 - Cap at ~2K tokens (head ~600 / tail ~1,200) with a footer: path + how to page it. On non-zero exit, pull error lines from the cut middle.
 - System prompt tells the agent to install quietly (`pip -q`, `apt-get -qq`).
 
-**Tier 1 — at 60% of history, only if it frees ≥ 8K**
+**Tier 1 — at 60% of history, only if it frees ≥ 8K and ≥ 25% of the history budget, at most once per 10 model requests**
 - In one batch, replace tool results older than the last 6 with a one-line stub (`[output of <cmd>: 312 lines, exit 0 → .agent/logs/out/123.log]`). Calls, reasoning and recent errors stay.
 
 **Tier 2 — at 80%, or on a context-exceeded error**

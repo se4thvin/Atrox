@@ -12,7 +12,7 @@ uv run mypy src tests
 uv run lint-imports           # layer + cycle rules
 ```
 
-Integration tests are skipped unless enabled: `uv run pytest --run-docker` (needs Docker; or `ATROX_RUN_DOCKER=1`) and `uv run pytest --run-llm` (needs an OpenAI-compatible server at `ATROX_TEST_BASE_URL`, default `http://localhost:1234/v1`; optional `ATROX_TEST_MODEL` and `ATROX_TEST_CONTEXT_TOKENS`; or `ATROX_RUN_LLM=1`) and `uv run pytest --run-anthropic` (calls the Claude API and costs money; needs `ANTHROPIC_API_KEY`; optional `ATROX_TEST_ANTHROPIC_MODEL`, default `claude-haiku-5-5`; or `ATROX_RUN_ANTHROPIC=1`). Add `-m docker` / `-m llm` / `-m anthropic` to run only those tests.
+Integration tests are skipped unless enabled: `uv run pytest --run-docker` (needs Docker; or `ATROX_RUN_DOCKER=1`) and `uv run pytest --run-llm` (needs an OpenAI-compatible server at `ATROX_TEST_BASE_URL`, default `http://localhost:1234/v1`; optional `ATROX_TEST_MODEL` and `ATROX_TEST_CONTEXT_TOKENS`; or `ATROX_RUN_LLM=1`) and `uv run pytest --run-anthropic` (calls the Claude API and costs money; needs `ANTHROPIC_API_KEY`; optional `ATROX_TEST_ANTHROPIC_MODEL`, default `claude-haiku-5-5`; or `ATROX_RUN_ANTHROPIC=1`). Add `-m docker` / `-m llm` / `-m anthropic` to run only those tests. The compaction end-to-end test (`tests/engine/test_engine_compaction_llm.py`, a few minutes on a local model) needs at least 14K tokens of context loaded; run it with `-s` to see its cache figures. LM Studio reports no cached tokens, so measure prompt-cache reuse against llama-server.
 
 ## Workflow
 

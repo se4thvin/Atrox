@@ -25,13 +25,14 @@ Design notes:
   ``ToolContentPart`` unions later without changing stored data.
 """
 
-from typing import Annotated, Any, Literal, TypeAlias
+from typing import Annotated, Any, Final, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from atrox.core.ids import ToolCallId
 
 __all__ = [
+    "SYSTEM_NOTE_PREFIX",
     "AssistantContentPart",
     "AssistantMessage",
     "Message",
@@ -47,6 +48,15 @@ __all__ = [
     "UserContentPart",
     "UserMessage",
 ]
+
+
+SYSTEM_NOTE_PREFIX: Final[str] = "[system note] "
+"""Starts every message the harness writes into the conversation on its own.
+
+Such a note is a user message (a system message in the middle of a conversation
+breaks chat templates); the prefix is how the model, and the harness when it
+reads a history back, tell it from what the user said.
+"""
 
 
 class _Frozen(BaseModel):
