@@ -31,6 +31,7 @@ from atrox import __version__
 from atrox.app import AppPaths
 from atrox.cli.args import Invocation
 from atrox.cli.console import Console
+from atrox.cli.headless import headless_config
 from atrox.cli.runtime import Runtime, load_settings
 from atrox.core import AtroxConfig, AtroxError, Clock, ConfigError, SystemClock
 from atrox.core.fsutil import atomic_write_text
@@ -95,7 +96,9 @@ async def eval_run(invocation: Invocation, runtime: Runtime, console: Console) -
         wiring.clock if wiring is not None and wiring.clock is not None else SystemClock()
     )
     try:
-        config = load_settings(invocation, runtime).loaded.config
+        # Nobody can be asked during an evaluation: the same permission mode as
+        # `atrox -p` (accept-edits unless the user chose one).
+        config = headless_config(load_settings(invocation, runtime).loaded)
         tasks = load_tasks(
             cwd / (invocation.tasks_dir or DEFAULT_TASKS_DIR),
             suites=invocation.suites,
