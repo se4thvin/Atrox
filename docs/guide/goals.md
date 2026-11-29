@@ -65,8 +65,9 @@ created goal_01M8MAXS6VMX5PMYJSWCRNFRZK: Make tests/test_calc.py pass by fixing 
 start it with `atrox goal start goal_01M8MAXS6VMX5PMYJSWCRNFRZK`
 ```
 
-Run it. Nobody answers questions during a goal, so start it in `accept-edits` mode
-if its sessions should edit files:
+Run it from the command line (or with `/goal start` in the [TUI](#from-the-terminal-ui)).
+From the command line nobody answers questions, so start it in `accept-edits` mode if
+its sessions should edit files:
 
 ```bash
 atrox goal start --permission-mode accept-edits goal_01M8MAXS
@@ -177,15 +178,33 @@ until a timer or a background job; the supervisor wakes it.
 
 ## From the terminal UI
 
-`/goal` lists the goals; `/goal new OBJECTIVE [--verify PATH]`, `/goal status ID`,
-`/goal pause ID`, `/goal cancel ID`, `/goal wake ID` and `/goal confirm ID` work as
-their CLI counterparts. `/goal start ID` and `/goal resume ID` prepare the goal and
-tell you to run `atrox goal resume ID` in a terminal of its own: two sessions writing
-the same workspace's memory at once would undo each other's writes. Leave the TUI
-session idle while the goal works.
+| Command | Effect |
+|---|---|
+| `/goal` | list the goals and where they stand |
+| `/goal status ID` | one goal in detail |
+| `/goal new OBJECTIVE [--verify PATH]` | define a goal (a draft) |
+| `/goal start ID` | start a draft and supervise it in the TUI |
+| `/goal resume ID [MESSAGE]` | carry on after a pause or a block, with a note for the next session, supervised in the TUI |
+| `/goal watch ID` | follow a goal another process supervises |
+| `/goal pause ID`, `/goal cancel ID` | pause or cancel (its supervisor is asked) |
+| `/goal wake ID` | wake a sleeping or waiting goal now |
+| `/goal extend ID [--sessions N] [--tokens N] [--time DURATION]` | raise the budget of a goal that ran out of one |
+| `/goal confirm ID` | complete a goal that has no verifier |
 
-<!-- TODO(#73): supervising inside the TUI (live panel, approvals from goal sessions,
-     read-only chat while a goal runs) is in review; update this section when it lands. -->
+`/goal start` and `/goal resume` run the supervisor inside the TUI, with a live panel
+above the prompt: state, sessions, tokens and time left, what a sleeping goal waits
+for, the reason for a block, taint, and the last verifier verdict with the tail of
+its output. Approval requests of the goal's work sessions appear as ordinary cards,
+marked with the goal, so in the TUI a person *can* answer them.
+
+**One writer per workspace.** While a goal runs, the chat is read-only: sending a
+message, `/continue`, `/undo`, `/rewind`, `/compact`, `/trust` and plugin commands
+are refused with a notice; commands that only read still work. Only one goal per
+workspace can be active at a time. If another process (an `atrox goal resume` in
+another terminal) already supervises the goal, the TUI follows it instead of
+starting a second supervisor, and it picks up a goal started elsewhere on its own.
+Closing the TUI pauses a goal it supervises (resume it later with `/goal resume` or
+`atrox goal resume`); a goal it only follows keeps running.
 
 ## Writing a good verifier
 
@@ -211,7 +230,9 @@ Details: [SECURITY.md](../SECURITY.md#other-limits-worth-knowing) and
 ## Safety
 
 A goal's sessions are ordinary sessions with your configuration, rules, mode, trust
-and guardrails. Nobody is at the keyboard, so questions are answered as in a headless
-run: denied, unless `permissions.unattended = "allow"`. Taint is sticky for the goal:
+and guardrails. Supervised from the command line, nobody is at the keyboard, so
+questions are answered as in a headless run: denied, unless
+`permissions.unattended = "allow"`. Supervised in the TUI, they are put to you as
+approval cards. Taint is sticky for the goal:
 once one of its sessions is tainted, every later session starts tainted. Do not chat
 in another session of the same workspace while a supervisor works.

@@ -117,6 +117,9 @@ safety layer, the extension ecosystem, the terminal UI, evals and goals.
   completes only when its approved `verify.sh` passes in a fresh container, with
   `--pin` hash checks for files the agent must not change (#72).
 - Background jobs, `sleep` and `wait_for_job`, and waking (#77).
+- Goals supervised inside the TUI: `/goal start | resume` with a live status panel,
+  approval cards from the goal's sessions, `/goal watch` and `/goal extend`, one
+  writer and one active goal per workspace (#88).
 
 **Packaging and docs**
 
@@ -137,8 +140,6 @@ safety layer, the extension ecosystem, the terminal UI, evals and goals.
   long-horizon evals are in progress (#81).
 - Multi-day operation (model-server watchdog and restart, crash resume, log
   rotation) is in progress (#31).
-- Goals are supervised from a terminal (`atrox goal start | resume`); supervising
-  inside the TUI is in progress (#73).
 - On Docker Desktop for Windows, a very long ATROX home path (around 190
   characters) makes the goal verifier's single-file bind mount fail with
   `Input/output error`. The default `~/.atrox` is not affected.

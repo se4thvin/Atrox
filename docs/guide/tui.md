@@ -52,7 +52,7 @@ An interrupted turn stays in the session; `/continue` carries it on.
 | `/sessions [resume ID \| fork [ID]]` | list this project's sessions; resume or fork one |
 | `/mode [default \| accept-edits \| plan]` | show or set what runs without asking |
 | `/guardrails [on \| off]` | show or turn the guardrails master switch |
-| `/goal ...` | long-horizon goals: list, define, start, pause, resume, cancel (see [Goals](goals.md#from-the-terminal-ui)) |
+| `/goal ...` | long-horizon goals: define, supervise here, watch, pause, wake, extend (see [Goals](goals.md#from-the-terminal-ui)) |
 | `/continue` | carry on with a turn that was interrupted |
 | `/theme [dark \| light]` | switch the colours |
 | `/clear` | clear the screen (the conversation itself is kept) |
