@@ -11,10 +11,14 @@ Every path a tool receives goes through two steps:
    real location is outside the real workspace root is refused. The tool then works
    on the *resolved* path, so a link is never followed again later.
 
-The command needs a POSIX ``sh`` and GNU coreutils in the sandbox. The sandbox image
-has both; so does a Linux host. A link swapped in between the check and the use is
-not detected: the model already has a shell in the same sandbox, so that race gives
-it nothing new.
+The command needs a POSIX ``sh`` and GNU coreutils (``realpath -m``, ``stat -c``) in
+the sandbox. The sandbox image has both. With a host backend that means: Linux and
+WSL are supported, macOS works only with GNU coreutils first on ``PATH``
+(best-effort), and native Windows is not supported. When they are missing the tool
+call fails with :data:`MISSING_POSIX_TOOLS`, not with a confusing path error.
+
+A link swapped in between the check and the use is not detected: the model already
+has a shell in the same sandbox, so that race gives it nothing new.
 """
 
 import posixpath
@@ -22,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Final, Literal
 
+from atrox.core.errors import SandboxError
 from atrox.tools.base import (
     ERROR_INVALID_ARGUMENTS,
     ERROR_OUTSIDE_WORKSPACE,
@@ -31,6 +36,7 @@ from atrox.tools.base import (
 )
 
 __all__ = [
+    "MISSING_POSIX_TOOLS",
     "PROBE_SCRIPT",
     "PathKind",
     "ResolvedPath",
@@ -53,6 +59,21 @@ exit 0
 
 _KINDS: Final[dict[str, PathKind]] = {"d": "dir", "f": "file", "o": "other", "m": "missing"}
 _PROBE_FIELDS: Final[int] = 4
+_NOT_RUNNABLE: Final[frozenset[int]] = frozenset({126, 127})
+_TOOL_PROBLEMS: Final[tuple[str, ...]] = (
+    "not found",
+    "illegal option",
+    "invalid option",
+    "unrecognized option",
+)
+
+MISSING_POSIX_TOOLS: Final[str] = (
+    "Sandbox error: the file and search tools need a POSIX shell (sh) with GNU "
+    "coreutils (realpath, stat) in the sandbox, and they are missing or "
+    "incompatible there. Supported: the Docker sandbox, Linux and WSL hosts. Not "
+    "supported: native Windows hosts. Until this is fixed, work through bash."
+)
+"""The error shown when the sandbox cannot run the path check."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,20 +141,25 @@ async def resolve_path(ctx: ToolContext, path: str) -> ResolvedPath:
     """
     root = ctx.workspace_root
     display = str(normalize_path(path, root).relative_to(root))
-    result = await ctx.backend.run(
-        ["sh", "-c", PROBE_SCRIPT, "atrox-probe", f"./{display}"],
-        timeout_s=ctx.limits.helper_timeout_s,
-    )
+    try:
+        result = await ctx.backend.run(
+            ["sh", "-c", PROBE_SCRIPT, "atrox-probe", f"./{display}"],
+            timeout_s=ctx.limits.helper_timeout_s,
+        )
+    except SandboxError as exc:
+        # A host backend cannot start a program that does not exist.
+        if "cannot start 'sh'" in str(exc):
+            raise ToolFailure(MISSING_POSIX_TOOLS, ERROR_SANDBOX) from exc
+        raise
     if not result.ok:
         detail = result.stderr_text.strip() or f"exit code {result.exit_code}"
+        lowered = detail.lower()
+        if result.exit_code in _NOT_RUNNABLE or any(p in lowered for p in _TOOL_PROBLEMS):
+            raise ToolFailure(MISSING_POSIX_TOOLS, ERROR_SANDBOX)
         raise ToolFailure(f"cannot resolve {display!r}: {detail}", ERROR_INVALID_ARGUMENTS)
     fields = result.stdout.split(b"\0")
     if len(fields) != _PROBE_FIELDS or fields[2].decode("ascii", "replace") not in _KINDS:
-        raise ToolFailure(
-            "Sandbox error: the path check returned unexpected output "
-            "(it needs sh and GNU coreutils in the sandbox)",
-            ERROR_SANDBOX,
-        )
+        raise ToolFailure(MISSING_POSIX_TOOLS, ERROR_SANDBOX)
     real_root = PurePosixPath(fields[0].decode("utf-8", "surrogateescape"))
     real_path = PurePosixPath(fields[1].decode("utf-8", "surrogateescape"))
     if real_path != real_root and real_root not in real_path.parents:

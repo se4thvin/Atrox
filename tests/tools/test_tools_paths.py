@@ -4,18 +4,20 @@ from pathlib import PurePosixPath
 
 import pytest
 
-from atrox.sandbox import WORKSPACE_ROOT
+from atrox.core import SandboxError
+from atrox.sandbox import WORKSPACE_ROOT, ExecResult
 from atrox.sandbox.fake import fake_result
 from atrox.tools import (
     ERROR_INVALID_ARGUMENTS,
     ERROR_OUTSIDE_WORKSPACE,
+    ERROR_SANDBOX,
     TODO_FILE,
     ToolContext,
     ToolFailure,
     builtin_tools,
     default_registry,
 )
-from atrox.tools._paths import normalize_path, resolve_path
+from atrox.tools._paths import MISSING_POSIX_TOOLS, normalize_path, resolve_path
 from atrox.tools.testing import FakeSandbox
 
 pytest_plugins = ("tool_fixtures",)
@@ -140,3 +142,34 @@ def test_touches_paths_honours_another_workspace_root() -> None:
         if tool.spec.name in ("read", "edit", "write", "grep", "glob"):
             assert tool.touches_paths({"path": "/srv/project/a", "pattern": "x"}, root) == ["a"]
             assert tool.touches_paths({"path": "/workspace/a", "pattern": "x"}, root) == []
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        SandboxError("cannot start 'sh': [WinError 2] The system cannot find the file"),
+        fake_result(stderr="sh: 1: realpath: not found", exit_code=3),
+        fake_result(
+            stderr="realpath: illegal option -- z\nusage: realpath [-q] [path ...]", exit_code=3
+        ),
+        fake_result(stderr="exec: sh: executable file not found", exit_code=127),
+        fake_result(stdout="C:\\project"),
+    ],
+)
+async def test_a_sandbox_without_posix_tools_gives_one_clear_error(
+    sandbox: FakeSandbox, ctx: ToolContext, outcome: ExecResult | Exception
+) -> None:
+    sandbox.backend.queue(outcome)
+    with pytest.raises(ToolFailure) as caught:
+        await resolve_path(ctx, "a.txt")
+    assert caught.value.message == MISSING_POSIX_TOOLS
+    assert caught.value.kind == ERROR_SANDBOX
+    assert "native Windows" in MISSING_POSIX_TOOLS
+
+
+async def test_other_sandbox_failures_are_not_mistaken_for_missing_tools(
+    sandbox: FakeSandbox, ctx: ToolContext
+) -> None:
+    sandbox.backend.queue(SandboxError("container is not available"))
+    with pytest.raises(SandboxError, match="not available"):
+        await resolve_path(ctx, "a.txt")

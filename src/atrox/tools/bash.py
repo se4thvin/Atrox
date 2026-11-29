@@ -15,7 +15,8 @@ _MS_PER_S: Final[int] = 1000
 _SPEC: Final[ToolSpec] = ToolSpec(
     name="bash",
     description=(
-        "Run a bash command in the sandbox. Returns stdout, stderr and the exit code. "
+        "Run a bash command in the sandbox. Returns stdout and stderr; when the exit "
+        "code is not 0 the first line is `[exit N]`. "
         "Every call starts a new shell in the workspace root: `cd` and variables do not "
         "carry over, so chain steps with `&&` (e.g. `cd api && pytest -q`). "
         "Use read/edit/write/grep/glob for files instead of cat/sed/echo/grep/find. "
@@ -48,8 +49,10 @@ class BashTool(BaseTool):
     """Runs one shell command through the backend and returns its raw output.
 
     The output is not shortened here; the engine passes it through the tier-0 output
-    pipeline. A non-zero exit code or a timeout makes the result an error, with
-    ``exit_code`` and ``timed_out`` in the metadata. The paths a command touches are
+    pipeline. A non-zero exit code is not an error (``grep``, ``diff`` and test
+    runners exit 1 in normal use): the result starts with ``[exit N]`` and carries
+    ``exit_code`` in its metadata. Only a timeout (and a failing sandbox) makes the
+    result an error. The paths a command touches are
     unknown (``touches_paths`` is empty), and a shell can reach the network, so the
     tool is marked outward-facing.
     """
@@ -76,11 +79,14 @@ class BashTool(BaseTool):
         result = await ctx.backend.run(command, timeout_s=timeout_s)
 
         parts: list[str] = []
+        if result.exit_code != 0 and not result.timed_out:
+            parts.append(f"[exit {result.exit_code}]")
+        body = len(parts)
         if result.stdout:
             parts.append(result.stdout_text.removesuffix("\n"))
         if result.stderr:
             parts.append("[stderr]\n" + result.stderr_text.removesuffix("\n"))
-        if not parts:
+        if len(parts) == body:
             parts.append("[no output]")
         if result.truncated:
             parts.append("[output exceeded the sandbox capture limit and was cut]")
@@ -89,8 +95,6 @@ class BashTool(BaseTool):
                 f"[timed out after {timeout_s:g} s and was killed. For long-running "
                 "commands use run_in_background=true.]"
             )
-        elif result.exit_code != 0:
-            parts.append(f"[exit code {result.exit_code}]")
         metadata: dict[str, Any] = {
             "exit_code": result.exit_code,
             "timed_out": result.timed_out,
@@ -98,7 +102,7 @@ class BashTool(BaseTool):
             "timeout_s": timeout_s,
             "duration_ms": round(result.duration_s * _MS_PER_S),
         }
-        if result.ok:
+        if not result.timed_out:
             return ToolResult.ok("\n".join(parts), **metadata)
         return ToolResult.error("\n".join(parts), error_kind=ERROR_COMMAND_FAILED, **metadata)
 

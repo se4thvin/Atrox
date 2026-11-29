@@ -1,4 +1,8 @@
-"""Running ripgrep in the sandbox, shared by ``grep`` and ``glob``."""
+"""Running ripgrep in the sandbox, shared by ``grep`` and ``glob``.
+
+The sandbox image ships ``rg``. A host backend needs ripgrep on ``PATH``; without
+it both tools fail with one clear error.
+"""
 
 from pathlib import PurePosixPath
 from typing import Final

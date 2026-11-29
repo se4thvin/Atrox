@@ -25,6 +25,7 @@ from atrox.tools import (
     builtin_tools,
     default_registry,
 )
+from atrox.tools._paths import MISSING_POSIX_TOOLS
 from atrox.tools.testing import FakeSandbox
 
 pytest_plugins = ("tool_fixtures",)
@@ -172,4 +173,4 @@ async def test_a_sandbox_without_the_helper_commands_is_reported() -> None:
     result = await ReadTool().run({"path": "a.txt"}, ctx)
     assert result.is_error
     assert result.metadata["error_kind"] == ERROR_SANDBOX
-    assert "unexpected output" in result.content
+    assert result.content == MISSING_POSIX_TOOLS

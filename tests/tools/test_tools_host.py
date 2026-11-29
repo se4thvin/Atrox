@@ -63,8 +63,8 @@ async def test_file_tools_map_workspace_paths_onto_the_host(
 async def test_bash_runs_in_the_host_workspace(ctx: ToolContext, backend: HostBackend) -> None:
     assert await _ok(ctx, "bash", command="pwd") == str(backend.host_workspace)
     failed = await _call(ctx, "bash", command="echo no >&2; exit 2")
-    assert failed.is_error
-    assert failed.content == "[stderr]\nno\n[exit code 2]"
+    assert not failed.is_error
+    assert failed.content == "[exit 2]\n[stderr]\nno"
 
 
 async def test_boundary_checks_hold_on_the_host(ctx: ToolContext, tmp_path: Path) -> None:

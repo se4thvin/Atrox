@@ -48,15 +48,19 @@ async def test_output_is_not_shortened(sandbox: FakeSandbox, ctx: ToolContext) -
     assert result.content == big.removesuffix("\n")
 
 
-async def test_non_zero_exit_is_an_error_with_both_streams(
+async def test_non_zero_exit_is_not_an_error_and_leads_the_output(
     sandbox: FakeSandbox, ctx: ToolContext
 ) -> None:
     sandbox.backend.on("make", fake_result(stdout="cc a.c\n", stderr="a.c:1: error\n", exit_code=2))
     result = await BashTool().run({"command": "make"}, ctx)
-    assert result.is_error
-    assert result.content == "cc a.c\n[stderr]\na.c:1: error\n[exit code 2]"
+    assert not result.is_error
+    assert result.content == "[exit 2]\ncc a.c\n[stderr]\na.c:1: error"
     assert result.metadata["exit_code"] == 2
-    assert result.metadata["error_kind"] == ERROR_COMMAND_FAILED
+    assert "error_kind" not in result.metadata
+
+    sandbox.backend.on("grep -q x f", fake_result(exit_code=1))
+    quiet = await BashTool().run({"command": "grep -q x f"}, ctx)
+    assert (quiet.content, quiet.is_error) == ("[exit 1]\n[no output]", False)
     assert result.metadata["timed_out"] is False
 
 
@@ -84,6 +88,7 @@ async def test_timeout_is_reported(sandbox: FakeSandbox, ctx: ToolContext) -> No
     )
     assert result.metadata["timed_out"] is True
     assert result.metadata["exit_code"] == 124
+    assert result.metadata["error_kind"] == ERROR_COMMAND_FAILED
     assert sandbox.backend.calls[0].timeout_s == 5.0
 
 

@@ -11,7 +11,12 @@ the other L3 packages.
   commands, for the tests of other layers (imported from there).
 
 Every tool executes through the ``ExecBackend`` in its ``ToolContext``, so it behaves
-the same in the Docker sandbox and on a host backend. Tool output is returned raw:
+the same in the Docker sandbox and on a host backend. Requirements inside the
+sandbox: a POSIX ``sh`` with GNU coreutils for the file tools, and ripgrep (``rg``)
+for ``grep``/``glob``. The sandbox image has all of them. With a host backend,
+Linux and WSL are supported, macOS is best-effort (GNU coreutils and ripgrep must
+be on ``PATH``) and native Windows is not supported: there the file and search
+tools return a clear error and only ``bash`` works. Tool output is returned raw:
 shortening it is the job of the output pipeline (``atrox.context``), which the engine
 applies to every result. Permissions are the safety layer's job; a tool only refuses
 paths outside the workspace.

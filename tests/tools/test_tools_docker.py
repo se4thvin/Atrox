@@ -75,10 +75,10 @@ async def test_bash_runs_in_the_workspace_root_with_a_fresh_shell(ctx: ToolConte
     assert await _ok(ctx, "bash", command='pwd; echo "X=${X:-unset}"') == "/workspace\nX=unset"
 
 
-async def test_bash_reports_failure_and_both_streams(ctx: ToolContext) -> None:
+async def test_bash_reports_the_exit_code_and_both_streams(ctx: ToolContext) -> None:
     result = await _call(ctx, "bash", command="echo out; echo err >&2; exit 3")
-    assert result.is_error
-    assert result.content == "out\n[stderr]\nerr\n[exit code 3]"
+    assert not result.is_error
+    assert result.content == "[exit 3]\nout\n[stderr]\nerr"
     assert result.metadata["exit_code"] == 3
     assert result.metadata["timed_out"] is False
 
