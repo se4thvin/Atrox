@@ -39,6 +39,8 @@ from atrox.engine.dispatch import (
     DEFAULT_VERBATIM_TOOLS,
     TIME_LIMIT_TEXT,
     CallOutcome,
+    CallRouter,
+    RoutedCall,
     ToolDispatcher,
 )
 from atrox.engine.guard import (
@@ -109,6 +111,7 @@ __all__ = [
     "ApprovalRequest",
     "ApprovalVerdict",
     "CallOutcome",
+    "CallRouter",
     "CompactionRequest",
     "CompactionResult",
     "CompactionTrigger",
@@ -128,6 +131,7 @@ __all__ = [
     "PromptPrefix",
     "PromptSlot",
     "RepetitionDetector",
+    "RoutedCall",
     "SessionHeader",
     "SessionLog",
     "SessionMemory",

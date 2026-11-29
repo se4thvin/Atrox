@@ -149,11 +149,15 @@ def test_sessions_fork(tmp_path: Path) -> None:
 
 def test_config_show_prints_valid_toml_of_the_effective_configuration(tmp_path: Path) -> None:
     cli = Cli(tmp_path)
-    cli.write_user_config('[provider]\nbase_url = "http://localhost:8080/v1"\n')
+    cli.write_user_config(
+        '[provider]\nbase_url = "http://localhost:8080/v1"\n'
+        '[tool_search]\nalways_load = ["mcp__github__get_*", "mcp__docs__*"]\n'
+    )
 
     assert cli("config", "show", "--model", "from-flag", "--max-steps", "7") == 0
 
     shown = tomllib.loads(cli.out)
+    assert shown["tool_search"]["always_load"] == ["mcp__github__get_*", "mcp__docs__*"]
     assert shown["provider"]["base_url"] == "http://localhost:8080/v1"
     assert shown["provider"]["model"] == "from-flag"
     assert shown["provider"]["timeouts"]["read_s"] == 300.0

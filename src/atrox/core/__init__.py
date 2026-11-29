@@ -23,6 +23,7 @@ from atrox.core.config import (
     SandboxConfig,
     TimeoutsConfig,
     ToolsConfig,
+    ToolSearchConfig,
     TracingConfig,
     load_config,
 )
@@ -143,6 +144,7 @@ __all__ = [
     "ToolError",
     "ToolMessage",
     "ToolResult",
+    "ToolSearchConfig",
     "ToolSpec",
     "ToolsConfig",
     "TracingConfig",

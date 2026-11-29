@@ -79,9 +79,12 @@ Core set, always loaded, fixed order (keeps the prompt prefix stable). Target: s
 | `grep` / `glob` | ripgrep-backed, capped results. |
 | `todo` | Structured task list (stored in `.agent/tasks/current.json`). |
 | `memory_search` / `memory_read` / `memory_write` | §7. |
-| `tool_search` | Finds and loads deferred MCP/plugin tools from a one-line catalogue (04). |
+| `tool_search` | Finds deferred MCP/plugin tools and returns their full definitions as a tool result; its description carries the one-line catalogue (04). |
+| `call_tool` | Runs a deferred tool by name. Approval and policy see the real tool, not `call_tool`. |
 
 Web search/fetch come in as MCP servers, not built-ins.
+
+**Deferred tools never enter the request's tool list.** Chat templates render the tool definitions at the start of the prompt (Qwen3.x: inside the system turn, *before* the system prompt), so one more definition shifts every later token and the server re-reads the whole context; hosted APIs drop their cached prefix the same way. The prefix therefore holds a fixed set: the core tools, `tool_search`, `call_tool`, and the extension tools chosen at session start (`alwaysLoad` servers, `[tool_search] always_load` patterns, servers with at most `small_source_max_tools` tools). Everything else is one line in a capped catalogue (≤ ~1K tokens; beyond that a server is shortened to names, then to a count). Tool lists that change mid-session never touch the prefix: new tools become searchable, removed tools answer with an error, and a tool whose definition hash changes is disabled until the change is approved.
 
 ## 6. Context management (02, 06)
 

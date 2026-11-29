@@ -354,6 +354,9 @@ def _toml_value(key: str, value: object) -> str:
         return f"{key} = {'true' if value else 'false'}"
     if isinstance(value, int | float):
         return f"{key} = {value}"
+    if isinstance(value, list | tuple):
+        items = ", ".join(json.dumps(str(item), ensure_ascii=False) for item in value)
+        return f"{key} = [{items}]"
     return f"{key} = {json.dumps(str(value), ensure_ascii=False)}"
 
 

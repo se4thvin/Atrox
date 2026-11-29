@@ -87,6 +87,7 @@ __all__ = [
     "ProviderConfig",
     "SandboxConfig",
     "TimeoutsConfig",
+    "ToolSearchConfig",
     "ToolsConfig",
     "TracingConfig",
     "load_config",
@@ -144,6 +145,7 @@ PROJECT_RESTRICTED_KEYS: Final[frozenset[str]] = frozenset(
         "tools.helper_timeout_s",
         "tools.max_text_file_bytes",
         "mcp",
+        "tool_search",
         "tracing",
         "paths",
     }
@@ -498,6 +500,47 @@ class McpConfig(_Section):
     input_timeout_s: float = Field(default=300.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
 
 
+class ToolSearchConfig(_Section):
+    """Which extension tools are deferred behind ``tool_search`` (``[tool_search]``).
+
+    Read by ``atrox.extensions.toolsearch``. The built-in tools are always loaded;
+    this section is about the tools of MCP servers and plugins.
+
+    Attributes:
+        enabled: With ``false`` nothing is deferred: every tool definition is sent
+            with every request and there is no ``tool_search``.
+        always_load: Tool-name patterns (``*`` and ``?`` wildcards, e.g.
+            ``mcp__github__get_*``) that are always loaded. A server's own
+            ``alwaysLoad`` flag has the same effect for all of its tools.
+        small_source_max_tools: A server or plugin offering at most this many
+            tools has all of them loaded. ``0`` switches the rule off.
+        catalogue_max_tokens: Largest catalogue of deferred tools in the prompt
+            prefix. Beyond it, sources are shortened to names, then to counts.
+        summary_chars: Longest one-line summary of a tool in the catalogue.
+        max_results: Definitions ``tool_search`` returns when the model does not
+            say. Must not exceed ``max_results_limit``.
+        max_results_limit: Largest ``max_results`` the model may ask for.
+        result_max_tokens: Largest ``tool_search`` result. Keep it below
+            ``context.tool_output_cap_tokens``, or the output pipeline cuts
+            results in the middle.
+    """
+
+    enabled: bool = True
+    always_load: tuple[str, ...] = ()
+    small_source_max_tools: int = Field(default=3, ge=0, le=MAX_TOOL_LINES)
+    catalogue_max_tokens: int = Field(default=1000, gt=0, le=MAX_TOOL_LINES)
+    summary_chars: int = Field(default=80, ge=20, le=MAX_TOOL_LINES)
+    max_results: int = Field(default=5, gt=0, le=MAX_TOOL_LINES)
+    max_results_limit: int = Field(default=10, gt=0, le=MAX_TOOL_LINES)
+    result_max_tokens: int = Field(default=1500, gt=0, le=MAX_TOOL_LINES)
+
+    @model_validator(mode="after")
+    def _check_order(self) -> "ToolSearchConfig":
+        if self.max_results > self.max_results_limit:
+            raise ValueError("max_results must not exceed max_results_limit")
+        return self
+
+
 class TracingConfig(_Section):
     """The run tracer, which writes every session's events under ``<home>/traces``.
 
@@ -574,6 +617,7 @@ class AtroxConfig(_Section):
         engine: Agent loop limits.
         tools: Limits of the built-in tools.
         mcp: Time limits of MCP server connections.
+        tool_search: Which extension tools are deferred behind ``tool_search``.
         tracing: The run tracer.
         cli: Defaults of the command line.
         guardrails: The guardrails master switch.
@@ -586,6 +630,7 @@ class AtroxConfig(_Section):
     engine: EngineConfig = EngineConfig()
     tools: ToolsConfig = ToolsConfig()
     mcp: McpConfig = McpConfig()
+    tool_search: ToolSearchConfig = ToolSearchConfig()
     tracing: TracingConfig = TracingConfig()
     cli: CliConfig = CliConfig()
     guardrails: GuardrailsConfig = GuardrailsConfig()

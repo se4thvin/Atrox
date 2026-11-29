@@ -27,12 +27,18 @@ turn ends (``Agent._close_open_calls``); between the two, the history is valid
 
 A ``state.changed`` event is not published per tool call: the ``tool.*`` events
 carry the same information, with the call id.
+
+Routed calls: a tool that is a :class:`CallRouter` (``call_tool``, which reaches the
+deferred tools of ``atrox.extensions.toolsearch``) does not run itself. The
+dispatcher asks it which tool and arguments the call stands for, and it is *that*
+tool the approval gate is asked about and that runs, as if the model had called it
+directly. The history and the ``tool.*`` events keep the call as the model made it.
 """
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any, Final, Protocol, runtime_checkable
 
 from atrox.context import PINNED_METADATA_KEY, OutputPipeline
 from atrox.core import (
@@ -43,6 +49,7 @@ from atrox.core import (
     ToolCallPart,
     ToolResult,
     TurnId,
+    canonical_json,
 )
 from atrox.engine._async import DeadlineExceeded, run_with_deadline, settle
 from atrox.engine.approval import (
@@ -75,8 +82,11 @@ __all__ = [
     "ERROR_INTERNAL",
     "ERROR_INVALID_CALL",
     "ERROR_TIMEOUT",
+    "ERROR_UNAVAILABLE",
     "TIME_LIMIT_TEXT",
     "CallOutcome",
+    "CallRouter",
+    "RoutedCall",
     "ToolDispatcher",
 ]
 
@@ -94,9 +104,48 @@ ERROR_DENIED: Final[str] = "denied"
 ERROR_CANCELLED: Final[str] = "cancelled"
 ERROR_TIMEOUT: Final[str] = "timeout"
 ERROR_INTERNAL: Final[str] = "internal"
+ERROR_UNAVAILABLE: Final[str] = "tool_unavailable"
+"""A routed call names a tool that exists but cannot be used right now."""
 
 _MS_PER_S: Final[int] = 1000
 _EMPTY_OUTPUT: Final[str] = "[no output]"
+
+
+class RoutedCall(Protocol):
+    """Where a call to a :class:`CallRouter` really goes."""
+
+    @property
+    def tool(self) -> Tool | None:
+        """The tool to run; ``None`` when the call cannot be routed."""
+        ...
+
+    @property
+    def arguments(self) -> Mapping[str, Any]:
+        """The arguments for that tool."""
+        ...
+
+    @property
+    def error(self) -> str | None:
+        """Why the call cannot be routed, as feedback for the model."""
+        ...
+
+    @property
+    def malformed(self) -> bool:
+        """Whether that is the model's mistake, not a tool that is unavailable."""
+        ...
+
+
+@runtime_checkable
+class CallRouter(Protocol):
+    """A registered tool that stands for other tools, which are not registered."""
+
+    def route(self, arguments: Mapping[str, Any]) -> RoutedCall:
+        """Return the tool and arguments a call with ``arguments`` stands for."""
+        ...
+
+    def hint(self, name: str) -> str | None:
+        """Return how to reach ``name`` through this tool; ``None`` if it cannot."""
+        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,11 +174,9 @@ class _Record:
         self.call: Final[ToolCallPart] = item.part
         self.machine: Final[StateMachine[ToolCallState]] = new_tool_call_machine()
         self.tool: Tool | None = None
+        # What the tool runs with: the call's own arguments unless it was routed.
+        self.arguments: Mapping[str, Any] = self.call.parsed if self.call.parsed is not None else {}
         self.outcome: CallOutcome | None = None
-
-    @property
-    def arguments(self) -> Mapping[str, Any]:
-        return self.call.parsed if self.call.parsed is not None else {}
 
 
 class ToolDispatcher:
@@ -263,7 +310,9 @@ class ToolDispatcher:
         )
         if not record.item.valid or call.parsed is None:
             feedback = (
-                record.item.call.error or "Invalid tool call: the arguments could not be read."
+                self._routing_hint(call.name)
+                or record.item.call.error
+                or "Invalid tool call: the arguments could not be read."
             )
             await self._reject(turn_id, record, feedback, ERROR_INVALID_CALL)
             return
@@ -278,13 +327,32 @@ class ToolDispatcher:
             )
             return
         tool = self._registry.get(call.name)
+        arguments: Mapping[str, Any] = call.parsed
+        asked = call
+        if isinstance(tool, CallRouter):
+            routed = tool.route(call.parsed)
+            if routed.tool is None:
+                feedback = routed.error or f"Invalid tool call: `{call.name}` could not be routed."
+                kind = ERROR_INVALID_CALL if routed.malformed else ERROR_UNAVAILABLE
+                await self._reject(turn_id, record, feedback, kind, malformed=routed.malformed)
+                return
+            tool, arguments = routed.tool, routed.arguments
+            # The gate sees the call it stands for, under the same call id.
+            asked = call.model_copy(
+                update={
+                    "name": tool.spec.name,
+                    "arguments": canonical_json(arguments),
+                    "parsed": dict(arguments),
+                }
+            )
         record.tool = tool
+        record.arguments = arguments
         request = ApprovalRequest(
             turn_id=turn_id,
-            call=call,
+            call=asked,
             tool=tool,
-            arguments=call.parsed,
-            touched_paths=tuple(tool.touches_paths(call.parsed, self._context.workspace_root)),
+            arguments=arguments,
+            touched_paths=tuple(tool.touches_paths(arguments, self._context.workspace_root)),
         )
         verdict = await self._check(request)
         if verdict.outcome is ApprovalOutcome.ASK:
@@ -314,6 +382,13 @@ class ToolDispatcher:
         )
         result = await self._processed(ToolResult.error(text, error_kind=ERROR_DENIED), call.name)
         self._finish(turn_id, record, result, started=None)
+
+    def _routing_hint(self, name: str) -> str | None:
+        """Return feedback for a call to a tool that is only reachable through a router."""
+        if name in self._registry:
+            return None
+        hints = (tool.hint(name) for tool in self._registry if isinstance(tool, CallRouter))
+        return next((hint for hint in hints if hint), None)
 
     async def _check(self, request: ApprovalRequest) -> ApprovalVerdict:
         """Ask the gate, bounded like every external call (a policy may run hooks)."""
@@ -385,11 +460,13 @@ class ToolDispatcher:
         self._loop.transition(LoopState.RUNNING_TOOLS, reason="approval resolved")
         return verdict
 
-    async def _reject(self, turn_id: TurnId, record: _Record, text: str, kind: str) -> None:
+    async def _reject(
+        self, turn_id: TurnId, record: _Record, text: str, kind: str, *, malformed: bool = True
+    ) -> None:
         """Fail a call that cannot run at all; ``text`` is the feedback for the model."""
         result = await self._processed(ToolResult.error(text, error_kind=kind), record.call.name)
         record.machine.transition(ToolCallState.FAILED, reason=kind)
-        self._finish(turn_id, record, result, started=None, malformed=True)
+        self._finish(turn_id, record, result, started=None, malformed=malformed)
 
     # --- execution: approved -> running -> completed / failed -------------------------
 
