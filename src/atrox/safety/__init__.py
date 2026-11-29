@@ -13,8 +13,10 @@ the other L3 packages.
   real path locations.
 * :mod:`~atrox.safety.taint` - ``TaintTracker``: whether the session has read
   untrusted content (web, MCP servers, network fetches, an untrusted workspace).
-* :mod:`~atrox.safety.integrity` - ``DurableFiles``: the memory and instruction
-  files, verified after every tool call and restored when changed without leave.
+* :mod:`~atrox.safety.integrity` - ``DurableFiles``: the memory, instruction and
+  host-executed files (git config and hooks with git's indirection files, editor,
+  CI and agent configuration), verified before and after every tool call and
+  restored when changed without leave.
 * :mod:`~atrox.safety.snapshots` - ``SnapshotStore``: shadow-git snapshots of the
   workspace, restore, undo/rewind, retention.
 * :mod:`~atrox.safety.audit` - ``AuditLog``: the append-only, hash-chained audit log.

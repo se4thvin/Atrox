@@ -26,7 +26,9 @@ it there. The loop only knows the :class:`SessionTaint` protocol, which
 loop calls :meth:`~DurableFilesCheck.verify` when a turn starts (before the "where
 am I" block is read), before a compaction and, through the dispatcher, right
 before each tool runs; :meth:`~DurableFilesCheck.after_call` after each tool call
-that ran, before the call is observed for taint (a restore taints); and
+that ran, with the call's id (the policy gate knows whether a person approved
+it to write host-executed files), before the call is observed for taint (a
+restore taints); and
 :meth:`~DurableFilesCheck.after_step` after the tool calls of a response, bounded
 by ``EngineConfig.approval_timeout_s`` (a person may be asked). What the memory
 layer itself writes reaches the manifest through its ``FileWitness``, never by
@@ -80,8 +82,10 @@ class DurableFilesCheck(Protocol):
         """Undo foreign memory changes and queue foreign instruction changes now."""
         ...
 
-    def after_call(self, tool: str, paths: Sequence[str] = ()) -> None:
-        """Check the protected files after ``tool`` ran."""
+    def after_call(
+        self, tool: str, paths: Sequence[str] = (), *, tool_call_id: str | None = None
+    ) -> None:
+        """Check the protected files after ``tool`` ran (``tool_call_id``: the call)."""
         ...
 
     async def after_step(self) -> None:

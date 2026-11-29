@@ -211,7 +211,14 @@ So `git pull`, `git checkout`, `git apply`, `patch`, `tar x`, `cp -r staging/. .
 
 Limits: changes are seen at those points, not prevented. A file over 8 MiB is watched by its hash only and cannot be restored (`integrity.unrestorable`, and the session is tainted). Two sessions in the same workspace at once share the manifest. With guardrails off nothing is enforced and the manifest follows the disk.
 
-Read-only mounts of these paths inside the container (planned with the sandbox hardening) will make the first line of defence a wall as well.
+### Host-executed files in the manifest
+
+The manifest also covers the files the host runs (`docs/SECURITY.md`, "Integrity check of host-executed files"): git's config and hooks with everything git follows to find them (`commondir`, `gitdir:` files, submodules under `.git/modules/`, worktrees, `include`/`includeIf` targets in the workspace), `.vscode/`, `.github/workflows/`, `.github/actions/`, `.claude/`, `.codex/`, `.cursor/`, `.husky/`, `.devcontainer/`, `.envrc`, `.mcp.json`, `.devcontainer.json`, `.pre-commit-config.yaml` and the scripts of your hooks. Names are compared ignoring case, so `.VSCODE` is `.vscode`.
+
+- **A change is taken** when the tool call that made it was allowed although `builtin.host-executed-file` applied: you approved it (once, or for the session), or your own configuration lifted the rule (`[[permissions.relax]]`, `permissions.unattended = "allow"`). The exact bytes on disk after that call become the manifest. Git's own bookkeeping is taken too: a new, inert `config` from `git init` or `git clone` (no key that runs a program), a new worktree's `commondir` back to its repository, a new `gitdir:` file into `.git/modules/` or `.git/worktrees/`.
+- **Any other change is foreign** and is undone at once, wherever it is seen (before and after each tool, at turn start, before a compaction, as the session ends): reported (`warning` `integrity.restored`), audited, and the session is tainted (`tampering`). The rejected version is kept under the ATROX home (`integrity/<workspace id>/quarantine/`, named in the warning and the audit record), so nothing of yours is lost. Files git rewrites in place (`.git/config` is a read-only mount in the container) are restored in place.
+- **Between sessions** the rule for `AGENTS.md` applies to them as well: a change is taken as your edit, and the session start names every changed host-executed file in one notice (`integrity.host_changed`). It is undone instead when an agent may have made it: the previous session was tainted, another session is using the workspace, the previous one did not end cleanly, or it left background jobs running.
+- **With guardrails off** host-executed changes are tracked and reported (`warning` `integrity.changed`, audited) but never undone: that is your explicit choice.
 
 ## Answering an approval request
 

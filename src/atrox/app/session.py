@@ -295,6 +295,8 @@ _SINGLE_SLOTS: Final[tuple[str, ...]] = (
 """Contributions only one extension may make."""
 
 _HANDOFF_BY_MODEL: Final[str] = "model"
+_JOBS_AT_END_S: Final[float] = 10.0
+"""How long the session end waits for the list of background jobs."""
 _T = TypeVar("_T")
 
 StatusCallback = Callable[[str], None]
@@ -1085,7 +1087,7 @@ class Session:
 
         # The protected files are checked against their manifest before any
         # extension reads them into the prompt (memory index, AGENTS.md, skills).
-        manifest = self._check_durable_files(config, session_id)
+        manifest = self._check_durable_files(stack, config, session_id)
 
         # 4. and 5. The sandbox container and, meanwhile, the extensions.
         parts = SessionParts(
@@ -1207,19 +1209,8 @@ class Session:
                 else None
             ),
             taint=taint,
-            durable=DurableFiles(
-                manifest,
-                bus=bus,
-                session_id=session_id,
-                ids=self._ids,
-                guardrails=(
-                    (lambda: gate.status.guardrails)
-                    if gate is not None
-                    else (lambda: config.guardrails.enabled)
-                ),
-                audit=self._audit_log(),
-                taint=taint,
-                gate=gate,
+            durable=self._durable_files(
+                stack, manifest, backend, bus, session_id, gate, taint, slots.host_executed_paths
             ),
         )
         if stored is not None:
@@ -1358,7 +1349,46 @@ class Session:
             return not self._project_trusted
         return setting == "untrusted"
 
-    def _check_durable_files(self, config: AtroxConfig, session_id: SessionId) -> IntegrityManifest:
+    def _durable_files(  # noqa: PLR0913, PLR0917 - the collaborators of the check
+        self,
+        stack: AsyncExitStack,
+        manifest: IntegrityManifest,
+        backend: ExecBackend,
+        bus: EventBus,
+        session_id: SessionId,
+        gate: PolicyGate | None,
+        taint: TaintTracker | None,
+        scripts: Sequence[str],
+    ) -> DurableFiles:
+        """The session's check of the memory, instruction and host-executed files.
+
+        It checks once more when the session ends, and then records whether
+        background jobs still run (``_end_durable_files``).
+        """
+        enabled = self._config.guardrails.enabled
+        hook_scripts = tuple(scripts)
+        durable = DurableFiles(
+            manifest,
+            bus=bus,
+            session_id=session_id,
+            ids=self._ids,
+            guardrails=(lambda: gate.status.guardrails) if gate is not None else (lambda: enabled),
+            audit=self._audit_log(),
+            taint=taint,
+            gate=gate,
+            # The scripts of the configured hooks, and of hooks approved meanwhile.
+            host_paths=(
+                (lambda: (*hook_scripts, *gate.host_executed_paths))
+                if gate is not None
+                else (lambda: hook_scripts)
+            ),
+        )
+        stack.push_async_callback(_end_durable_files, manifest, durable, backend)
+        return durable
+
+    def _check_durable_files(
+        self, stack: AsyncExitStack, config: AtroxConfig, session_id: SessionId
+    ) -> IntegrityManifest:
         """Open the workspace's integrity manifest and verify the files against it.
 
         What changed since the last session is reported as notices (published with
@@ -1370,19 +1400,32 @@ class Session:
         manifest = IntegrityManifest(
             self.paths.integrity / workspace_id_for(self.workspace), self.workspace
         )
+        manifest.open_session(session_id)
+        # A start that fails later still ends the session record (no jobs then).
+        stack.callback(manifest.close_session, jobs_running=False)
         report = check_at_start(
             manifest,
             guardrails=config.guardrails.enabled,
             audit=self._audit_log(),
             session_id=session_id,
         )
+        if report.host_changed:
+            # One line, whatever happened to them; the notices below say what.
+            self._note(
+                "integrity.host_changed",
+                f"host-executed files changed since the last session: "
+                f"{', '.join(report.host_changed)}",
+                paths=list(report.host_changed),
+            )
         if report.restored:
+            why = "; ".join(report.unsettled) or "a background job or another program"
             self._note(
                 "integrity.restored",
                 f"{', '.join(report.restored)} changed outside ATROX since the last session "
-                "(a background job or another program); the change was undone before "
-                "anything was loaded",
+                f"({why}); the change was undone before anything was loaded",
                 paths=list(report.restored),
+                unsettled=list(report.unsettled),
+                quarantined=list(report.quarantined),
             )
         if report.kept:
             self._note(
@@ -1968,6 +2011,26 @@ def _last_trace_seq(path: Path) -> int | None:
         return max((envelope.seq for envelope in read_trace(path)), default=None)
     except (AtroxError, OSError):
         return None
+
+
+async def _end_durable_files(
+    manifest: IntegrityManifest, durable: DurableFiles, backend: ExecBackend
+) -> None:
+    """At session end: a last check of the protected files, then the session record.
+
+    Whether background jobs are still running decides how the next session start
+    treats changes it finds (``IntegrityManifest.unsettled``). When that cannot be
+    found out, they are assumed to run.
+    """
+    with contextlib.suppress(AtroxError, OSError):
+        durable.verify("as the session ends")
+        durable.restore_pending()  # nobody is left to ask about an instruction change
+    try:
+        jobs = await asyncio.wait_for(backend.list_jobs(), _JOBS_AT_END_S)
+        running = any(not job.done for job in jobs)
+    except (AtroxError, OSError, TimeoutError):
+        running = True
+    manifest.close_session(jobs_running=running)
 
 
 async def _close_bus(bus: EventBus, tracer_task: "asyncio.Task[None]") -> None:

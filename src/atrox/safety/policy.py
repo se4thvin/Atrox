@@ -175,6 +175,7 @@ _ACTION_KINDS: Final[Mapping[str, str]] = MappingProxyType(
     }
 )
 GUARDRAILS_OFF_INDICATOR: Final[str] = "GUARDRAILS OFF"
+_MAX_HOST_WRITES: Final[int] = 256
 _GUARDRAILS_OFF_MESSAGE: Final[str] = (
     "Guardrails are OFF: every action is allowed without asking and without taint "
     "checks. Snapshots and undo, the audit log, the loop guard and the resource caps "
@@ -270,6 +271,11 @@ class PolicyDecision:
         taint: Set when the session is tainted and a person must decide: what
             tainted it. Only a person's answer settles such a question, and it
             counts for this one call.
+        lifted: The always-ask findings this decision lets through without a
+            new question: lifted by the user's ``relax`` entries or an approval
+            given for the session; for an answer, the findings the person was
+            shown. ``PolicyGate`` remembers an allowed call whose lifted findings
+            include ``builtin.host-executed-file`` (:meth:`PolicyGate.approved_host_write`).
     """
 
     effect: Effect
@@ -280,6 +286,7 @@ class PolicyDecision:
     findings: tuple[Finding, ...] = ()
     scope: Literal["exact", "tool"] = "exact"
     taint: TaintSource | None = None
+    lifted: tuple[Finding, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -382,7 +389,7 @@ class Policy:
         """Work out the facts rules match on for ``action``."""
         return Subject.of(action, self._shell_tools, host=not self._sandboxed)
 
-    def evaluate(  # noqa: PLR0911, PLR0912, PLR0913 - the decision ladder, one exit per step
+    def evaluate(  # noqa: PLR0911, PLR0913 - the decision ladder, one exit per step
         self,
         action: Action,
         *,
@@ -468,6 +475,7 @@ class Policy:
                     taint=taint,
                 )
 
+        findings = self._findings(subject, self._with_scripts(host_executed))
         digest = action_digest(action)
         pin = next((rule for rule in session if rule.digest == digest), None)
         if pin is not None:
@@ -476,12 +484,26 @@ class Policy:
                 pin.id,
                 "this exact call was approved for the session",
                 source=RuleSource.SESSION.value,
+                lifted=findings,
             )
         tool_rule = next(
             (rule for rule in session if rule.digest is None and rule.tool == action.tool), None
         )
+        decision = self._after_findings(subject, mode, findings, tool_rule, is_tool=is_tool)
+        lifted = tuple(finding for finding in findings if finding not in decision.findings)
+        return replace(decision, lifted=lifted) if lifted else decision
 
-        findings = self._findings(subject, self._with_scripts(host_executed))
+    def _after_findings(
+        self,
+        subject: Subject,
+        mode: PermissionMode,
+        findings: tuple[Finding, ...],
+        tool_rule: SessionRule | None,
+        *,
+        is_tool: bool,
+    ) -> PolicyDecision:
+        """Steps 5 to 8 of the decision ladder, once the findings are known."""
+        action = subject.action
         open_findings = tuple(
             finding for finding in findings if not self._relaxed(finding, subject, tool_rule)
         )
@@ -959,6 +981,9 @@ class PolicyGate:
         # Host-executed files added during the session (`add_host_executed_paths`).
         self._host_executed: Final[list[str]] = []
         self._asked: Final[dict[str, PolicyDecision]] = {}
+        # Tool calls allowed although they write host-executed files (by a person,
+        # or by the user's relax entries or session approvals), oldest first.
+        self._host_writes: Final[dict[str, None]] = {}
         # The `warn` argument of an announcement still to be made (see
         # `announce_before_first_decision`); empty when none is pending.
         self._pending_announcement: Final[list[bool]] = []
@@ -1132,7 +1157,32 @@ class PolicyGate:
         if decision.effect is Effect.ASK:
             self._asked[self._key(action)] = decision
         recorded = await self._record(action, decision, Actor.RULE)
-        return decision if recorded is None else recorded
+        final = decision if recorded is None else recorded
+        self._note_host_write(action, final)
+        return final
+
+    def approved_host_write(self, tool_call_id: str | None) -> bool:
+        """Whether the call ``tool_call_id`` was allowed to write host-executed files.
+
+        True when the gate allowed it although ``builtin.host-executed-file``
+        applied: a person approved it (or "allow for this session" earlier), or the
+        user's own configuration lifted the rule (``relax``, ``permissions.unattended
+        = "allow"``). ``atrox.safety.integrity`` then takes what the call changed in
+        those files as approved. Each answer is given once: the record is removed.
+        """
+        if tool_call_id is None or tool_call_id not in self._host_writes:
+            return False
+        del self._host_writes[tool_call_id]
+        return True
+
+    def _note_host_write(self, action: Action, decision: PolicyDecision) -> None:
+        if decision.effect is not Effect.ALLOW or action.tool_call_id is None:
+            return
+        if not any(f.rule_id == RULE_HOST_EXECUTED_FILE for f in decision.lifted):
+            return
+        self._host_writes[action.tool_call_id] = None
+        while len(self._host_writes) > _MAX_HOST_WRITES:
+            del self._host_writes[next(iter(self._host_writes))]
 
     async def resolve(self, action: Action, approval_id: str) -> PolicyDecision:
         """Ask a person about an action :meth:`check` said to ask about.
@@ -1240,10 +1290,13 @@ class PolicyGate:
                 source=asked.source,
                 findings=asked.findings,
                 taint=asked.taint,
+                lifted=asked.findings + asked.lifted,
             )
         actor = Actor.USER if response.origin is ApprovalOrigin.HUMAN else Actor.RULE
         recorded = await self._record(action, decision, actor, response.approver, extra)
-        return decision if recorded is None else recorded
+        final = decision if recorded is None else recorded
+        self._note_host_write(action, final)
+        return final
 
     # --- helpers --------------------------------------------------------------------------
 

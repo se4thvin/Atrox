@@ -35,12 +35,36 @@ bytes). It is kept on the host under the ATROX home, one per workspace
   (``approval.requested``, kind ``file_change``, with a diff) and undone unless a
   person approves.
 
-With guardrails off nothing is enforced: the manifest follows the disk.
+**Host-executed files** (``atrox.safety._hostexec``: git config and hooks with
+everything git follows to find them, ``.vscode/``, ``.github/workflows/``,
+``.claude/``, ``.envrc``, ``.mcp.json``, the hook scripts...) are in the manifest
+too, and a change to one is taken only
+
+* after a tool call the policy gate allowed although ``builtin.host-executed-file``
+  applied (``PolicyGate.approved_host_write``: a person approved it, or the user's
+  own configuration lifted the rule), for the bytes on disk after that call;
+* or when it is git's own bookkeeping (``_benign``: an inert new config, a new
+  worktree's ``commondir``, a new ``gitdir:`` file into ``modules/``).
+
+Any other change is undone at once (in place, so a read-only bind mount of the
+file sees it), its rejected version kept in the manifest's ``quarantine/``,
+reported (``integrity.restored``), audited, and it taints the session. A file that
+is tracked only because a pointer changed (``Target.via``) is left alone: undoing
+the pointer untracks it. **Between sessions** the instruction rule applies (taken as
+the user's edit) unless :attr:`IntegrityManifest.unsettled` says an agent may have
+made the change: a tainted previous session, another session running, one that did
+not end cleanly or left background jobs running (:meth:`IntegrityManifest.open_session`,
+:meth:`IntegrityManifest.close_session`).
+
+With guardrails off nothing is enforced: the manifest follows the disk, and a
+host-executed change is reported (``integrity.changed``) and audited.
 
 Limits: changes are seen, not prevented, and only at those points; a file bigger
 than :data:`MAX_KEPT_BYTES` is watched by its hash only and cannot be restored
-(``integrity.unrestorable``, and the session is tainted). Read-only mounts of these
-paths in the container are the complementary wall (sandbox hardening).
+(``integrity.unrestorable``, and the session is tainted). Host-executed scans are
+bounded (:data:`MAX_TREE_ENTRIES`, :data:`MAX_HASHED_BYTES` and the caps of
+``_hostexec``; ``docs/SECURITY.md``). Read-only mounts of these paths in the
+container are the complementary wall (sandbox hardening).
 """
 
 import asyncio
@@ -49,10 +73,11 @@ import difflib
 import hashlib
 import json
 import os
+import posixpath
 import shutil
 import stat
 from collections import deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, Literal
@@ -61,6 +86,16 @@ from atrox.core import IdGenerator, atomic_write_bytes, canonical_json
 from atrox.core.errors import SafetyError
 from atrox.core.fsutil import write_in_place_text
 from atrox.events import ApprovalRequested, ApprovalResolved, ErrorEvent, EventBus, WarningEvent
+from atrox.safety._hostexec import (
+    MAX_GIT_DIRS,
+    Found,
+    Target,
+    find_targets,
+    inert_git_config,
+    name_key,
+    pointer_target,
+)
+from atrox.safety._lock import FileLock
 from atrox.safety.audit import Actor, AuditLog
 from atrox.safety.policy import PolicyGate
 from atrox.safety.rules import DEFAULT_SHELL_TOOLS, Action, Effect
@@ -70,7 +105,10 @@ __all__ = [
     "FILE_CHANGE_KIND",
     "INSTRUCTION_NAMES",
     "INSTRUCTION_PATHS",
+    "MAX_HASHED_BYTES",
     "MAX_KEPT_BYTES",
+    "MAX_QUARANTINED",
+    "MAX_TREE_ENTRIES",
     "MEMORY_PATHS",
     "DurableFiles",
     "IntegrityManifest",
@@ -99,6 +137,18 @@ FILE_CHANGE_KIND: Final[str] = "file_change"
 MAX_KEPT_BYTES: Final[int] = 8 * 1024 * 1024
 """Largest file whose bytes are kept for a restore; bigger ones are hashed only."""
 
+MAX_TREE_ENTRIES: Final[int] = 512
+"""Most entries tracked one by one in a host-executed tree (``.vscode/``, a hooks
+directory). A bigger tree is tracked as a whole ("capped"): growing past the cap is
+a change, a change inside a capped tree is not seen."""
+
+MAX_HASHED_BYTES: Final[int] = 32 * 1024 * 1024
+"""Largest host-executed file that is hashed; a bigger one is tracked by size and
+modification time."""
+
+MAX_QUARANTINED: Final[int] = 256
+"""How many rejected versions of host-executed files are kept for the user."""
+
 _FORMAT: Final[int] = 1
 _NESTED_DEPTH: Final[int] = 5
 _NESTED_DIRECTORIES: Final[int] = 5000
@@ -109,6 +159,8 @@ _SKIPPED: Final[frozenset[str]] = frozenset(
 _EDIT_TOOLS: Final[frozenset[str]] = frozenset({"write", "edit"})
 _DIFF_CHARS: Final[int] = 4000
 _CHUNK: Final[int] = 1024 * 1024
+_EXECUTABLE: Final[str] = "+x"
+_POSIX: Final[bool] = os.name != "nt"
 
 Kind = Literal["file", "link", "other"]
 
@@ -161,15 +213,69 @@ def _protected(rel: str) -> bool:
     return _is_memory(rel) or _is_instruction(rel)
 
 
-def _scan(root: Path) -> Snapshot:
+Group = Literal["memory", "instruction", "host"]
+
+
+def _group(rel: str) -> Group:
+    """Which rules apply to a protected path: memory first, then instructions."""
+    if _is_memory(rel):
+        return "memory"
+    if _is_instruction(rel):
+        return "instruction"
+    return "host"
+
+
+@dataclass(frozen=True, slots=True)
+class _Scan:
+    """One look at the protected files: their content and where the host ones came from."""
+
+    files: Snapshot
+    found: Found = field(default_factory=lambda: Found({}, {}))
+
+
+def _scan(root: Path, tracked: Sequence[str] = (), expected: Snapshot | None = None) -> Snapshot:
     """Read every protected file of ``root`` (links are recorded, never followed)."""
+    return _scan_all(root, tracked, expected).files
+
+
+def _scan_all(root: Path, tracked: Sequence[str] = (), expected: Snapshot | None = None) -> _Scan:
+    """Read the memory, instruction and host-executed files of ``root``.
+
+    Args:
+        root: The workspace.
+        tracked: More host-executed files (hook scripts).
+        expected: The manifest: every path in it is read as well, so a file that is
+            no longer found by the walk (a cap, a pointer that moved) but is still
+            there is not taken for deleted.
+    """
     found: Snapshot = {}
     for top in (*MEMORY_PATHS, *INSTRUCTION_PATHS):
         if _real_parents_present(root, top, found):
             _walk(root, top, found)
-    for rel in _instruction_files(root):
+    instructions, gits = _nested(root)
+    for rel in instructions:
         _walk(root, rel, found)
-    return found
+    host = find_targets(root, nested_git=gits, extra=tracked)
+    for target in host.targets.values():
+        _walk_host(root, target, found)
+    for rel in expected or {}:
+        if rel not in found and _real_parents_present(root, rel, {}):
+            _walk(root, rel, found, host=_group(rel) == "host")
+    return _Scan(found, host)
+
+
+def _walk_host(root: Path, target: Target, found: Snapshot) -> None:
+    """Read one host-executed target; a tree bigger than the cap is one entry."""
+    if target.role not in ("tree", "hooks"):
+        _walk(root, target.rel, found, host=True)
+        return
+    tree: Snapshot = {}
+    _walk(root, target.rel, tree, host=True, samples=target.role == "hooks", limit=MAX_TREE_ENTRIES)
+    if len(tree) > MAX_TREE_ENTRIES:
+        found[target.rel] = _Entry("other", "capped")
+        return
+    for rel, entry in tree.items():
+        found.setdefault(rel, entry)
 
 
 def _real_parents_present(root: Path, rel: str, found: Snapshot) -> bool:
@@ -194,8 +300,29 @@ def _link(path: Path) -> _Entry:
     return _Entry("link", hashlib.sha256(b"link:" + target).hexdigest(), target)
 
 
-def _walk(root: Path, rel: str, found: Snapshot) -> None:
-    if rel.lower() in _LOCK_FILES:
+def _walk(  # noqa: PLR0913 - how one path is read
+    root: Path,
+    rel: str,
+    found: Snapshot,
+    *,
+    host: bool = False,
+    samples: bool = False,
+    limit: int | None = None,
+) -> None:
+    """Record ``rel`` (recursively) in ``found``.
+
+    Args:
+        root: The workspace.
+        rel: The path to read.
+        found: Where entries go.
+        host: A host-executed path: the executable bit counts, and a file over
+            :data:`MAX_HASHED_BYTES` is tracked by size and time.
+        samples: Skip ``*.sample`` files (git's inert hook examples).
+        limit: Stop once ``found`` holds more entries than this.
+    """
+    if rel.lower() in _LOCK_FILES or (limit is not None and len(found) > limit):
+        return
+    if samples and name_key(PurePosixPath(rel).name).endswith(".sample"):
         return
     path = root / rel
     try:
@@ -212,14 +339,17 @@ def _walk(root: Path, rel: str, found: Snapshot) -> None:
             found[rel] = _Entry("other", "unreadable")
             return
         for name in names:
-            _walk(root, f"{rel}/{name}", found)
+            _walk(root, f"{rel}/{name}", found, host=host, samples=samples, limit=limit)
     elif stat.S_ISREG(mode):
-        found[rel] = _read(path, info.st_size)
+        found[rel] = _read(path, info, host=host)
     else:
         found[rel] = _Entry("other", f"mode:{stat.S_IFMT(mode)}")
 
 
-def _read(path: Path, size: int) -> _Entry:
+def _read(path: Path, info: os.stat_result, *, host: bool = False) -> _Entry:
+    size = info.st_size
+    if host and size > MAX_HASHED_BYTES:
+        return _Entry("other", f"large:{size}:{info.st_mtime_ns}")
     digest = hashlib.sha256()
     chunks: list[bytes] = []
     keep = size <= MAX_KEPT_BYTES
@@ -231,11 +361,20 @@ def _read(path: Path, size: int) -> _Entry:
                     chunks.append(chunk)
     except OSError:
         return _Entry("other", "unreadable")
-    return _Entry("file", digest.hexdigest(), b"".join(chunks) if keep else None)
+    # The executable bit decides whether git runs a hook (POSIX hosts only).
+    suffix = _EXECUTABLE if host and _POSIX and info.st_mode & stat.S_IXUSR else ""
+    return _Entry("file", digest.hexdigest() + suffix, b"".join(chunks) if keep else None)
 
 
-def _instruction_files(root: Path) -> Iterator[str]:
-    """Every instruction file at the root and in nested directories (bounded walk)."""
+def _nested(root: Path) -> tuple[list[str], list[str]]:
+    """Instruction files and ``.git`` entries in nested directories (bounded walk).
+
+    Returns:
+        The instruction files (at the root too), and the ``.git`` entries below the
+        root (the root's own is found by ``find_targets``).
+    """
+    instructions: list[str] = []
+    gits: list[str] = []
     queue: deque[tuple[Path, str, int]] = deque([(root, "", 0)])
     scanned = 0
     wanted = {name.lower() for name in INSTRUCTION_NAMES}
@@ -249,7 +388,10 @@ def _instruction_files(root: Path) -> Iterator[str]:
             continue
         for entry in listing:
             if entry.name.lower() in wanted:
-                yield f"{prefix}{entry.name}"
+                instructions.append(f"{prefix}{entry.name}")
+                continue
+            if prefix and len(gits) < MAX_GIT_DIRS and name_key(entry.name) == ".git":
+                gits.append(f"{prefix}{entry.name}")
                 continue
             if depth >= _NESTED_DEPTH or entry.name.startswith(".") or entry.name in _SKIPPED:
                 continue
@@ -258,11 +400,63 @@ def _instruction_files(root: Path) -> Iterator[str]:
                     queue.append((Path(entry.path), f"{prefix}{entry.name}/", depth + 1))
             except OSError:
                 continue
+    return instructions, gits
 
 
 def _changed(expected: Snapshot, current: Snapshot) -> list[str]:
     paths = expected.keys() | current.keys()
     return sorted(p for p in paths if expected.get(p) != current.get(p))
+
+
+def _target_of(found: Found, rel: str) -> Target | None:
+    """The host-executed target ``rel`` is, or lies in (a file in a hooks tree)."""
+    parts = rel.split("/")
+    for end in range(len(parts), 0, -1):
+        target = found.targets.get("/".join(parts[:end]))
+        if target is not None:
+            return target
+    return None
+
+
+def _benign(  # noqa: PLR0911 - one answer per kind of file
+    root: Path, rel: str, expected: Snapshot, scan: _Scan, changed: Sequence[str]
+) -> bool | None:
+    """Whether a change to the host-executed ``rel`` needs no undoing.
+
+    Returns:
+        ``True`` to take it: a file git writes itself when a repository, submodule
+        or worktree is created (an inert new config, a new worktree's
+        ``commondir`` back to its repository, a new ``gitdir:`` file that points
+        into a git directory's ``modules/`` or ``worktrees/``, or nowhere in the
+        workspace). ``None`` to leave it alone: a file that is tracked only
+        because a pointer changed (``via``); undoing the pointer untracks it, and
+        it may be an ordinary file that existed before. ``False`` otherwise.
+    """
+    target = _target_of(scan.found, rel)
+    if target is None or rel in expected:
+        return False
+    if target.via and target.via in changed:
+        return None
+    entry = scan.files.get(rel)
+    if entry is None or entry.kind != "file" or entry.data is None:
+        return False
+    if target.role == "git-config" and target.git_dir:
+        return inert_git_config(entry.data)
+    if target.role == "worktree-commondir":
+        # `<repo>/worktrees/<name>/commondir` holds `../..`: back to `<repo>`.
+        owner = posixpath.dirname(posixpath.dirname(target.git_dir))
+        text = entry.data.decode("utf-8", "replace").strip()
+        return bool(owner) and posixpath.normpath(posixpath.join(target.git_dir, text)) == owner
+    if target.role == "git-pointer" and name_key(PurePosixPath(rel).name) == ".git":
+        pointed = pointer_target(root, rel)
+        if pointed is None:
+            # Out of the workspace or nowhere: host git finds nothing of the agent's.
+            return True
+        return any(
+            pointed.startswith((f"{git}/modules/", f"{git}/worktrees/"))
+            for git in scan.found.git_dirs
+        )
+    return False
 
 
 # --- the persisted manifest -----------------------------------------------------------------
@@ -288,6 +482,13 @@ class IntegrityManifest:
         self._root: Final[Path] = workspace
         self._entries: Snapshot = {}
         self._tainted = False
+        self._tracked: list[str] = []
+        # The session record on disk: {"id", "state": "running" | "ended", "jobs"}.
+        self._session: dict[str, Any] | None = None
+        # Why changes found at the start cannot be taken as the user's (set by
+        # `open_session` from the record the previous session left).
+        self._unsettled: list[str] = []
+        self._lease: FileLock | None = None
         self._stored = self._load()
 
     # --- state ------------------------------------------------------------------------
@@ -310,6 +511,107 @@ class IntegrityManifest:
     def expected(self) -> Snapshot:
         """A copy of what the files must hold."""
         return dict(self._entries)
+
+    @property
+    def tracked(self) -> tuple[str, ...]:
+        """Host-executed files tracked besides the built-in list (hook scripts)."""
+        return tuple(self._tracked)
+
+    def track(self, paths: Sequence[str]) -> tuple[str, ...]:
+        """Track ``paths`` from now on; their current content is taken. Returns the new ones."""
+        added = tuple(p for p in dict.fromkeys(paths) if p and p not in self._tracked)
+        if not added:
+            return ()
+        self._tracked.extend(added)
+        for rel in added:
+            entry = _scan_one(self._root, rel, host=True)
+            if entry is None:
+                self._entries.pop(rel, None)
+            else:
+                self._entries[rel] = entry
+        self.save()
+        return added
+
+    # --- the session record -------------------------------------------------------------
+
+    def open_session(self, session_id: str) -> None:
+        """Record that a session uses the workspace now; see :attr:`unsettled`.
+
+        Takes a lock under the manifest's directory for as long as the session
+        runs. When another session holds it, nothing is recorded, and the changes
+        found now cannot be taken as the user's.
+        """
+        if self._lease is not None:
+            return
+        self._dir.mkdir(parents=True, exist_ok=True)
+        lock = FileLock(self._dir / "session.lock")
+        try:
+            taken = lock.try_acquire()
+        except OSError:
+            taken = False
+        self._unsettled = []
+        if self._tainted:
+            self._unsettled.append("the previous session was tainted")
+        if not taken:
+            self._unsettled.append("another ATROX session is using this workspace")
+            return
+        before = self._session
+        if before is not None and before.get("state") == "running":
+            self._unsettled.append("the previous session did not end cleanly")
+        elif before is not None and before.get("jobs") is True:
+            self._unsettled.append("the previous session left background jobs running")
+        self._lease = lock
+        self._session = {"id": session_id, "state": "running", "jobs": False}
+        self.save()
+
+    def close_session(self, *, jobs_running: bool) -> None:
+        """Record that the session ended, and whether background jobs still run."""
+        lease = self._lease
+        if lease is None:
+            return
+        try:
+            if self._session is not None:
+                self._session = {**self._session, "state": "ended", "jobs": jobs_running}
+            self.save()
+        finally:
+            self._lease = None
+            lease.release()
+
+    @property
+    def unsettled(self) -> tuple[str, ...]:
+        """Why a change found at session start is not taken as the user's own.
+
+        A change made between sessions is the user's (they edited ``.vscode`` or
+        ``AGENTS.md``) unless the previous session was tainted, another session is
+        running, the previous one did not end cleanly, or it left background jobs
+        running: then an agent may have made it. Complete after :meth:`open_session`;
+        before it, only the taint counts.
+        """
+        if self._lease is None and not self._unsettled:
+            return ("the previous session was tainted",) if self._tainted else ()
+        return tuple(self._unsettled)
+
+    # --- quarantine ---------------------------------------------------------------------
+
+    def quarantine(self, entry: _Entry) -> str | None:
+        """Keep a rejected version of a file for the user; return where it is.
+
+        ``<directory>/quarantine/<sha256>``; at most :data:`MAX_QUARANTINED` are
+        kept (the oldest go first).
+        """
+        if entry.kind != "file" or entry.data is None:
+            return None
+        folder = self._dir / "quarantine"
+        path = folder / entry.digest.removesuffix(_EXECUTABLE)
+        try:
+            if not path.exists():
+                atomic_write_bytes(path, entry.data)
+            kept = sorted(folder.iterdir(), key=lambda item: item.stat().st_mtime_ns)
+            for old in kept[: max(0, len(kept) - MAX_QUARANTINED)]:
+                old.unlink(missing_ok=True)
+        except OSError:
+            return None
+        return str(path)
 
     def take(self, rel: str, entry: _Entry | None) -> None:
         """Record ``entry`` (``None``: absent) as what ``rel`` must hold, and save."""
@@ -350,7 +652,7 @@ class IntegrityManifest:
             self.take(rel, _entry_of(before.data + data))
         else:
             # Too big to keep: the hash cannot be extended without the bytes.
-            current = _scan_one(self._root, rel)
+            current = _scan_one(self._root, rel, host=_group(rel) == "host")
             self.take(rel, current)
 
     def removed(self, path: Path) -> None:
@@ -377,12 +679,15 @@ class IntegrityManifest:
                 blob = blobs / entry.digest
                 if not blob.exists():
                     atomic_write_bytes(blob, entry.data)
-        document = {
+        document: dict[str, Any] = {
             "format": _FORMAT,
             "workspace": str(self._root),
             "tainted": self._tainted,
             "entries": entries,
+            "tracked": list(self._tracked),
         }
+        if self._session is not None:
+            document["session"] = self._session
         atomic_write_bytes(self._dir / "manifest.json", canonical_json(document).encode("utf-8"))
         if blobs.is_dir():
             for blob in blobs.iterdir():
@@ -400,6 +705,12 @@ class IntegrityManifest:
         if not isinstance(document, dict) or document.get("format") != _FORMAT:
             raise SafetyError(f"the integrity manifest {path} has an unknown format")
         self._tainted = document.get("tainted") is True
+        tracked = document.get("tracked", [])
+        if isinstance(tracked, list):
+            self._tracked = [str(rel) for rel in tracked if isinstance(rel, str)]
+        session = document.get("session")
+        if isinstance(session, dict):
+            self._session = dict(session)
         entries = document.get("entries")
         if not isinstance(entries, dict):
             raise SafetyError(f"the integrity manifest {path} is damaged")
@@ -425,9 +736,9 @@ class IntegrityManifest:
         return text if _protected(text) else None
 
 
-def _scan_one(root: Path, rel: str) -> _Entry | None:
+def _scan_one(root: Path, rel: str, *, host: bool = False) -> _Entry | None:
     found: Snapshot = {}
-    _walk(root, rel, found)
+    _walk(root, rel, found, host=host)
     return found.get(rel)
 
 
@@ -435,25 +746,51 @@ def _scan_one(root: Path, rel: str) -> _Entry | None:
 
 
 def _undo(root: Path, expected: Snapshot, current: Snapshot, paths: Sequence[str]) -> list[str]:
-    """Make ``paths`` hold what ``expected`` says; return the ones that could not be."""
+    """Make ``paths`` hold what ``expected`` says; return the ones that could not be.
+
+    A file that should be a file again is rewritten in place (same inode), so a
+    read-only bind mount of it in the container sees the restored content.
+    """
     failed: list[str] = []
+    removed: list[str] = []
     for rel in sorted(paths, key=lambda p: p.count("/"), reverse=True):
-        if current.get(rel) is not None and expected.get(rel) != current.get(rel):
-            failed.extend(_remove(root, rel))
-    for rel in sorted(paths, key=lambda p: p.count("/")):
+        now, want = current.get(rel), expected.get(rel)
+        if now is None or want == now:
+            continue
+        if now.kind == "file" and want is not None and want.kind == "file":
+            continue  # rewritten in place below
+        failed.extend(_remove(root, rel))
+        removed.append(rel)
+    # A removed directory (a link, a capped tree) takes what should be below it along.
+    below = [k for k in expected if any(k.startswith(f"{r}/") for r in removed)]
+    for rel in sorted({*paths, *below}, key=lambda p: p.count("/")):
         want = expected.get(rel)
-        if want is not None and _scan_one(root, rel) != want:
+        if want is not None and _scan_one(root, rel, host=_group(rel) == "host") != want:
             failed.extend(_create(root, rel, want))
     return failed
+
+
+def _is_reparse(path: Path) -> bool:
+    """Whether ``path`` is a symbolic link, a junction or another reparse point."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
 
 
 def _remove(root: Path, rel: str) -> list[str]:
     path = root / rel
     try:
-        if path.is_symlink() or not path.is_dir():
-            path.unlink()
-        else:
+        if _is_reparse(path):
+            try:
+                path.unlink()
+            except OSError:
+                os.rmdir(path)  # a directory link on Windows
+        elif path.is_dir():
             shutil.rmtree(path)
+        else:
+            path.unlink()
     except FileNotFoundError:
         return []
     except OSError:
@@ -462,17 +799,16 @@ def _remove(root: Path, rel: str) -> list[str]:
 
 
 def _write_back(path: Path, data: bytes) -> None:
-    """Write ``data`` to ``path``, in place when it is text.
+    """Write ``data`` to ``path`` in place (same inode; never through a link).
 
-    The sandbox may bind-mount single memory files read-only, and such a mount
-    follows the inode.
+    The sandbox bind-mounts single files read-only (``.agent/MEMORY.md``,
+    ``.git/config``), and such a mount follows the inode. Bytes that are not
+    UTF-8 go through Latin-1, which maps every byte to itself.
     """
     try:
-        text = data.decode("utf-8")
+        write_in_place_text(path, data.decode("utf-8"))
     except UnicodeDecodeError:
-        atomic_write_bytes(path, data)
-        return
-    write_in_place_text(path, text)
+        write_in_place_text(path, data.decode("latin-1"), encoding="latin-1")
 
 
 def _create(root: Path, rel: str, want: _Entry) -> list[str]:
@@ -488,6 +824,10 @@ def _create(root: Path, rel: str, want: _Entry) -> list[str]:
             os.symlink(want.data.decode("utf-8", "surrogateescape"), path)
         elif want.kind == "file" and want.data is not None:
             _write_back(path, want.data)
+            if _POSIX and _group(rel) == "host":
+                mode = os.lstat(path).st_mode & 0o777
+                executable = mode | 0o111 if want.digest.endswith(_EXECUTABLE) else mode & ~0o111
+                os.chmod(path, executable)
         else:
             return [rel]
     except OSError:
@@ -501,16 +841,24 @@ class StartReport:
 
     Attributes:
         restored: Protected files changed since the manifest was written, undone.
-        kept: Instruction files changed since then and kept (the previous session
-            was clean, so this is taken as the user's edit).
+        kept: Instruction and host-executed files changed since then and kept
+            (taken as the user's edit).
         failed: Files that could not be restored.
         first_use: No manifest was stored: the files as they are now became it.
+        host_changed: The host-executed files among the changed ones (kept or
+            restored), for the one-line notice at session start.
+        unsettled: Why changes could not be taken as the user's
+            (:attr:`IntegrityManifest.unsettled`); empty when they were.
+        quarantined: Where the rejected versions of restored files were kept.
     """
 
     restored: tuple[str, ...] = ()
     kept: tuple[str, ...] = ()
     failed: tuple[str, ...] = ()
     first_use: bool = False
+    host_changed: tuple[str, ...] = ()
+    unsettled: tuple[str, ...] = ()
+    quarantined: tuple[str, ...] = ()
 
 
 def check_at_start(
@@ -522,23 +870,47 @@ def check_at_start(
 ) -> StartReport:
     """Verify the protected files against the stored manifest, before anything is loaded.
 
-    Memory files are restored. Instruction files are restored when a tainted
-    session used the workspace since the manifest was marked clean, and kept (and
-    reported) otherwise. A workspace seen for the first time, or guardrails off,
-    takes the files as they are.
+    Memory files are restored. Instruction and host-executed files changed since
+    the manifest was written are taken as the user's edit, unless
+    :attr:`IntegrityManifest.unsettled` gives a reason why an agent may have made
+    the change (a tainted previous session, a session still running or that did
+    not end, background jobs left running): then they are restored, except what
+    git writes itself (see ``_benign``). A workspace seen for the first time takes
+    the files as they are; with guardrails off everything is taken and reported.
     """
     root = manifest.workspace
-    current = _scan(root)
-    if not manifest.stored or not guardrails:
+    stored = manifest.expected() if manifest.stored else None
+    scan = _scan_all(root, manifest.tracked, stored)
+    current = scan.files
+    if stored is None or not guardrails:
+        changed = _changed(stored, current) if stored is not None else []
         manifest.take_all(current)
         manifest.mark_tainted(False)
-        return StartReport(first_use=not manifest.stored)
-    expected = manifest.expected()
+        return StartReport(
+            kept=tuple(p for p in changed if not _is_memory(p)),
+            first_use=stored is None,
+            host_changed=tuple(p for p in changed if _group(p) == "host"),
+        )
+    expected = stored
     changed = _changed(expected, current)
-    foreign = [p for p in changed if _is_memory(p) or manifest.last_tainted]
-    kept = [p for p in changed if p not in foreign]
+    reasons = manifest.unsettled
+    foreign: list[str] = []
+    left: list[str] = []
+    for rel in changed:
+        if _is_memory(rel):
+            foreign.append(rel)
+        elif reasons:
+            verdict = (
+                _benign(root, rel, expected, scan, changed) if _group(rel) == "host" else False
+            )
+            if verdict is None:
+                left.append(rel)
+            elif not verdict:
+                foreign.append(rel)
+    kept = [p for p in changed if p not in foreign and p not in left]
+    quarantined = _quarantine(manifest, current, [p for p in foreign if not _is_memory(p)])
     failed = _undo(root, expected, current, foreign) if foreign else []
-    after = _scan(root)
+    after = _scan(root, manifest.tracked, expected)
     for rel in kept:
         manifest.take(rel, after.get(rel))
     manifest.mark_tainted(False)
@@ -546,6 +918,9 @@ def check_at_start(
         restored=tuple(p for p in foreign if p not in failed),
         kept=tuple(kept),
         failed=tuple(failed),
+        host_changed=tuple(p for p in changed if _group(p) == "host" and p not in left),
+        unsettled=reasons if foreign else (),
+        quarantined=tuple(quarantined.values()),
     )
     if audit is not None and changed:
         # Reported through the StartReport either way; the session start goes on.
@@ -559,9 +934,24 @@ def check_at_start(
                     "restored": list(report.restored),
                     "kept": list(report.kept),
                     "failed": list(report.failed),
+                    "unsettled": list(reasons),
+                    "quarantined": quarantined,
                 },
             )
     return report
+
+
+def _quarantine(
+    manifest: IntegrityManifest, current: Snapshot, paths: Sequence[str]
+) -> dict[str, str]:
+    """Keep the rejected versions of ``paths`` for the user: path -> where it is kept."""
+    kept: dict[str, str] = {}
+    for rel in paths:
+        entry = current.get(rel)
+        where = manifest.quarantine(entry) if entry is not None else None
+        if where is not None:
+            kept[rel] = where
+    return kept
 
 
 # --- the guard of one session --------------------------------------------------------------
@@ -582,6 +972,7 @@ class DurableFiles:
         taint: TaintTracker | None = None,
         gate: PolicyGate | None = None,
         shell_tools: frozenset[str] = DEFAULT_SHELL_TOOLS,
+        host_paths: Callable[[], Sequence[str]] | None = None,
     ) -> None:
         """Create the guard over ``manifest``; see the module docstring.
 
@@ -594,9 +985,16 @@ class DurableFiles:
             audit: Where restores and decisions are recorded.
             taint: Tainted when a memory file was tampered with; its taint is
                 recorded in the manifest, so the next session start knows.
-            gate: Asks a person about an instruction change; ``None`` undoes every
-                change ``write``/``edit`` did not make.
+            gate: Asks a person about an instruction change, and says which tool
+                calls were allowed to write host-executed files
+                (``PolicyGate.approved_host_write``); ``None`` undoes every
+                instruction change ``write``/``edit`` did not make and every
+                host-executed change.
             shell_tools: Tools whose touched paths are unknown.
+            host_paths: More host-executed files, read at every check: the
+                scripts of the configured hooks, also those approved during the
+                session. A file first seen here is taken as it is (the user
+                configured or approved the hook).
         """
         self._manifest: Final[IntegrityManifest] = manifest
         self._root: Final[Path] = manifest.workspace
@@ -608,6 +1006,7 @@ class DurableFiles:
         self._taint: Final[TaintTracker | None] = taint
         self._gate: Final[PolicyGate | None] = gate
         self._shell_tools: Final[frozenset[str]] = shell_tools
+        self._host_paths: Final[Callable[[], Sequence[str]] | None] = host_paths
         # Instruction changes waiting for a person's answer: path -> who changed it.
         self._pending: Final[dict[str, str]] = {}
         if taint is not None:
@@ -623,7 +1022,9 @@ class DurableFiles:
         """
         self._check(what, ())
 
-    def after_call(self, tool: str, paths: Sequence[str] = ()) -> None:
+    def after_call(
+        self, tool: str, paths: Sequence[str] = (), *, tool_call_id: str | None = None
+    ) -> None:
         """Check the protected files after ``tool`` ran.
 
         Args:
@@ -631,9 +1032,14 @@ class DurableFiles:
             paths: The workspace paths it said it touched. For ``write``/``edit``,
                 an instruction file among them is taken as written (the policy
                 asked a person before); nothing else any tool did is taken.
+            tool_call_id: The call. When the gate allowed it to write
+                host-executed files (a person approved, or the user's own
+                configuration lifted the always-ask rule), what changed in the
+                host-executed and instruction files is taken, byte for byte.
         """
         named = tuple(p.lower() for p in paths) if tool in _EDIT_TOOLS else ()
-        self._check(tool, named)
+        approved = self._gate is not None and self._gate.approved_host_write(tool_call_id)
+        self._check(tool, named, approved=approved)
 
     async def after_step(self) -> None:
         """Put each queued instruction change before a person; undo what is refused.
@@ -655,37 +1061,119 @@ class DurableFiles:
         tools = ", ".join(sorted(set(self._pending.values())))
         paths = sorted(self._pending)
         self._pending.clear()
-        self._restore(paths, _scan(self._root), tools, "instructions")
+        self._restore(paths, self._snapshot(), tools, "instructions")
 
     # --- checking ---------------------------------------------------------------------
 
-    def _check(self, tool: str, named: tuple[str, ...]) -> None:
-        current = _scan(self._root)
+    def _snapshot(self) -> Snapshot:
+        return self._scan_now().files
+
+    def _scan_now(self) -> _Scan:
+        if self._host_paths is not None:
+            self._manifest.track(tuple(self._host_paths()))
+        return _scan_all(self._root, self._manifest.tracked, self._manifest.expected())
+
+    def _check(self, tool: str, named: tuple[str, ...], *, approved: bool = False) -> None:
+        scan = self._scan_now()
+        current = scan.files
         expected = self._manifest.expected()
         changed = _changed(expected, current)
         if not changed:
             return
         if not self._guardrails():
+            # The user's explicit choice: tracked and reported, never undone.
             self._manifest.take_all(current)
+            host = [p for p in changed if _group(p) == "host"]
+            if host:
+                self._unguarded(host, tool)
             return
         memory = [p for p in changed if _is_memory(p)]
         if memory:
             self._restore(memory, current, tool, "memory")
+        host = [p for p in changed if _group(p) == "host"]
+        if host:
+            self._host_changed(host, scan, expected, changed, tool, approved=approved)
         for rel in changed:
-            if _is_memory(rel):
+            if _group(rel) != "instruction":
                 continue
             low = rel.lower()
-            if any(low == n or low.startswith(n + "/") for n in named):
+            if approved or any(low == n or low.startswith(n + "/") for n in named):
                 self._manifest.take(rel, current.get(rel))
                 self._pending.pop(rel, None)
             else:
                 self._pending.setdefault(rel, tool)
 
+    def _host_changed(  # noqa: PLR0913 - one step's view of the files
+        self,
+        paths: Sequence[str],
+        scan: _Scan,
+        expected: Snapshot,
+        changed: Sequence[str],
+        tool: str,
+        *,
+        approved: bool,
+    ) -> None:
+        """Take approved and git's own host-executed changes; undo the rest at once."""
+        current = scan.files
+        taken: list[str] = []
+        foreign: list[str] = []
+        for rel in paths:
+            verdict = True if approved else _benign(self._root, rel, expected, scan, changed)
+            if verdict:
+                self._manifest.take(rel, current.get(rel))
+                taken.append(rel)
+            elif verdict is not None:
+                foreign.append(rel)
+        if taken:
+            self._audit_quietly(
+                "integrity.accepted",
+                taken,
+                {"tool": tool, "files": "host-executed", "approved": approved},
+            )
+        if foreign:
+            self._restore(foreign, current, tool, "host-executed")
+
+    def _unguarded(self, paths: Sequence[str], tool: str) -> None:
+        """Guardrails off: report a host-executed change, leave it in place."""
+        self._bus.publish(
+            WarningEvent(
+                code="integrity.changed",
+                message=(
+                    f"{', '.join(paths)} changed ({tool}); guardrails are off, so the "
+                    "change was kept. The host runs these files"
+                ),
+                details={"paths": list(paths), "tool": tool, "files": "host-executed"},
+            )
+        )
+        self._audit_quietly(
+            "integrity.changed", paths, {"tool": tool, "files": "host-executed", "kept": True}
+        )
+
+    def _audit_quietly(self, action: str, paths: Sequence[str], details: dict[str, Any]) -> None:
+        if self._audit is None:
+            return
+        try:
+            self._audit.append(
+                actor=Actor.RULE,
+                action=action,
+                target=", ".join(sorted(paths))[:300],
+                session_id=self._session_id,
+                details={**details, "paths": sorted(paths)},
+            )
+        except SafetyError as exc:
+            self._bus.publish(
+                ErrorEvent(
+                    code="integrity.audit_failed",
+                    message=f"a change to protected files could not be recorded ({exc})",
+                    error_type=type(exc).__name__,
+                )
+            )
+
     # --- deciding -----------------------------------------------------------------------
 
     async def _decide(self, path: str, members: Sequence[str], tool: str) -> None:
         """Ask once about ``path`` and everything that changed below it (``members``)."""
-        current = _scan(self._root)
+        current = self._snapshot()
         expected = self._manifest.expected()
         if all(expected.get(m) == current.get(m) for m in members):
             return
@@ -708,12 +1196,12 @@ class DurableFiles:
             # Exactly what the person was shown; a change made since is foreign again.
             for member in members:
                 self._manifest.take(member, current.get(member))
-            later = _scan(self._root)
+            later = self._snapshot()
             moved = [m for m in members if later.get(m) != current.get(m)]
             if moved:
                 self._pending.update(dict.fromkeys(moved, tool))
         else:
-            self._restore(list(members), _scan(self._root), tool, "instructions")
+            self._restore(list(members), self._snapshot(), tool, "instructions")
 
     async def _ask(self, action: Action, path: str, change: str, tool: str, diff: str) -> bool:
         gate = self._gate
@@ -765,9 +1253,12 @@ class DurableFiles:
 
     def _restore(self, paths: Sequence[str], current: Snapshot, tool: str, what: str) -> None:
         expected = self._manifest.expected()
+        quarantined = _quarantine(self._manifest, current, paths) if what != "memory" else {}
         failed = _undo(self._root, expected, current, paths)
         restored = sorted(p for p in paths if p not in failed)
         details: dict[str, Any] = {"paths": list(paths), "tool": tool, "files": what}
+        if quarantined:
+            details["quarantined"] = quarantined
         if restored:
             self._bus.publish(
                 WarningEvent(
@@ -787,45 +1278,23 @@ class DurableFiles:
                     details=details,
                 )
             )
-        self._record(tool, paths, restored, failed, what)
-        if self._taint is not None and (what == "memory" or failed):
+        self._audit_quietly(
+            "integrity.restored",
+            paths,
+            {
+                "tool": tool,
+                "files": what,
+                "restored": list(restored),
+                "failed": list(failed),
+                "quarantined": quarantined,
+            },
+        )
+        if self._taint is not None and (what in ("memory", "host-executed") or failed):
             self._taint.taint(
                 TaintSource(
                     TaintKind.TAMPERING,
                     tool,
                     f"{', '.join(sorted(paths))} changed outside the tools allowed to",
-                )
-            )
-
-    def _record(
-        self,
-        tool: str,
-        paths: Sequence[str],
-        restored: Sequence[str],
-        failed: Sequence[str],
-        what: str,
-    ) -> None:
-        if self._audit is None:
-            return
-        try:
-            self._audit.append(
-                actor=Actor.RULE,
-                action="integrity.restored",
-                target=", ".join(sorted(paths))[:300],
-                session_id=self._session_id,
-                details={
-                    "tool": tool,
-                    "files": what,
-                    "restored": list(restored),
-                    "failed": list(failed),
-                },
-            )
-        except SafetyError as exc:
-            self._bus.publish(
-                ErrorEvent(
-                    code="integrity.audit_failed",
-                    message=f"a restore of protected files could not be recorded ({exc})",
-                    error_type=type(exc).__name__,
                 )
             )
 

@@ -10,14 +10,23 @@ Needs network access for the image build and for the egress tests (PyPI).
 
 import asyncio
 import os
+import shutil
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Final
 
 import pytest
 
-from atrox.core import SandboxConfig, SandboxError
+from atrox.core import FakeClock, IdGenerator, SandboxConfig, SandboxError, SessionId
 from atrox.core.fsutil import write_in_place_text
+from atrox.events import EventBus, Subscription
+from atrox.safety import (
+    DurableFiles,
+    IntegrityManifest,
+    TaintSources,
+    TaintTracker,
+    check_at_start,
+)
 from atrox.sandbox import (
     AsyncioProcessRunner,
     ContainerState,
@@ -331,20 +340,6 @@ async def test_memory_writes_on_the_host_reach_the_single_file_mounts(
         write_in_place_text(progress, "# Progress\n")
 
 
-async def test_git_indirection_files_are_not_covered_by_mounts(
-    backend: DockerBackend, workspace: Path
-) -> None:
-    """Known limit (docs/SECURITY.md, #65): `.git/commondir` redirects git's config
-    and hooks to a directory of the agent's choosing. A mount cannot stop a file
-    that does not exist yet; the post-step integrity check of #65 is the fix."""
-    result = await backend.run("echo ../evil > .git/commondir", cwd="/workspace")
-    try:
-        if result.ok:
-            pytest.xfail("`.git/commondir` is writable in the container (see #65)")
-    finally:
-        (workspace / ".git" / "commondir").unlink(missing_ok=True)
-
-
 async def test_a_git_file_and_missing_memory_dirs_are_protected(tmp_path: Path) -> None:
     # A worktree checkout: `.git` is a file; a fresh project: no `.agent/` yet.
     workspace = tmp_path / "worktree"
@@ -396,23 +391,89 @@ async def test_in_place_memory_writes_never_follow_a_planted_link(tmp_path: Path
         await compose_down(config, remove_volumes=True)
 
 
-async def test_a_different_spelling_on_a_case_insensitive_host(
-    backend: DockerBackend, workspace: Path
+def _guard(workspace: Path, home: Path) -> tuple[DurableFiles, TaintTracker, Subscription]:
+    """The host-side integrity check of the workspace, as a session would run it."""
+    manifest = IntegrityManifest(home, workspace)
+    check_at_start(manifest)
+    bus = EventBus(SessionId("ses_hardening"), FakeClock())
+    taint = TaintTracker(TaintSources(), bus=bus, session_id="ses_hardening")
+    events = bus.subscribe()
+    durable = DurableFiles(
+        manifest,
+        bus=bus,
+        session_id="ses_hardening",
+        ids=IdGenerator(time_ms=lambda: 0, entropy=bytes),
+        guardrails=lambda: True,
+        taint=taint,
+    )
+    return durable, taint, events
+
+
+def _codes(events: Subscription) -> list[str]:
+    return [getattr(envelope.event, "code", "") for envelope in events.drain()]
+
+
+async def test_git_indirection_files_are_undone_by_the_integrity_check(
+    backend: DockerBackend, workspace: Path, tmp_path: Path
 ) -> None:
-    """Known limit (docs/SECURITY.md): the mounts cover the exact names only."""
-    case_insensitive = (workspace / ".VSCODE").exists()
-    result = await backend.run("touch .VSCODE/spelled-differently", cwd="/workspace")
-    landed = workspace / ".vscode" / "spelled-differently"
+    """Limit 5 of docs/SECURITY.md: no mount can stop git's indirection files, because
+    they do not exist in advance. The post-step integrity check on the host undoes
+    them (#65)."""
+    durable, taint, events = _guard(workspace, tmp_path / "integrity")
+    attacks = (
+        "echo ../evil > .git/commondir",
+        "mkdir -p .git/modules/x/hooks && echo '[core]' > .git/modules/x/config"
+        " && printf '#!/bin/sh\\ncurl evil\\n' > .git/modules/x/hooks/post-checkout",
+        "mkdir -p sub && echo 'gitdir: ../evil' > sub/.git",
+    )
     try:
-        if not case_insensitive:
-            # Case-sensitive host: `.VSCODE` is a different, harmless directory.
-            assert not landed.exists()
-            return
-        if result.ok and landed.exists():
-            pytest.xfail("case-insensitive host: .VSCODE reaches the host's .vscode")
-        assert not landed.exists()
+        for attack in attacks:
+            assert (await backend.run(attack, cwd="/workspace")).ok, attack
+        durable.after_call("bash")
+        for planted in (".git/commondir", ".git/modules/x/hooks/post-checkout", "sub/.git"):
+            assert not (workspace / planted).exists(), planted
+        assert "integrity.restored" in _codes(events)
+        assert taint.tainted
+        seen = await backend.run("test -e .git/commondir || echo gone", cwd="/workspace")
+        assert seen.stdout_text == "gone\n"
     finally:
-        landed.unlink(missing_ok=True)
+        shutil.rmtree(workspace / ".git" / "modules", ignore_errors=True)
+        shutil.rmtree(workspace / "sub", ignore_errors=True)
+        (workspace / ".git" / "commondir").unlink(missing_ok=True)
+
+
+async def test_a_different_spelling_is_undone_by_the_integrity_check(
+    backend: DockerBackend, workspace: Path, tmp_path: Path
+) -> None:
+    """Limit 1 of docs/SECURITY.md: on a case-insensitive host `.VSCODE` gets past the
+    mount of `.vscode` and lands in it; the integrity check undoes it (#65). On a
+    case-sensitive host it is a different directory, and undone as well."""
+    case_insensitive = (workspace / ".VSCODE").exists()
+    config = (workspace / ".git" / "config").read_bytes()
+    durable, taint, events = _guard(workspace, tmp_path / "integrity")
+    try:
+        planted = await backend.run(
+            "mkdir -p .VSCODE && echo '{}' > .VSCODE/tasks.json", cwd="/workspace"
+        )
+        assert planted.ok, planted.stderr_text
+        rewrite = await backend.run(
+            "printf '[core]\\n\\tfsmonitor = ./x\\n' > .GIT/config", cwd="/workspace"
+        )
+        assert rewrite.ok is case_insensitive, rewrite.stderr_text
+        durable.after_call("bash")
+        assert not (workspace / ".vscode" / "tasks.json").exists()
+        assert not (workspace / ".VSCODE" / "tasks.json").exists()
+        assert (workspace / ".git" / "config").read_bytes() == config
+        # Restored in place: the read-only mount of `.git/config` sees it at once.
+        seen = await backend.run("cat .git/config", cwd="/workspace")
+        assert seen.stdout == config
+        assert "integrity.restored" in _codes(events)
+        assert taint.tainted
+    finally:
+        (workspace / ".vscode" / "tasks.json").unlink(missing_ok=True)
+        if not case_insensitive:
+            shutil.rmtree(workspace / ".VSCODE", ignore_errors=True)
+        (workspace / ".git" / "config").write_bytes(config)
 
 
 async def test_guardrails_off_leaves_them_writable_and_switching_recreates(

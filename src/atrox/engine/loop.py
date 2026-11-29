@@ -1797,7 +1797,7 @@ class Agent:
                 files = ()
         if outcome.ran:
             # What the call changed on disk is checked first: a restore taints.
-            self._durable("after_call", outcome.tool_name, files)
+            self._durable("after_call", outcome.tool_name, files, tool_call_id=call.id)
             if self._deps.taint is not None:
                 # Before the result is appended: a taint record names the index at
                 # which the untrusted content enters the history.
@@ -1821,6 +1821,8 @@ class Agent:
         step: Literal["verify", "after_call", "restore_pending"],
         tool: str = "",
         files: Sequence[str] = (),
+        *,
+        tool_call_id: str | None = None,
     ) -> None:
         """Run one synchronous step of the durable-file check; a failure is reported."""
         durable = self._deps.durable
@@ -1828,7 +1830,7 @@ class Agent:
             return
         try:
             if step == "after_call":
-                durable.after_call(tool, files)
+                durable.after_call(tool, files, tool_call_id=tool_call_id)
             elif step == "verify":
                 durable.verify(tool)
             else:

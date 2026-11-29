@@ -244,3 +244,37 @@ async def test_memory_written_by_the_harness_is_trusted_and_planted_memory_is_no
     codes = await one_session(response("Hi."))
     assert "integrity.restored" in codes
     assert index.read_bytes() == honest
+
+
+async def test_host_executed_files_edited_between_sessions_are_named_at_the_start(
+    tmp_path: Path,
+) -> None:
+    config = make_config(tmp_path)
+    workspace = make_workspace(tmp_path)
+    (workspace / ".vscode").mkdir()
+    (workspace / ".vscode" / "settings.json").write_text("{}\n", encoding="utf-8")
+
+    async def one_session() -> list[Any]:
+        session = build_session(
+            config, workspace=workspace, wiring=fake_wiring(response("Hi.")).wiring
+        )
+        async with session:
+            await session.run("go")
+        return list(session.notices)
+
+    await one_session()
+    record = json.loads(
+        (
+            config.paths.home / "integrity" / workspace_id_for(workspace) / "manifest.json"
+        ).read_bytes()
+    )
+    assert (record["session"]["state"], record["session"]["jobs"]) == ("ended", False)
+    # The user edits the settings on the host, between sessions.
+    (workspace / ".vscode" / "settings.json").write_text('{"a": 1}\n', encoding="utf-8")
+    notices = await one_session()
+    (line,) = [n for n in notices if n.code == "integrity.host_changed"]
+    assert (
+        line.message == "host-executed files changed since the last session: .vscode/settings.json"
+    )
+    assert "integrity.restored" not in [n.code for n in notices]
+    assert (workspace / ".vscode" / "settings.json").read_text(encoding="utf-8") == '{"a": 1}\n'
