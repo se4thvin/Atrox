@@ -564,7 +564,7 @@ class AtroxApp(App[int]):
         if result.reason != UNAVAILABLE:
             return result
         session = self.session
-        outages = TurnOutages.of(session.config)
+        outages = TurnOutages.of(session.config, cap_s=session.config.watchdog.tui_wait_s)
         outages.spent(result)
         watchdog: Watchdog | None = None
         while result.reason == UNAVAILABLE and self.machine.state is UiState.RUNNING:
@@ -589,7 +589,7 @@ class AtroxApp(App[int]):
             if queued - {message.id for message in session.queued()}:
                 # The turn completed and a queued message ran as a turn of its own:
                 # that turn has budgets (and outages) of its own.
-                outages = TurnOutages.of(session.config)
+                outages = TurnOutages.of(session.config, cap_s=session.config.watchdog.tui_wait_s)
                 watchdog = None
             outages.spent(result)
         return result
@@ -598,26 +598,16 @@ class AtroxApp(App[int]):
         self, watchdog: Watchdog, outages: TurnOutages, problem: str
     ) -> bool:
         """Wait until the model server answers; ``False`` if the user stopped waiting."""
-        outages.outages += 1
         wait = ServerWait(self._show_wait)
         wait.problem = problem
-        wait.outage = outages.outages
+        wait.outage = outages.outages + 1
         self._wait = wait
         notice = Notice("", NoticeKind.WARNING)
         self._wait_notice = notice
         await self.conversation.add(notice)
         self.conversation.scroll_end(animate=False)
         self._show_wait()
-        started = time.monotonic()
-        try:
-            missing = await watchdog.recover(
-                problem,
-                wait=wait.wait,
-                remaining=lambda: outages.cap_s - outages.waited_s - (time.monotonic() - started),
-                first_wait_s=outages.next_wait_s or None,
-            )
-        finally:
-            outages.waited(time.monotonic() - started, watchdog.settings.max_wait_s)
+        missing = await outages.recover(watchdog, problem, monotonic=time.monotonic, wait=wait.wait)
         # From here on the notice says how the wait ended; the status line is cleared.
         self._wait_notice = None
         if missing is None:
@@ -638,12 +628,11 @@ class AtroxApp(App[int]):
         """A step of the watchdog: into the trace (a ``model.*`` warning) and on screen."""
         with contextlib.suppress(AtroxError):
             self.session.tell_model_status(step)
+        outages.observe(step)
         wait = self._wait
-        if step.kind is WatchdogStep.WAITING:
-            outages.last_wait_s = step.wait_s
-            if wait is not None:
-                wait.problem = step.problem
-                wait.attempt = step.attempt
+        if step.kind is WatchdogStep.WAITING and wait is not None:
+            wait.problem = step.problem
+            wait.attempt = step.attempt
         self._show_wait()
 
     def _show_wait(self) -> None:
