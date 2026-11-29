@@ -7,24 +7,32 @@
     /goal new OBJECTIVE [--verify PATH]
                                   define a goal (a draft); PATH is a script that
                                   exits 0 when the goal is met
-    /goal start ID                start a draft
-    /goal pause ID | cancel ID    pause or cancel (a running supervisor is asked)
+    /goal start ID                start a draft and supervise it here
+    /goal resume ID [MESSAGE]     carry on after a pause or a block (with a note for
+                                  the next session), supervised here
+    /goal watch ID                follow a goal another process supervises
+    /goal pause ID | cancel ID    pause or cancel (its supervisor is asked)
     /goal wake ID                 wake a sleeping or waiting goal at once
-    /goal resume ID [MESSAGE]     carry on after a pause or a block, with a note
+    /goal extend ID [--sessions N] [--tokens N] [--time DURATION]
+                                  raise the budget of a goal that ran out of one
     /goal confirm ID              confirm completion of a goal without verifier
 
-The supervisor itself runs in a terminal of its own (``atrox goal resume ID``), not
-inside this UI: its work sessions write the workspace's memory and goal files, and
-two sessions working on one workspace at the same time would each take the other's
-writes for foreign changes (``atrox.safety.integrity``). So ``/goal start`` and
-``/goal resume`` make the goal ready and say what to run. Goal files this UI
-writes are reported to this session's integrity manifest, so the session does not
-undo them.
+**One writer per workspace.** ``/goal start`` and ``/goal resume`` run the goal's
+supervisor in this process (``atrox.tui.goalwatch``), with live status above the
+prompt and the approval requests of its work sessions as cards. If another process
+already supervises the goal (its run lock is held), the UI follows it instead of
+starting a second supervisor. Either way, while the goal runs the chat is
+read-only: the UI's own session hands the workspace over (``Session.step_aside``)
+and takes it back with its next turn, after the goal has ended. The integrity
+manifest is re-read from disk by every holder, so the goal's memory writes are not
+undone by the UI's session afterwards (``atrox.safety.integrity``). Goal files this
+UI writes are reported to that manifest too.
 """
 
 import shlex
+from collections.abc import Callable
 from pathlib import Path
-from typing import Final
+from typing import Final, Protocol
 
 from rich.console import Group, RenderableType
 from rich.table import Table
@@ -39,6 +47,8 @@ from atrox.goals import (
     GoalError,
     GoalSpec,
     GoalState,
+    parse_duration,
+    parse_tokens,
     sparing_lines,
     wait_lines,
 )
@@ -46,9 +56,10 @@ from atrox.goals.store import MAX_SCRIPT_BYTES
 from atrox.tui.blocks import NoticeKind
 from atrox.tui.controls import Reply
 from atrox.tui.exact import visible
+from atrox.tui.goalwatch import GoalWatch
 from atrox.tui.theme import Palette
 
-__all__ = ["GOAL_ACTIONS", "GoalCommands"]
+__all__ = ["GOAL_ACTIONS", "GoalCommands", "GoalHost"]
 
 GOAL_ACTIONS: Final[tuple[str, ...]] = (
     "list",
@@ -60,24 +71,69 @@ GOAL_ACTIONS: Final[tuple[str, ...]] = (
     "cancel",
     "confirm",
     "wake",
+    "watch",
+    "extend",
 )
 _TITLE_CHARS: Final[int] = 80
 _USAGE: Final[str] = (
-    "/goal [list | status ID | new OBJECTIVE [--verify PATH] | start ID | pause ID | "
-    "resume ID [MESSAGE] | cancel ID | confirm ID | wake ID]"
+    "/goal [list | status ID | new OBJECTIVE [--verify PATH] | start ID | "
+    "resume ID [MESSAGE] | watch ID | pause ID | cancel ID | wake ID | "
+    "extend ID [--sessions N] [--tokens N] [--time DURATION] | confirm ID]"
 )
+_EXTEND_USAGE: Final[str] = "/goal extend ID [--sessions N] [--tokens N] [--time DURATION]"
+
+
+class GoalHost(Protocol):
+    """What ``/goal`` needs from the UI to supervise or follow a goal (the app)."""
+
+    @property
+    def goal_watch(self) -> GoalWatch | None:
+        """The goal the UI follows now, if any."""
+        ...
+
+    def goal_refusal(self) -> str | None:
+        """Why the UI cannot take up a goal now (a turn runs, another goal does)."""
+        ...
+
+    async def follow_goal(self, goals: Goals, goal_id: GoalId, *, supervise: bool) -> None:
+        """Supervise ``goal_id`` here, or follow the process that does."""
+        ...
 
 
 class GoalCommands:
     """Runs ``/goal`` for one session's workspace (see the module docstring)."""
 
-    def __init__(self, session: Session) -> None:
-        """Create the command over ``session``'s workspace and configuration."""
+    def __init__(
+        self,
+        session: Session,
+        *,
+        goals: Callable[[], Goals] | None = None,
+        host: GoalHost | None = None,
+    ) -> None:
+        """Create the command over ``session``'s workspace and configuration.
+
+        Args:
+            session: The UI's session.
+            goals: Builds the workspace's goals; default: plain ones over
+                ``session``'s configuration and manifest.
+            host: The UI that supervises and follows goals; without one, ``start``
+                and ``resume`` only make the goal ready and say what to run.
+        """
         self._session: Final[Session] = session
+        self._factory: Final[Callable[[], Goals] | None] = goals
+        self._host: Final[GoalHost | None] = host
 
     def _goals(self) -> Goals:
+        if self._factory is not None:
+            return self._factory()
         session = self._session
         return Goals(session.config, session.workspace, witness=session.integrity_witness)
+
+    def _watch_of(self, goal_id: GoalId) -> GoalWatch | None:
+        """The UI's watch of ``goal_id``, while it follows it."""
+        host = self._host
+        watch = host.goal_watch if host is not None else None
+        return watch if watch is not None and watch.active and watch.goal_id == goal_id else None
 
     async def run(self, argument: str, palette: Palette) -> Reply:  # noqa: PLR0911 - one per action
         """Run ``/goal ARGUMENT``."""
@@ -99,13 +155,20 @@ class GoalCommands:
             control = goals.control()
             if action == "status":
                 return self._status(goals, rest[0], palette)
-            if action == "start":
-                await control.activate(goal_id)
-                return Reply(_run_hint(goals, goal_id, "started"), NoticeKind.DONE)
-            if action == "resume":
-                note = " ".join(rest[1:]) or None
-                outcome = await control.unhold(goal_id, note)
-                return Reply(_run_hint(goals, goal_id, outcome.message), NoticeKind.DONE)
+            if action in ("start", "resume", "watch"):
+                return await self._take_up(goals, action, goal_id, rest[1:])
+            if action == "extend":
+                return await _extend(control, goal_id, rest[1:])
+            watch = self._watch_of(goal_id)
+            if watch is not None and action in ("pause", "cancel", "wake"):
+                message = await (
+                    watch.pause()
+                    if action == "pause"
+                    else watch.cancel()
+                    if action == "cancel"
+                    else watch.wake()
+                )
+                return Reply(f"{goal_id}: {message}", NoticeKind.DONE)
             if action == "wake":
                 outcome = await control.wake(goal_id)
                 return Reply(f"{goal_id}: {outcome.message}", NoticeKind.DONE)
@@ -114,6 +177,50 @@ class GoalCommands:
         except (AtroxError, OSError) as exc:
             return Reply(str(exc), NoticeKind.ERROR)
         return Reply(_USAGE, NoticeKind.WARNING)
+
+    async def _take_up(  # noqa: PLR0911 - one answer per case
+        self, goals: Goals, action: str, goal_id: GoalId, words: list[str]
+    ) -> Reply:
+        """``start``, ``resume`` and ``watch``: supervise the goal here, or follow it."""
+        host = self._host
+        control = goals.control()
+        note = " ".join(words) or None
+        if host is None:
+            if action == "start":
+                await control.activate(goal_id)
+                return Reply(_run_hint(goals, goal_id, "started"), NoticeKind.DONE)
+            if action == "resume":
+                outcome = await control.unhold(goal_id, note)
+                return Reply(_run_hint(goals, goal_id, outcome.message), NoticeKind.DONE)
+            return Reply("this UI cannot follow goals", NoticeKind.WARNING)
+        if self._watch_of(goal_id) is not None:
+            return Reply(f"{goal_id} is already on screen (above the prompt)")
+        refusal = host.goal_refusal()
+        if refusal is not None:
+            return Reply(refusal, NoticeKind.WARNING)
+        if goals.store.running(goal_id):
+            # Never a second supervisor: follow the one that runs.
+            await host.follow_goal(goals, goal_id, supervise=False)
+            return Reply(
+                f"{goal_id} is supervised by another process: following it here (its "
+                "approvals are asked there)",
+                NoticeKind.DONE,
+            )
+        if action == "watch":
+            return Reply(
+                f"nobody supervises {goal_id} right now: /goal resume {goal_id} runs it here",
+                NoticeKind.WARNING,
+            )
+        if action == "start":
+            message = (await control.activate(goal_id)).message
+        else:
+            message = (await control.unhold(goal_id, note)).message
+        await host.follow_goal(goals, goal_id, supervise=True)
+        return Reply(
+            f"{goal_id}: {message}; supervised here. The chat is read-only until the goal "
+            "ends (/goal pause or /goal cancel stops it)",
+            NoticeKind.DONE,
+        )
 
     def _list(self, goals: Goals, palette: Palette) -> Reply:
         records = list(goals.store.iter_records())
@@ -128,7 +235,11 @@ class GoalCommands:
                 title = goals.store.pristine(record.goal_id)[0].title
             except GoalError:
                 title = "?"
-            running = " (running)" if goals.store.running(record.goal_id) else ""
+            here = self._watch_of(record.goal_id)
+            if here is not None:
+                running = " (supervised here)" if here.supervising else " (followed here)"
+            else:
+                running = " (running)" if goals.store.running(record.goal_id) else ""
             table.add_row(
                 record.goal_id,
                 record.state.value + running,
@@ -213,10 +324,34 @@ class GoalCommands:
             else "no verifier: you confirm completion (/goal confirm)"
         )
         return Reply(
-            f"created {spec.goal_id} as a draft ({how}). /goal start {spec.goal_id} makes it "
-            "ready; budgets and criteria can be set with `atrox goal new` instead",
+            f"created {spec.goal_id} as a draft ({how}). /goal start {spec.goal_id} runs it "
+            "here; budgets and criteria can be set with `atrox goal new` instead",
             NoticeKind.DONE,
         )
+
+
+async def _extend(control: GoalControl, goal_id: GoalId, words: list[str]) -> Reply:
+    """``/goal extend ID [--sessions N] [--tokens N] [--time DURATION]``."""
+    amounts = {"--sessions": 0, "--tokens": 0, "--time": 0}
+    pairs = list(zip(words[::2], words[1::2], strict=False))
+    if len(words) % 2 or not pairs or any(flag not in amounts for flag, _ in pairs):
+        return Reply(_EXTEND_USAGE, NoticeKind.WARNING)
+    for flag, value in pairs:
+        if flag == "--sessions":
+            if not value.isdigit():
+                return Reply(_EXTEND_USAGE, NoticeKind.WARNING)
+            amounts[flag] = int(value)
+        elif flag == "--tokens":
+            amounts[flag] = parse_tokens(value)
+        else:
+            amounts[flag] = parse_duration(value)
+    outcome = await control.extend(
+        goal_id,
+        sessions=amounts["--sessions"],
+        tokens=amounts["--tokens"],
+        wall_clock_s=amounts["--time"],
+    )
+    return Reply(f"{goal_id}: {outcome.message}; /goal resume {goal_id} runs it", NoticeKind.DONE)
 
 
 async def _simple(control: GoalControl, action: str, target: GoalId) -> Reply:

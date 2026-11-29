@@ -109,7 +109,7 @@ async def test_a_double_slash_sends_the_text(tmp_path: Path) -> None:
         assert ui.fakes.provider.calls[0].messages[-1].text == "/etc/hosts is wrong"
 
 
-async def test_goal_lists_defines_starts_and_pauses_goals(tmp_path: Path) -> None:
+async def test_goal_lists_defines_and_cancels_goals(tmp_path: Path) -> None:
     async with running(tmp_path) as ui:
         await ui.send("/goal")
         await ui.pilot.pause()
@@ -120,13 +120,10 @@ async def test_goal_lists_defines_starts_and_pauses_goals(tmp_path: Path) -> Non
         goals = Goals(session.config, session.workspace)
         (goal_id,) = goals.store.ids()
         assert goals.store.load_record(goal_id).state is GoalState.DRAFT
-        await ui.send(f"/goal start {goal_id}")
-        await ui.wait_for(lambda: "atrox goal resume" in ui.screen_text())
-        assert goals.store.load_record(goal_id).state is GoalState.ACTIVE
-        await ui.send(f"/goal pause {goal_id[:14]}")
-        await ui.wait_for(lambda: goals.store.load_record(goal_id).state is GoalState.PAUSED)
+        await ui.send(f"/goal cancel {goal_id[:14]}")
+        await ui.wait_for(lambda: goals.store.load_record(goal_id).state is GoalState.CANCELLED)
         await ui.send(f"/goal status {goal_id}")
-        await ui.wait_for(lambda: "state: paused" in ui.screen_text())
+        await ui.wait_for(lambda: "state: cancelled" in ui.screen_text())
         # The workspace files the UI wrote are this session's own: nothing undoes them.
         assert goals.store.workspace_file(goal_id, "goal.md").is_file()
         assert ui.fakes.provider.calls == []

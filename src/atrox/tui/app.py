@@ -19,6 +19,13 @@ How it stays responsive
 * **Nothing blocking on the UI loop.** The turn runs in its own task; the workspace
   listing for ``@`` completion runs in a thread.
 
+A goal (``/goal start``, ``/goal resume``) is supervised in this process, or followed
+when another process supervises it (``atrox.tui.goalwatch``): its live status is
+shown above the prompt, its work sessions' approval requests come up as cards
+marked with the goal, and the chat is read-only while it runs. There is one writer
+per workspace: the UI's session hands the workspace over to the goal and takes it
+back with its next turn. Closing the UI pauses a goal it supervises first.
+
 Keys and what they do depend on the UI's state machine (``atrox.tui.state``):
 
 ==========  ==================================  ========================================
@@ -41,7 +48,7 @@ engine, the second cancels it at once, and a press with nothing running quits.
 
 import asyncio
 import time
-from collections.abc import Coroutine, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, ClassVar, Final
 
@@ -53,7 +60,8 @@ from textual.binding import Binding, BindingType
 
 from atrox import __version__
 from atrox.app import Session, SessionSummary, find_session, fork_session, list_sessions
-from atrox.core import AtroxError, SessionId, SubscriberOverflowError
+from atrox.app.goalctl import Goals
+from atrox.core import AtroxError, GoalId, SessionId, SubscriberOverflowError
 from atrox.events import (
     Envelope,
     SessionTainted,
@@ -67,7 +75,10 @@ from atrox.tui.blocks import Banner, BannerFacts, Block, Notice, NoticeKind, Use
 from atrox.tui.commands import COMMANDS, SlashCommand, find_command, parse_command
 from atrox.tui.controls import Controls, Reply
 from atrox.tui.conversation import Conversation, EventView
+from atrox.tui.exact import visible
+from atrox.tui.goalpanel import GoalPanel
 from atrox.tui.goals import GoalCommands
+from atrox.tui.goalwatch import GoalView, GoalWatch
 from atrox.tui.history import InputHistory
 from atrox.tui.mentions import WorkspaceIndex
 from atrox.tui.model import StatusModel, taint_label
@@ -80,7 +91,7 @@ from atrox.tui.theme import DARK, LIGHT, choose_palette, palette_named, textual_
 from atrox.tui.trust import TrustCard, TrustFacts
 from atrox.tui.viewer import TextViewer
 
-__all__ = ["FRAME_S", "TICK_S", "TUI_QUEUE_SIZE", "AtroxApp"]
+__all__ = ["FRAME_S", "GOAL_POLL_S", "TICK_S", "TUI_QUEUE_SIZE", "AtroxApp", "GoalsFactory"]
 
 FRAME_S: Final[float] = 1 / 30
 """Shortest time between two draws of the event pump (at most 30 frames a second)."""
@@ -90,6 +101,18 @@ TICK_S: Final[float] = 0.25
 
 TUI_QUEUE_SIZE: Final[int] = 2048
 """Soft bound of the UI's subscription; above it the bus merges stream deltas."""
+
+GOAL_POLL_S: Final[float] = 1.0
+"""Interval at which the goal the UI follows is read again (state file, events)."""
+
+GoalsFactory = Callable[[TuiResponder], Goals]
+"""Builds the workspace's goals, their work sessions asking through the responder."""
+
+_SCANS_PER_POLL: Final[int] = 5
+"""A goal started by another process is looked for every this many goal polls."""
+
+_WRITERS: Final[frozenset[str]] = frozenset({"continue", "undo", "rewind", "compact", "trust"})
+"""Commands that would write the workspace (or start a turn): refused while a goal runs."""
 
 _KEYS_HELP: Final[tuple[tuple[str, str], ...]] = (
     ("Enter", "send; while the agent works: steer it"),
@@ -139,6 +162,8 @@ class AtroxApp(App[int]):
         frame_s: float = FRAME_S,
         approval_quiet_s: float = QUIET_S,
         offer_trust: bool = False,
+        goals: GoalsFactory | None = None,
+        goal_poll_s: float = GOAL_POLL_S,
     ) -> None:
         """Create the application.
 
@@ -149,6 +174,9 @@ class AtroxApp(App[int]):
             frame_s: Shortest time between two draws.
             approval_quiet_s: Seconds without input before an approval key counts.
             offer_trust: Show the trust prompt (``atrox.tui.trust``).
+            goals: Builds the workspace's goals; default: work sessions built like
+                ``session`` (``Goals.for_session``).
+            goal_poll_s: Interval at which a goal on screen is read again.
         """
         super().__init__()
         self.session: Final[Session] = session
@@ -196,6 +224,22 @@ class AtroxApp(App[int]):
         self.render_errors: Final[list[str]] = []
         # Ids of the messages the latest /queue listing showed, in its order.
         self._shown_queue: list[str] = []
+        # The goal on screen, and the responder its work sessions ask through.
+        self.goal_responder: Final[TuiResponder] = TuiResponder()
+        self._goals: Final[GoalsFactory] = (
+            goals
+            if goals is not None
+            else (lambda responder: Goals.for_session(session, responder=responder))
+        )
+        self._goal_poll_s: Final[float] = goal_poll_s
+        self._goal: GoalWatch | None = None
+        self._goal_panel: GoalPanel | None = None
+        # Counts the goals taken up and ended: a look for goals that started before
+        # a change is out of date when it returns.
+        self._goal_changes = 0
+        self.goal_commands: Final[GoalCommands] = GoalCommands(
+            session, goals=lambda: self._goals(self.goal_responder), host=self
+        )
 
     # --- life -------------------------------------------------------------------------
 
@@ -242,6 +286,7 @@ class AtroxApp(App[int]):
         """Subscribe, draw the banner (and a resumed history), start the clocks."""
         self._subscription = self.session.subscribe(name="tui", maxsize=TUI_QUEUE_SIZE)
         self._responder.attach(self._ask)
+        self.goal_responder.attach(self._ask_goal)
         self.prompt.index = self.index
         self.prompt.plugin_commands = self.plugin_commands
         await self.conversation.add(Banner(self._banner_facts()))
@@ -250,6 +295,7 @@ class AtroxApp(App[int]):
         self.composer.set_hint(busy=False)
         self._spawn(self._pump())
         self._spawn(self._index_workspace())
+        self._spawn(self._scan_for_goals())
         self.set_interval(TICK_S, self._tick)
         self.prompt.focus()
         if self._offer_trust:
@@ -299,6 +345,8 @@ class AtroxApp(App[int]):
     async def on_unmount(self) -> None:
         """Detach from the session and stop the tasks (the caller closes the session)."""
         self._responder.attach(None)
+        await self._stop_goal()
+        self.goal_responder.attach(None)
         await self._stop_turn()
         for task in list(self._tasks):
             task.cancel()
@@ -486,18 +534,178 @@ class AtroxApp(App[int]):
         self.statusbar.queued = len(queued)
         self.statusbar.paint()
 
+    # --- goals --------------------------------------------------------------------------
+
+    @property
+    def goal_watch(self) -> GoalWatch | None:
+        """The goal on screen (supervised here or followed), while it runs."""
+        return self._goal
+
+    @property
+    def goal_running(self) -> bool:
+        """Whether a goal on screen runs: then the chat is read-only."""
+        return self._goal is not None and self._goal.active
+
+    def goal_refusal(self) -> str | None:
+        """Why no goal can be taken up now (a turn runs, or another goal is on screen)."""
+        if self.busy:
+            return "a turn is running: let it end (or press Esc) before a goal takes over"
+        if self._goal is not None and self._goal.active:
+            return f"{self._goal.goal_id} runs here already: one goal at a time"
+        return None
+
+    async def follow_goal(self, goals: Goals, goal_id: GoalId, *, supervise: bool) -> None:
+        """Supervise ``goal_id`` here (or follow its supervisor), with its status on screen.
+
+        The session hands the workspace over first (``Session.step_aside``): from
+        now until the goal ends the goal's sessions are its only writer.
+
+        Raises:
+            AtroxError: If the session cannot hand over now, or the goal's files
+                cannot be read.
+        """
+        self.session.step_aside()
+        watch = GoalWatch(goals, goal_id, supervise=supervise)
+        self._goal = watch  # before the first await: one goal at a time
+        self._goal_changes += 1
+        try:
+            await watch.start()
+            view = await watch.poll()
+        except (AtroxError, OSError):
+            await watch.stop("paused: the terminal UI could not read the goal")
+            self._goal = None
+            self._goal_changes += 1
+            raise
+        panel = GoalPanel(view)
+        self._goal_panel = panel
+        await self.composer.mount(panel, before=self.composer.queue_strip)
+        self._spawn(self._follow_goal(watch))
+
+    async def _follow_goal(self, watch: GoalWatch) -> None:
+        """Read the goal again every interval and show it, until nobody supervises it."""
+        view: GoalView | None = None
+        while watch.active:
+            await asyncio.sleep(self._goal_poll_s)
+            try:
+                view = await watch.poll()
+            except (AtroxError, OSError) as exc:
+                await self.say(f"{watch.goal_id}: cannot read the goal: {exc}", NoticeKind.ERROR)
+                continue
+            panel = self._goal_panel
+            if panel is not None:
+                panel.show(view)
+            for line in view.lines:
+                kind = NoticeKind.WARNING if line.warning else NoticeKind.INFO
+                await self.say(Text(f"goal {watch.goal_id}: {visible(line.text)}"), kind)
+        await self._goal_ended(watch, view)
+
+    async def _goal_ended(self, watch: GoalWatch, view: GoalView | None) -> None:
+        panel, self._goal_panel = self._goal_panel, None
+        if self._goal is watch:
+            self._goal = None
+            self._goal_changes += 1
+        if panel is not None:
+            await panel.remove()
+        state = view.state.value if view is not None else "stopped"
+        text = f"goal {watch.goal_id} is {state}; the chat is yours again"
+        if view is not None and view.error:
+            text += f" (the supervisor failed: {visible(view.error)})"
+        await self.say(Text(text), NoticeKind.DONE)
+
+    async def _follow_running_goal(self) -> None:
+        """Follow a goal another process supervises in this workspace, if there is one."""
+        goals = self._goals(self.goal_responder)
+        changes = self._goal_changes
+        try:
+            goal_id = await asyncio.to_thread(_running_goal, goals)
+        except (AtroxError, OSError):
+            return
+        if goal_id is None or changes != self._goal_changes or self.goal_refusal() is not None:
+            return
+        try:
+            await self.follow_goal(goals, goal_id, supervise=False)
+        except (AtroxError, OSError) as exc:
+            await self.say(f"{goal_id}: cannot follow the goal: {exc}", NoticeKind.ERROR)
+            return
+        await self.say(
+            f"{goal_id} is supervised by another process in this workspace: following it "
+            "here; the chat is read-only until it ends",
+            NoticeKind.WARNING,
+        )
+
+    async def _scan_for_goals(self) -> None:
+        """Every few intervals: follow a goal another process has started meanwhile."""
+        while True:
+            if self._goal is None and not self.busy:
+                await self._follow_running_goal()
+            await asyncio.sleep(self._goal_poll_s * _SCANS_PER_POLL)
+
+    async def _goal_elsewhere(self) -> bool:
+        """Whether a goal runs in this workspace (one found now is followed)."""
+        if self.goal_running:
+            return True
+        await self._follow_running_goal()
+        return self.goal_running
+
+    async def _stop_goal(self) -> None:
+        """Before the UI closes: pause the goal supervised here; leave others' alone.
+
+        A goal another process supervises runs on, so the session steps aside if
+        it has not yet (its end would check the files and end the processes that
+        are the goal's).
+        """
+        watch = self._goal
+        if watch is not None and watch.supervising:
+            await watch.stop("paused: the terminal UI closed")
+            return
+        if watch is not None or self.busy:
+            return
+        try:
+            goal_id = await asyncio.to_thread(_running_goal, self._goals(self.goal_responder))
+            if goal_id is not None:
+                self.session.step_aside()
+        except (AtroxError, OSError):
+            return
+
+    async def _read_only(self) -> None:
+        watch = self._goal
+        goal_id = watch.goal_id if watch is not None else "a goal"
+        await self.say(
+            f"{goal_id} runs in this workspace: the chat is read-only until it ends (one "
+            f"writer per workspace). /goal pause {goal_id} or /goal cancel {goal_id} stops it",
+            NoticeKind.WARNING,
+        )
+
     # --- approvals ----------------------------------------------------------------------
 
-    async def _ask(self, prompt: ApprovalPrompt) -> ApprovalResponse:
-        """Show ``prompt`` as a card above the prompt and wait for the answer."""
+    async def _ask_goal(self, prompt: ApprovalPrompt) -> ApprovalResponse:
+        """A request of a goal's work session: a card that says whose it is."""
+        watch = self._goal
+        panel = self._goal_panel
+        goal_id = watch.goal_id if watch is not None else "a goal"
+        tainted = panel.view.tainted if panel is not None else False
+        return await self._ask(prompt, origin=f"goal {goal_id} (its work session)", tainted=tainted)
+
+    async def _ask(
+        self, prompt: ApprovalPrompt, *, origin: str = "", tainted: bool | None = None
+    ) -> ApprovalResponse:
+        """Show ``prompt`` as a card above the prompt and wait for the answer.
+
+        Args:
+            prompt: The request.
+            origin: Whose request it is, when not the UI's own session's.
+            tainted: Whether that session read untrusted content; default: the
+                UI's session's taint.
+        """
         # Bounded, but not free for a large action: prepared off the event loop.
         body = await asyncio.to_thread(approval_body, prompt)
         card = ApprovalCard(
             prompt,
             body,
             quiet_s=self._approval_quiet_s,
-            tainted=self.status.tainted is True,
-            taint_source=self.status.taint_source,
+            tainted=self.status.tainted is True if tainted is None else tainted,
+            taint_source=self.status.taint_source if tainted is None else "",
+            origin=origin,
         )
         await self.composer.mount(card, before=self.composer.queue_strip)
         self._approvals.append(card)
@@ -542,6 +750,9 @@ class AtroxApp(App[int]):
             return
         if text.startswith("//"):
             text = text[1:]
+        if not self.busy and await self._goal_elsewhere():
+            await self._read_only()
+            return
         if self.busy:
             if how == "send":
                 self.session.inject(text)
@@ -577,6 +788,9 @@ class AtroxApp(App[int]):
     async def leave(self, switch_to: SessionId | None = None) -> None:
         """Stop the turn if one runs, then exit (to ``switch_to`` if given)."""
         self.switch_to = switch_to
+        if self._goal is not None and self._goal.supervising:
+            await self.say(f"pausing {self._goal.goal_id} before closing...")
+            await self._stop_goal()
         await self._stop_turn()
         if self.machine.state is not UiState.CLOSED:
             self.machine.transition(UiState.CLOSED, reason="exit")
@@ -595,6 +809,13 @@ class AtroxApp(App[int]):
     async def run_command(self, name: str, argument: str) -> None:
         """Run the slash command ``name`` with ``argument``."""
         command = find_command(name)
+        if (command is None or command.name in _WRITERS) and self.goal_running:
+            await self._read_only()
+            return
+        await self._run_found(command, name, argument)
+
+    async def _run_found(self, command: SlashCommand | None, name: str, argument: str) -> None:
+        """Run a slash command found by :meth:`run_command` (or a plugin's, if ``None``)."""
         if command is None:
             await self._plugin_command(name, argument)
             return
@@ -619,9 +840,7 @@ class AtroxApp(App[int]):
         elif name == "continue":
             await self._continue()
         elif name == "goal":
-            await self.reply(
-                await GoalCommands(self.session).run(argument, palette_named(self.theme))
-            )
+            await self.reply(await self.goal_commands.run(argument, palette_named(self.theme)))
         else:
             await self._subsystem(name, argument)
 
@@ -809,6 +1028,8 @@ class AtroxApp(App[int]):
             block.paint()
         for card in self._approvals:
             card.paint()
+        if self._goal_panel is not None:
+            self._goal_panel.paint()
         self.composer.queue_strip.paint()
         self.statusbar.paint()
 
@@ -836,6 +1057,15 @@ class _Output(Block):
 
     def build(self) -> RenderableType:
         return self.renderable
+
+
+def _running_goal(goals: Goals) -> GoalId | None:
+    """A goal of the workspace that a supervisor holds now (blocking: takes locks)."""
+    store = goals.store
+    for goal_id in store.ids():
+        if store.running(goal_id):
+            return goal_id
+    return None
 
 
 def _one_line(text: str, limit: int = 100) -> str:

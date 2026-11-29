@@ -11,9 +11,11 @@ configuration, the way an interactive session is built:
   ends), the goal's per-session caps on top of ``[engine]`` (steps from
   the goal, tokens and time from what is left of its budgets, never above the
   configured caps), the goal's sticky taint, and the same permissions, guardrails,
-  trust and sandbox as an interactive session. Nobody is there to approve: what
-  needs approval is denied, or approved when ``permissions.unattended`` says so,
-  as in headless runs.
+  trust and sandbox as an interactive session. Without a responder nobody is
+  there to approve: what needs approval is denied, or approved when
+  ``permissions.unattended`` says so, as in headless runs. A front end that
+  supervises the goal itself (the TUI) hands in its responder, and the requests
+  of the goal's sessions are put before a person there.
 * :class:`IsolatedVerifier` runs ``verify.sh``: it stops the workspace's sandbox
   container (every agent process ends) and runs the approved script in a fresh
   one-off container from the same image, without the agent's ``~/.local``, with a
@@ -50,7 +52,7 @@ from typing import Any, Final
 from atrox.app.parts import Contribution, Extension, SessionParts
 from atrox.app.paths import AppPaths
 from atrox.app.sandboxctl import check_docker
-from atrox.app.session import Session, Wiring, build_session
+from atrox.app.session import Session, SessionOptions, Wiring, build_session
 from atrox.app.standard import standard_extensions
 from atrox.core import (
     AtroxConfig,
@@ -89,6 +91,7 @@ from atrox.memory import AgentDir, MemoryStoreError
 from atrox.providers.health import probe_server
 from atrox.safety import (
     Actor,
+    ApprovalResponder,
     AuditLog,
     IntegrityManifest,
     SafetyError,
@@ -192,6 +195,8 @@ class SessionRunner:
         wiring: Replacements for what would be constructed (tests).
         extensions: The extensions besides the goal tools; ``None`` is the
             standard set.
+        responder: Puts the sessions' approval requests before a person;
+            ``None`` decides them as headless runs do (``permissions.unattended``).
     """
 
     config: AtroxConfig
@@ -202,6 +207,7 @@ class SessionRunner:
     project_trusted: bool = False
     wiring: Wiring | None = None
     extensions: Sequence[Extension] | None = None
+    responder: ApprovalResponder | None = None
 
     def _session(self, request: WorkRequest) -> Session:
         engine = self.config.engine
@@ -225,6 +231,7 @@ class SessionRunner:
             project_permissions=self.project_permissions,
             project_trusted=self.project_trusted,
             taint=taint,
+            responder=self.responder,
         )
 
     async def run(self, request: WorkRequest, controls: SessionControls) -> WorkOutcome:
@@ -711,6 +718,8 @@ class Goals:
         settings: The supervisor's pacing.
         witness: The integrity manifest of a session open in this process (the
             TUI's), told about goal file writes instead of a freshly opened one.
+        responder: Puts the work sessions' approval requests before a person
+            (the TUI's); ``None`` decides them as headless runs do.
     """
 
     config: AtroxConfig
@@ -723,7 +732,42 @@ class Goals:
     extensions: Sequence[Extension] | None = None
     settings: SupervisorSettings | None = None
     witness: FileWitness | None = None
+    responder: ApprovalResponder | None = None
     _store: GoalStore | None = field(default=None, init=False)
+
+    @classmethod
+    def for_session(
+        cls,
+        session: Session,
+        *,
+        responder: ApprovalResponder | None = None,
+        settings: SupervisorSettings | None = None,
+    ) -> "Goals":
+        """The goals of ``session``'s workspace, with work sessions built like it.
+
+        For a front end that supervises a goal next to its own open session: the
+        same configuration, environment, permissions, trust and replacements;
+        goal file writes are told to the session's integrity manifest.
+
+        Args:
+            session: A started session.
+            responder: Puts the work sessions' approval requests before a person.
+            settings: The supervisor's pacing.
+        """
+        options: SessionOptions = session.options
+        return cls(
+            session.config,
+            session.workspace,
+            ignored=options.ignored,
+            env=options.env,
+            project_permissions=options.project_permissions,
+            project_trusted=options.project_trusted,
+            wiring=options.wiring,
+            extensions=options.extensions,
+            settings=settings,
+            witness=session.integrity_witness,
+            responder=responder,
+        )
 
     @property
     def clock(self) -> Clock:
@@ -782,6 +826,7 @@ class Goals:
             project_trusted=self.project_trusted,
             wiring=self.wiring,
             extensions=self.extensions,
+            responder=self.responder,
         )
         settings = self.settings or SupervisorSettings(memory=self.config.memory.enabled)
         return GoalSupervisor(

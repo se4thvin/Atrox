@@ -85,13 +85,13 @@ import shutil
 import stat
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, Literal
 
 from atrox.core import IdGenerator, atomic_write_bytes, canonical_json
-from atrox.core.errors import SafetyError
+from atrox.core.errors import LockTimeout, SafetyError
 from atrox.core.fsutil import write_in_place_text
 from atrox.events import ApprovalRequested, ApprovalResolved, ErrorEvent, EventBus, WarningEvent
 from atrox.safety import _hostexec
@@ -104,7 +104,7 @@ from atrox.safety._hostexec import (
     pointer_target,
     read_pointer,
 )
-from atrox.safety._lock import FileLock
+from atrox.safety._lock import LOCK_POLL_S, FileLock
 from atrox.safety.audit import Actor, AuditLog
 from atrox.safety.paths import host_executed, path_components, path_pieces
 from atrox.safety.policy import PolicyGate
@@ -165,6 +165,9 @@ completely; a file the budget does not cover is unverifiable and the check fails
 closed (``integrity.unverifiable``)."""
 
 _FORMAT: Final[int] = 1
+_WRITE_LOCK: Final[str] = "manifest.lock"
+_WRITE_LOCK_WAIT_S: Final[float] = 30.0
+"""How long a change of the manifest waits for another holder to finish its own."""
 _NESTED_DEPTH: Final[int] = 5
 MAX_NESTED_DIRECTORIES: Final[int] = 5000
 """How many directories are searched for nested repositories and instruction files."""
@@ -670,6 +673,18 @@ class IntegrityManifest:
     are removed). Both are written atomically after every change. It is also the
     ``FileWitness`` of the memory layer: :meth:`wrote`, :meth:`appended` and
     :meth:`removed` take the exact bytes a trusted writer reports.
+
+    **More than one holder.** Several objects may hold the manifest of one
+    workspace at once: a goal's work sessions next to the terminal UI that
+    supervises or watches the goal, ``/goal`` writing goal files, a CLI
+    supervisor in another process. None of them keeps its own copy as the truth:
+    every read (:meth:`expected`, :attr:`tracked`, :attr:`git_dirs`,
+    :attr:`last_tainted`) first re-reads ``manifest.json`` when it changed on disk,
+    and every change is a read-modify-write of the file under the lock
+    ``<directory>/manifest.lock``, so one holder never writes back an older
+    manifest over another's change (or removes the blob of its new entry). Only
+    the session record is kept by the holder of the session lease
+    (:meth:`open_session`) while it holds it.
     """
 
     def __init__(
@@ -699,7 +714,14 @@ class IntegrityManifest:
         # `open_session` from the record the previous session left).
         self._unsettled: list[str] = []
         self._lease: FileLock | None = None
-        self._stored = self._load()
+        # The writers' lock, and the bytes of manifest.json this object last read
+        # or wrote (a different file on disk is another holder's change).
+        self._write_lock: Final[FileLock] = FileLock(directory / _WRITE_LOCK)
+        self._seen: bytes | None = None
+        raw = self._read_raw()
+        self._stored = raw is not None
+        if raw is not None:
+            self._parse(raw)
 
     # --- state ------------------------------------------------------------------------
 
@@ -711,6 +733,7 @@ class IntegrityManifest:
     @property
     def last_tainted(self) -> bool:
         """Whether a session tainted since the manifest was last marked clean."""
+        self.refresh()
         return self._tainted
 
     @property
@@ -724,18 +747,31 @@ class IntegrityManifest:
         return self._limits if self._limits is not None else ScanLimits.default()
 
     def expected(self) -> Snapshot:
-        """A copy of what the files must hold."""
+        """A copy of what the files must hold (as on disk now)."""
+        self.refresh()
         return dict(self._entries)
 
     @property
     def tracked(self) -> tuple[str, ...]:
         """Host-executed files tracked besides the built-in list (hook scripts)."""
+        self.refresh()
         return tuple(self._tracked)
 
     @property
     def git_dirs(self) -> tuple[str, ...]:
         """Git directories found in place by earlier scans; scanned first by later ones."""
+        self.refresh()
         return tuple(self._git_dirs)
+
+    def refresh(self) -> None:
+        """Read ``manifest.json`` again if another holder changed it since.
+
+        Raises:
+            SafetyError: If the stored manifest is damaged, or its lock cannot be
+                taken in time.
+        """
+        with self._locked():
+            self._refresh()
 
     def remember_git_dirs(self, found: Sequence[str]) -> None:
         """Add git directories a scan found in place (saved when there are new ones).
@@ -743,25 +779,29 @@ class IntegrityManifest:
         Kept for good: a directory that is gone costs nothing, and one that was
         pushed out of the scan budget by a flood of new ones is still scanned.
         """
-        new = [rel for rel in found if rel not in self._git_dirs]
-        if new:
-            self._git_dirs.extend(new)
-            self.save()
+        with self._locked():
+            self._refresh()
+            new = [rel for rel in found if rel not in self._git_dirs]
+            if new:
+                self._git_dirs.extend(new)
+                self._write()
 
     def track(self, paths: Sequence[str]) -> tuple[str, ...]:
         """Track ``paths`` from now on; their current content is taken. Returns the new ones."""
-        added = tuple(p for p in dict.fromkeys(paths) if p and p not in self._tracked)
-        if not added:
-            return ()
-        self._tracked.extend(added)
-        for rel in added:
-            entry = _scan_one(self._root, rel, host=True)
-            if entry is None:
-                self._entries.pop(rel, None)
-            else:
-                self._entries[rel] = entry
-        self.save()
-        return added
+        with self._locked():
+            self._refresh()
+            added = tuple(p for p in dict.fromkeys(paths) if p and p not in self._tracked)
+            if not added:
+                return ()
+            self._tracked.extend(added)
+            for rel in added:
+                entry = _scan_one(self._root, rel, host=True)
+                if entry is None:
+                    self._entries.pop(rel, None)
+                else:
+                    self._entries[rel] = entry
+            self._write()
+            return added
 
     # --- the session record -------------------------------------------------------------
 
@@ -780,20 +820,22 @@ class IntegrityManifest:
             taken = lock.try_acquire()
         except OSError:
             taken = False
-        self._unsettled = []
-        if self._tainted:
-            self._unsettled.append("the previous session was tainted")
-        if not taken:
-            self._unsettled.append("another ATROX session is using this workspace")
-            return
-        before = self._session
-        if before is not None and before.get("state") == "running":
-            self._unsettled.append("the previous session did not end cleanly")
-        elif before is not None and before.get("jobs") is True:
-            self._unsettled.append("the previous session left background jobs running")
-        self._lease = lock
-        self._session = {"id": session_id, "state": "running", "jobs": False}
-        self.save()
+        with self._locked():
+            self._refresh()
+            self._unsettled = []
+            if self._tainted:
+                self._unsettled.append("the previous session was tainted")
+            if not taken:
+                self._unsettled.append("another ATROX session is using this workspace")
+                return
+            before = self._session
+            if before is not None and before.get("state") == "running":
+                self._unsettled.append("the previous session did not end cleanly")
+            elif before is not None and before.get("jobs") is True:
+                self._unsettled.append("the previous session left background jobs running")
+            self._lease = lock
+            self._session = {"id": session_id, "state": "running", "jobs": False}
+            self._write()
 
     def close_session(self, *, jobs_running: bool) -> None:
         """Record that the session ended, and whether background jobs still run."""
@@ -801,12 +843,19 @@ class IntegrityManifest:
         if lease is None:
             return
         try:
-            if self._session is not None:
-                self._session = {**self._session, "state": "ended", "jobs": jobs_running}
-            self.save()
+            with self._locked():
+                self._refresh()
+                if self._session is not None:
+                    self._session = {**self._session, "state": "ended", "jobs": jobs_running}
+                self._write()
         finally:
             self._lease = None
             lease.release()
+
+    @property
+    def holds_session(self) -> bool:
+        """Whether this object holds the session lease (:meth:`open_session`)."""
+        return self._lease is not None
 
     @property
     def unsettled(self) -> tuple[str, ...]:
@@ -844,22 +893,28 @@ class IntegrityManifest:
 
     def take(self, rel: str, entry: _Entry | None) -> None:
         """Record ``entry`` (``None``: absent) as what ``rel`` must hold, and save."""
-        if entry is None:
-            self._entries.pop(rel, None)
-        else:
-            self._entries[rel] = entry
-        self.save()
+        with self._locked():
+            self._refresh()
+            if entry is None:
+                self._entries.pop(rel, None)
+            else:
+                self._entries[rel] = entry
+            self._write()
 
     def take_all(self, snapshot: Snapshot) -> None:
         """Replace the whole manifest by ``snapshot`` (first use, guardrails off)."""
-        self._entries = dict(snapshot)
-        self.save()
+        with self._locked():
+            self._refresh()
+            self._entries = dict(snapshot)
+            self._write()
 
     def mark_tainted(self, tainted: bool) -> None:
         """Record whether the session using the workspace is tainted, and save."""
-        if self._tainted != tainted:
-            self._tainted = tainted
-            self.save()
+        with self._locked():
+            self._refresh()
+            if self._tainted != tainted:
+                self._tainted = tainted
+                self._write()
 
     # --- the FileWitness --------------------------------------------------------------
 
@@ -874,15 +929,21 @@ class IntegrityManifest:
         rel = self._relative(path)
         if rel is None:
             return
-        before = self._entries.get(rel)
-        if before is None:
-            self.take(rel, _entry_of(data))
-        elif before.kind == "file" and before.data is not None:
-            self.take(rel, _entry_of(before.data + data))
-        else:
-            # Too big to keep: the hash cannot be extended without the bytes.
-            current = _scan_one(self._root, rel, host=_group(rel) == "host")
-            self.take(rel, current)
+        with self._locked():
+            self._refresh()
+            before = self._entries.get(rel)
+            if before is None:
+                entry: _Entry | None = _entry_of(data)
+            elif before.kind == "file" and before.data is not None:
+                entry = _entry_of(before.data + data)
+            else:
+                # Too big to keep: the hash cannot be extended without the bytes.
+                entry = _scan_one(self._root, rel, host=_group(rel) == "host")
+            if entry is None:
+                self._entries.pop(rel, None)
+            else:
+                self._entries[rel] = entry
+            self._write()
 
     def removed(self, path: Path) -> None:
         """A trusted writer deleted ``path``."""
@@ -893,7 +954,60 @@ class IntegrityManifest:
     # --- storage ----------------------------------------------------------------------
 
     def save(self) -> None:
-        """Write the manifest and its blobs (atomically); remove unreferenced blobs."""
+        """Write the manifest and its blobs (atomically), merged with what is on disk.
+
+        Raises:
+            SafetyError: If the stored manifest is damaged, or its lock cannot be
+                taken in time.
+        """
+        with self._locked():
+            self._refresh()
+            self._write()
+
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[None]:
+        """Hold the writers' lock (re-entrant for this object; bounded wait)."""
+        lock = self._write_lock
+        if lock.held:
+            yield
+            return
+        deadline = time.monotonic() + _WRITE_LOCK_WAIT_S
+        try:
+            while not lock.try_acquire():
+                if time.monotonic() >= deadline:
+                    raise LockTimeout(
+                        f"the integrity manifest {self._dir} is locked by another process "
+                        f"(waited {_WRITE_LOCK_WAIT_S:g} s)"
+                    )
+                time.sleep(LOCK_POLL_S)
+        except OSError as exc:
+            raise SafetyError(
+                f"the integrity manifest {self._dir} cannot be locked: {exc}"
+            ) from exc
+        try:
+            yield
+        finally:
+            lock.release()
+
+    def _read_raw(self) -> bytes | None:
+        path = self._dir / "manifest.json"
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise SafetyError(f"the integrity manifest {path} cannot be read: {exc}") from exc
+
+    def _refresh(self) -> None:
+        """Take another holder's change of ``manifest.json`` (caller holds the lock)."""
+        raw = self._read_raw()
+        if raw is None or raw == self._seen:
+            # Gone (removed by hand): what this object holds is written back next.
+            return
+        self._parse(raw)
+
+    def _write(self) -> None:
+        """Write the manifest and its blobs (caller holds the lock and has refreshed)."""
         blobs = self._dir / "blobs"
         referenced: set[str] = set()
         entries: dict[str, Any] = {}
@@ -918,47 +1032,62 @@ class IntegrityManifest:
         }
         if self._session is not None:
             document["session"] = self._session
-        atomic_write_bytes(self._dir / "manifest.json", canonical_json(document).encode("utf-8"))
+        raw = canonical_json(document).encode("utf-8")
+        atomic_write_bytes(self._dir / "manifest.json", raw)
+        self._seen = raw
         if blobs.is_dir():
             for blob in blobs.iterdir():
                 if blob.name not in referenced:
                     blob.unlink(missing_ok=True)
 
-    def _load(self) -> bool:
+    def _parse(self, raw: bytes) -> None:
+        """Replace what this object holds by ``raw`` (the session record: see the class)."""
         path = self._dir / "manifest.json"
         try:
-            document = json.loads(path.read_bytes())
-        except FileNotFoundError:
-            return False
-        except (OSError, ValueError) as exc:
+            document = json.loads(raw)
+        except ValueError as exc:
             raise SafetyError(f"the integrity manifest {path} cannot be read: {exc}") from exc
         if not isinstance(document, dict) or document.get("format") != _FORMAT:
             raise SafetyError(f"the integrity manifest {path} has an unknown format")
-        self._tainted = document.get("tainted") is True
-        tracked = document.get("tracked", [])
-        if isinstance(tracked, list):
-            self._tracked = [str(rel) for rel in tracked if isinstance(rel, str)]
-        git_dirs = document.get("git_dirs", [])
-        if isinstance(git_dirs, list):
-            self._git_dirs = [str(rel) for rel in git_dirs if isinstance(rel, str)]
-        session = document.get("session")
-        if isinstance(session, dict):
-            self._session = dict(session)
         entries = document.get("entries")
         if not isinstance(entries, dict):
             raise SafetyError(f"the integrity manifest {path} is damaged")
+        known = self._entries
+        parsed: Snapshot = {}
         for rel, item in entries.items():
             if not isinstance(item, dict) or item.get("kind") not in ("file", "link", "other"):
                 raise SafetyError(f"the integrity manifest {path} is damaged at {rel!r}")
             digest = str(item.get("sha256", ""))
             data: bytes | None = None
             if item.get("kept") is True:
-                try:
-                    data = (self._dir / "blobs" / digest).read_bytes()
-                except OSError:
-                    data = None
-            self._entries[str(rel)] = _Entry(item["kind"], digest, data)
-        return True
+                had = known.get(str(rel))
+                if had is not None and had.digest == digest and had.data is not None:
+                    data = had.data
+                else:
+                    try:
+                        data = (self._dir / "blobs" / digest).read_bytes()
+                    except OSError:
+                        data = None
+            parsed[str(rel)] = _Entry(item["kind"], digest, data)
+        self._entries = parsed
+        self._tainted = document.get("tainted") is True
+        tracked = document.get("tracked", [])
+        self._tracked = (
+            [str(rel) for rel in tracked if isinstance(rel, str)]
+            if isinstance(tracked, list)
+            else []
+        )
+        git_dirs = document.get("git_dirs", [])
+        self._git_dirs = (
+            [str(rel) for rel in git_dirs if isinstance(rel, str)]
+            if isinstance(git_dirs, list)
+            else []
+        )
+        if self._lease is None:
+            # The holder of the lease owns the record; everyone else follows the disk.
+            session = document.get("session")
+            self._session = dict(session) if isinstance(session, dict) else None
+        self._seen = raw
 
     def _relative(self, path: Path) -> str | None:
         try:

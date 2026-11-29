@@ -280,6 +280,7 @@ __all__ = [
     "Extension",
     "Notice",
     "Session",
+    "SessionOptions",
     "SessionParts",
     "SessionState",
     "Wiring",
@@ -408,6 +409,27 @@ class _CompactOnRequest:
     async def compact(self, request: CompactionRequest) -> CompactionResult | None:
         """Compact through the wrapped compactor."""
         return await self._inner.compact(request)
+
+
+@dataclass(frozen=True, slots=True)
+class SessionOptions:
+    """What a session was built with besides its configuration (:attr:`Session.options`).
+
+    Attributes:
+        ignored: Settings the configuration loader skipped.
+        env: The process environment.
+        wiring: The replacements the session was built with.
+        project_permissions: The trusted project's permission rules.
+        project_trusted: Whether the user trusts the project.
+        extensions: The extensions; ``None`` is the standard set.
+    """
+
+    ignored: tuple[IgnoredSetting, ...]
+    env: Mapping[str, str]
+    wiring: Wiring
+    project_permissions: ProjectPermissions | None
+    project_trusted: bool
+    extensions: tuple[Extension, ...] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -647,6 +669,59 @@ class Session:
     def memory(self) -> SessionMemory | None:
         """The session's memory (``.agent/``), or ``None`` without one. Once started."""
         return self._started().memory
+
+    @property
+    def options(self) -> "SessionOptions":
+        """What the session was built with besides the configuration and workspace.
+
+        For harness code that builds more sessions like this one: the goal
+        supervisor a front end runs (``atrox.app.goalctl.Goals.for_session``).
+        """
+        return SessionOptions(
+            ignored=self._ignored,
+            env=self._env,
+            wiring=self._wiring,
+            project_permissions=self._project_permissions,
+            project_trusted=self._project_trusted,
+            extensions=self._extensions,
+        )
+
+    # --- one writer per workspace -----------------------------------------------------
+
+    @property
+    def stepped_aside(self) -> bool:
+        """Whether the session has handed the workspace over (:meth:`step_aside`)."""
+        manifest = self._started().manifest
+        return manifest is not None and not manifest.holds_session
+
+    def step_aside(self) -> None:
+        """Hand the workspace over to another writer while this session stays open.
+
+        For a front end that lets a goal's work sessions (in this process or
+        another) write the workspace while it shows them: the session gives up its
+        lease on the integrity manifest's session record, so the goal's sessions
+        record theirs, and its own end no longer checks the files or ends the
+        agent's processes, which would be the goal's then. The next turn of this
+        session takes the workspace back (and checks the files against the
+        manifest as it is on disk then, with the goal's writes in it).
+
+        Raises:
+            IllegalTransition: If the session is not started.
+            AtroxError: If a turn is running.
+        """
+        live = self._ready()
+        if self._turn_lock.locked():
+            raise AtroxError("a turn is running: the workspace cannot be handed over now")
+        manifest = live.manifest
+        if manifest is not None and manifest.holds_session:
+            # A turn may have left background jobs: say so, the next start is careful.
+            manifest.close_session(jobs_running=self._last is not None)
+
+    def _step_in(self, live: _Live) -> None:
+        """Take the workspace back after :meth:`step_aside` (at the start of a turn)."""
+        manifest = live.manifest
+        if manifest is not None and not manifest.holds_session:
+            manifest.open_session(str(live.agent.session_id))
 
     # --- controls for front ends (slash commands) -------------------------------------
     #
@@ -1923,6 +1998,7 @@ class Session:
             # queue up behind the running one.
             raise IllegalTransition(LOOP_MACHINE_NAME, live.agent.state, LoopState.AWAITING_MODEL)
         async with self._turn_lock:
+            self._step_in(live)
             self._publish_notices(live.bus)
             try:
                 yield
@@ -2207,6 +2283,10 @@ async def _end_durable_files(
             foreign unless a person approves it. A goal's work session fills it
             from its :class:`~atrox.app.parts.JobKeeper`; the default spares none.
     """
+    if not manifest.holds_session:
+        # The session stepped aside (``Session.step_aside``): the workspace and the
+        # agent's processes are another writer's now.
+        return
     with contextlib.suppress(AtroxError, OSError):
         durable.verify("as the session ends")
         durable.restore_pending()  # nobody is left to ask about an instruction change
