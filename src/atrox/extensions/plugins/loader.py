@@ -50,7 +50,6 @@ from atrox.extensions.hooks import HookCommand, parse_hooks, referenced_files
 from atrox.extensions.mcp.config import parse_mcp_servers, read_config_text
 from atrox.extensions.plugins.manifest import component_path, read_manifest
 from atrox.extensions.plugins.model import (
-    READ_ONLY_AGENT_TOOLS,
     AgentSupport,
     LoadedPlugin,
     PluginAgent,
@@ -59,6 +58,7 @@ from atrox.extensions.plugins.model import (
     PluginManifest,
     PluginProblem,
     PluginServer,
+    agent_runs_with,
 )
 from atrox.extensions.skills import (
     SKILL_FILE_NAME,
@@ -655,7 +655,7 @@ def _agents(context: _Context) -> tuple[PluginAgent, ...]:
         if not description:
             context.problem(where, "has no description", skipped=False)
         tools = parse_allowed_tools(frontmatter.get("tools"))
-        read_only = bool(tools) and all(tool in READ_ONLY_AGENT_TOOLS for tool in tools or ())
+        runs_with = agent_runs_with(tools)
         agents[name] = PluginAgent(
             name=f"{context.plugin}:{name}",
             plugin=context.plugin,
@@ -663,8 +663,9 @@ def _agents(context: _Context) -> tuple[PluginAgent, ...]:
             prompt=context.text(body),
             tools=tools,
             model=_field(frontmatter, "model"),
-            support=AgentSupport.READ_ONLY if read_only else AgentSupport.UNSUPPORTED,
+            support=AgentSupport.READ_ONLY if runs_with else AgentSupport.UNSUPPORTED,
             source=where,
+            runs_with=runs_with or (),
         )
     return tuple(agents[name] for name in sorted(agents))
 

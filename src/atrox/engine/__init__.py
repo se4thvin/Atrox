@@ -21,6 +21,12 @@ The agent loop, tool dispatch, loop guards and the session store.
 The names below are the public API of the layer; import them from ``atrox.engine``.
 """
 
+from atrox.engine.agents import (
+    RUNNABLE_AGENT_TOOLS,
+    AgentDefinition,
+    AgentRunner,
+    agent_system_prompt,
+)
 from atrox.engine.approval import (
     AllowAll,
     ApprovalGate,
@@ -58,6 +64,8 @@ from atrox.engine.explore import (
     ExploreState,
     ExploreTool,
     ReadOnlyBash,
+    Subagent,
+    SubagentProfile,
     TaintRelay,
     cap_report,
     new_explore_machine,
@@ -145,11 +153,14 @@ __all__ = [
     "LOST_RESULT_TEXT",
     "MAX_STOP_CONTINUATIONS",
     "NOTE_PREFIX",
+    "RUNNABLE_AGENT_TOOLS",
     "SESSION_FORMAT_VERSION",
     "TIME_LIMIT_TEXT",
     "TOOL_CALL_TRANSITIONS",
     "Agent",
+    "AgentDefinition",
     "AgentDeps",
+    "AgentRunner",
     "AllowAll",
     "ApprovalGate",
     "ApprovalOutcome",
@@ -199,6 +210,8 @@ __all__ = [
     "StaticSlot",
     "StopDecision",
     "StoredSession",
+    "Subagent",
+    "SubagentProfile",
     "TaintRecord",
     "TaintRelay",
     "ToolCallState",
@@ -208,6 +221,7 @@ __all__ = [
     "TurnRecord",
     "TurnResult",
     "VerifyTracker",
+    "agent_system_prompt",
     "build_prefix",
     "call_signature",
     "cap_report",

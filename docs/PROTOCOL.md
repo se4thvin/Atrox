@@ -757,7 +757,7 @@ The hooks of one event decided something that changes what the harness does.
 
 ## Events: subagents
 
-A tool call can hand work to a **subagent**: a session of its own, with a fresh context, that runs while the call runs and whose answer becomes the call's result. The one subagent so far is `explore` (`atrox.engine.explore`), a read-only helper that investigates the workspace and returns a short report.
+A tool call can hand work to a **subagent**: a session of its own, with a fresh context, that runs while the call runs and whose answer becomes the call's result. Subagents are read-only helpers: `explore` (`atrox.engine.explore`), which investigates the workspace and returns a short report, and the read-only agents of installed plugins (`atrox.engine.agents`), run through the `agent` tool with the same machinery.
 
 The subagent has its own `session_id`, its own `seq` numbering and its own session file. Its `session.started` names the session that started it in `parent_session_id`, with `parent_relation: "subagent"`. Its events reach the parent's stream wrapped in `subagent.event`, between a `subagent.started` and a `subagent.ended` of the parent, so the parent's stream keeps one `session_id` and one gap-free `seq`, and a reader that does not know these types skips the whole nested stream. To show the subagent nested under its tool call, group by `tool_call_id` and decode each `envelope` as a line of its own. Stream deltas and `state.changed` events of the subagent are not passed on; its `model.response_complete` and `tool.*` events carry the same content. So the inner `seq` of the wrapped envelopes has gaps (they are the subagent's own numbers, increasing but not consecutive); order the nested stream by it, and do not count its gaps as missed events.
 
@@ -771,7 +771,7 @@ A subagent began work for a tool call of this session.
 |---|---|---|---|
 | `tool_call_id` | string \| null | no | The call of this session the subagent works for. |
 | `child_session_id` | string | yes | The subagent's session. |
-| `agent` | string | yes | Which subagent: `"explore"`. |
+| `agent` | string | yes | Which subagent: `"explore"`, or a plugin agent's `<plugin>:<agent>` name. |
 | `task` | string | yes | What it was asked to do; bounded. |
 
 ```json
