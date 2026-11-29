@@ -8,6 +8,7 @@ together. The only place that constructs concrete cross-layer dependencies.
   state machine, startup notices and the extension hook for later layers.
 * ``paths``: where ATROX keeps sessions and traces under its home directory.
 * ``sessions``: listing, finding and forking stored sessions.
+* ``trust``: the projects the user has trusted (``atrox trust``).
 * ``sandboxctl``: Docker checks and the ``atrox sandbox`` operations.
 * ``doctor``: the checks of ``atrox doctor``.
 
@@ -48,6 +49,7 @@ from atrox.app.sessions import (
     list_sessions,
     load_session,
 )
+from atrox.app.trust import TrustedProject, TrustState, TrustStore, config_fingerprint
 
 __all__ = [
     "SESSION_MACHINE_NAME",
@@ -65,9 +67,13 @@ __all__ = [
     "SessionState",
     "SessionSummary",
     "StatusCallback",
+    "TrustState",
+    "TrustStore",
+    "TrustedProject",
     "Wiring",
     "build_session",
     "check_docker",
+    "config_fingerprint",
     "find_session",
     "fork_session",
     "image_exists",

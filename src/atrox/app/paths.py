@@ -37,6 +37,11 @@ class AppPaths:
         """Event traces and metrics, ``<session id>.jsonl`` and ``.metrics.jsonl``."""
         return self.home / "traces"
 
+    @property
+    def trust_file(self) -> Path:
+        """The projects the user has trusted (``atrox.app.trust``)."""
+        return self.home / "trust" / "projects.json"
+
 
 def workspace_key(path: str | os.PathLike[str]) -> str:
     """Return a form of a workspace path that is equal for equal directories.

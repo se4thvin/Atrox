@@ -14,6 +14,7 @@ The grammar::
     atrox sessions list|show|resume|fork
     atrox config show [--sources]
     atrox sandbox up|down|status|shell
+    atrox trust [DIR] | --list | --revoke [DIR]
     atrox doctor
 
 The configuration options (``--model``, ``--sandbox`` ...) are accepted before and
@@ -63,6 +64,9 @@ COMMANDS: Final[frozenset[str]] = frozenset(
         "sandbox.down",
         "sandbox.status",
         "sandbox.shell",
+        "trust.add",
+        "trust.list",
+        "trust.revoke",
         "doctor",
     }
 )
@@ -107,6 +111,7 @@ class Invocation:
         build: ``sandbox up --build``.
         replace: ``sandbox up --replace``.
         volumes: ``sandbox down --volumes``.
+        path: The directory of ``atrox trust``; ``None`` means the workspace.
     """
 
     command: str
@@ -126,6 +131,7 @@ class Invocation:
     build: bool = False
     replace: bool = False
     volumes: bool = False
+    path: Path | None = None
 
 
 def _positive(text: str) -> int:
@@ -201,7 +207,8 @@ def _add_config_options(parser: argparse.ArgumentParser) -> None:
         "--trust-project",
         action="store_true",
         default=suppress,
-        help="apply security-sensitive settings from this project's .atrox/config.toml",
+        help="apply security-sensitive settings from this project's .atrox/config.toml "
+        "for this run only (`atrox trust` remembers the decision)",
     )
 
 
@@ -232,7 +239,7 @@ def _add_run_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one block per command
     """Build the argument parser of the ``atrox`` command."""
     parser = argparse.ArgumentParser(
         prog="atrox",
@@ -338,6 +345,32 @@ def build_parser() -> argparse.ArgumentParser:
         "doctor", help="check Docker, the sandbox, the model server and the configuration"
     )
     _add_config_options(doctor)
+
+    trust = commands.add_parser(
+        "trust",
+        help="trust a project, so the security-sensitive settings of its config apply",
+        description="Trust a project directory: the security-sensitive settings of its "
+        ".atrox/config.toml (guardrails, sandbox, provider address ...) then apply. Trust "
+        "holds for the file as it is now; if it changes, the project must be trusted again.",
+        allow_abbrev=False,
+    )
+    trust.add_argument(
+        "path",
+        metavar="DIR",
+        nargs="?",
+        type=Path,
+        default=None,
+        help="the project directory (default: the workspace)",
+    )
+    trust_action = trust.add_mutually_exclusive_group()
+    trust_action.add_argument(
+        "--list", dest="trust_list", action="store_true", help="list the trusted projects"
+    )
+    trust_action.add_argument("--revoke", action="store_true", help="stop trusting the project")
+    trust.add_argument(
+        "--json", dest="as_json", action="store_true", help="with --list: one JSON object"
+    )
+    _add_config_options(trust)
     return parser
 
 
@@ -389,7 +422,15 @@ def parse(argv: Sequence[str] | None = None) -> Invocation:
         running = prompt is not None or resume is not None or continue_last
         command = "run" if running else "interactive"
     else:
-        command = "doctor" if group == "doctor" else f"{group}.{action}"
+        if group == "doctor":
+            command = "doctor"
+        elif group == "trust":
+            listing, revoke = bool(values.get("trust_list")), bool(values.get("revoke"))
+            command = "trust.list" if listing else "trust.revoke" if revoke else "trust.add"
+            if listing and values.get("path") is not None:
+                parser.error("--list takes no directory")
+        else:
+            command = f"{group}.{action}"
         if command == "sessions.resume":
             resume = values["session"]
         elif prompt is not None or resume is not None or continue_last:
@@ -415,4 +456,5 @@ def parse(argv: Sequence[str] | None = None) -> Invocation:
         build=bool(values.get("build")),
         replace=bool(values.get("replace")),
         volumes=bool(values.get("volumes")),
+        path=values.get("path"),
     )

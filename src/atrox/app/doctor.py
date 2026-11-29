@@ -117,7 +117,7 @@ def _check_config(loaded: LoadedConfig | None, error: str | None) -> CheckResult
             "config",
             CheckStatus.WARN,
             f"valid; ignored from the untrusted project file: {keys}",
-            "set them in the user config, or pass --trust-project if you trust this project",
+            "set them in the user config, or run `atrox trust` if you trust this project",
         )
     guardrails = "" if loaded.config.guardrails.enabled else "; GUARDRAILS OFF"
     return CheckResult("config", CheckStatus.OK, f"valid{guardrails}")

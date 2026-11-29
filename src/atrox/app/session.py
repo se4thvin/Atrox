@@ -778,7 +778,8 @@ class Session:
                 "set provider.api_key_env to the environment variable holding its API key"
             )
         if not probe.reachable:
-            raise ProviderUnavailable(f"{start_hint(config.base_url)} ({probe.detail})")
+            detail = f" ({probe.detail})" if probe.detail else ""
+            raise ProviderUnavailable(f"{start_hint(config.base_url)}{detail}")
         chosen = probe.find(config.model) if config.model else probe.pick_model()
         if config.model is None:
             if chosen is None:

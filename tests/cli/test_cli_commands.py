@@ -200,11 +200,11 @@ def test_config_show_sources_names_where_each_value_comes_from(tmp_path: Path) -
     ignored = text[text.index("# Ignored settings (not applied):") :].splitlines()
     assert ignored[1].startswith(f"#   guardrails.mode  from {project}: security-sensitive")
     assert ignored[2].startswith(f"#   sandbox.backend  from {project}: ")
-    assert ignored[3] == "# Set them in the user config, or pass --trust-project."
+    assert ignored[3] == "# Set them in the user config, or trust the project: atrox trust"
 
     # Trusted, the same settings apply and nothing is ignored.
     assert cli("config", "show", "--sources", "--trust-project") == 0
-    assert "[trusted]" in cli.out
+    assert "[trusted for this run: --trust-project]" in cli.out
     assert "Ignored settings" not in cli.out
     assert tomllib.loads(cli.out)["guardrails"] == {"mode": "off"}
 

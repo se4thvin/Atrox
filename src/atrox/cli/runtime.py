@@ -15,7 +15,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Final, TextIO
 
-from atrox.app import Wiring
+from atrox.app import AppPaths, TrustState, TrustStore, Wiring
 from atrox.cli.args import Invocation
 from atrox.core import LoadedConfig, load_config
 
@@ -84,10 +84,17 @@ class Settings:
     Attributes:
         loaded: The loaded configuration, with its sources and ignored settings.
         workspace: The project directory, resolved.
+        project_dir: The directory whose ``.atrox/config.toml`` is the project file.
+        trust: Why the project file is or is not applied in full: ``flag``
+            (``--trust-project``), ``stored`` (trusted with ``atrox trust``),
+            ``changed`` (trusted once, but its configuration changed since) or
+            ``none``.
     """
 
     loaded: LoadedConfig
     workspace: Path
+    project_dir: Path
+    trust: str = "none"
 
 
 def load_settings(invocation: Invocation, runtime: Runtime) -> Settings:
@@ -97,19 +104,36 @@ def load_settings(invocation: Invocation, runtime: Runtime) -> Settings:
     Without ``--workspace``, a ``sandbox.workspace`` from the user's configuration
     names the workspace.
 
+    The project file is applied in full if ``--trust-project`` is given, or if the
+    user trusted the project with ``atrox trust`` and the file has not changed
+    since. The trust store is found through a first, untrusted load: where the
+    ATROX home is must not depend on the file whose trust is in question.
+
     Raises:
-        ConfigError: If a file cannot be read or the merged configuration is not
-            valid.
+        ConfigError: If a file cannot be read, the merged configuration is not
+            valid, or the trust store is damaged.
     """
     project_dir = (invocation.workspace or runtime.cwd).resolve()
-    loaded = load_config(
-        project_dir=project_dir,
-        user_config=runtime.user_config,
-        env=runtime.env,
-        overrides=invocation.overrides,
-        project_trusted=invocation.trust_project,
-        overrides_source=OVERRIDES_SOURCE,
-    )
+
+    def load(trusted: bool) -> LoadedConfig:
+        return load_config(
+            project_dir=project_dir,
+            user_config=runtime.user_config,
+            env=runtime.env,
+            overrides=invocation.overrides,
+            project_trusted=trusted,
+            overrides_source=OVERRIDES_SOURCE,
+        )
+
+    loaded = load(invocation.trust_project)
+    trust = "flag" if invocation.trust_project else "none"
+    if not invocation.trust_project and loaded.project_config is not None:
+        store = TrustStore(AppPaths.from_config(loaded.config).trust_file)
+        state = store.state(project_dir)
+        if state is TrustState.TRUSTED:
+            loaded, trust = load(True), "stored"
+        elif state is TrustState.CHANGED:
+            trust = "changed"
     configured = loaded.config.sandbox.workspace
     workspace = configured.resolve() if configured is not None else project_dir
-    return Settings(loaded=loaded, workspace=workspace)
+    return Settings(loaded=loaded, workspace=workspace, project_dir=project_dir, trust=trust)

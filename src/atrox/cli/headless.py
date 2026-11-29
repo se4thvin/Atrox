@@ -16,6 +16,18 @@ Exit codes
 ``130`` interrupted with Ctrl+C; the session can be resumed
 ===== ==========================================================================
 
+Startup failures in JSONL mode
+------------------------------
+
+When nothing could run (exit code 2: bad configuration, model server not there,
+Docker missing, unknown session), a program reading standard output still gets
+something to parse: exactly one ``error`` line, ``fatal`` and with a ``startup.*``
+code (:func:`startup_error_code`). No session exists at that point, so the line
+carries a fresh ``session_id`` of its own and ``seq`` 1; it is not part of any
+session's stream or trace. The human-readable message goes to standard error as in
+text mode. Usage errors of the command line itself (unknown option) are argparse's
+and print no line.
+
 Ctrl+C
 ------
 
@@ -39,9 +51,20 @@ from atrox.cli.args import Invocation
 from atrox.cli.console import Console
 from atrox.cli.render import JsonlRenderer, TextRenderer
 from atrox.cli.runtime import Runtime, Settings, load_settings
-from atrox.core import AtroxError, SessionId, SubscriberOverflowError
+from atrox.core import (
+    AtroxError,
+    ConfigError,
+    FileLockedError,
+    IdGenerator,
+    ProviderError,
+    SandboxError,
+    SessionError,
+    SessionId,
+    SubscriberOverflowError,
+    SystemClock,
+)
 from atrox.engine import TurnResult
-from atrox.events import Subscription
+from atrox.events import Envelope, ErrorEvent, Subscription, encode
 
 __all__ = [
     "CLI_QUEUE_SIZE",
@@ -53,6 +76,7 @@ __all__ = [
     "exit_code_for",
     "resolve_format",
     "run_headless",
+    "startup_error_code",
 ]
 
 EXIT_OK: Final[int] = 0
@@ -125,19 +149,23 @@ async def run_headless(invocation: Invocation, runtime: Runtime, console: Consol
     """Run the task of ``invocation`` and return the process exit code."""
     try:
         settings = load_settings(invocation, runtime)
-        prompt = _read_prompt(invocation, runtime)
-        resume = _session_to_resume(invocation, settings)
     except AtroxError as exc:
-        console.error(str(exc))
-        return EXIT_USAGE
-    if prompt is None and resume is None:
-        console.error("nothing to run: give a task with -p")
-        return EXIT_USAGE
+        # The configuration could not be read, so only the flag and the kind of
+        # output can say which format was wanted.
+        wanted = resolve_format(invocation.output_format, "auto", console.stdout_is_terminal)
+        return _startup_failure(console, exc, jsonl=wanted == "jsonl")
     config = settings.loaded.config
     text_mode = (
         resolve_format(invocation.output_format, config.cli.format, console.stdout_is_terminal)
         == "text"
     )
+    try:
+        prompt = _read_prompt(invocation, runtime)
+        resume = _session_to_resume(invocation, settings)
+        if prompt is None and resume is None:
+            raise AtroxError("nothing to run: give a task with -p")
+    except AtroxError as exc:
+        return _startup_failure(console, exc, jsonl=not text_mode)
     if not config.guardrails.enabled and not text_mode:
         # In text mode the renderer shows the session's own warning; the user of a
         # JSONL consumer deserves to see it too.
@@ -200,12 +228,47 @@ async def _run_job(
         current.uncancel()
     except (AtroxError, OSError) as exc:
         # OSError: the home directory cannot be written, the disk is full ...
+        if not started:
+            return _startup_failure(console, exc, jsonl=not job.text_mode)
         console.error(str(exc))
-        return EXIT_FAILED if started else EXIT_USAGE
+        return EXIT_FAILED
     code = exit_code_for(result, interrupted_by_user=interrupts.presses > 0)
     if started and code not in (EXIT_OK, EXIT_FAILED):
         console.err(f"atrox: session saved; continue it with: atrox --resume {session.session_id}")
     return code
+
+
+def startup_error_code(exc: BaseException) -> str:
+    """Return the ``error`` event code for a failure that kept a session from starting."""
+    if isinstance(exc, ConfigError):
+        return "startup.config"
+    if isinstance(exc, ProviderError):
+        return "startup.provider"
+    if isinstance(exc, SandboxError):
+        return "startup.sandbox"
+    if isinstance(exc, SessionError | FileLockedError):
+        return "startup.session"
+    return "startup.failed"
+
+
+def _startup_failure(console: Console, exc: BaseException, *, jsonl: bool) -> int:
+    """Report that nothing could run; in JSONL mode also as one ``error`` line."""
+    console.error(str(exc))
+    if jsonl:
+        envelope = Envelope(
+            session_id=IdGenerator().session_id(),
+            seq=1,
+            ts=SystemClock().now(),
+            event=ErrorEvent(
+                code=startup_error_code(exc),
+                message=str(exc),
+                error_type=type(exc).__name__,
+                fatal=True,
+            ),
+        )
+        with contextlib.suppress(OSError, ValueError):
+            console.out(encode(envelope) + "\n")
+    return EXIT_USAGE
 
 
 def _read_prompt(invocation: Invocation, runtime: Runtime) -> str | None:

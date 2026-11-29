@@ -655,6 +655,8 @@ Codes published by the agent loop: `provider.unavailable`, `provider.error`, `co
 
 The composition root publishes `trace.failed` when the session's tracer stopped (disk full, for example); the session itself goes on.
 
+Headless mode (`atrox -p --format jsonl`) writes exactly one `error` line, with `fatal: true`, when no session could be started (exit code 2): `startup.config` (the configuration or the trust store cannot be used), `startup.provider` (the model server is not reachable or has no model), `startup.sandbox` (Docker is missing or the sandbox did not start), `startup.session` (the session to continue does not exist, is damaged or is open elsewhere) or `startup.failed` (anything else, such as an unwritable home directory). No session exists then: the line has a `session_id` of its own and `seq` 1, and it is in no trace.
+
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `code` | string | yes | Stable machine-readable code, e.g. `"provider.unavailable"`. |

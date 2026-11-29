@@ -10,11 +10,13 @@ a usage or configuration error.
 import json
 from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Final
 
 from atrox.app import (
     AppPaths,
     CheckStatus,
+    TrustStore,
     find_session,
     fork_session,
     list_sessions,
@@ -35,8 +37,11 @@ from atrox.core import (
     LoadedConfig,
     Message,
     SandboxConfig,
+    SystemClock,
     ToolMessage,
+    load_config,
 )
+from atrox.events import format_ts
 from atrox.sandbox import container_name_for
 from atrox.sandbox.interactive import run_attached, shell_argv
 
@@ -48,6 +53,7 @@ __all__ = [
     "sessions_fork",
     "sessions_list",
     "sessions_show",
+    "trust_command",
 ]
 
 _OK: Final[int] = 0
@@ -257,35 +263,47 @@ def config_show(invocation: Invocation, runtime: Runtime, console: Console) -> i
                     "user_config": str(loaded.user_config) if loaded.user_config else None,
                     "project_config": str(loaded.project_config) if loaded.project_config else None,
                     "project_trusted": loaded.project_trusted,
+                    "trust": settings.trust,
                 },
                 indent=2,
             )
         )
         return _OK
-    console.out(format_config(loaded, sources=invocation.sources))
+    console.out(format_config(loaded, sources=invocation.sources, trust=settings.trust))
     if loaded.ignored and not invocation.sources:
         keys = ", ".join(item.key for item in loaded.ignored)
         console.err(
             f"atrox: warning: ignored from the untrusted project config: {keys} "
-            "(see `atrox config show --sources`)"
+            "(see `atrox config show --sources`; `atrox trust` applies them)"
         )
     return _OK
 
 
-def format_config(loaded: LoadedConfig, *, sources: bool) -> str:
+_TRUST_NOTES: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "flag": "trusted for this run: --trust-project",
+        "stored": "trusted: atrox trust",
+        "changed": "untrusted: it changed since `atrox trust`",
+        "none": "untrusted",
+    }
+)
+
+
+def format_config(loaded: LoadedConfig, *, sources: bool, trust: str = "none") -> str:
     """Return the configuration as TOML text.
 
     With ``sources``, every value is followed by a comment naming where it comes
-    from, the files that were looked at are listed first, and the settings that
-    were ignored are listed last (as comments, so the text stays valid TOML).
+    from, the files that were looked at are listed first (with why the project
+    file is or is not trusted, ``Settings.trust``), and the settings that were
+    ignored are listed last (as comments, so the text stays valid TOML).
     """
     lines: list[str] = []
     if sources:
         lines.append("# Sources, weakest first: defaults, user config, project config,")
         lines.append("# environment (ATROX_<SECTION>__<KEY>), command line.")
         lines.append(f"# user config:    {_file_note(loaded.user_config)}")
-        trust = "trusted" if loaded.project_trusted else "untrusted"
-        lines.append(f"# project config: {_file_note(loaded.project_config)} [{trust}]")
+        note = _TRUST_NOTES.get(trust, trust)
+        lines.append(f"# project config: {_file_note(loaded.project_config)} [{note}]")
         lines.append("")
     _format_table(
         loaded.config.model_dump(mode="json"), "", loaded.sources if sources else None, lines
@@ -296,7 +314,7 @@ def format_config(loaded: LoadedConfig, *, sources: bool) -> str:
         lines.extend(
             f"#   {item.key}  from {item.source}: {item.reason}" for item in loaded.ignored
         )
-        lines.append("# Set them in the user config, or pass --trust-project.")
+        lines.append("# Set them in the user config, or trust the project: atrox trust")
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
@@ -335,6 +353,83 @@ def _toml_value(key: str, value: object) -> str:
     if isinstance(value, int | float):
         return f"{key} = {value}"
     return f"{key} = {json.dumps(str(value), ensure_ascii=False)}"
+
+
+# --- trust ----------------------------------------------------------------------------
+
+
+def trust_command(invocation: Invocation, runtime: Runtime, console: Console) -> int:
+    """``atrox trust [DIR]``, ``atrox trust --list`` and ``atrox trust --revoke [DIR]``.
+
+    Trusting is always the user's explicit act: this command is the only thing
+    that writes the trust store.
+    """
+    try:
+        # Loaded without the project's restricted settings, whatever the store says:
+        # what is listed as "now applies" is exactly what trusting changes.
+        settings = load_settings(invocation, runtime)
+        store = TrustStore(AppPaths.from_config(settings.loaded.config).trust_file)
+        action = invocation.command.removeprefix("trust.")
+        if action == "list":
+            return _trust_list(store, console, as_json=invocation.as_json)
+        target = (invocation.path or settings.project_dir).resolve()
+        if action == "revoke":
+            if store.revoke(target):
+                console.line(f"no longer trusted: {target}")
+                return _OK
+            console.error(f"{target} is not a trusted project (see `atrox trust --list`)")
+            return _PROBLEM
+        before = load_config(project_dir=target, user_config=runtime.user_config, env=runtime.env)
+        entry = store.trust(target, format_ts(SystemClock().now()))
+    except (AtroxError, OSError) as exc:
+        console.error(str(exc))
+        return _USAGE
+    console.line(f"trusted: {entry.path}")
+    if before.ignored:
+        console.line("these settings of its .atrox/config.toml now apply:")
+        for item in before.ignored:
+            console.line(f"  {item.key}")
+    else:
+        console.line("its .atrox/config.toml has no security-sensitive settings right now")
+    console.err(
+        "atrox: trust holds for the file as it is now; if it changes, run `atrox trust` again"
+    )
+    return _OK
+
+
+def _trust_list(store: TrustStore, console: Console, *, as_json: bool) -> int:
+    projects = store.projects()
+    states = {entry.path: store.state(Path(entry.path)).value for entry in projects}
+    if as_json:
+        console.line(
+            json.dumps(
+                [
+                    {
+                        "path": entry.path,
+                        "config_sha256": entry.config_sha256,
+                        "trusted_at": entry.trusted_at,
+                        "state": states[entry.path],
+                    }
+                    for entry in projects
+                ],
+                indent=2,
+            )
+        )
+        return _OK
+    if not projects:
+        console.err("no trusted projects")
+        return _OK
+    rows = [["PROJECT", "TRUSTED AT (UTC)", "STATE"]]
+    rows.extend(
+        [
+            entry.path,
+            entry.trusted_at[:16].replace("T", " "),
+            "trusted" if states[entry.path] == "trusted" else "config changed: not applied",
+        ]
+        for entry in projects
+    )
+    _table(console, rows)
+    return _OK
 
 
 # --- sandbox --------------------------------------------------------------------------

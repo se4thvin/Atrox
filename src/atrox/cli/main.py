@@ -79,7 +79,9 @@ def run(invocation: Invocation, runtime: "Runtime", console: "Console") -> int:
         return _EXIT_INTERNAL
 
 
-def _dispatch(invocation: Invocation, runtime: "Runtime", console: "Console") -> int:  # noqa: PLR0911
+def _dispatch(  # noqa: PLR0911 - one return per command
+    invocation: Invocation, runtime: "Runtime", console: "Console"
+) -> int:
     from atrox.cli import commands  # noqa: PLC0415
     from atrox.cli.headless import run_headless  # noqa: PLC0415
 
@@ -103,6 +105,8 @@ def _dispatch(invocation: Invocation, runtime: "Runtime", console: "Console") ->
         return commands.config_show(invocation, runtime, console)
     if command == "doctor":
         return asyncio.run(commands.doctor(invocation, runtime, console))
+    if command.startswith("trust."):
+        return commands.trust_command(invocation, runtime, console)
     return asyncio.run(commands.sandbox_command(invocation, runtime, console))
 
 

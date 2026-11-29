@@ -150,6 +150,9 @@ def test_every_command_is_reachable() -> None:
             ["sandbox", "status"],
             ["sandbox", "shell"],
             ["doctor"],
+            ["trust"],
+            ["trust", "--list"],
+            ["trust", "--revoke"],
         )
     }
     assert reached == COMMANDS

@@ -33,11 +33,12 @@ atrox --resume <session> [-p "..."]               # continue any stored session
 atrox sessions list | show <id> | fork <id>       # stored sessions (~/.atrox/sessions)
 atrox config show --sources                       # the effective configuration and where each value comes from
 atrox sandbox up | down | status | shell          # the per-project sandbox container
+atrox trust [DIR] | --list | --revoke [DIR]       # trust a project's .atrox/config.toml
 ```
 
 Useful options: `--model`, `--base-url`, `--provider chat_completions|anthropic`, `--sandbox docker|host`, `--workspace DIR`, `--max-steps N`, and `--no-guardrails`. Exit codes of `-p`: `0` done, `1` failed, `2` usage or startup error, `3` stopped at a limit (resumable), `130` interrupted. Ctrl+C once stops the turn cleanly; twice quits. Either way the session can be resumed.
 
-Settings live in `~/.atrox/config.toml` and `<project>/.atrox/config.toml`, can be overridden with `ATROX_<SECTION>__<KEY>` environment variables, and then by flags. A project file is not trusted by default: settings that could weaken safety or redirect traffic are ignored (and reported) unless you pass `--trust-project`. The events of `--format jsonl` are documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
+Settings live in `~/.atrox/config.toml` and `<project>/.atrox/config.toml`, can be overridden with `ATROX_<SECTION>__<KEY>` environment variables, and then by flags. A project file is not trusted by default: settings that could weaken safety or redirect traffic are ignored (and reported) until you run `atrox trust` in the project (remembered under `~/.atrox/trust`, and asked for again when the file changes) or pass `--trust-project` for a single run. ATROX never trusts a project on its own. The events of `--format jsonl` are documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 The interactive terminal UI is not there yet.
 

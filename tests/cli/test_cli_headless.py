@@ -250,7 +250,7 @@ def test_startup_failures_exit_two_with_advice_and_no_output(tmp_path: Path) -> 
         prober=fixed_prober(reachable=False, detail="ConnectError: refused"),
     )
     cli = Cli(tmp_path, wiring=wiring)
-    assert cli("-p", "hello") == EXIT_USAGE
+    assert cli("-p", "hello", "--format", "text") == EXIT_USAGE
     assert cli.out == ""
     assert "LM Studio server not running on :1234" in cli.err
     assert "lms server start" in cli.err
@@ -283,7 +283,8 @@ def test_configuration_errors_exit_two(tmp_path: Path) -> None:
     assert cli("-p", "hello") == EXIT_USAGE
     assert "invalid configuration" in cli.err
     assert "provider.kind" in cli.err
-    assert cli.out == ""
+    # In JSONL mode a program gets one line to parse (tests/cli/test_cli_trust.py).
+    assert cli.event_types() == ["error"]
 
 
 def test_an_unwritable_home_is_an_error_message_not_a_traceback(tmp_path: Path) -> None:
@@ -294,7 +295,7 @@ def test_an_unwritable_home_is_an_error_message_not_a_traceback(tmp_path: Path) 
     assert cli("-p", "hello") == EXIT_USAGE
     assert cli.err.startswith("atrox: error: ")
     assert "internal error" not in cli.err
-    assert cli.out == ""
+    assert [event["code"] for event in cli.events()] == ["startup.failed"]
 
 
 # --- resume ---------------------------------------------------------------------------
