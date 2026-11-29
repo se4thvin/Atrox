@@ -388,9 +388,20 @@ def test_sandbox_limits_have_defaults_and_are_validated() -> None:
     assert defaults.container_name is None
     assert (defaults.default_timeout_s, defaults.max_output_bytes) == (120.0, 8 * 1024 * 1024)
     assert (defaults.pids_limit, defaults.tmp_size, defaults.cache_size) == (1024, "2g", "2g")
-    assert {"sandbox.pids_limit", "sandbox.tmp_size", "sandbox.cache_size"} <= (
-        PROJECT_RESTRICTED_KEYS
+    assert (defaults.memory_limit, defaults.cpus) == ("8g", None)
+    assert {
+        "sandbox.pids_limit",
+        "sandbox.memory_limit",
+        "sandbox.cpus",
+        "sandbox.tmp_size",
+        "sandbox.cache_size",
+        "sandbox.default_timeout_s",
+        "sandbox.max_output_bytes",
+    } <= PROJECT_RESTRICTED_KEYS
+    named = SandboxConfig.model_validate(
+        {"container_name": "My.box_1-a", "cpus": 0.5, "memory_limit": "512m"}
     )
+    assert (named.container_name, named.cpus, named.memory_limit) == ("My.box_1-a", 0.5, "512m")
     bad: list[dict[str, object]] = [
         {"default_timeout_s": 0},
         {"default_timeout_s": float("inf")},
@@ -407,6 +418,19 @@ def test_sandbox_limits_have_defaults_and_are_validated() -> None:
         {"cache_size": ""},
         {"cache_size": "1G "},
         {"container_name": ""},
+        {"container_name": "-rf"},
+        {"container_name": "--privileged"},
+        {"container_name": "a b"},
+        {"container_name": "a/b"},
+        {"memory_limit": "0"},
+        {"memory_limit": "8"},
+        {"memory_limit": "unlimited"},
+        {"memory_limit": "-1"},
+        {"cpus": 0},
+        {"cpus": -1},
+        {"cpus": float("inf")},
+        {"cpus": float("nan")},
+        {"cpus": 100_000},
     ]
     for settings in bad:
         with pytest.raises(ValidationError):

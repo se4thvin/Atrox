@@ -93,7 +93,10 @@ MAX_RETRIES: Final[int] = 100
 # asking for an absurd value.
 MAX_OUTPUT_BYTES: Final[int] = 1024 * 1024 * 1024
 MAX_PIDS_LIMIT: Final[int] = 65_536
-_TMPFS_SIZE_PATTERN: Final[str] = r"^[1-9][0-9]{0,8}[kmg]$"
+MAX_CPUS: Final[float] = 1024.0
+_SIZE_PATTERN: Final[str] = r"^[1-9][0-9]{0,8}[kmg]$"
+# A docker container name that is also safe as an argument (no leading dash).
+_CONTAINER_NAME_PATTERN: Final[str] = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
 
 PROJECT_RESTRICTED_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -104,7 +107,11 @@ PROJECT_RESTRICTED_KEYS: Final[frozenset[str]] = frozenset(
         "sandbox.image",
         "sandbox.container_name",
         "sandbox.workspace",
+        "sandbox.default_timeout_s",
+        "sandbox.max_output_bytes",
         "sandbox.pids_limit",
+        "sandbox.memory_limit",
+        "sandbox.cpus",
         "sandbox.tmp_size",
         "sandbox.cache_size",
         "provider.base_url",
@@ -191,13 +198,18 @@ class SandboxConfig(_Section):
         max_output_bytes: Most bytes of each output stream (stdout, stderr) kept in
             memory per command; the rest is dropped and the result marked truncated.
         pids_limit: Most processes and threads the container may have.
+        memory_limit: Most memory the container may use, tmpfs contents included: a
+            whole number followed by ``k``, ``m`` or ``g``. Swap is not allowed on
+            top. A process that goes over it is killed by the kernel.
+        cpus: Most CPU cores the container may use (fractions allowed). ``None``
+            means half of the host's cores, at least one.
         tmp_size: Size of the container's ``/tmp`` tmpfs: a whole number followed by
             ``k``, ``m`` or ``g`` (for example ``2g``).
         cache_size: Size of the tmpfs at ``~/.cache`` in the container, same format.
     """
 
     backend: Literal["docker", "host"] = "docker"
-    container_name: str | None = Field(default=None, min_length=1)
+    container_name: str | None = Field(default=None, pattern=_CONTAINER_NAME_PATTERN)
     image: str = Field(default="atrox-sandbox:latest", min_length=1)
     workspace: Path | None = None
     gpu: bool = False
@@ -205,8 +217,10 @@ class SandboxConfig(_Section):
     default_timeout_s: float = Field(default=120.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
     max_output_bytes: int = Field(default=8 * 1024 * 1024, gt=0, le=MAX_OUTPUT_BYTES)
     pids_limit: int = Field(default=1024, gt=0, le=MAX_PIDS_LIMIT)
-    tmp_size: str = Field(default="2g", pattern=_TMPFS_SIZE_PATTERN)
-    cache_size: str = Field(default="2g", pattern=_TMPFS_SIZE_PATTERN)
+    memory_limit: str = Field(default="8g", pattern=_SIZE_PATTERN)
+    cpus: float | None = Field(default=None, gt=0, le=MAX_CPUS, allow_inf_nan=False)
+    tmp_size: str = Field(default="2g", pattern=_SIZE_PATTERN)
+    cache_size: str = Field(default="2g", pattern=_SIZE_PATTERN)
 
     @field_validator("workspace")
     @classmethod

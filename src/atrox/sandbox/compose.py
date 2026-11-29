@@ -153,6 +153,16 @@ def _workspace_dir(config: SandboxConfig) -> Path:
     return (config.workspace if config.workspace is not None else Path.cwd()).resolve()
 
 
+def _cpus(config: SandboxConfig) -> float:
+    """Return the CPU limit: the configured one, or half the host's cores.
+
+    Never more than the host has, because Docker refuses such a limit.
+    """
+    available = os.cpu_count() or 1
+    wanted = config.cpus if config.cpus is not None else max(1.0, available / 2)
+    return min(wanted, float(available))
+
+
 def container_name_for(config: SandboxConfig) -> str:
     """Return the name of the sandbox container for ``config``.
 
@@ -206,7 +216,8 @@ def compose_project(
         profiles.append(EGRESS_PROFILE)
     name = container_name_for(config)
     return ComposeProject(
-        name=name.lower(),
+        # Compose project names allow lower-case letters, digits, `-` and `_`.
+        name=name.lower().replace(".", "-"),
         container_name=name,
         directory=assets if assets is not None else assets_dir(),
         files=tuple(files),
@@ -218,6 +229,8 @@ def compose_project(
             "ATROX_CONTAINER_NAME": name,
             "ATROX_IMAGE": config.image,
             "ATROX_PIDS_LIMIT": str(config.pids_limit),
+            "ATROX_MEMORY_LIMIT": config.memory_limit,
+            "ATROX_CPUS": f"{_cpus(config):g}",
             "ATROX_TMP_SIZE": config.tmp_size,
             "ATROX_CACHE_SIZE": config.cache_size,
         },

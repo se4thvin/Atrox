@@ -44,11 +44,14 @@ It has to be selected explicitly and is meant for people who know they want that
 
 | Setting | Effect |
 |---|---|
-| `user: 1000:1000` | Nothing runs as root. There is no `sudo`. |
+| commands run as `atrox` (uid 1000) | Nothing runs as root. There is no `sudo`, and the image has no setuid programs. |
+| idle process runs as `nobody` (uid 65534) | The agent cannot signal the container's init or keep-alive process: `kill -9 -1` or `pkill sleep` do not stop the container. |
 | `read_only: true` | The root filesystem cannot be changed. Writable places are listed below. |
 | `cap_drop: [ALL]` | No Linux capabilities, not even the Docker default set. |
 | `no-new-privileges` | setuid binaries cannot raise privileges. |
-| `pids_limit` | A fork bomb hits a ceiling (default 1024 processes and threads). |
+| `pids_limit` | A fork bomb hits a ceiling (default 1024 processes and threads). ATROX notices a container that has run out of process slots and restarts it. |
+| `mem_limit` = `memswap_limit` | Memory is capped (default 8 GiB, tmpfs included, no swap): a runaway process is killed inside the container instead of starving the host or the model server. |
+| `cpus` | CPU is capped (ATROX default: half the host's cores). |
 | `init: true` | A minimal init reaps finished background jobs. |
 | no Docker socket, no host mounts except the workspace | The container cannot reach the host's Docker or files outside the project. |
 
@@ -62,7 +65,9 @@ Writable places:
 | `/home/atrox/.cache` | tmpfs, 2 GiB (`ATROX_CACHE_SIZE`) | until the container stops |
 
 Both tmpfs mounts allow executing files, because compilers and test runners need that.
-They count against the container's memory.
+They count against the container's memory limit, so keep their sizes well below it:
+tmpfs contents cannot be reclaimed, and a container whose memory is full of them is
+killed (and restarted by ATROX on the next command).
 
 The network is **open by default**: the container can reach the internet and your LAN.
 That is a deliberate default (see `docs/DESIGN.md` section 13); use the allowlist mode
@@ -124,7 +129,9 @@ With `compose.egress.yaml` and the `egress-proxy` profile:
 * the one thing it can reach is a squid proxy (`atrox-sandbox-egress`), and
   `HTTP_PROXY` / `HTTPS_PROXY` point at it;
 * the proxy allows the domains in `egress/allowlist.txt` (PyPI, npm, GitHub by
-  default) on ports 80 and 443 and refuses everything else;
+  default) on ports 80 and 443 and refuses everything else. GitHub is there because
+  most projects need it, but it is also a place data can be *sent* to (pushes,
+  gists, issues): remove it from the list if that matters for your work;
 * private (RFC 1918), loopback, link-local and cloud-metadata addresses
   (`169.254.169.254`) are refused even if an allowed name resolves to them;
 * every request is logged: `docker logs atrox-sandbox-egress`.
@@ -146,18 +153,26 @@ When ATROX starts the container it sets these from its configuration (the
 | `ATROX_IMAGE` | `atrox-sandbox:latest` | Image tag to build and run. |
 | `ATROX_BASE_IMAGE` | `ubuntu:24.04`, pinned by digest | Base image of the build. |
 | `ATROX_PIDS_LIMIT` | `1024` | Process and thread limit (`sandbox.pids_limit`). |
+| `ATROX_MEMORY_LIMIT` | `8g` | Memory limit, tmpfs included (`sandbox.memory_limit`). |
+| `ATROX_CPUS` | `2` by hand; half the host's cores from ATROX | CPU limit (`sandbox.cpus`). |
 | `ATROX_TMP_SIZE` / `ATROX_CACHE_SIZE` | `2g` | tmpfs sizes (`sandbox.tmp_size`, `sandbox.cache_size`). |
 | `ATROX_ALLOWLIST` | `./egress/allowlist.txt` | Allowlist file for the proxy. |
 
 Build arguments of the image: `BASE_IMAGE`, `NODE_VERSION`, `ATROX_UID`, `ATROX_GID`.
 On a Linux host where your uid is not 1000, build with your own uid so files the agent
-creates in the workspace belong to you, and change `user:` and the tmpfs `uid`/`gid`
-in `compose.yaml` to match.
+creates in the workspace belong to you, and change the tmpfs `uid`/`gid` in
+`compose.yaml` to match.
 
 ## How ATROX uses the container
 
-* Commands run with `docker exec` as `atrox`, wrapped in `timeout` *inside* the
+* Commands run with `docker exec --user atrox`, wrapped in `timeout` *inside* the
   container, so a timeout kills the command and its children, not just the client.
+  Afterwards anything still carrying the command's id is killed too. A process that
+  detaches itself *and* wipes its environment (`env -i setsid ...`) escapes that
+  clean-up; it stays inside the container and its limits.
+* If the container stops answering or runs out of process slots (a fork bomb), ATROX
+  kills it from the host and starts it again on the next command. Background jobs
+  and the contents of `/tmp` and `~/.cache` are lost when that happens.
 * Background jobs are detached with `setsid` and keep their state in
   `/workspace/.agent/jobs/<id>/` (`command`, `pid`, `output`, `exit_code`), so they
   outlive the harness and are found again after a restart. Stopping the container

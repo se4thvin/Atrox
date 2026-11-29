@@ -40,6 +40,12 @@ _JOB_ID: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _ENV_NAME: Final[re.Pattern[str]] = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _STREAM_QUEUE_SIZE: Final[int] = 64
 
+EXEC_ID_VAR: Final[str] = "ATROX_EXEC_ID"
+JOB_ID_VAR: Final[str] = "ATROX_JOB_ID"
+RESERVED_ENV: Final[frozenset[str]] = frozenset({EXEC_ID_VAR, JOB_ID_VAR})
+"""Variables the backends use to find a command's processes again; a caller may not
+set them."""
+
 ChunkSink = Callable[[OutputChunk], Awaitable[None]]
 """Receives each output chunk as it is read; awaiting it applies backpressure."""
 
@@ -48,9 +54,10 @@ def workspace_path(path: str | None) -> PurePosixPath:
     """Return ``path`` as a normalised absolute path under the workspace root.
 
     Relative paths are taken from the root; ``None`` or an empty string is the root.
-    The check is lexical (``..`` is resolved textually), which is what stops a caller
-    from naming a path outside the workspace; symbolic links inside the sandbox are
-    the sandbox's own business.
+    The check is lexical only (``..`` is resolved textually). It does **not** follow
+    symbolic links: a link inside the workspace that points elsewhere in the sandbox
+    is followed by the Docker backend (as the sandbox user, inside the container).
+    Code that must know where a write really lands cannot rely on this check.
 
     Raises:
         SandboxError: If the path leaves the workspace or contains a NUL byte.
@@ -80,12 +87,15 @@ def check_env(env: Mapping[str, str] | None) -> dict[str, str]:
     """Return a copy of ``env`` after checking the variable names and values.
 
     Raises:
-        SandboxError: If a name is not a shell identifier or a value has a NUL byte.
+        SandboxError: If a name is not a shell identifier, is reserved for the
+            backend, or a value has a NUL byte.
     """
     checked: dict[str, str] = {}
     for name, value in (env or {}).items():
         if not _ENV_NAME.fullmatch(name):
             raise SandboxError(f"invalid environment variable name: {name!r}")
+        if name in RESERVED_ENV:
+            raise SandboxError(f"environment variable {name} is reserved for the sandbox")
         if "\x00" in value:
             raise SandboxError(f"environment variable {name} contains a NUL byte")
         checked[name] = value

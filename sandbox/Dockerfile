@@ -77,7 +77,10 @@ RUN set -eux; \
     groupadd --gid "${ATROX_GID}" atrox; \
     useradd --uid "${ATROX_UID}" --gid "${ATROX_GID}" --create-home --shell /bin/bash atrox; \
     mkdir -p /workspace; \
-    chown atrox:atrox /workspace
+    chown atrox:atrox /workspace; \
+    # No setuid/setgid programs: nothing in the image can raise privileges, also
+    # when it is run without the compose file's no-new-privileges.
+    find / -xdev -perm /6000 -type f -exec chmod a-s {} +
 
 # Package installs without root:
 #  * pip: Ubuntu marks the system Python as externally managed; allow user-level

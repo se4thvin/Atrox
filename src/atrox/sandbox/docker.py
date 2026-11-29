@@ -13,7 +13,19 @@ stop the process it started, so each command runs under GNU ``timeout`` *inside*
 container, which kills the command's process group at the deadline. Every command
 also carries a unique ``ATROX_EXEC_ID`` environment variable; after a timeout or a
 cancellation the backend sweeps ``/proc`` for processes carrying that id and kills
-them, which also catches children that moved to their own session.
+them, which also catches children that moved to their own session. The sweep is not
+a guarantee: a process that both leaves the process group and clears its environment
+(``env -i setsid ...``) outlives it. Such a process is still bounded by the
+container's process, memory and CPU limits and dies with the container.
+
+**The container's own failures are never passed off as the command's.** ``docker
+exec`` uses the same exit code and stderr for "your command failed" and "I could not
+run it", and a command can print anything. A result that looks like a docker failure
+is therefore checked out of band (``docker inspect`` plus a one-process health
+probe). If the container is gone the state becomes ``FAILED``; if it is up but cannot
+start processes (a fork bomb used up the process limit) it is killed from the host
+and restarted by the next call. In both cases ``SandboxError`` is raised. If the
+container is healthy the result is returned as the command's own.
 
 **Jobs live in the container.** A background job is started with ``setsid`` and
 leaves its pid, merged output and exit code in ``/workspace/.agent/jobs/<id>/``.
@@ -24,6 +36,7 @@ new ``DockerBackend`` for the same container finds them again.
 import asyncio
 import shlex
 from collections.abc import AsyncGenerator, Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Final
@@ -35,6 +48,8 @@ from atrox.core.ids import IdGenerator
 from atrox.core.statemachine import StateMachine, TransitionObserver
 from atrox.sandbox._common import (
     DEFAULT_MAX_FILE_BYTES,
+    EXEC_ID_VAR,
+    JOB_ID_VAR,
     JOBS_SUBDIR,
     ChunkSink,
     check_command,
@@ -72,11 +87,14 @@ from atrox.sandbox.process import AsyncioProcessRunner, ProcessResult, ProcessRu
 
 __all__ = ["DockerBackend", "DockerOptions"]
 
-EXEC_ID_VAR: Final[str] = "ATROX_EXEC_ID"
-JOB_ID_VAR: Final[str] = "ATROX_JOB_ID"
 
 _EXIT_NOT_FOUND: Final[int] = 3
 _EXIT_EXISTS: Final[int] = 4
+_EXIT_SURVIVORS: Final[int] = 7
+# Every exit status the bookkeeping scripts produce on purpose.
+_SCRIPT_EXIT_CODES: Final[frozenset[int]] = frozenset(
+    {0, _EXIT_NOT_FOUND, _EXIT_EXISTS, _EXIT_SURVIVORS}
+)
 _KILLED_EXIT_CODES: Final[frozenset[int]] = frozenset({TIMEOUT_EXIT_CODE, 137})
 _STATUS_FIELDS: Final[int] = 5
 _JOBS_ROOT: Final[str] = f"{WORKSPACE_ROOT}/{JOBS_SUBDIR}"
@@ -84,44 +102,80 @@ _STDERR_TAIL: Final[int] = 2000
 # Slack on top of the in-container timeout before the docker client itself is
 # killed: covers `docker exec` start-up and the TERM -> KILL escalation.
 _CLIENT_SLACK_S: Final[float] = 15.0
-# How the docker CLI reports that it could not even start the command. Matched only
-# against the start of stderr of a failed call that printed nothing to stdout.
-_GONE_PREFIXES: Final[tuple[bytes, ...]] = (
-    b"error response from daemon: no such container",
-    b"error response from daemon: container ",
+# How the docker CLI reports that it could not start the command at all. Only a
+# hint: the command's own stderr can say the same, so a match is always confirmed
+# with `docker inspect` and a health probe before anything is concluded from it.
+_DOCKER_ERROR_PREFIXES: Final[tuple[bytes, ...]] = (
+    b"error response from daemon",
+    b"oci runtime exec failed",
     b"cannot connect to the docker daemon",
     b"error during connect",
 )
+# Exit codes with which `docker exec`, `timeout` and `env` report that *they* failed
+# (could not fork, could not start the program) rather than the command.
+_WRAPPER_EXIT_CODES: Final[frozenset[int]] = frozenset({125, 126})
+# The container counts as out of processes when this share of its limit is in use.
+_PIDS_EXHAUSTED_RATIO: Final[float] = 0.9
+_PROBE_FIELDS: Final[int] = 2
 
-# The scripts below run inside the container with `sh -c SCRIPT atrox ARGS...`.
+# The scripts below run inside the container with `bash -c SCRIPT atrox ARGS...`.
 # Everything variable is passed as a positional argument, never pasted into the
 # script text, so no value can be interpreted as shell code.
 
 # has_marker PID MARKER: true if the process has MARKER (NAME=value) in its environment.
-# sweep MARKER: kill every process that carries MARKER.
+# sweep MARKER: kill every process that carries MARKER; fails if some survive.
+#
+# Both use bash builtins only. They must work when the container has no process slot
+# left (a fork bomb), which is exactly when a `tr | grep` pipeline cannot be started.
+# The sweep first stops the processes, so that they cannot fork while it is still
+# walking /proc, and then kills them.
 _SH_FUNCTIONS: Final[str] = r"""
 has_marker() {
-  { tr '\0' '\n' < "/proc/$1/environ"; } 2>/dev/null | grep -qxF -- "$2"
+  local vars=() var
+  { mapfile -d '' vars < "/proc/$1/environ"; } 2>/dev/null || return 1
+  for var in "${vars[@]}"; do
+    [ "$var" = "$2" ] && return 0
+  done
+  return 1
 }
 sweep() {
-  for _round in 1 2 3; do
-    _found=0
-    for _proc in /proc/[0-9]*; do
-      _pid="${_proc#/proc/}"
-      [ "$_pid" = "$$" ] && continue
-      if has_marker "$_pid" "$1"; then
-        kill -KILL "$_pid" 2>/dev/null && _found=1
+  local pass proc pid found
+  for pass in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+    found=0
+    for proc in /proc/[0-9]*; do
+      pid="${proc#/proc/}"
+      [ "$pid" = "$$" ] && continue
+      if has_marker "$pid" "$1"; then
+        found=1
+        if [ "$pass" -le 2 ]; then
+          kill -STOP "$pid" 2>/dev/null
+        else
+          kill -KILL "$pid" 2>/dev/null
+        fi
       fi
     done
-    [ "$_found" = 0 ] && break
-    sleep 0.1
+    [ "$found" = 0 ] && return 0
   done
-  return 0
+  return 7
 }
 """
 
 # args: MARKER
 _SH_SWEEP: Final[str] = _SH_FUNCTIONS + 'sweep "$1"\n'
+
+# No args. Prints "PIDS_IN_USE PIDS_LIMIT" (limit "max" if unlimited or unknown).
+# Builtins only, so that it runs in a single process.
+_SH_PROBE: Final[str] = r"""
+current=0; limit=max
+for dir in /sys/fs/cgroup /sys/fs/cgroup/pids; do
+  if [ -r "$dir/pids.current" ] && [ -r "$dir/pids.max" ]; then
+    read -r current < "$dir/pids.current"
+    read -r limit < "$dir/pids.max"
+    break
+  fi
+done
+echo "$current $limit"
+"""
 
 # args: JOB_DIR COMMAND_TEXT ARGV...   (cwd and environment come from docker exec)
 _SH_JOB_START: Final[str] = r"""
@@ -200,7 +254,7 @@ if [ -n "$pid" ] && has_marker "$pid" "$marker"; then
   done
   kill -s KILL -- "-$pid" 2>/dev/null || true
 fi
-sweep "$marker"
+sweep "$marker" || exit 7
 if [ ! -f "$dir/exit_code" ]; then
   : > "$dir/killed"
   echo 137 > "$dir/exit_code.tmp" && mv -f "$dir/exit_code.tmp" "$dir/exit_code"
@@ -370,7 +424,13 @@ class DockerBackend:
             self._machine.transition(ContainerState.STOPPED, reason="stopped")
 
     async def health(self) -> HealthReport:
-        """Report whether the container is running, without starting it."""
+        """Report whether the container can run commands, without starting it.
+
+        Checks that the container exists, is running and belongs to this sandbox,
+        then runs a trivial command inside it and looks at the process limit. A
+        container that is up but cannot start a process, or has (almost) no process
+        slot left, is reported as not healthy.
+        """
         name = self._container
         try:
             info = await inspect_container(name, runner=self._runner, docker=self._options.docker)
@@ -387,6 +447,9 @@ class DockerBackend:
                 backend="docker",
                 detail=f"container {name} does not belong to compose project {project.name}",
             )
+        problem = await self._probe()
+        if problem is not None:
+            return HealthReport(ok=False, backend="docker", detail=f"degraded: {problem}")
         return HealthReport(
             ok=True, backend="docker", detail=f"container {name} is running ({info.image})"
         )
@@ -453,7 +516,7 @@ class DockerBackend:
         marker = f"{EXEC_ID_VAR}={self._new_id()}"
         grace = self._options.kill_grace_s
         argv = [
-            *self._exec_prefix(workspace_path(cwd), {**check_env(env)}, marker, stdin is not None),
+            *self._exec_prefix(workspace_path(cwd), check_env(env), marker, stdin is not None),
             "timeout",
             "--signal=TERM",
             f"--kill-after={grace:.3f}",
@@ -473,12 +536,13 @@ class DockerBackend:
             # The docker client is dead; the command inside the container is not.
             await asyncio.shield(self._sweep(marker))
             raise
-        self._raise_if_gone(result)
         timed_out = result.timed_out or (
             result.exit_code in _KILLED_EXIT_CODES and result.duration_s >= limit
         )
         if timed_out:
             await self._sweep(marker)
+        else:
+            await self._confirm(result)
         return ExecResult(
             exit_code=TIMEOUT_EXIT_CODE if timed_out else result.exit_code,
             stdout=result.stdout,
@@ -501,10 +565,11 @@ class DockerBackend:
         argv += ["--user", self._options.user]
         if cwd is not None:
             argv += ["--workdir", str(cwd)]
-        if marker is not None:
-            argv += ["--env", marker]
         for name, value in env.items():
             argv += ["--env", f"{name}={value}"]
+        if marker is not None:
+            # Last, so nothing given by the caller can replace it.
+            argv += ["--env", marker]
         argv.append(self._container)
         return argv
 
@@ -523,7 +588,7 @@ class DockerBackend:
             prefix if prefix is not None else self._exec_prefix(None, {}, None, stdin is not None)
         )
         result = await self._runner.run(
-            [*head, "sh", "-c", script, "atrox", *args],
+            [*head, "bash", "-c", script, "atrox", *args],
             timeout_s=timeout_s if timeout_s is not None else self._options.control_timeout_s,
             stdin=stdin,
             max_output_bytes=(
@@ -532,27 +597,94 @@ class DockerBackend:
         )
         if result.timed_out:
             raise SandboxError("the sandbox did not answer in time")
-        self._raise_if_gone(result)
+        if result.exit_code not in _SCRIPT_EXIT_CODES:
+            # The scripts only ever exit with those codes; anything else means the
+            # script could not run properly (no container, no process slot left).
+            await self._confirm(result, always=True)
         return result
 
-    async def _sweep(self, marker: str) -> None:
-        """Kill every process in the container that carries ``marker``. Best effort."""
-        argv = [*self._exec_prefix(None, {}, None, False), "sh", "-c", _SH_SWEEP, "atrox", marker]
-        try:
-            await self._runner.run(argv, timeout_s=self._options.control_timeout_s)
-        except SandboxError:
-            return
+    # --- failure handling ------------------------------------------------------------
 
-    def _raise_if_gone(self, result: ProcessResult) -> None:
-        """Raise if ``docker exec`` failed because the container is not there."""
-        if result.exit_code == 0 or result.timed_out or result.stdout:
+    async def _sweep(self, marker: str) -> None:
+        """Kill every process in the container that carries ``marker``.
+
+        If that cannot be done from inside (the container cannot start even one
+        process, or processes survive), the container itself is killed: nothing a
+        timed-out or cancelled command started may keep running.
+        """
+        argv = [*self._exec_prefix(None, {}, None, False), "bash", "-c", _SH_SWEEP, "atrox", marker]
+        try:
+            result = await self._runner.run(argv, timeout_s=self._options.control_timeout_s)
+        except SandboxError as exc:
+            await self._kill_container(f"could not clean up after a command: {exc}")
             return
-        if not result.stderr.lstrip().lower().startswith(_GONE_PREFIXES):
+        if result.exit_code != 0 or result.timed_out:
+            await self._kill_container(
+                "could not clean up after a command: " + _script_failure("the sweep", result)
+            )
+
+    async def _confirm(self, result: ProcessResult, *, always: bool = False) -> None:
+        """Decide whether a failed ``docker exec`` is the command's failure or ours.
+
+        Docker reports "could not run this" through the same exit code and stderr as
+        the command itself, and a command can print anything, so the result alone
+        proves nothing. When it *looks* like a docker or wrapper failure, the
+        container is checked out of band (``docker inspect`` and a health probe):
+
+        * container not running: state ``FAILED``, raise;
+        * container cannot start processes: kill it (the next call restarts it),
+          state ``FAILED``, raise;
+        * container healthy: return; the result stands as the command's own.
+
+        Raises:
+            SandboxError: If the sandbox, not the command, failed.
+        """
+        if not (always or _looks_like_docker_failure(result)):
             return
-        detail = result.stderr.decode("utf-8", errors="replace").strip()[-_STDERR_TAIL:]
-        if self._machine.state is ContainerState.RUNNING:
-            self._machine.transition(ContainerState.FAILED, reason=detail)
-        raise SandboxError(f"sandbox container is not available: {detail}")
+        info = await inspect_container(
+            self._container, runner=self._runner, docker=self._options.docker
+        )
+        if not info.running:
+            reason = f"container {self._container} is {info.status}"
+            self._fail(reason)
+            raise SandboxError(f"sandbox container is not available: {reason}")
+        problem = await self._probe()
+        if problem is not None:
+            await self._kill_container(problem)
+            raise SandboxError(
+                f"the sandbox could not run commands ({problem}); the container was "
+                "stopped and will be restarted by the next command. Background jobs "
+                "and files in /tmp are lost."
+            )
+
+    async def _probe(self) -> str | None:
+        """Run a trivial command in the container; return what is wrong, or ``None``."""
+        argv = [*self._exec_prefix(None, {}, None, False), "bash", "-c", _SH_PROBE]
+        try:
+            result = await self._runner.run(argv, timeout_s=self._options.control_timeout_s)
+        except SandboxError as exc:
+            return str(exc)
+        if result.timed_out:
+            return "the container does not answer"
+        if result.exit_code != 0:
+            return _script_failure("a trivial command", result)
+        fields = result.stdout.split()
+        if len(fields) == _PROBE_FIELDS and fields[0].isdigit() and fields[1].isdigit():
+            used, limit = int(fields[0]), int(fields[1])
+            if limit > 0 and used >= limit * _PIDS_EXHAUSTED_RATIO:
+                return f"process limit exhausted ({used} of {limit})"
+        return None
+
+    async def _kill_container(self, reason: str) -> None:
+        """Kill the container from the host; needs no process inside it."""
+        argv = [self._options.docker, "kill", self._container]
+        with suppress(SandboxError):
+            await self._runner.run(argv, timeout_s=self._options.control_timeout_s)
+        self._fail(reason)
+
+    def _fail(self, reason: str) -> None:
+        if self._is_running():
+            self._machine.transition(ContainerState.FAILED, reason=reason[:_STDERR_TAIL])
 
     # --- jobs ------------------------------------------------------------------------
 
@@ -624,6 +756,10 @@ class DockerBackend:
         )
         if result.exit_code == _EXIT_NOT_FOUND:
             raise JobNotFound(f"no such job: {job_id}")
+        if result.exit_code == _EXIT_SURVIVORS:
+            reason = f"could not kill all processes of job {job_id}"
+            await self._kill_container(reason)
+            raise SandboxError(f"{reason}; the container was stopped")
         if result.exit_code != 0:
             raise SandboxError(_script_failure("killing the job", result))
         return await self.job_status(job_id)
@@ -700,6 +836,19 @@ def _parse_status(line: str) -> JobStatus:
         )
     except ValueError as exc:
         raise SandboxError(f"unexpected job status line: {line!r}") from exc
+
+
+def _looks_like_docker_failure(result: ProcessResult) -> bool:
+    """Return whether a result might be docker's or the wrapper's failure."""
+    if result.exit_code == 0 or result.timed_out:
+        return False
+    if result.exit_code in _WRAPPER_EXIT_CODES:
+        return True
+    # The docker CLI prints runtime errors on stdout or stderr, depending on the kind.
+    return any(
+        stream.lstrip().lower().startswith(_DOCKER_ERROR_PREFIXES)
+        for stream in (result.stderr, result.stdout)
+    )
 
 
 def _script_failure(what: str, result: ProcessResult) -> str:

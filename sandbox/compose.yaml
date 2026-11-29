@@ -11,6 +11,8 @@
 #   ATROX_IMAGE            image tag to build and run (default atrox-sandbox:latest)
 #   ATROX_BASE_IMAGE       base image of the build    (default ubuntu:24.04, pinned by digest)
 #   ATROX_PIDS_LIMIT       max processes + threads    (default 1024)
+#   ATROX_MEMORY_LIMIT     max memory, tmpfs included (default 8g)
+#   ATROX_CPUS             max CPU cores              (default 2)
 #   ATROX_TMP_SIZE         size of the /tmp tmpfs     (default 2g)
 #   ATROX_CACHE_SIZE       size of the ~/.cache tmpfs (default 2g)
 #   ATROX_ALLOWLIST        egress allowlist file      (default ./egress/allowlist.txt)
@@ -26,8 +28,12 @@ services:
       args:
         # Same pinned default as the Dockerfile; update both together.
         BASE_IMAGE: ${ATROX_BASE_IMAGE:-ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b}
-    user: "1000:1000"
-    working_dir: /workspace
+    # The idle process (and the init above it) runs as `nobody`, not as the agent's
+    # user: the agent (uid 1000, no capabilities) cannot signal it, so `kill -9 -1`
+    # or `pkill sleep` cannot stop the container. Every command the harness runs is
+    # started with `docker exec --user atrox`.
+    user: "65534:65534"
+    working_dir: /
     command: ["sleep", "infinity"]
     # A tiny init as PID 1 reaps the background jobs the harness leaves behind.
     init: true
@@ -44,6 +50,11 @@ services:
     security_opt:
       - no-new-privileges:true
     pids_limit: ${ATROX_PIDS_LIMIT:-1024}
+    # Memory includes the tmpfs mounts below. No swap on top, so a runaway process
+    # is killed by the kernel inside the container instead of starving the host.
+    mem_limit: ${ATROX_MEMORY_LIMIT:-8g}
+    memswap_limit: ${ATROX_MEMORY_LIMIT:-8g}
+    cpus: ${ATROX_CPUS:-2}
     tmpfs:
       # `exec` because builds and test runners execute files from both places.
       - /tmp:rw,exec,nosuid,nodev,mode=1777,size=${ATROX_TMP_SIZE:-2g}
@@ -86,6 +97,9 @@ services:
     security_opt:
       - no-new-privileges:true
     pids_limit: 256
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 1
     healthcheck:
       # Ready once the proxy port accepts connections (the image has no curl).
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3128"]

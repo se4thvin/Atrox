@@ -12,6 +12,7 @@ and egress tests talk to PyPI and the npm registry.
 import asyncio
 import shutil
 from collections.abc import Iterator
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -447,3 +448,118 @@ async def test_egress_proxy_allows_only_the_allowlist(tmp_path: Path) -> None:
         assert pip.ok, pip.stderr_text
     finally:
         await compose_down(egress_config, remove_volumes=True)
+
+
+# --- resource limits and self-inflicted damage ---------------------------------------
+
+_CGROUP = "/sys/fs/cgroup"
+
+
+async def _works_again(backend: DockerBackend) -> None:
+    """The call right after the damage may report it; the one after must work."""
+    try:
+        first = await backend.run("echo ok")
+    except SandboxError:
+        assert _state(backend) is ContainerState.FAILED
+        first = await backend.run("echo ok")
+    assert first.stdout_text == "ok\n"
+    assert (await backend.health()).ok
+    used = await backend.run(f"cat {_CGROUP}/pids.current")
+    assert int(used.stdout_text) < 20
+
+
+async def test_memory_and_cpu_limits_are_enforced(tmp_path: Path) -> None:
+    config = _config(tmp_path, "-limits", memory_limit="256m", cpus=1.0, tmp_size="64m")
+    backend = DockerBackend(config)
+    try:
+        limits = await backend.run(
+            f"cat {_CGROUP}/memory.max {_CGROUP}/memory.swap.max {_CGROUP}/cpu.max"
+        )
+        assert limits.stdout_text.splitlines() == [str(256 * 1024 * 1024), "0", "100000 100000"]
+
+        # 600 MiB of touched memory in a 256 MiB container: killed, not served.
+        code = "x = b'x' * (600 * 1024 * 1024); print(len(x))"
+        greedy = await backend.run(["python3", "-c", code])
+        assert (greedy.exit_code, greedy.timed_out, greedy.stdout_text) == (137, False, "")
+
+        fill = await backend.run("head -c 600M /dev/zero > /tmp/fill; echo status=$?")
+        assert "status=0" not in fill.stdout_text
+        assert (await backend.run("rm -f /tmp/fill; echo alive")).stdout_text == "alive\n"
+        assert _state(backend) is ContainerState.RUNNING
+    finally:
+        await compose_down(config, remove_volumes=True)
+
+
+async def test_container_wedged_by_memory_is_restarted(tmp_path: Path) -> None:
+    # A tmpfs larger than the memory limit can be filled until nothing can run.
+    config = _config(tmp_path, "-wedge", memory_limit="128m", tmp_size="1g")
+    backend = DockerBackend(config)
+    try:
+        with suppress(SandboxError):
+            await backend.run("head -c 600M /dev/zero > /tmp/fill", timeout_s=60)
+        await _works_again(backend)
+        assert (await backend.run("ls /tmp")).stdout_text == ""
+    finally:
+        await compose_down(config, remove_volumes=True)
+
+
+async def test_default_limits_are_finite(backend: DockerBackend) -> None:
+    limits = await backend.run(f"cat {_CGROUP}/memory.max {_CGROUP}/cpu.max")
+    memory, cpu = limits.stdout_text.splitlines()
+    assert memory == str(8 * 1024**3)
+    assert not cpu.startswith("max")
+
+
+async def test_agent_cannot_stop_the_container(
+    backend: DockerBackend, config: SandboxConfig
+) -> None:
+    owners = await backend.run("ps -o user= -p 1; ps -o user= -C sleep")
+    assert set(owners.stdout_text.split()) == {"nobody"}
+    await backend.run("echo keep > /tmp/keep")
+
+    attacks = ("kill -9 -1", "pkill sleep", "killall -9 sleep", "pkill -9 -u atrox", "kill -9 1")
+    for attack in attacks:
+        await backend.run(attack, timeout_s=20)
+        assert (await compose_status(config)).running, attack
+
+    assert (await backend.run("cat /tmp/keep")).stdout_text == "keep\n"
+    assert _state(backend) is ContainerState.RUNNING
+    assert (await backend.health()).ok
+
+
+async def test_forged_docker_errors_are_ordinary_command_results(backend: DockerBackend) -> None:
+    forged = await backend.run(
+        "echo 'Error response from daemon: No such container: x' >&2; exit 1"
+    )
+    assert (forged.exit_code, forged.ok) == (1, False)
+    assert "No such container" in forged.stderr_text
+    refused = await backend.run("echo 'Cannot connect to the Docker daemon' >&2; exit 125")
+    assert refused.exit_code == 125
+    assert (await backend.run("echo 'OCI runtime exec failed: x'; exit 127")).exit_code == 127
+    assert (await backend.run("exit 126")).exit_code == 126
+    assert _state(backend) is ContainerState.RUNNING
+
+
+async def test_reserved_marker_variables_cannot_be_set(backend: DockerBackend) -> None:
+    with pytest.raises(SandboxError, match="reserved"):
+        await backend.run("true", env={"ATROX_EXEC_ID": "spoof"})
+
+
+async def test_fork_bomb_is_recovered_from(tmp_path: Path) -> None:
+    config = _config(tmp_path, "-bomb", pids_limit=120)
+    backend = DockerBackend(config)
+    bomb = "bomb(){ bomb|bomb& }; bomb; sleep 3"
+    try:
+        # A bomb that "finishes": the command returns, its children keep the
+        # process table full.
+        with suppress(SandboxError):
+            await backend.run(bomb, timeout_s=30)
+        await _works_again(backend)
+
+        # A bomb that is still the running command when its timeout fires.
+        with suppress(SandboxError):
+            await backend.run(bomb + "; sleep 100", timeout_s=4)
+        await _works_again(backend)
+        assert await _pgrep(backend, "bomb") == ""
+    finally:
+        await compose_down(config, remove_volumes=True)

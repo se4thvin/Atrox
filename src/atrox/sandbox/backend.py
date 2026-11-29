@@ -6,8 +6,11 @@ receive a concrete backend (``DockerBackend``, ``HostBackend``, or ``FakeBackend
 tests) through their constructors.
 
 Paths given to a backend are POSIX paths inside the sandbox. The workspace root is
-``/workspace``; a relative path is relative to it, and a path that leaves it is
-refused with ``SandboxError``.
+``/workspace``; a relative path is relative to it, and a path that lexically leaves
+it (``..``, another absolute path) is refused with ``SandboxError``. The check does
+not resolve symbolic links: inside the container a link in the workspace can lead a
+file transfer or a working directory elsewhere *in the container* (never to the
+host). Policy that depends on where a write really lands must not rely on it.
 
 Failures of the *command* (non-zero exit, timeout) are values: they come back in an
 :class:`ExecResult`. Failures of the *backend* (container gone, Docker not installed,

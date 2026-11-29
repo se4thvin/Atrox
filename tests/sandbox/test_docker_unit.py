@@ -34,12 +34,17 @@ from atrox.sandbox.fake import ProcessCall, ScriptedProcessRunner
 from atrox.sandbox.process import ProcessResult
 
 OK = ProcessResult(exit_code=0)
+HEALTHY = ProcessResult(exit_code=0, stdout=b"5 1024\n")
 EXEC_PREFIX = ("docker", "exec", "--user", "atrox")
 
 
 def _state(backend: DockerBackend) -> ContainerState:
     # A function call, so the type checker does not narrow the state across awaits.
     return backend.state
+
+
+def _is_probe(call: ProcessCall) -> bool:
+    return call.argv[1] == "exec" and "pids.current" in call.argv[-1]
 
 
 @dataclass
@@ -54,6 +59,8 @@ class DockerSim:
     on_exec: Callable[[ProcessCall], ProcessResult] | None = None
     compose_failure: ProcessResult | None = None
     daemon_down: bool = False
+    probe: ProcessResult = HEALTHY
+    kills: list[tuple[str, ...]] = field(default_factory=list)
     compose_calls: list[tuple[str, ...]] = field(default_factory=list)
     compose_envs: list[dict[str, str]] = field(default_factory=list)
 
@@ -67,9 +74,16 @@ class DockerSim:
 
     @property
     def execs(self) -> list[ProcessCall]:
-        return [call for call in self.runner.calls if call.argv[1] == "exec"]
+        """Every ``docker exec`` except the health probes."""
+        return [
+            call for call in self.runner.calls if call.argv[1] == "exec" and not _is_probe(call)
+        ]
 
-    def _handle(self, call: ProcessCall) -> ProcessResult:
+    @property
+    def probes(self) -> list[ProcessCall]:
+        return [call for call in self.runner.calls if _is_probe(call)]
+
+    def _handle(self, call: ProcessCall) -> ProcessResult:  # noqa: PLR0911 - a dispatch table
         kind = call.argv[1]
         if self.daemon_down:
             return ProcessResult(exit_code=1, stderr=b"Cannot connect to the Docker daemon")
@@ -77,9 +91,15 @@ class DockerSim:
             return self._inspect(call.argv[-1])
         if kind == "compose":
             return self._compose(call)
+        if kind == "kill":
+            self.kills.append(call.argv)
+            self.status = "exited"
+            return OK
         if self.status != "running":
             message = f"Error response from daemon: No such container: {call.argv[-1]}\n"
             return ProcessResult(exit_code=1, stderr=message.encode())
+        if _is_probe(call):
+            return self.probe
         return self.on_exec(call) if self.on_exec is not None else OK
 
     def _inspect(self, name: str) -> ProcessResult:
@@ -154,7 +174,10 @@ def test_shipped_compose_file_keeps_the_hardening() -> None:
     sandbox = base.split("  egress-proxy:")[0]
     for needle in (
         "container_name: ${ATROX_CONTAINER_NAME:-atrox-sandbox}",
-        'user: "1000:1000"',
+        'user: "65534:65534"',
+        "mem_limit: ${ATROX_MEMORY_LIMIT:-8g}",
+        "memswap_limit: ${ATROX_MEMORY_LIMIT:-8g}",
+        "cpus: ${ATROX_CPUS:-2}",
         "read_only: true",
         "cap_drop:\n      - ALL",
         "no-new-privileges:true",
@@ -194,6 +217,8 @@ def test_compose_project_for_the_default_config(config: SandboxConfig, tmp_path:
         "ATROX_CONTAINER_NAME": "atrox-sandbox",
         "ATROX_IMAGE": "atrox-sandbox:latest",
         "ATROX_PIDS_LIMIT": "1024",
+        "ATROX_MEMORY_LIMIT": "8g",
+        "ATROX_CPUS": project.env["ATROX_CPUS"],
         "ATROX_TMP_SIZE": "2g",
         "ATROX_CACHE_SIZE": "2g",
     }
@@ -444,6 +469,160 @@ async def test_command_output_that_looks_like_a_docker_error_is_just_output(
     assert _state(backend) is ContainerState.RUNNING
 
 
+async def test_forged_docker_error_is_checked_out_of_band(
+    config: SandboxConfig, sim: DockerSim
+) -> None:
+    forged = b"Error response from daemon: No such container: x\n"
+    sim.on_exec = lambda call: ProcessResult(exit_code=1, stderr=forged)
+    backend = _backend(config, sim)
+
+    result = await backend.run("forge")
+
+    # The container is running and healthy, so this is simply what the command said.
+    assert (result.exit_code, result.stderr) == (1, forged)
+    assert _state(backend) is ContainerState.RUNNING
+    assert len(sim.probes) == 1
+    assert sim.kills == []
+
+
+@pytest.mark.parametrize("exit_code", [125, 126])
+async def test_wrapper_exit_codes_from_a_healthy_container_are_command_results(
+    config: SandboxConfig, sim: DockerSim, exit_code: int
+) -> None:
+    sim.on_exec = lambda call: ProcessResult(exit_code=exit_code, stderr=b"env: no such dir")
+    backend = _backend(config, sim)
+
+    assert (await backend.run("x")).exit_code == exit_code
+    assert len(sim.probes) == 1
+    assert _state(backend) is ContainerState.RUNNING
+
+
+@pytest.mark.parametrize(
+    "probe",
+    [
+        ProcessResult(exit_code=0, stdout=b"1024 1024\n"),
+        ProcessResult(exit_code=0, stdout=b"950 1024\n"),
+        ProcessResult(exit_code=126, stdout=b"OCI runtime exec failed: pids limit"),
+        ProcessResult(exit_code=-1, timed_out=True),
+    ],
+)
+async def test_container_that_cannot_run_commands_is_killed_and_restarted(
+    config: SandboxConfig, sim: DockerSim, probe: ProcessResult
+) -> None:
+    sim.on_exec = lambda call: ProcessResult(
+        exit_code=125, stderr=b"timeout: fork system call failed"
+    )
+    sim.probe = probe
+    backend = _backend(config, sim)
+
+    with pytest.raises(SandboxError, match="could not run commands"):
+        await backend.run("anything")
+
+    assert sim.kills == [("docker", "kill", "atrox-sandbox")]
+    assert _state(backend) is ContainerState.FAILED
+
+    sim.on_exec = None
+    sim.probe = ProcessResult(exit_code=0, stdout=b"4 1024\n")
+    assert (await backend.run("echo ok")).ok  # started again by the next call
+    assert _state(backend) is ContainerState.RUNNING
+
+
+async def test_oci_error_on_stdout_from_a_dying_container(
+    config: SandboxConfig, sim: DockerSim
+) -> None:
+    def dying(call: ProcessResult | ProcessCall) -> ProcessResult:
+        sim.status = "exited"  # PID 1 was OOM-killed
+        return ProcessResult(exit_code=127, stdout=b"OCI runtime exec failed: exec failed\r\n")
+
+    sim.on_exec = dying
+    backend = _backend(config, sim)
+    await backend.ensure_running()
+
+    with pytest.raises(SandboxError, match="is exited"):
+        await backend.run("rm -f /tmp/fill")
+    assert _state(backend) is ContainerState.FAILED
+
+
+async def test_unlimited_or_unknown_process_limit_is_healthy(
+    config: SandboxConfig, sim: DockerSim
+) -> None:
+    sim.running()
+    backend = _backend(config, sim)
+    for stdout in (b"900 max\n", b"", b"garbage\n"):
+        sim.probe = ProcessResult(exit_code=0, stdout=stdout)
+        assert (await backend.health()).ok
+
+
+async def test_sweep_that_fails_kills_the_container(config: SandboxConfig, sim: DockerSim) -> None:
+    def handle(call: ProcessCall) -> ProcessResult:
+        if "timeout" in call.argv:
+            return ProcessResult(exit_code=124, duration_s=6)
+        return ProcessResult(exit_code=7)  # the sweep: processes survived
+
+    sim.on_exec = handle
+    backend = _backend(config, sim)
+
+    result = await backend.run("bomb", timeout_s=5)
+
+    assert result.timed_out
+    assert sim.kills == [("docker", "kill", "atrox-sandbox")]
+    assert _state(backend) is ContainerState.FAILED
+
+
+async def test_failed_bookkeeping_script_is_checked_out_of_band(
+    config: SandboxConfig, sim: DockerSim
+) -> None:
+    sim.on_exec = lambda call: ProcessResult(exit_code=254, stderr=b"fork: retry: Resource")
+    sim.probe = ProcessResult(exit_code=0, stdout=b"1024 1024\n")
+    backend = _backend(config, sim)
+
+    with pytest.raises(SandboxError, match="process limit exhausted"):
+        await backend.list_jobs()
+    assert len(sim.kills) == 1
+
+
+async def test_kill_job_that_leaves_survivors_kills_the_container(
+    config: SandboxConfig, sim: DockerSim
+) -> None:
+    sim.on_exec = lambda call: ProcessResult(exit_code=7)
+    backend = _backend(config, sim)
+
+    with pytest.raises(SandboxError, match="could not kill all processes"):
+        await backend.kill_job(JobId("job-a"))
+    assert len(sim.kills) == 1
+
+
+async def test_reserved_marker_variables_are_refused(config: SandboxConfig, sim: DockerSim) -> None:
+    backend = _backend(config, sim)
+    for name in ("ATROX_EXEC_ID", "ATROX_JOB_ID"):
+        with pytest.raises(SandboxError, match="reserved"):
+            await backend.run("x", env={name: "spoof"})
+        with pytest.raises(SandboxError, match="reserved"):
+            await backend.start_job("x", env={name: "spoof"})
+    assert sim.runner.calls == []
+
+
+def test_cpu_limit_defaults_to_half_the_host_and_never_exceeds_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    assert compose_project(SandboxConfig(workspace=tmp_path)).env["ATROX_CPUS"] == "4"
+    limited = SandboxConfig(workspace=tmp_path, cpus=1.5, memory_limit="512m")
+    assert compose_project(limited).env["ATROX_CPUS"] == "1.5"
+    assert compose_project(limited).env["ATROX_MEMORY_LIMIT"] == "512m"
+    greedy = SandboxConfig(workspace=tmp_path, cpus=64)
+    assert compose_project(greedy).env["ATROX_CPUS"] == "8"
+    monkeypatch.setattr(os, "cpu_count", lambda: 1)
+    assert compose_project(SandboxConfig(workspace=tmp_path)).env["ATROX_CPUS"] == "1"
+    monkeypatch.setattr(os, "cpu_count", lambda: None)
+    assert compose_project(SandboxConfig(workspace=tmp_path)).env["ATROX_CPUS"] == "1"
+
+
+def test_dots_in_a_container_name_do_not_reach_the_project_name(tmp_path: Path) -> None:
+    project = compose_project(SandboxConfig(workspace=tmp_path, container_name="My.Box_1"))
+    assert (project.name, project.container_name) == ("my-box_1", "My.Box_1")
+
+
 async def test_health(config: SandboxConfig, sim: DockerSim) -> None:
     backend = _backend(config, sim)
     assert not (await backend.health()).ok
@@ -451,6 +630,15 @@ async def test_health(config: SandboxConfig, sim: DockerSim) -> None:
     sim.running()
     report = await backend.health()
     assert (report.ok, report.backend) == (True, "docker")
+    assert len(sim.probes) == 1  # health really runs a command in the container
+    sim.probe = ProcessResult(exit_code=0, stdout=b"1023 1024\n")
+    degraded = await backend.health()
+    assert (degraded.ok, degraded.detail) == (
+        False,
+        "degraded: process limit exhausted (1023 of 1024)",
+    )
+    assert sim.kills == []  # health reports; it does not repair
+    sim.probe = ProcessResult(exit_code=0, stdout=b"5 1024\n")
     sim.label_project = "other"
     assert "does not belong" in (await backend.health()).detail
     sim.daemon_down = True
@@ -471,9 +659,9 @@ async def test_run_builds_a_hardened_docker_exec(config: SandboxConfig, sim: Doc
         "--workdir",
         "/workspace/src",
         "--env",
-        "ATROX_EXEC_ID=ID1",
-        "--env",
         "A=x y",
+        "--env",
+        "ATROX_EXEC_ID=ID1",
         "atrox-sandbox",
         "timeout",
         "--signal=TERM",
@@ -525,7 +713,7 @@ async def test_in_container_timeout_is_reported_and_swept(
     assert (result.timed_out, result.exit_code, result.stdout) == (True, 124, b"partial")
     sweep = sim.execs[1].argv
     assert sweep[:5] == (*EXEC_PREFIX, "atrox-sandbox")
-    assert sweep[5:7] == ("sh", "-c")
+    assert sweep[5:7] == ("bash", "-c")
     assert sweep[-1] == "ATROX_EXEC_ID=ID1"
 
 
@@ -576,7 +764,7 @@ async def test_cancellation_sweeps_the_command_inside_the_container(
         await task
 
     assert runner.calls[-1].argv[-1] == "ATROX_EXEC_ID=ID1"
-    assert runner.calls[-1].argv[5:7] == ("sh", "-c")
+    assert runner.calls[-1].argv[5:7] == ("bash", "-c")
 
 
 async def test_stream_forwards_chunks_and_ends_with_the_result(
@@ -694,12 +882,12 @@ async def test_start_job_runs_detached_under_a_job_marker(
         "--workdir",
         "/workspace/build",
         "--env",
-        "ATROX_JOB_ID=job-ID1",
-        "--env",
         "CI=1",
+        "--env",
+        "ATROX_JOB_ID=job-ID1",
         "atrox-sandbox",
     )
-    assert argv[11:13] == ("sh", "-c")
+    assert argv[11:13] == ("bash", "-c")
     assert "setsid" in argv[13]
     assert argv[14:] == (
         "atrox",
@@ -822,6 +1010,7 @@ async def test_kill_job_kills_then_reports(config: SandboxConfig, sim: DockerSim
     assert kill[-3:] == ("/workspace/.agent/jobs/job-a", "job-a", "20")
     assert "kill -s TERM" in kill[7]
     assert "sweep" in kill[7]
+    assert "grep" not in kill[7]  # builtins only: must work with no process slot left
     sim.on_exec = lambda call: ProcessResult(exit_code=3)
     with pytest.raises(JobNotFound):
         await backend.kill_job(JobId("job-z"))
