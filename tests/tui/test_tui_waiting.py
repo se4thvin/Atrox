@@ -10,12 +10,29 @@ from dataclasses import replace
 from pathlib import Path
 
 from textual.pilot import Pilot
-from tui_fixtures import MODEL, Harness, running
+from tui_fixtures import MODEL, Harness, call, running
 
 from atrox.app import InteractiveRequest, Session
 from atrox.app.testing import fake_wiring
-from atrox.core import ProviderConfig, ProviderUnavailable, SystemClock, UserMessage, load_config
-from atrox.goals.watchdog import MODEL_DOWN, Notify, Watchdog, WatchdogSettings
+from atrox.core import (
+    AssistantMessage,
+    ProviderConfig,
+    ProviderUnavailable,
+    RateLimited,
+    SystemClock,
+    ToolMessage,
+    UserMessage,
+    load_config,
+)
+from atrox.goals.watchdog import (
+    MODEL_DOWN,
+    NoticeKind,
+    Notify,
+    Watchdog,
+    WatchdogNotice,
+    WatchdogSettings,
+)
+from atrox.providers import TextDelta
 from atrox.providers.fake import Fail, response
 from atrox.providers.health import ModelInfo, ServerProbe
 from atrox.tui.app import AtroxApp
@@ -42,6 +59,8 @@ class FakeServer:
     def __init__(self) -> None:
         self.up = False
         self.checks = 0
+        self.builds = 0
+        self.waits: list[float] = []  # every wait the watchdog announced
 
     async def check(self, *, model: bool = True) -> str | None:
         del model
@@ -49,13 +68,24 @@ class FakeServer:
         return None if self.up else f"{MODEL_DOWN}: connection refused"
 
 
-def watchdog_over(server: FakeServer, wait_s: float = 30.0) -> WatchdogFactory:
+def watchdog_over(
+    server: FakeServer, wait_s: float = 30.0, max_wait_s: float | None = None
+) -> WatchdogFactory:
     """A watchdog over ``server`` that waits ``wait_s`` between checks (Ctrl+R skips it)."""
 
     def build(session: Session, notify: Notify) -> Watchdog:
         del session
-        settings = WatchdogSettings(first_wait_s=wait_s, max_wait_s=wait_s)
-        return Watchdog(server, SystemClock(), settings=settings, notify=notify)
+        server.builds += 1
+
+        def told(step: WatchdogNotice) -> None:
+            if step.kind is NoticeKind.WAITING:
+                server.waits.append(step.wait_s)
+            notify(step)
+
+        settings = WatchdogSettings(
+            first_wait_s=wait_s, max_wait_s=max_wait_s if max_wait_s is not None else wait_s
+        )
+        return Watchdog(server, SystemClock(), settings=settings, notify=told)
 
     return build
 
@@ -77,7 +107,11 @@ async def idle_with(ui: Harness, text: str) -> None:
 
 
 def user_texts(ui: Harness) -> list[str]:
-    return [m.text for m in ui.app.session.history if isinstance(m, UserMessage)]
+    return [
+        m.text
+        for m in ui.app.session.history
+        if isinstance(m, UserMessage) and not m.text.startswith("[system note]")
+    ]
 
 
 async def test_a_turn_waits_for_the_server_and_carries_on_when_it_is_back(
@@ -209,6 +243,144 @@ async def test_exiting_while_waiting_closes_cleanly(tmp_path: Path) -> None:
         await ui.send("/exit")
         await ui.wait_for(lambda: ui.app.machine.state is UiState.CLOSED)
         assert ui.app.server_wait is None
+
+
+# --- one turn, several outages -----------------------------------------------------------
+
+REFUSED = Fail(RateLimited("HTTP 429: the server is busy"))
+
+
+async def test_a_server_that_answers_checks_but_refuses_chat_backs_off(tmp_path: Path) -> None:
+    # The health check passes every time, the chat request fails twice (busy, then
+    # down after send): one watchdog, and each outage waits twice as long as the last.
+    server = FakeServer()
+    server.up = True
+    async with running(
+        tmp_path,
+        [REFUSED],
+        [DOWN],
+        response("All done."),
+        watchdog=watchdog_over(server, 0.05, max_wait_s=10.0),
+    ) as ui:
+        await ui.send("fix the bug")
+        await idle_with(ui, "All done.")
+        assert server.builds == 1
+        assert server.waits == [0.05, 0.1]
+        assert user_texts(ui) == ["fix the bug"]
+        result = ui.app.session.last_result
+        assert result is not None
+        assert result.reason == "completed"
+
+
+async def test_waiting_is_capped_per_turn_and_the_turn_stays_resumable(tmp_path: Path) -> None:
+    server = FakeServer()
+    async with running(
+        tmp_path,
+        [DOWN],
+        response("Done later."),
+        watchdog=watchdog_over(server, 0.05),
+        watchdog_section={"tui_wait_s": 0.3},
+    ) as ui:
+        await ui.send("fix the bug")
+        await idle_with(ui, "gave up after waiting")
+        assert "watchdog.tui_wait_s" in ui.screen_text()
+        assert "/continue carries it on" in ui.screen_text()
+        result = ui.app.session.last_result
+        assert result is not None
+        assert result.resumable
+        assert server.checks >= 1
+        server.up = True
+        await ui.send("/continue")
+        await idle_with(ui, "Done later.")
+
+
+async def test_a_resumed_turn_keeps_its_step_budget(tmp_path: Path) -> None:
+    # Two model requests per turn, both used before the turn can carry on (the tool
+    # step and the failed one): the turn may not get two fresh ones after it.
+    server = FakeServer()
+    server.up = True
+    async with running(
+        tmp_path,
+        response(tool_calls=[call("read", path="a.txt")]),
+        [DOWN],
+        response(tool_calls=[call("read", path="a.txt")]),
+        response("never sent"),
+        files={"a.txt": "x\n"},
+        watchdog=watchdog_over(server, 0.05),
+        engine={"max_steps": 2},
+    ) as ui:
+        await ui.send("read it")
+        await ui.wait_for(
+            lambda: ui.app.machine.state is UiState.IDLE and server.checks >= 1, limit_s=30
+        )
+        await ui.settle()
+        result = ui.app.session.last_result
+        assert result is not None
+        assert result.reason == "step_limit"
+        assert ui.fakes.provider.remaining >= 1  # "never sent" was not asked for
+
+
+async def test_an_outage_after_a_tool_step_resumes_from_the_tool_result(tmp_path: Path) -> None:
+    server = FakeServer()
+    server.up = True
+    async with running(
+        tmp_path,
+        response(tool_calls=[call("read", path="a.txt")]),
+        [DOWN],
+        response("It says x."),
+        files={"a.txt": "x\n"},
+        watchdog=watchdog_over(server, 0.05),
+    ) as ui:
+        await ui.send("read it")
+        await idle_with(ui, "It says x.")
+        calls = ui.fakes.provider.calls
+        assert len(calls) == 3
+        # The resumed request carries the tool step and its result, each once.
+        resumed = calls[2].messages
+        assert sum(isinstance(m, ToolMessage) for m in resumed) == 1
+        assert sum(isinstance(m, AssistantMessage) for m in resumed) == 1
+        assert user_texts(ui) == ["read it"]
+
+
+async def test_an_outage_mid_stream_drops_the_partial_answer(tmp_path: Path) -> None:
+    server = FakeServer()
+    server.up = True
+    async with running(
+        tmp_path,
+        [TextDelta("half an ans"), DOWN],
+        response("The whole answer."),
+        watchdog=watchdog_over(server, 0.05),
+    ) as ui:
+        await ui.send("explain")
+        await idle_with(ui, "The whole answer.")
+        answers = [
+            m.text for m in ui.app.session.history if isinstance(m, AssistantMessage) and m.text
+        ]
+        assert answers == ["The whole answer."]
+        resumed = ui.fakes.provider.calls[1].messages
+        assert not any("half an ans" in m.text for m in resumed if isinstance(m, AssistantMessage))
+        assert user_texts(ui) == ["explain"]
+
+
+async def test_an_outage_after_an_approval_resumes_without_asking_again(tmp_path: Path) -> None:
+    server = FakeServer()
+    server.up = True
+    async with running(
+        tmp_path,
+        response(tool_calls=[call("write", path="hello.py", content="print('hello')\n")]),
+        [DOWN],
+        response("Written."),
+        watchdog=watchdog_over(server, 0.05),
+    ) as ui:
+        await ui.send("create hello.py")
+        await ui.wait_for(lambda: bool(ui.app.approvals))
+        await ui.pilot.press("1")
+        await idle_with(ui, "Written.")
+        assert ui.fakes.sandbox.text("hello.py") == "print('hello')\n"
+        assert not ui.app.approvals
+        assert ui.app.prompt.has_focus
+        assert ui.screen_text().count("write: allowed once") == 1
+        assert user_texts(ui) == ["create hello.py"]
 
 
 # --- the pieces -------------------------------------------------------------------------

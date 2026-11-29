@@ -118,9 +118,16 @@ async def running(  # noqa: PLR0913 - keyword options of one fixture
     offer_trust: bool = False,
     goal_poll_s: float = 0.05,
     watchdog: WatchdogFactory = session_watchdog,
+    watchdog_section: Mapping[str, Any] | None = None,
     **sections: Any,
 ) -> AsyncIterator[Harness]:
-    """Start a fake session for ``scripts`` and run the app over it."""
+    """Start a fake session for ``scripts`` and run the app over it.
+
+    ``watchdog`` builds the UI's watchdog; ``watchdog_section`` is the ``[watchdog]``
+    configuration (the keyword ``watchdog`` is taken).
+    """
+    if watchdog_section is not None:
+        sections["watchdog"] = dict(watchdog_section)
     fakes = fake_wiring(*scripts, files=files, shell=shell)
     workspace = tmp_path / "project"
     workspace.mkdir(exist_ok=True)

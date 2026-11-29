@@ -56,6 +56,14 @@ UI checks at most 5 s after the outage and then at most every 60 s
 runs your `restart_command` like a goal would, if you set one. If the server is not
 up when you start `atrox`, it waits the same way before the UI opens (Ctrl+C stops).
 
+All the outages of one turn share one back-off: if the server answers the health
+check but still refuses the chat request (busy, HTTP 429 or 5xx, a model that is
+not loaded), the next wait is twice the last one instead of starting over. They also
+share one cap: after `watchdog.tui_wait_s` (default 30 minutes) of waiting in a turn,
+the UI stops the turn (resumable with `/continue`). And the turn carries on with
+what is left of its `engine.max_steps`, `max_turn_tokens` and `max_turn_seconds`,
+not with fresh budgets; time spent waiting does not count against them.
+
 ## Slash commands
 
 | Command | What it does |

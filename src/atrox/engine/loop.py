@@ -419,6 +419,7 @@ class TurnResult:
         detail: Human-readable explanation when ``reason`` is not ``completed``.
         input_tokens: Prompt tokens used, summed over the requests.
         output_tokens: Output tokens used, summed over the requests.
+        seconds: Wall-clock seconds the turn ran (what ``max_turn_seconds`` caps).
     """
 
     turn_id: TurnId
@@ -429,6 +430,7 @@ class TurnResult:
     detail: str | None = None
     input_tokens: int = 0
     output_tokens: int = 0
+    seconds: float = 0.0
 
     @property
     def completed(self) -> bool:
@@ -799,20 +801,22 @@ class Agent:
         """
         return await self._run(UserMessage.from_text(text), queued=False, limits=limits)
 
-    async def resume_turn(self) -> TurnResult:
+    async def resume_turn(self, *, limits: TurnLimits | None = None) -> TurnResult:
         """Carry on without a new user message (after an interrupted turn).
 
         If the history ends with an assistant message (a response that was
         interrupted in mid-answer), a ``[system note]`` is appended first: a request
         must not end on an assistant message, which model servers read as a
         prefill and several refuse. The turn starts with fresh step, token and
-        time budgets and an empty loop guard.
+        time budgets (``limits``, default ``EngineConfig``'s) and an empty loop guard;
+        a front end that carries one turn on after an outage passes what is left of
+        the turn's budgets.
 
         Raises:
             IllegalTransition: If a turn is already running or the agent is closed.
             asyncio.CancelledError: As for :meth:`run_turn`.
         """
-        return await self._run(None, queued=False)
+        return await self._run(None, queued=False, limits=limits)
 
     async def run(self, text: str) -> tuple[TurnResult, ...]:
         """Run a turn for ``text``, then one turn per queued message while turns complete.
@@ -1073,6 +1077,7 @@ class Agent:
             detail=end.detail,
             input_tokens=turn.input_tokens,
             output_tokens=turn.output_tokens,
+            seconds=max(0.0, self._clock.monotonic() - turn.started),
         )
 
     def _close_open_calls(self, turn: _Turn, end: _End) -> None:

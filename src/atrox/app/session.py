@@ -224,6 +224,7 @@ from atrox.engine import (
     SessionMemory,
     SessionStore,
     StoredSession,
+    TurnLimits,
     TurnResult,
     build_prefix,
 )
@@ -1227,8 +1228,13 @@ class Session:
             await self._run_queued(live)
         return self._last
 
-    async def resume_turn(self) -> TurnResult:
+    async def resume_turn(self, *, limits: TurnLimits | None = None) -> TurnResult:
         """Carry on without a new user message, after an interrupted turn.
+
+        Args:
+            limits: The turn's caps instead of ``[engine]``'s: what is left of an
+                interrupted turn's budgets when a front end carries it on after an
+                outage (``Agent.resume_turn``).
 
         Raises:
             IllegalTransition: If the session is not started, or a turn is running.
@@ -1236,7 +1242,7 @@ class Session:
         """
         live = self._ready()
         async with self._turn(live):
-            self._last = await live.agent.resume_turn()
+            self._last = await live.agent.resume_turn(limits=limits)
             await self._run_queued(live)
         return self._last
 
