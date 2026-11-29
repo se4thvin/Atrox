@@ -428,3 +428,9 @@ def test_the_write_tool_asks_for_host_executed_paths(path: str, mode: str) -> No
     assert rules.evaluate(linked).rule_id == "builtin.host-executed-file"
     unknown = Action(tool="write", paths=("x/y",), resolved=(None,))
     assert rules.evaluate(unknown).rule_id == "builtin.unresolved-path"
+
+
+def test_the_harness_own_bookkeeping_tools_run_without_asking() -> None:
+    for name in ("todo", "memory_write"):
+        action = Action(tool=name, arguments={}, paths=(".agent/notes.md",))
+        assert Policy().evaluate(action).rule_id == "default.harness-state"

@@ -128,8 +128,9 @@ RULE_UNLISTED_ACTION: Final[str] = "builtin.unlisted-action"
 RULE_GUARDRAILS_OFF: Final[str] = "guardrails.off"
 RULE_AUDIT_UNAVAILABLE: Final[str] = "audit.unavailable"
 
-DEFAULT_HARNESS_TOOLS: Final[frozenset[str]] = frozenset({"todo"})
-"""Tools that only keep the harness's own notes; they run without asking."""
+DEFAULT_HARNESS_TOOLS: Final[frozenset[str]] = frozenset({"todo", "memory_write"})
+"""Tools that only keep the harness's own notes under ``.agent/``; they run without
+asking. (The memory layer decides itself where a write from a tainted session goes.)"""
 
 _TARGET_CHARS: Final[int] = 300
 _ACTION_KINDS: Final[Mapping[str, str]] = MappingProxyType(
