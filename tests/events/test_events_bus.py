@@ -408,3 +408,29 @@ async def test_inactive_subscription_ignores_offers() -> None:
     sub.finish()
     assert sub.pending == 0
     assert sub.machine.is_terminal
+
+
+async def test_bus_sizes_are_constructor_parameters() -> None:
+    bus = EventBus(
+        SES, FakeClock(START), default_maxsize=2, hard_limit_factor=3, max_coalesced_chars=4
+    )
+    sub = bus.subscribe()
+    assert (sub.maxsize, sub.hard_limit, sub.max_coalesced_chars) == (2, 6, 4)
+    own = bus.subscribe(maxsize=5)
+    assert (own.maxsize, own.hard_limit) == (5, 15)
+    for letter in "abcdefg":
+        bus.publish(delta(letter))
+    # Two queued, then merged up to four characters, then dropped.
+    assert [env.event for env in sub.drain()] == [delta("a"), delta("bcde")]
+    assert (sub.coalesced, sub.dropped) == (3, 2)
+    assert len(own.drain()) == 5
+
+    for kwargs in (
+        {"default_maxsize": 0},
+        {"hard_limit_factor": 0},
+        {"max_coalesced_chars": -1},
+    ):
+        with pytest.raises(ValueError, match=next(iter(kwargs))):
+            EventBus(SES, FakeClock(START), **kwargs)
+    with pytest.raises(ValueError, match="max_coalesced_chars"):
+        Subscription(name="s", maxsize=1, hard_limit=1, max_coalesced_chars=-1)

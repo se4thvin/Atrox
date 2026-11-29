@@ -4,10 +4,12 @@ The JSONL event protocol: typed events, the envelope they travel in, the codec, 
 the per-session in-process event bus. Imports only ``atrox.core``.
 
 The names below are the public API of the layer; import them from ``atrox.events``.
-Test helpers live in ``atrox.events.testing``. The protocol is documented in
+``BusClosedError`` and ``SubscriberOverflowError`` are defined in ``atrox.core``
+and re-exported here. Test helpers live in ``atrox.events.testing``. The protocol is documented in
 ``docs/PROTOCOL.md``.
 """
 
+from atrox.core import BusClosedError, SubscriberOverflowError
 from atrox.events.bus import (
     BUS_TRANSITIONS,
     DEFAULT_MAXSIZE,
@@ -20,7 +22,6 @@ from atrox.events.bus import (
     SubscriptionState,
 )
 from atrox.events.codec import decode, decode_lines, encode, format_ts, to_wire
-from atrox.events.errors import BusClosedError, SubscriberOverflowError
 from atrox.events.types import (
     ENVELOPE_FIELDS,
     EVENT_TYPES,

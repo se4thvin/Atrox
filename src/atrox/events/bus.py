@@ -26,7 +26,7 @@ when a subscriber falls behind depends on the kind of event:
    ``model.reasoning_delta``, ``model.tool_call_delta``, ``tool.output_chunk``) is
    **coalesced** into the newest queued event if that is the previous delta of the
    same stream (the texts are joined; the merged envelope keeps the later ``seq``
-   and ``ts``), up to ``MAX_COALESCED_CHARS`` characters per merged event.
+   and ``ts``), up to ``max_coalesced_chars`` characters per merged event.
    Otherwise the delta is **dropped** for this subscriber.
 3. **Lifecycle events** (everything else) are **never dropped**: they are queued
    even above ``maxsize``. Only if the queue reaches ``hard_limit`` is the
@@ -39,6 +39,12 @@ carries the whole message and ``tool.completed`` the result. A subscriber can te
 that deltas were merged or dropped from a gap in ``seq`` and from
 :attr:`Subscription.dropped` / :attr:`Subscription.coalesced`. Memory per
 subscriber is bounded by ``hard_limit`` events.
+
+The three sizes are parameters with defaults: the bus constructor takes
+``default_maxsize`` (``DEFAULT_MAXSIZE``, 1024 events), ``hard_limit_factor``
+(``HARD_LIMIT_FACTOR``, 4: the hard limit as a multiple of ``maxsize``) and
+``max_coalesced_chars`` (``MAX_COALESCED_CHARS``, 65 536), and ``subscribe`` can
+override ``maxsize`` and ``hard_limit`` per subscriber.
 
 Each subscriber is independent: a slow one never affects what a fast one receives.
 
@@ -58,8 +64,13 @@ from enum import Enum
 from types import TracebackType
 from typing import Final
 
-from atrox.core import Clock, SessionId, StateMachine
-from atrox.events.errors import BusClosedError, SubscriberOverflowError
+from atrox.core import (
+    BusClosedError,
+    Clock,
+    SessionId,
+    StateMachine,
+    SubscriberOverflowError,
+)
 from atrox.events.types import PROTOCOL_VERSION, Envelope, Event, StateChanged
 
 __all__ = [
@@ -75,13 +86,13 @@ __all__ = [
 ]
 
 DEFAULT_MAXSIZE: Final[int] = 1024
-"""Default soft bound of a subscription's queue, in events."""
+"""Default of ``EventBus(default_maxsize=...)``: soft queue bound, in events."""
 
 HARD_LIMIT_FACTOR: Final[int] = 4
-"""Default ``hard_limit`` of a subscription, as a multiple of its ``maxsize``."""
+"""Default of ``EventBus(hard_limit_factor=...)``: hard limit per ``maxsize``."""
 
 MAX_COALESCED_CHARS: Final[int] = 65_536
-"""Longest text a coalesced stream delta may grow to."""
+"""Default of ``EventBus(max_coalesced_chars=...)``: longest coalesced delta text."""
 
 
 class BusState(Enum):
@@ -132,14 +143,25 @@ class Subscription:
         name: Label used in error messages.
         maxsize: Soft bound: above it stream deltas are coalesced or dropped.
         hard_limit: Hard bound: reaching it disconnects the subscriber.
+        max_coalesced_chars: Longest text a coalesced stream delta may grow to.
     """
 
-    def __init__(self, *, name: str, maxsize: int, hard_limit: int) -> None:
+    def __init__(
+        self,
+        *,
+        name: str,
+        maxsize: int,
+        hard_limit: int,
+        max_coalesced_chars: int = MAX_COALESCED_CHARS,
+    ) -> None:
         """Create a subscription. Use :meth:`EventBus.subscribe` instead.
 
         Raises:
-            ValueError: If ``maxsize`` is below 1 or ``hard_limit`` below ``maxsize``.
+            ValueError: If ``maxsize`` is below 1, ``hard_limit`` below ``maxsize``
+                or ``max_coalesced_chars`` negative.
         """
+        if max_coalesced_chars < 0:
+            raise ValueError(f"max_coalesced_chars must not be negative, got {max_coalesced_chars}")
         if maxsize < 1:
             raise ValueError(f"maxsize must be at least 1, got {maxsize}")
         if hard_limit < maxsize:
@@ -147,6 +169,7 @@ class Subscription:
         self.name: Final[str] = name
         self.maxsize: Final[int] = maxsize
         self.hard_limit: Final[int] = hard_limit
+        self.max_coalesced_chars: Final[int] = max_coalesced_chars
         self._queue: Final[deque[Envelope]] = deque()
         self._wakeup: Final[asyncio.Event] = asyncio.Event()
         self._machine: Final[StateMachine[SubscriptionState]] = StateMachine(
@@ -189,7 +212,7 @@ class Subscription:
             return
         queue = self._queue
         if len(queue) >= self.maxsize and envelope.event.STREAM_DELTA:
-            merged = queue[-1].event.merged_with(envelope.event, max_chars=MAX_COALESCED_CHARS)
+            merged = queue[-1].event.merged_with(envelope.event, max_chars=self.max_coalesced_chars)
             if merged is None:
                 self._dropped += 1
             else:
@@ -271,7 +294,16 @@ class EventBus:
         session_id: The session every envelope of this bus is stamped with.
     """
 
-    def __init__(self, session_id: SessionId, clock: Clock, *, first_seq: int = 1) -> None:
+    def __init__(  # noqa: PLR0913 - keyword-only tuning parameters
+        self,
+        session_id: SessionId,
+        clock: Clock,
+        *,
+        first_seq: int = 1,
+        default_maxsize: int = DEFAULT_MAXSIZE,
+        hard_limit_factor: int = HARD_LIMIT_FACTOR,
+        max_coalesced_chars: int = MAX_COALESCED_CHARS,
+    ) -> None:
         """Create an open bus.
 
         Args:
@@ -279,12 +311,30 @@ class EventBus:
             clock: Source of the ``ts`` of every envelope.
             first_seq: Sequence number of the first event. A resumed session passes
                 the last ``seq`` of its log plus one, so ``seq`` stays monotonic.
+            default_maxsize: Soft queue bound of a subscription that does not
+                choose its own ``maxsize`` (default 1024 events).
+            hard_limit_factor: Hard queue limit of a subscription that does not
+                choose its own ``hard_limit``, as a multiple of its ``maxsize``
+                (default 4).
+            max_coalesced_chars: Longest text a coalesced stream delta may grow
+                to (default 65 536 characters).
 
         Raises:
-            ValueError: If ``first_seq`` is below 1.
+            ValueError: If ``first_seq``, ``default_maxsize`` or
+                ``hard_limit_factor`` is below 1, or ``max_coalesced_chars`` is
+                negative.
         """
         if first_seq < 1:
             raise ValueError(f"first_seq must be at least 1, got {first_seq}")
+        if default_maxsize < 1:
+            raise ValueError(f"default_maxsize must be at least 1, got {default_maxsize}")
+        if hard_limit_factor < 1:
+            raise ValueError(f"hard_limit_factor must be at least 1, got {hard_limit_factor}")
+        if max_coalesced_chars < 0:
+            raise ValueError(f"max_coalesced_chars must not be negative, got {max_coalesced_chars}")
+        self._default_maxsize: Final[int] = default_maxsize
+        self._hard_limit_factor: Final[int] = hard_limit_factor
+        self._max_coalesced_chars: Final[int] = max_coalesced_chars
         self.session_id: Final[SessionId] = session_id
         self._clock: Final[Clock] = clock
         self._next_seq = first_seq
@@ -342,7 +392,7 @@ class EventBus:
         self,
         *,
         name: str = "subscriber",
-        maxsize: int = DEFAULT_MAXSIZE,
+        maxsize: int | None = None,
         hard_limit: int | None = None,
     ) -> Subscription:
         """Add a subscriber; it receives every event published from now on.
@@ -350,9 +400,11 @@ class EventBus:
         Args:
             name: Label for error messages.
             maxsize: Soft bound of the queue: above it stream deltas are coalesced
-                or dropped for this subscriber.
+                or dropped for this subscriber. Defaults to the bus's
+                ``default_maxsize``.
             hard_limit: Hard bound of the queue: reaching it disconnects the
-                subscriber. Defaults to ``HARD_LIMIT_FACTOR * maxsize``.
+                subscriber. Defaults to ``maxsize`` times the bus's
+                ``hard_limit_factor``.
 
         Raises:
             BusClosedError: If the bus is closed.
@@ -360,10 +412,12 @@ class EventBus:
         """
         if self._machine.state is not BusState.OPEN:
             raise BusClosedError("cannot subscribe: the event bus is closed")
+        size = self._default_maxsize if maxsize is None else maxsize
         subscription = Subscription(
             name=name,
-            maxsize=maxsize,
-            hard_limit=HARD_LIMIT_FACTOR * maxsize if hard_limit is None else hard_limit,
+            maxsize=size,
+            hard_limit=self._hard_limit_factor * size if hard_limit is None else hard_limit,
+            max_coalesced_chars=self._max_coalesced_chars,
         )
         token = self._next_token
         self._next_token += 1

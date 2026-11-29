@@ -119,6 +119,14 @@ def test_every_error_derives_from_atrox_error() -> None:
         assert issubclass(cls, AtroxError)
 
 
+def test_event_bus_errors() -> None:
+    error = errors.SubscriberOverflowError("tui", 8)
+    assert (error.subscriber, error.limit) == ("tui", 8)
+    assert "tui" in str(error)
+    assert "8" in str(error)
+    assert issubclass(errors.BusClosedError, AtroxError)
+
+
 def test_provider_errors() -> None:
     for cls in (ContextLengthExceeded, RateLimited, ProviderUnavailable):
         assert issubclass(cls, ProviderError)
