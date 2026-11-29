@@ -48,7 +48,24 @@ Useful options: `--model`, `--base-url`, `--provider chat_completions|anthropic`
 
 Settings live in `~/.atrox/config.toml` and `<project>/.atrox/config.toml`, can be overridden with `ATROX_<SECTION>__<KEY>` environment variables, and then by flags. A project file is not trusted by default: settings that could weaken safety or redirect traffic are ignored (and reported) until you run `atrox trust` in the project (remembered under `~/.atrox/trust`, and asked for again when the file changes) or pass `--trust-project` for a single run. ATROX never trusts a project on its own. The events of `--format jsonl` are documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
-The interactive terminal UI is not there yet.
+### The terminal UI
+
+`atrox` with nothing to run opens the terminal UI in the current directory (`atrox --continue` / `atrox --resume <session>` open it on a stored session):
+
+![The ATROX terminal UI](docs/images/tui.svg)
+
+| Key | Idle | While the agent works |
+|---|---|---|
+| Enter | send | steer: the agent reads it before its next step |
+| Tab | complete (in a menu) | queue: sent as the next turn |
+| Esc | close the menu | interrupt the turn; again: cancel at once |
+| Ctrl+C | clear the prompt; on an empty one, exit | as Esc |
+| Ctrl+J, Alt+Enter, `\` Enter | new line | new line |
+| Up / Down | input history | input history |
+| Ctrl+O | open or close tool output and reasoning | same |
+| Ctrl+D | exit (the session is saved) | |
+
+Approvals appear as a card above the prompt showing exactly what will run: the command with all its arguments, the diff, the address or the payload. Control and invisible characters are written out (`\x1b`, `<U+202E>`), and nothing is cut without saying so; `v` opens the whole action. Answer with `1` allow once, `2` then `y` allow for the session, `3` deny, `4` deny and tell the agent why. An answer key counts only after a short pause in typing; anything typed while the card is up goes to the prompt. `/help` lists the slash commands; `@path` completes files of the workspace. The status line shows the model, the context used (with the compaction mark), cache and speed figures, the sandbox and the permission mode, and a **GUARDRAILS OFF** badge whenever the master switch is off. `ATROX_TUI_THEME=light` (or `/theme`) picks the light theme; `NO_COLOR` is honoured.
 
 ## Docs
 

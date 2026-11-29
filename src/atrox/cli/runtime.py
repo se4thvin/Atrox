@@ -15,7 +15,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Final, TextIO
 
-from atrox.app import AppPaths, TrustState, TrustStore, Wiring
+from atrox.app import AppPaths, InteractiveLauncher, TrustState, TrustStore, Wiring
 from atrox.app.trust import fingerprint, read_project_config
 from atrox.cli.args import Invocation
 from atrox.core import LoadedConfig, load_config
@@ -68,6 +68,8 @@ class Runtime:
             ``~/.atrox/config.toml``.
         wiring: Replacements for what the composition root would construct (tests).
         on_interrupt: Arranges Ctrl+C handling; tests pass their own to press it.
+        interactive: The interactive front end to open; ``None`` means the one
+            registered in the package metadata (the terminal UI).
     """
 
     env: Mapping[str, str] = field(default_factory=lambda: os.environ)
@@ -76,6 +78,7 @@ class Runtime:
     user_config: Path | None = None
     wiring: Wiring | None = None
     on_interrupt: InterruptInstaller = install_sigint
+    interactive: InteractiveLauncher | None = None
 
 
 @dataclass(frozen=True, slots=True)
