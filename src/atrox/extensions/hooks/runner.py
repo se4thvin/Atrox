@@ -68,14 +68,15 @@ def default_argv(hook: HookCommand) -> list[str]:
     """
     if hook.args is not None:
         return [hook.command, *hook.args]
-    bash = _bash() if hook.shell != "powershell" else None
+    if hook.shell == "powershell":
+        return _powershell(hook.command)
+    bash = _bash()
     if bash is not None:
         return [bash, "-c", hook.command]
-    if hook.shell == "bash" or sys.platform != "win32":
+    if hook.shell == "bash" or not _on_windows():
         # Asked for bash, or a POSIX system without it: the POSIX shell.
         return ["/bin/sh", "-c", hook.command]
-    powershell = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
-    return [powershell, "-NoProfile", "-NonInteractive", "-Command", hook.command]
+    return _powershell(hook.command)
 
 
 class HookRunner:
@@ -240,9 +241,18 @@ class HookRunner:
 def _bash() -> str | None:
     """Return bash on this machine, if there is one that is not the WSL launcher."""
     found = shutil.which("bash")
-    if found is None or sys.platform != "win32":
-        return found
-    parts = [part.casefold() for part in PureWindowsPath(found).parts]
-    if "system32" in parts or "windowsapps" in parts:
-        return None
+    if found is not None and _on_windows():
+        parts = [part.casefold() for part in PureWindowsPath(found).parts]
+        if "system32" in parts or "windowsapps" in parts:
+            return None
     return found
+
+
+def _powershell(command: str) -> list[str]:
+    program = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
+    return [program, "-NoProfile", "-NonInteractive", "-Command", command]
+
+
+def _on_windows() -> bool:
+    # A function, so that type checkers on every platform check both branches.
+    return sys.platform == "win32"
