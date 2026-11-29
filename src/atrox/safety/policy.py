@@ -10,6 +10,9 @@ How one action is decided (:meth:`Policy.evaluate`), first hit wins:
 1. **Guardrails off** - the master switch. Everything is allowed, nothing is asked.
 2. **Deny rules** (user, trusted project).
 3. **Plan mode** - a tool that is not read-only is denied.
+3a. **A PreToolUse hook asks** (``Action.hook_ask``): ask, whatever else would allow
+   the call. A hook can add a denial (the engine denies before asking the policy)
+   or a question; it can never allow what the policy would not.
 4. **An exact session approval** - the user already said "allow for this session"
    to this very call (same tool, same arguments).
 5. **Built-in always-ask rules** (:data:`BUILTIN_RULES`), unless relaxed - see below.
@@ -127,6 +130,7 @@ RULE_NETWORK_DOMAIN: Final[str] = "builtin.network-domain"
 RULE_UNLISTED_ACTION: Final[str] = "builtin.unlisted-action"
 RULE_GUARDRAILS_OFF: Final[str] = "guardrails.off"
 RULE_AUDIT_UNAVAILABLE: Final[str] = "audit.unavailable"
+RULE_HOOK_ASK: Final[str] = "hook.ask"
 
 DEFAULT_HARNESS_TOOLS: Final[frozenset[str]] = frozenset({"todo", "memory_write"})
 """Tools that only keep the harness's own notes under ``.agent/``; they run without
@@ -375,6 +379,16 @@ class Policy:
                 f"plan mode allows read-only tools only, and `{action.tool}` is not one. "
                 "Present your plan instead of acting",
                 source="mode",
+            )
+
+        if action.hook_ask is not None:
+            # A hook the user configured wants a person to decide. Not even an
+            # approval given earlier for this exact call stands in for that answer.
+            return PolicyDecision(
+                Effect.ASK,
+                RULE_HOOK_ASK,
+                f"a PreToolUse hook asks first: {action.hook_ask}",
+                source="hook",
             )
 
         digest = action_digest(action)
@@ -1022,6 +1036,7 @@ class PolicyGate:
             resolved=tuple(resolved),
             kind=action.kind,
             tool_call_id=action.tool_call_id,
+            hook_ask=action.hook_ask,
         )
 
     def _fields(  # noqa: PLR0913, PLR0917 - one argument per audit field

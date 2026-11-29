@@ -170,6 +170,9 @@ class Action:
         kind: ``"tool_call"``, or one of the non-tool actions that always need a
             person: ``"plugin_install"``, ``"secret_use"``, ``"network_domain"``.
         tool_call_id: Id of the tool call, for events and the audit log.
+        hook_ask: Set when a ``PreToolUse`` hook answered ``ask``: why it wants a
+            person to decide. The policy then asks (unless a deny rule, plan mode
+            or the master switch decides first); a hook can never allow more.
     """
 
     tool: str
@@ -180,6 +183,7 @@ class Action:
     resolved: tuple[str | None, ...] | None = None
     kind: str = "tool_call"
     tool_call_id: str | None = None
+    hook_ask: str | None = None
 
 
 def action_digest(action: Action) -> str:
