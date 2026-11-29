@@ -3,6 +3,13 @@
 Policy engine, taint tracking, snapshots and the audit log. Independent of
 the other L3 packages.
 
+* :mod:`~atrox.safety.policy` - ``Policy`` (the deterministic deny/ask/allow
+  decision), ``PolicyGate`` (modes, session approvals, asking a person, auditing),
+  the guardrails master switch and the denial limits.
+* :mod:`~atrox.safety.rules` - the permission rule language and its matcher.
+* :mod:`~atrox.safety.commands` - which shell commands always need a person.
+* :mod:`~atrox.safety.shell` - the conservative shell reader behind both.
+* :mod:`~atrox.safety.paths` - files the host later runs, and real path locations.
 * :mod:`~atrox.safety.snapshots` - ``SnapshotStore``: shadow-git snapshots of the
   workspace, restore, undo/rewind, retention.
 * :mod:`~atrox.safety.audit` - ``AuditLog``: the append-only, hash-chained audit log.
@@ -39,6 +46,26 @@ from atrox.safety.audit import (
     Json,
     VerifyReport,
 )
+from atrox.safety.commands import Finding, classify_command
+from atrox.safety.paths import PathResolver, SandboxPathResolver, host_executed
+from atrox.safety.policy import (
+    BUILTIN_RULES,
+    ApprovalChoice,
+    ApprovalPrompt,
+    ApprovalResponder,
+    ApprovalResponse,
+    BuiltinRule,
+    DenialLimits,
+    DenialTracker,
+    PermissionMode,
+    Policy,
+    PolicyDecision,
+    PolicyGate,
+    PolicyStatus,
+    SessionRule,
+    UnattendedResponder,
+)
+from atrox.safety.rules import Action, Effect, Pattern, Rule, RuleSource, parse_pattern
 from atrox.safety.snapshots import (
     DEFAULT_EXCLUDES,
     FileChange,
@@ -60,10 +87,16 @@ from atrox.safety.snapshots import (
 
 __all__ = [
     "ARCHIVE_ACTION",
+    "BUILTIN_RULES",
     "DEFAULT_EXCLUDES",
     "GENESIS_HASH",
     "RECOVERY_ACTION",
+    "Action",
     "Actor",
+    "ApprovalChoice",
+    "ApprovalPrompt",
+    "ApprovalResponder",
+    "ApprovalResponse",
     "ArchivePolicy",
     "ArchiveReport",
     "AuditError",
@@ -72,16 +105,32 @@ __all__ = [
     "AuditLog",
     "AuditOptions",
     "AuditRecord",
+    "BuiltinRule",
     "Decision",
+    "DenialLimits",
+    "DenialTracker",
+    "Effect",
     "FileChange",
+    "Finding",
     "GcReport",
     "IssueKind",
     "Json",
     "LockTimeout",
     "NothingToUndo",
+    "PathResolver",
+    "Pattern",
+    "PermissionMode",
+    "Policy",
+    "PolicyDecision",
+    "PolicyGate",
+    "PolicyStatus",
     "RestoreResult",
     "RetentionPolicy",
+    "Rule",
+    "RuleSource",
     "SafetyError",
+    "SandboxPathResolver",
+    "SessionRule",
     "Snapshot",
     "SnapshotDiff",
     "SnapshotError",
@@ -92,7 +141,11 @@ __all__ = [
     "SnapshotOptions",
     "SnapshotStore",
     "StoreSize",
+    "UnattendedResponder",
     "VerifyReport",
+    "classify_command",
+    "host_executed",
+    "parse_pattern",
     "store_dir_for",
     "undo_targets",
     "workspace_id_for",

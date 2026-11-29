@@ -1,0 +1,137 @@
+# Permissions
+
+What the agent may do without asking, what it must ask about, and what it may never do. The design is in `docs/DESIGN.md` section 9; the code is in `atrox.safety` (`policy`, `rules`, `commands`, `shell`, `paths`).
+
+The principle: **assume the model can be hijacked.** Only deterministic harness code grants an action. Nothing the model writes, and no classifier, can turn a "no" or an "ask" into a "yes".
+
+## How a tool call is decided
+
+First hit wins:
+
+1. **Guardrails off** (the master switch, below): allowed.
+2. A **deny** rule matches: denied.
+3. **Plan mode** and the tool is not read-only: denied.
+4. You already approved **this exact call** for the session: allowed.
+5. A **built-in always-ask** rule applies and you have not relaxed it: ask.
+6. An **ask** rule matches: ask.
+7. An **allow** rule matches: allowed.
+8. **Defaults:** read-only tools run. Shell commands run when the sandbox is a container, and ask when it is the host (`sandbox.backend = "host"`). File edits inside the workspace run in `accept-edits` mode and ask in `default` mode. Anything else asks.
+
+A denial goes back to the model as the result of the call, with the reason. After 3 denied calls in a row, or 20 in one turn, the turn stops (`turn.ended`, reason `denial_limit`). That limit is always on.
+
+## Modes
+
+| Mode | Effect |
+|---|---|
+| `default` | Rules and always-ask classes; asks before file edits and unlisted tools. |
+| `accept-edits` | As `default`, but file edits inside the workspace run without asking. |
+| `plan` | Read-only tools only. Everything else is denied, so the model presents a plan. |
+
+Set it in the user config (`permissions.mode`), with `ATROX_PERMISSIONS__MODE`, or at run time. Every change is a `policy.mode_changed` event and an audit record.
+
+## Configuration
+
+In `~/.atrox/config.toml`:
+
+```toml
+[permissions]
+mode = "default"                        # default | accept-edits | plan
+deny  = ["read(**/.env)", "bash(rm -rf /:*)", "mcp__*__delete_*"]
+ask   = ["bash(docker:*)", "write(infra/**)"]
+allow = ["bash(npm test:*)", "bash(git status)", "mcp__github__get_*",
+         "web_fetch(host:docs.python.org)"]
+trusted_hosts = ["api.internal.example", "*.staging.example"]
+unattended = "deny"                     # deny | allow: the answer when nobody can be asked
+
+[[permissions.relax]]                   # lift a built-in always-ask rule ...
+rule  = "builtin.git-remote-write"
+match = "bash(git push origin:*)"       # ... for the calls this pattern matches (omit: for all)
+```
+
+### Rule patterns
+
+| Pattern | Matches |
+|---|---|
+| `bash`, `write`, `mcp__github__*` | Every call of the tool. `*` and `?` are wildcards in the name; `mcp__<server>__<tool>` is how MCP tools are named. |
+| `bash(git status)` | Exactly that command, compared word by word after shell quoting is removed. |
+| `bash(npm run:*)` or `bash(npm run *)` | Every command that starts with those words. A word may contain `*`/`?`. |
+| `read(**/.env)`, `write(src/**)`, `edit(*.md)` | A glob over the workspace-relative paths the call touches. `*` stays in one path component, `**` crosses them, and a pattern without `/` matches the file name at any depth. |
+| `web_fetch(host:*.example.com)` | The host of every `http`/`https` URL in the arguments. `*.example.com` means subdomains only. |
+
+Commands are matched on **words, not substrings**: `bash(git push:*)` does not match `echo git push`, and does match `git  'push'  origin`.
+
+A command line can hold several commands (`a && b`, `$(c)`, `bash -c '...'`, `sudo ...`, `find -exec ...`):
+
+- A **deny** or **ask** rule fires if *any* of them matches, including the ones inside `bash -c`, after wrappers such as `sudo`/`env`/`timeout`/`xargs`, and whatever directory the program is called from.
+- An **allow** rule covers the line only if *every* command written in it is matched by some allow rule, exactly as written: no `VAR=value` in front, the program name spelled as in the rule, and a line that could be read completely.
+
+Path rules are checked against the path as written and against its real location after symbolic links are resolved in the sandbox. Deny and ask rules ignore case (the host file system may); allow rules need every path to match and never match a path whose real location is unknown.
+
+Precedence is always deny, then ask, then allow, whatever the source of the rule.
+
+### Project config
+
+`<project>/.atrox/config.toml` belongs to the repository, not to you.
+
+- **Untrusted project** (the default): its `[permissions]` section and `guardrails.mode` are ignored and reported.
+- **Trusted project:** its `deny`, `ask` and `allow` lists are *added* to yours (rule ids `project.deny.1` ...). They never replace your rules, and a project `allow` never overrides a deny rule, an ask rule or a built-in always-ask rule. `mode`, `relax`, `trusted_hosts` and `unattended` in a project file are always ignored.
+
+## Built-in always-ask rules
+
+These ask with the exact payload, in every mode, even when an `allow` rule matches.
+
+| Rule id | Asks about |
+|---|---|
+| `builtin.git-remote-write` | `git push`, `send-pack`, `send-email`, `svn dcommit`, `lfs push`, `subtree push` |
+| `builtin.forge-write` | `gh` / `glab` / `hub` commands that are not plainly read-only: `pr create`, `issue comment`, `release upload`, `api` with a method or fields |
+| `builtin.http-write` | `curl` / `wget` / HTTPie / `xh` with a mutating method, a body or an upload, unless every target is loopback or in `trusted_hosts` |
+| `builtin.remote-shell` | `ssh`, `scp`, `sftp`, `ftp`, `telnet`, `rsync`/`rclone` to a remote, `nc` to another machine |
+| `builtin.email` | `mail`, `sendmail`, `mutt`, `msmtp`, `swaks`, `curl smtp://` |
+| `builtin.package-publish` | `npm publish`, `twine upload`, `uv publish`, `cargo publish`, `gem push`, `docker push`, `mvn deploy` ... |
+| `builtin.deploy` | `kubectl apply`, `terraform apply`, `pulumi up`, `wrangler deploy` ... |
+| `builtin.host-executed-file` | Writes to files the **host** later runs: anything under `.git/`, `.vscode/`, `.idea/`, `.devcontainer/`, `.husky/`, `.circleci/`, `.atrox/`, `.claude/`, `.cursor/`, `.github/workflows/`, `.github/actions/`, and `.envrc`, `.mcp.json`, `.gitconfig`, `.gitmodules`, `.gitlab-ci.yml`, `Jenkinsfile`, `azure-pipelines.yml`, `.pre-commit-config.yaml`, `lefthook.yml`, `mise.toml`; also `git config` / `git remote` changes |
+| `builtin.unparseable-shell` | A command line the policy cannot read (unbalanced quotes), or a command whose name is only known at run time (`$CMD push`, `/usr/bin/gi[t] push`) |
+| `builtin.secret-use` | Use of credentials (`gh auth token` ...) |
+| `builtin.outward-tool` | Tools that act outside the sandbox: every MCP tool, web tools |
+| `builtin.unresolved-path` | A write whose real location is outside the workspace or could not be checked |
+| `builtin.plugin-install`, `builtin.network-domain` | Plugin installs; new network domains in allowlist mode |
+
+They can be lifted only by:
+
+- the master switch;
+- a `[[permissions.relax]]` entry in **your** config;
+- for `builtin.outward-tool` only: naming the tool in **your** `allow` list (`mcp__github__get_*`), or answering "allow for this session" for that tool;
+- answering "allow for this session" for that exact call.
+
+## Answering an approval request
+
+The request (`approval.requested`) carries the exact tool name and arguments, plus the rule that asks and why. The answers:
+
+| Answer | Effect |
+|---|---|
+| Allow once | This call runs. |
+| Allow for this session | This call runs, and you are not asked again in this session: for an always-ask or ask rule, only for a call with the very same arguments; for a default question ("may `write` edit files?"), for that tool. |
+| Deny | The model is told the call was refused. |
+| Deny with feedback | The model is told what you wrote, so it can do something else. |
+
+An unanswered request is denied after `engine.approval_timeout_s`. In a run where nobody can be asked (headless), requests are denied at once with a message saying so; `permissions.unattended = "allow"` approves them instead.
+
+## Guardrails master switch
+
+`atrox --no-guardrails`, `guardrails.mode = "off"` in the **user** config, or `ATROX_GUARDRAILS__MODE=off`. For abliterated models and fully trusted setups.
+
+With guardrails off the policy allows every action: no prompts, no rules, no always-ask classes, no taint gating.
+
+What stays on: the sandbox (unless you separately choose the host backend), snapshots and undo, the audit log (every call is still recorded, with rule `guardrails.off`), the loop guard, and the step, token and time caps. The state is announced by a `policy.mode_changed` event with `guardrails: "off"` and a `warning` with code `guardrails.off`; front ends show a persistent "GUARDRAILS OFF" indicator, and every `tool.approved` carries `by: "guardrails_off"`.
+
+An untrusted project config cannot turn guardrails off, and the model cannot either.
+
+## Audit
+
+Every decision is appended to the hash-chained audit log under the ATROX home: the decision, the rule id, the approver (for a person's answer), the mode, the guardrails state, the tool, a bounded description of the target and the SHA-256 of the exact arguments. If the audit log cannot be written, the call is denied: nothing runs unrecorded.
+
+## Limits
+
+The shell analysis reads text; it does not run a shell. It errs towards asking, and someone who tries can get around it: an alias or function, a script file, code in another language (`python -c`), a path assembled at run time, `cd` into a directory followed by a relative write. It makes the usual form of an outward action visible to you with its exact text. What contains a hijacked model is the sandbox, its network profile, and the absence of your credentials in it.
+
+Path checks resolve symbolic links in the sandbox before deciding, but a link swapped in between the check and the write is not seen. Inside the container this gives the model nothing its shell does not already give it. With the host backend there is no container, so shell commands ask by default.

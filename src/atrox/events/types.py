@@ -96,6 +96,7 @@ __all__ = [
     "ModelTimings",
     "ModelToolCallComplete",
     "ModelToolCallDelta",
+    "PolicyModeChanged",
     "SessionEnded",
     "SessionStarted",
     "StateChanged",
@@ -226,6 +227,7 @@ class TurnEnded(Event):
         type: ``"turn.ended"``.
         turn_id: Id of the turn.
         reason: Why: ``"completed"`` (the model replied without a tool call),
+            ``"denial_limit"`` (too many tool calls were denied),
             ``"interrupted"``, ``"error"``, ``"step_limit"``, ``"token_limit"``,
             ``"time_limit"``, ``"loop_guard"``, ``"no_progress"`` (the model kept
             answering with nothing usable), ``"context_overflow"`` or
@@ -841,6 +843,33 @@ class ApprovalResolved(Event):
     reason: str | None = None
 
 
+class PolicyModeChanged(Event):
+    """The permission mode or the guardrails master switch was set or changed.
+
+    Published once when a session's policy starts (``previous`` is ``null``) and
+    again on every change, so a front end can always show the current state; while
+    ``guardrails`` is ``"off"`` it shows a persistent "GUARDRAILS OFF" indicator.
+
+    Attributes:
+        type: ``"policy.mode_changed"``.
+        mode: The permission mode now in force: ``"default"``, ``"accept-edits"``
+            or ``"plan"``.
+        guardrails: ``"on"``, or ``"off"`` when the master switch lets every
+            action through without asking.
+        previous: The mode before the change; ``null`` for the first event.
+        previous_guardrails: The guardrails state before the change; ``null`` for
+            the first event.
+        by: Who set it: ``"config"`` (start-up) or ``"user"``.
+    """
+
+    type: Literal["policy.mode_changed"] = "policy.mode_changed"
+    mode: str
+    guardrails: Literal["on", "off"]
+    previous: str | None = None
+    previous_guardrails: Literal["on", "off"] | None = None
+    by: str
+
+
 class MemoryWritten(Event):
     """The harness wrote a memory file under ``.agent/``.
 
@@ -1079,6 +1108,7 @@ KnownEvent: TypeAlias = Annotated[
     | CompactionProgress
     | ApprovalRequested
     | ApprovalResolved
+    | PolicyModeChanged
     | MemoryWritten
     | GoalStarted
     | GoalProgress

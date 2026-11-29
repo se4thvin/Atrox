@@ -51,6 +51,26 @@ Example ``config.toml``::
 
     [context]
     window_tokens = 65536
+
+Permission rules (``[permissions]``, read by ``atrox.safety``) are the one section
+that is never merged from the project file, because a merge would let a repository
+replace the user's ``deny`` list. An untrusted project's ``[permissions]`` is skipped
+like any restricted key. A trusted project's ``deny``/``ask``/``allow`` lists are
+returned separately in ``LoadedConfig.project_permissions`` and are *added* to the
+user's rules with less authority (they cannot relax a built-in always-ask rule); its
+other ``permissions`` keys are ignored and reported. Example, user file::
+
+    [permissions]
+    mode = "default"                       # default | accept-edits | plan
+    deny = ["read(**/.env)", "bash(rm -rf /:*)"]
+    ask = ["bash(docker:*)"]
+    allow = ["bash(npm test:*)", "mcp__github__get_*"]
+    trusted_hosts = ["api.internal.example"]
+    unattended = "deny"                    # answer when nobody can be asked
+
+    [[permissions.relax]]                  # switch a built-in always-ask rule off ...
+    rule = "builtin.git-remote-write"
+    match = "bash(git push origin:*)"      # ... for the calls this pattern matches
 """
 
 import os
@@ -84,7 +104,10 @@ __all__ = [
     "LoadedConfig",
     "McpConfig",
     "PathsConfig",
+    "PermissionsConfig",
+    "ProjectPermissions",
     "ProviderConfig",
+    "RelaxRule",
     "SandboxConfig",
     "TimeoutsConfig",
     "ToolSearchConfig",
@@ -148,11 +171,15 @@ PROJECT_RESTRICTED_KEYS: Final[frozenset[str]] = frozenset(
         "tool_search",
         "tracing",
         "paths",
+        "permissions",
     }
 )
 """Dotted keys an untrusted project file may not set. A key covers everything below
 it (``paths`` covers ``paths.home``)."""
 
+_USER_ONLY_REASON: Final[str] = (
+    "a project config may only add deny, ask and allow rules; set this in the user config"
+)
 _UNTRUSTED_REASON: Final[str] = (
     "security-sensitive setting in an untrusted project config; "
     "set it in the user config or trust the project"
@@ -596,6 +623,58 @@ class GuardrailsConfig(_Section):
         return self.mode == "on"
 
 
+class RelaxRule(_Section):
+    """Switches a built-in always-ask rule off, wholly or for matching calls.
+
+    Attributes:
+        rule: Id of the built-in rule, e.g. ``builtin.git-remote-write``.
+        match: A rule pattern (``bash(git push origin:*)``, ``mcp__mail__send``);
+            the built-in rule is relaxed only for calls it matches. ``None``
+            relaxes the rule for every call.
+    """
+
+    rule: str = Field(pattern=r"^builtin\.[a-z0-9-]+$")
+    match: str | None = Field(default=None, min_length=1)
+
+
+class ProjectPermissions(_Section):
+    """Permission rules a *trusted* project file adds to the user's.
+
+    Attributes:
+        deny: Patterns of calls that are refused.
+        ask: Patterns of calls a person must approve.
+        allow: Patterns of calls that run without asking. They never override a
+            built-in always-ask rule or a ``deny``/``ask`` rule.
+    """
+
+    deny: tuple[str, ...] = ()
+    ask: tuple[str, ...] = ()
+    allow: tuple[str, ...] = ()
+
+
+class PermissionsConfig(ProjectPermissions):
+    """The user's permission rules and mode (``[permissions]``; see ``atrox.safety``).
+
+    Precedence is deny, then ask, then allow, in every mode. The pattern syntax is
+    documented in ``atrox.safety.rules``.
+
+    Attributes:
+        mode: ``default`` asks before file edits and unlisted tools;
+            ``accept-edits`` lets file edits inside the workspace through;
+            ``plan`` allows read-only tools only.
+        relax: Built-in always-ask rules the user switches off.
+        trusted_hosts: Hosts (``api.example.com``, ``*.example.com``) that
+            mutating HTTP requests may go to without asking.
+        unattended: What is answered when a call needs approval and nobody can be
+            asked (headless runs): ``deny`` (default) or ``allow``.
+    """
+
+    mode: Literal["default", "accept-edits", "plan"] = "default"
+    relax: tuple[RelaxRule, ...] = ()
+    trusted_hosts: tuple[str, ...] = ()
+    unattended: Literal["deny", "allow"] = "deny"
+
+
 class PathsConfig(_Section):
     """Where ATROX keeps its own files.
 
@@ -626,6 +705,7 @@ class AtroxConfig(_Section):
         tracing: The run tracer.
         cli: Defaults of the command line.
         guardrails: The guardrails master switch.
+        permissions: The user's permission rules and mode.
         paths: File locations.
     """
 
@@ -639,6 +719,7 @@ class AtroxConfig(_Section):
     tracing: TracingConfig = TracingConfig()
     cli: CliConfig = CliConfig()
     guardrails: GuardrailsConfig = GuardrailsConfig()
+    permissions: PermissionsConfig = PermissionsConfig()
     paths: PathsConfig = Field(default_factory=PathsConfig)
 
 
@@ -675,6 +756,8 @@ class LoadedConfig:
         project_config: The project file that was looked for (it may not exist);
             ``None`` when it is the user file.
         project_trusted: Whether the project file was applied in full.
+        project_permissions: The ``deny``/``ask``/``allow`` rules of a trusted
+            project file. Empty for an untrusted project.
     """
 
     config: AtroxConfig
@@ -683,6 +766,7 @@ class LoadedConfig:
     user_config: Path | None = None
     project_config: Path | None = None
     project_trusted: bool = False
+    project_permissions: ProjectPermissions = field(default_factory=ProjectPermissions)
 
 
 def load_config(  # noqa: PLR0913 - one keyword per source
@@ -751,6 +835,7 @@ def load_config(  # noqa: PLR0913 - one keyword per source
     dropped: list[str] = []
     if not project_trusted:
         project = _without_restricted(project, "", dropped)
+    project_rules, user_only = _split_project_permissions(project)
     _merge(merged, project)
     _note_sources(set_by, project, str(project_config))
     names: dict[str, str] = {}
@@ -770,10 +855,23 @@ def load_config(  # noqa: PLR0913 - one keyword per source
             for error in exc.errors(include_url=False)
         )
         raise ConfigError(f"invalid configuration:\n{problems}") from exc
-    ignored = tuple(
+    try:
+        project_permissions = ProjectPermissions.model_validate(project_rules)
+    except ValidationError as exc:
+        problems = "\n".join(
+            f"  permissions.{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+            for error in exc.errors(include_url=False)
+        )
+        raise ConfigError(f"{project_config}: invalid configuration:\n{problems}") from exc
+    skipped = [
         IgnoredSetting(key=key, source=str(project_config), reason=_UNTRUSTED_REASON)
-        for key in sorted(dropped)
+        for key in dropped
+    ]
+    skipped.extend(
+        IgnoredSetting(key=key, source=str(project_config), reason=_USER_ONLY_REASON)
+        for key in user_only
     )
+    ignored = tuple(sorted(skipped, key=lambda item: item.key))
     sources = {key: _source_of(key, set_by) for key in _leaves_of(config.model_dump(mode="python"))}
     return LoadedConfig(
         config=config,
@@ -782,6 +880,7 @@ def load_config(  # noqa: PLR0913 - one keyword per source
         user_config=user_config,
         project_config=None if same_file else project_config,
         project_trusted=project_trusted,
+        project_permissions=project_permissions,
     )
 
 
@@ -819,6 +918,28 @@ def _source_of(key: str, set_by: Mapping[str, str]) -> str:
         if source is not None:
             return source
     return SOURCE_DEFAULT
+
+
+def _split_project_permissions(project: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Take ``permissions`` out of a project table (it is never merged).
+
+    Returns:
+        The ``deny``/``ask``/``allow`` lists found, and the dotted names of the
+        other ``permissions`` keys, which only the user's own file may set.
+    """
+    section = project.pop("permissions", None)
+    if section is None:
+        return {}, []
+    if not isinstance(section, dict):
+        return {}, ["permissions"]
+    rules = {key: value for key, value in section.items() if key in ProjectPermissions.model_fields}
+    user_only = [
+        leaf
+        for key, value in section.items()
+        if key not in rules
+        for leaf in _leaves(value, f"permissions.{key}")
+    ]
+    return rules, user_only
 
 
 def _same_file(first: Path, second: Path) -> bool:
