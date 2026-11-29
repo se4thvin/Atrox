@@ -76,6 +76,8 @@ class FakeGit:
         self.calls.append(args)
         assert env is not None
         assert env["GIT_TERMINAL_PROMPT"] == "0"
+        assert env["GIT_PROTOCOL_FROM_USER"] == "0"
+        assert "GIT_DIR" not in env
         if self.fail is not None:
             return ProcessResult(exit_code=128, stderr=self.fail.encode())
         if "clone" in args:

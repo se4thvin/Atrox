@@ -145,6 +145,7 @@ from atrox.app.parts import (
     ToolChange,
 )
 from atrox.app.paths import AppPaths, workspace_key
+from atrox.app.pluginsctl import active_plugins
 from atrox.app.safetyctl import (
     RewindOutcome,
     SnapshotsOverview,
@@ -1089,6 +1090,8 @@ class Session:
             resumed=stored is not None,
             warn=lambda code, message, details: self._warn(bus, code, message, details),
             witness=manifest,
+            # Hashed once here; the plugin, skills, hooks and MCP extensions share it.
+            plugins=await asyncio.to_thread(active_plugins, self.paths.home, self._env, workspace),
         )
         registry: ToolRegistry = default_registry()
         loading = self._load_extensions(stack, parts, registry.names)

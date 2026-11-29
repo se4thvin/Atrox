@@ -15,10 +15,11 @@ composition root, which knows both.
 """
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from atrox.core import PluginError
 from atrox.extensions.hooks import HookCommand
+from atrox.extensions.plugins.guard import CHANGED_REASON, PluginGuard, TreeVerifier
 from atrox.extensions.plugins.loader import load_plugin
 from atrox.extensions.plugins.model import (
     LoadedPlugin,
@@ -28,7 +29,6 @@ from atrox.extensions.plugins.model import (
     PluginServer,
 )
 from atrox.extensions.plugins.store import PluginStore
-from atrox.extensions.plugins.tree import scan_tree
 from atrox.extensions.skills import SkillRoot
 
 __all__ = ["ActivePlugins", "load_installed"]
@@ -44,12 +44,21 @@ class ActivePlugins:
         changed: Enabled plugins whose files changed since they were approved;
             not loaded.
         problems: Plugins that could not be loaded, and components skipped.
+        verifiers: The tree verifier of each loaded plugin, already verified
+            once: build the session's :class:`PluginGuard` from them, so the
+            session hashes each plugin in full only once.
     """
 
     plugins: tuple[LoadedPlugin, ...] = ()
     disabled: tuple[str, ...] = ()
     changed: tuple[str, ...] = ()
     problems: tuple[PluginProblem, ...] = ()
+    verifiers: Mapping[str, TreeVerifier] = field(default_factory=dict)
+
+    @property
+    def guard(self) -> PluginGuard:
+        """The check before each run of one of these plugins' programs."""
+        return PluginGuard(self.verifiers)
 
     @property
     def skill_roots(self) -> tuple[SkillRoot, ...]:
@@ -92,19 +101,20 @@ def load_installed(store: PluginStore, *, env: Mapping[str, str]) -> ActivePlugi
     disabled: list[str] = []
     changed: list[str] = []
     problems: list[PluginProblem] = []
+    verifiers: dict[str, TreeVerifier] = {}
     for record in store.installed():
         if not record.enabled:
             disabled.append(record.name)
             continue
         directory = store.plugin_dir(record)
-        try:
-            tree = scan_tree(directory)
-        except PluginError as exc:
+        # The one full hash of the session; the verifier keeps it for the
+        # checks before each hook run and server start (PluginGuard).
+        verifier = TreeVerifier(directory, record.tree_hash)
+        reason = verifier.check()
+        if reason is not None:
             changed.append(record.name)
-            problems.append(PluginProblem(record.name, record.directory, str(exc)))
-            continue
-        if tree.digest != record.tree_hash:
-            changed.append(record.name)
+            if reason != CHANGED_REASON:
+                problems.append(PluginProblem(record.name, record.directory, reason))
             continue
         try:
             plugin = load_plugin(
@@ -123,5 +133,8 @@ def load_installed(store: PluginStore, *, env: Mapping[str, str]) -> ActivePlugi
             )
             continue
         plugins.append(plugin)
+        verifiers[record.name] = verifier
         problems.extend(plugin.problems)
-    return ActivePlugins(tuple(plugins), tuple(disabled), tuple(changed), tuple(problems))
+    return ActivePlugins(
+        tuple(plugins), tuple(disabled), tuple(changed), tuple(problems), verifiers
+    )

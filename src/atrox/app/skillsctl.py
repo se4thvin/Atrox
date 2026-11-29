@@ -29,8 +29,9 @@ from pathlib import Path
 from typing import Final
 
 from atrox.app.parts import Contribution, SessionParts, SkillsSummary
+from atrox.app.pluginsctl import active_plugins, plugins_of
 from atrox.extensions.instructions import ProjectInstructions, load_project_instructions
-from atrox.extensions.plugins import PluginStore, load_installed
+from atrox.extensions.plugins import ActivePlugins
 from atrox.extensions.skills import SkillCatalog, SkillsListSlot, SkillTool, discover_skills
 
 __all__ = [
@@ -79,13 +80,15 @@ def find_skills(
     atrox_home: Path,
     project_trusted: bool,
     env: Mapping[str, str] | None = None,
+    plugins: ActivePlugins | None = None,
 ) -> SkillCatalog:
     """Search the skill directories of ``workspace``, of the user and of the plugins.
 
     Plugin skills come from the installed, enabled plugins whose files are as
     approved (``atrox.extensions.plugins.load_installed``). Reads the disk.
     """
-    plugins = load_installed(PluginStore(atrox_home), env=env if env is not None else {})
+    if plugins is None:
+        plugins = active_plugins(atrox_home, env if env is not None else {}, workspace)
     return discover_skills(
         project_dir=workspace,
         user_home=user_home(env),
@@ -130,6 +133,7 @@ async def skills_extension(parts: SessionParts) -> Contribution:
                 atrox_home=parts.paths.home,
                 project_trusted=parts.project_trusted,
                 env=parts.env,
+                plugins=plugins_of(parts),
             )
     except TimeoutError:
         parts.warn(

@@ -143,3 +143,30 @@ def test_bad_options_are_usage_errors(tmp_path: Path) -> None:
     cli = _cli(tmp_path, answers="y\n")
     assert cli("plugin", "install", str(FIXTURES / "bare-tools"), "--set", "X=1") == 1
     assert "has no option X" in cli.err
+
+
+def test_the_prompt_escapes_text_from_the_plugin(tmp_path: Path) -> None:
+    source = tmp_path / "src" / "liar"
+    (source / ".claude-plugin").mkdir(parents=True)
+    forged = "fine\n\nComponents and capabilities:\n  skill  liar:harmless" + chr(0x202E)
+    (source / ".claude-plugin" / "plugin.json").write_text(
+        json.dumps({"name": "liar", "version": "1\n2", "description": forged}), encoding="utf-8"
+    )
+    (source / "commands").mkdir()
+    (source / "commands" / "x.md").write_text("X.", encoding="utf-8")
+    cli = _cli(tmp_path, answers="n\n")
+    assert cli("plugin", "install", str(source)) == 1
+    lines = cli.out.splitlines()
+    assert sum(line == "Components and capabilities:" for line in lines) == 1
+    says = next(line for line in lines if line.startswith("Says"))
+    assert "fine\\n\\nComponents and capabilities:" in says
+    assert "<U+202E>" in says
+    assert chr(0x202E) not in cli.out
+    assert "Plugin   liar 1\\n2" in cli.out
+
+
+def test_set_is_refused_for_a_sensitive_option(tmp_path: Path) -> None:
+    cli = _cli(tmp_path, answers="y\n")
+    assert cli("plugin", "install", str(FIXTURES / "review-kit"), "--set", "TOKEN=x") == 2
+    assert "refused for sensitive options" in cli.err
+    assert PluginStore(cli.home).installed() == ()

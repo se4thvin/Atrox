@@ -17,12 +17,23 @@ plugin is fetched again from where it came from, and the plan carries what the
 new version adds and removes, compared with what was approved before. Nothing is
 ever updated on its own.
 
-Sources (:func:`parse_source`): a local directory; a git URL (``https://``,
-``ssh://``, ``git://``, ``file://``, ``user@host:path``), optionally followed by
-``#<branch, tag or commit>``; ``github:owner/repo[#ref]``; or a plugin of an added
-marketplace, ``marketplace:<plugin>``, ``marketplace:<plugin>@<marketplace>`` or
-``<plugin>@<marketplace>``. Git runs through the injected process runner, with
-prompts off, the ``ext::`` transport refused and no submodules.
+Sources (:func:`parse_source`):
+
+* a plugin of an added marketplace: ``<plugin>@<marketplace>``,
+  ``marketplace:<plugin>`` or ``marketplace:<plugin>@<marketplace>``. This form
+  always goes to the marketplace, even if a directory of that name exists;
+* a git URL (``https://``, ``ssh://``, ``user@host:path``, and ``file://``
+  because the user typed it), optionally followed by ``#<branch, tag or
+  commit>``; ``github:owner/repo[#ref]``;
+* a local directory, only when written as a path (``./x``, ``../x``, ``~/x`` or
+  absolute): a bare name is never looked up in the current directory.
+
+Every git URL, typed or from a marketplace or a recorded install, passes
+:func:`~atrox.extensions.plugins.marketplace.check_git_url`. Git runs through the
+injected process runner with ``GIT_TERMINAL_PROMPT=0`` and
+``GIT_PROTOCOL_FROM_USER=0``, ``protocol.allow=never`` plus explicit allows for
+https and ssh (and file when typed), ``core.hooksPath`` set to an empty
+directory, no submodules, git-lfs filters and fsmonitor off.
 """
 
 import os
@@ -39,6 +50,7 @@ from atrox.extensions.plugins.marketplace import (
     GitSource,
     LocalSource,
     Marketplace,
+    check_git_url,
     read_marketplace,
 )
 from atrox.extensions.plugins.model import LoadedPlugin, UserConfigOption
@@ -64,8 +76,19 @@ DEFAULT_GIT_TIMEOUT_S: Final[float] = 300.0
 """Time limit of one git command."""
 
 _SHA: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{40}")
-_SCP_LIKE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[^:].*")
-_GIT_SCHEMES: Final[tuple[str, ...]] = ("https://", "http://", "ssh://", "git://", "file://")
+_URL_SCHEME: Final[re.Pattern[str]] = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+_SCP_LIKE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:.+")
+_PATH_PREFIXES: Final[tuple[str, ...]] = ("./", "../", ".\\", "..\\", "~/", "~\\")
+_GIT_SETTINGS: Final[tuple[str, ...]] = (
+    "protocol.allow=never",
+    "protocol.https.allow=always",
+    "protocol.ssh.allow=always",
+    "submodule.recurse=false",
+    "core.fsmonitor=false",
+    "filter.lfs.smudge=",
+    "filter.lfs.process=",
+    "filter.lfs.required=false",
+)
 _MARKETPLACE_PREFIX: Final[str] = "marketplace:"
 _GITHUB_PREFIX: Final[str] = "github:"
 _PLUGIN_AT: Final[re.Pattern[str]] = re.compile(
@@ -114,6 +137,9 @@ def parse_source(text: str, *, cwd: Path) -> SourceRequest:
     value = text.strip()
     if not value or value.startswith("-"):
         raise PluginError(f"`{text}` is not a plugin source")
+    match = _PLUGIN_AT.fullmatch(value)
+    if match is not None:
+        return MarketplaceRequest(match.group("plugin"), match.group("market"))
     if value.startswith(_MARKETPLACE_PREFIX):
         rest = value[len(_MARKETPLACE_PREFIX) :]
         plugin, _, market = rest.partition("@")
@@ -125,19 +151,19 @@ def parse_source(text: str, *, cwd: Path) -> SourceRequest:
         if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) is None:
             raise PluginError("github sources are github:<owner>/<repo>[#ref]")
         return GitRequest(_git_source(f"https://github.com/{repo}.git", ref))
-    if "::" in value.split("#", 1)[0]:
-        raise PluginError("git transports written as `<transport>::<address>` are refused")
-    if value.lower().startswith(_GIT_SCHEMES) or _SCP_LIKE.fullmatch(value):
-        url, _, ref = value.partition("#")
-        return GitRequest(_git_source(url, ref))
-    path = Path(value).expanduser()
-    path = path if path.is_absolute() else cwd / path
-    if path.is_dir():
-        return PathRequest(path)
-    match = _PLUGIN_AT.fullmatch(value)
-    if match is not None:
-        return MarketplaceRequest(match.group("plugin"), match.group("market"))
-    raise PluginError(f"`{text}` is neither a directory, a git URL nor <plugin>@<marketplace>")
+    url, _, ref = value.partition("#")
+    if "::" in url or _URL_SCHEME.match(url) or _SCP_LIKE.fullmatch(url):
+        return GitRequest(_git_source(url, ref, typed=True))
+    if value.startswith(_PATH_PREFIXES) or value in (".", "..", "~") or Path(value).is_absolute():
+        path = Path(value).expanduser()
+        path = path if path.is_absolute() else cwd / path
+        if not path.is_dir():
+            raise PluginError(f"`{text}` is not a directory")
+        return PathRequest(path.resolve())
+    raise PluginError(
+        f"`{text}` is not a plugin source: write a local directory as a path (./{value}), "
+        "or give a git URL or <plugin>@<marketplace>"
+    )
 
 
 def check_user_config(
@@ -196,6 +222,7 @@ class GitFetcher:
         self._timeout_s: Final[float] = timeout_s
         clean = {key: value for key, value in env.items() if not key.upper().startswith("GIT_")}
         clean["GIT_TERMINAL_PROMPT"] = "0"
+        clean["GIT_PROTOCOL_FROM_USER"] = "0"
         self._env: Final[dict[str, str]] = clean
 
     async def fetch(self, source: GitSource, destination: Path) -> str:
@@ -204,27 +231,26 @@ class GitFetcher:
         Raises:
             PluginError: git failed, timed out or could not be started.
         """
-        clone = [self._executable, "-c", "protocol.ext.allow=never", "clone", "--quiet"]
-        clone.append("--no-recurse-submodules")
-        if source.ref and not source.sha:
-            clone += ["--branch", source.ref]
-        await self._git([*clone, "--", source.url, str(destination)], "clone")
-        if source.sha:
-            await self._git(
-                [
-                    self._executable,
-                    "-C",
-                    str(destination),
-                    "checkout",
-                    "--quiet",
-                    "--detach",
-                    source.sha,
-                ],
-                "checkout",
-            )
-        out = await self._git(
-            [self._executable, "-C", str(destination), "rev-parse", "HEAD"], "rev-parse"
-        )
+        protocol = check_git_url(source.url, allow_local=source.local)
+        no_hooks = destination.with_name(f".{destination.name}-no-hooks")
+        no_hooks.mkdir(parents=True, exist_ok=True)
+        try:
+            settings = [*_GIT_SETTINGS, f"core.hooksPath={no_hooks.as_posix()}"]
+            if protocol == "file":
+                settings.append("protocol.file.allow=always")
+            git = [self._executable]
+            for setting in settings:
+                git += ["-c", setting]
+            clone = [*git, "clone", "--quiet", "--no-recurse-submodules"]
+            if source.ref and not source.sha:
+                clone += ["--branch", source.ref]
+            await self._git([*clone, "--", source.url.strip(), str(destination)], "clone")
+            here = [*git, "-C", str(destination)]
+            if source.sha:
+                await self._git([*here, "checkout", "--quiet", "--detach", source.sha], "checkout")
+            out = await self._git([*here, "rev-parse", "HEAD"], "rev-parse")
+        finally:
+            shutil.rmtree(no_hooks, ignore_errors=True)
         commit = out.strip()
         if _SHA.fullmatch(commit) is None:
             raise PluginError("git did not report the commit it checked out")
@@ -500,7 +526,7 @@ class PluginInstaller:
             return self._stage(
                 request.path,
                 staging=staging,
-                source=str(request.path),
+                source=f"local directory {request.path}",
                 origin=origin,
                 commit=None,
                 name=origin_name or request.path.resolve().name.lower(),
@@ -612,18 +638,17 @@ class PluginInstaller:
         )
 
 
-def _git_source(url: str, ref: str) -> GitSource:
+def _git_source(url: str, ref: str, *, typed: bool = False) -> GitSource:
     url = url.strip()
-    if not url or url.startswith("-"):
-        raise PluginError("the git URL is empty")
+    local = check_git_url(url, allow_local=typed) == "file"
     ref = ref.strip()
     if not ref:
-        return GitSource(url)
-    if ref.startswith("-"):
+        return GitSource(url, local=local)
+    if ref.startswith("-") or any(char.isspace() for char in ref):
         raise PluginError(f"`{ref}` is not a branch, tag or commit")
     if _SHA.fullmatch(ref):
-        return GitSource(url, sha=ref)
-    return GitSource(url, ref=ref)
+        return GitSource(url, sha=ref, local=local)
+    return GitSource(url, ref=ref, local=local)
 
 
 def _git_origin(source: GitSource) -> dict[str, Any]:
@@ -633,6 +658,7 @@ def _git_origin(source: GitSource) -> dict[str, Any]:
         "ref": source.ref,
         "sha": source.sha,
         "subdir": source.subdir,
+        "local": source.local,
     }
 
 
@@ -648,6 +674,7 @@ def _request_of(origin: Mapping[str, Any]) -> SourceRequest:
                 ref if isinstance(ref, str) else None,
                 sha if isinstance(sha, str) else None,
                 subdir if isinstance(subdir, str) else "",
+                local=origin.get("local") is True,
             )
         )
     if kind == "marketplace" and isinstance(origin.get("plugin"), str):

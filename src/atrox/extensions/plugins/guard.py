@@ -38,7 +38,10 @@ from atrox.extensions.mcp.model import McpSession
 from atrox.extensions.plugins.store import PluginStore
 from atrox.extensions.plugins.tree import MAX_PLUGIN_FILES, scan_tree
 
-__all__ = ["PluginGuard", "TreeVerifier", "plugin_of"]
+__all__ = ["CHANGED_REASON", "PluginGuard", "TreeVerifier", "plugin_of"]
+
+CHANGED_REASON: Final[str] = "its files changed since you approved it"
+"""What :meth:`TreeVerifier.check` says when the tree's digest is not the approved one."""
 
 _PREFIX: Final[str] = "plugin:"
 _SKIPPED: Final[frozenset[str]] = frozenset({".git"})
@@ -97,7 +100,7 @@ class TreeVerifier:
         except PluginError as exc:
             return str(exc)
         if tree.digest != self._digest:
-            return "its files changed since you approved it"
+            return CHANGED_REASON
         self._listing = listing
         self._hashes = {entry.path: entry.sha256 for entry in tree.entries}
         return None

@@ -26,7 +26,7 @@ from atrox.engine import (
     SessionMemory,
 )
 from atrox.events import EventBus
-from atrox.extensions.plugins import PluginAgent, PluginCommand
+from atrox.extensions.plugins import ActivePlugins, PluginAgent, PluginCommand
 from atrox.providers import ModelProfile, Provider
 from atrox.sandbox import ExecBackend
 from atrox.tools import Tool
@@ -183,6 +183,9 @@ class SessionParts:
         warn: Tells the user something that stops nothing; see :data:`Warn`.
         witness: Told the exact bytes of every memory write (the integrity
             manifest, ``atrox.safety.integrity``); ``None`` tells nobody.
+        plugins: The installed plugins, verified once while the session starts
+            (``atrox.app.pluginsctl.active_plugins``); the plugin, skills, hooks
+            and MCP extensions share them. ``None``: each loads them itself.
     """
 
     config: AtroxConfig
@@ -201,6 +204,7 @@ class SessionParts:
     tool_names: tuple[str, ...] = ()
     warn: Warn = _unheard
     witness: FileWitness | None = None
+    plugins: ActivePlugins | None = None
 
 
 @dataclass(frozen=True, slots=True)

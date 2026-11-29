@@ -37,6 +37,7 @@ record only; it fetches nothing and asks nobody.
 import contextlib
 import json
 import os
+import re
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
@@ -45,6 +46,7 @@ from typing import Any, Final
 
 from atrox.core.fsutil import atomic_write_text
 from atrox.extensions.mcp.auth import restrict_to_owner
+from atrox.extensions.plugins.manifest import is_device_name
 
 __all__ = [
     "PLUGINS_DIR",
@@ -57,6 +59,7 @@ PLUGINS_DIR: Final[str] = "plugins"
 """The plugins directory below the ATROX home."""
 
 _VERSION: Final[int] = 1
+_PART: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9._-]{1,128}")
 _MAX_BYTES: Final[int] = 8 * 1024 * 1024
 _INSTALLED: Final[str] = "installed.json"
 _MARKETPLACES: Final[str] = "marketplaces.json"
@@ -298,12 +301,18 @@ class PluginStore:
     # --- files ------------------------------------------------------------------------
 
     def _inside(self, relative: str) -> bool:
+        """Whether ``relative`` is a stored path this store could have written.
+
+        ``/``-separated parts of letters, digits, ``.``, ``_`` and ``-`` only, none
+        of them ``.`` or ``..``: a damaged record can never name a place outside
+        the plugins directory (no backslash, drive, device or parent part).
+        """
         parts = relative.split("/")
-        return (
-            bool(relative)
-            and ".." not in parts
-            and not relative.startswith("/")
-            and ":" not in relative
+        return bool(relative) and all(
+            _PART.fullmatch(part) is not None
+            and part not in (".", "..")
+            and not is_device_name(part)
+            for part in parts
         )
 
     def _read(self, file: str, key: str) -> dict[str, Any]:

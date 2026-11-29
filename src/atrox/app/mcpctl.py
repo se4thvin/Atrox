@@ -46,11 +46,12 @@ from atrox.app.parts import (
     Warn,
 )
 from atrox.app.paths import AppPaths
+from atrox.app.pluginsctl import active_plugins, plugins_of
 from atrox.app.safetyctl import record_user_action
 from atrox.app.skillsctl import user_home
 from atrox.core import AtroxConfig, AtroxError, Clock, SystemClock
 from atrox.core.fsutil import atomic_write_text
-from atrox.extensions.plugins import PluginGuard, PluginStore, load_installed
+from atrox.extensions.plugins import ActivePlugins, PluginGuard, PluginStore
 
 if TYPE_CHECKING:
     from atrox.extensions.mcp import LoadedMcpConfig, McpManager, McpServerConfig, ServerStatus
@@ -95,6 +96,7 @@ TOOL_APPROVED_ACTION: Final[str] = "mcp.tool_approved"
 """Audit action: the user approved a changed tool definition."""
 
 _USER_FILE: Final[str] = "mcp.json"
+_PLUGIN_PREFIX: Final[str] = "plugin_"
 _PROJECT_FILES: Final[tuple[tuple[str, ...], ...]] = ((".mcp.json",), (".atrox", "mcp.json"))
 
 
@@ -103,13 +105,21 @@ def _config_files(home: Path, workspace: Path) -> tuple[Path, ...]:
     return (home / _USER_FILE, *(workspace.joinpath(*parts) for parts in _PROJECT_FILES))
 
 
-def _load(home: Path, workspace: Path, env: Mapping[str, str]) -> "LoadedMcpConfig":
+def _load(
+    home: Path,
+    workspace: Path,
+    env: Mapping[str, str],
+    plugins: ActivePlugins | None = None,
+) -> "LoadedMcpConfig":
     # Imported late: the MCP client pulls in its SDK, which a session without
     # servers (and `atrox --help`) should not pay for.
     from atrox.extensions.mcp import McpConfigProblem, load_mcp_config  # noqa: PLC0415
 
-    loaded = load_mcp_config(home=home, project_dir=workspace, env=env)
-    plugin_servers = load_installed(PluginStore(home), env=env).servers
+    loaded = _reserve_plugin_prefix(
+        load_mcp_config(home=home, project_dir=workspace, env=env), str(home / _USER_FILE)
+    )
+    active = plugins if plugins is not None else active_plugins(home, env, workspace)
+    plugin_servers = active.servers
     if not plugin_servers:
         return loaded
     # The servers of installed plugins (approved with the plugin, whose tree is
@@ -138,6 +148,35 @@ def _load(home: Path, workspace: Path, env: Mapping[str, str]) -> "LoadedMcpConf
     )
 
 
+def _reserve_plugin_prefix(loaded: "LoadedMcpConfig", user_file: str) -> "LoadedMcpConfig":
+    """Leave out project servers named ``plugin_...``: that prefix names plugin servers."""
+    from atrox.extensions.mcp import McpConfigProblem  # noqa: PLC0415 - see `_load`
+
+    def reserved(config: "McpServerConfig") -> bool:
+        return config.name.startswith(_PLUGIN_PREFIX) and config.source != user_file
+
+    taken = [server for server in loaded.servers if reserved(server)]
+    taken += [pending.config for pending in loaded.pending_trust if reserved(pending.config)]
+    if not taken:
+        return loaded
+    return dataclasses.replace(
+        loaded,
+        servers=tuple(server for server in loaded.servers if not reserved(server)),
+        pending_trust=tuple(item for item in loaded.pending_trust if not reserved(item.config)),
+        problems=(
+            *loaded.problems,
+            *(
+                McpConfigProblem(
+                    config.name,
+                    config.source,
+                    f"names starting with `{_PLUGIN_PREFIX}` are reserved for plugin servers",
+                )
+                for config in taken
+            ),
+        ),
+    )
+
+
 def _has_plugins(home: Path) -> bool:
     return bool(PluginStore(home).installed())
 
@@ -161,6 +200,7 @@ def _manager(  # noqa: PLR0913 - keyword-only wiring
     *,
     parts: SessionParts | None = None,
     announce: Callable[[str, str], Awaitable[None]] | None = None,
+    guard: PluginGuard | None = None,
 ) -> "McpManager":
     from atrox.extensions.mcp import (  # noqa: PLC0415 - see `_load`
         ConnectionSettings,
@@ -177,7 +217,8 @@ def _manager(  # noqa: PLR0913 - keyword-only wiring
         oauth=LoopbackOAuthHandler(announce) if announce is not None else None,
     )
     # A plugin's server starts (and restarts) only while its plugin is the approved tree.
-    guard = PluginGuard.for_store(PluginStore(home))
+    if guard is None:
+        guard = PluginGuard.for_store(PluginStore(home))
     return McpManager(
         servers,
         clock=clock,
@@ -202,7 +243,8 @@ async def mcp_extension(parts: SessionParts) -> Contribution:
         home
     ):
         return Contribution()
-    loaded = await asyncio.to_thread(_load, home, workspace, parts.env)
+    plugins = await asyncio.to_thread(plugins_of, parts)
+    loaded = await asyncio.to_thread(_load, home, workspace, parts.env, plugins)
     for problem in loaded.problems:
         where = f"server `{problem.server}`" if problem.server else "the file"
         parts.warn(
@@ -232,7 +274,9 @@ async def mcp_extension(parts: SessionParts) -> Contribution:
 
     keys = _server_keys(loaded.servers, home, workspace)
     pins = ToolPins(home)
-    manager = _manager(loaded.servers, parts.config, parts.clock, home, parts=parts)
+    manager = _manager(
+        loaded.servers, parts.config, parts.clock, home, parts=parts, guard=plugins.guard
+    )
     manager.start()
     try:
         await manager.wait_started(parts.config.mcp.startup_wait_s)
@@ -450,7 +494,7 @@ def mcp_overview(config: AtroxConfig, workspace: Path, *, env: Mapping[str, str]
     # a sensitive option value.
     written = {
         server.name: server.written
-        for server in load_installed(PluginStore(home), env=env).servers
+        for server in active_plugins(home, env, workspace).servers
         if server.config is not None
     }
     shown = [

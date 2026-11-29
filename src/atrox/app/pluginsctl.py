@@ -34,6 +34,7 @@ from atrox.extensions.plugins import (
     InstalledPlugin,
     InstallPlan,
     PluginInstaller,
+    PluginProblem,
     PluginStore,
     load_installed,
 )
@@ -52,6 +53,7 @@ __all__ = [
     "plugin_installer",
     "plugin_store",
     "plugins_extension",
+    "plugins_of",
     "remove_plugin",
     "set_plugin_enabled",
 ]
@@ -79,9 +81,40 @@ def plugin_store(config: AtroxConfig) -> PluginStore:
     return PluginStore(AppPaths.from_config(config).home)
 
 
-def active_plugins(home: Path, env: Mapping[str, str]) -> ActivePlugins:
-    """Return the plugins sessions of ``home`` load. Reads and hashes files."""
+def active_plugins(
+    home: Path, env: Mapping[str, str], workspace: Path | None = None
+) -> ActivePlugins:
+    """Return the plugins a session of ``home`` in ``workspace`` loads.
+
+    Reads and hashes every plugin once. An ATROX home inside the workspace loads
+    no plugin: the record and the trees would sit where the agent can write both.
+    """
+    if workspace is not None and _inside(home, workspace):
+        return ActivePlugins(
+            problems=(
+                PluginProblem(
+                    "",
+                    str(home),
+                    "the ATROX home is inside the workspace, where the agent could rewrite "
+                    "the plugins and their record; no plugin is loaded",
+                ),
+            )
+        )
     return load_installed(PluginStore(home), env=env)
+
+
+def plugins_of(parts: SessionParts) -> ActivePlugins:
+    """The session's plugins (hashed once while it starts), or a fresh load."""
+    if parts.plugins is not None:
+        return parts.plugins
+    return active_plugins(parts.paths.home, parts.env, parts.workspace)
+
+
+def _inside(home: Path, workspace: Path) -> bool:
+    try:
+        return home.resolve().is_relative_to(workspace.resolve())
+    except (OSError, RuntimeError):
+        return True
 
 
 def plugin_installer(
@@ -155,7 +188,7 @@ def set_plugin_enabled(
 
 async def plugins_extension(parts: SessionParts) -> Contribution:
     """The extension that reports a session's plugins, their commands and agents."""
-    active = await asyncio.to_thread(active_plugins, parts.paths.home, parts.env)
+    active = await asyncio.to_thread(plugins_of, parts)
     if active.changed:
         names = list(active.changed)
         parts.warn(

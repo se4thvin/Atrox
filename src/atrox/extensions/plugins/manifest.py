@@ -45,8 +45,10 @@ __all__ = [
     "INFERRED_MARKERS",
     "MANIFEST_FILES",
     "RESERVED_PLUGIN_NAMES",
+    "WINDOWS_DEVICE_NAMES",
     "component_path",
     "detect_layout",
+    "is_device_name",
     "is_plugin_name",
     "read_manifest",
 ]
@@ -90,6 +92,13 @@ RESERVED_PLUGIN_NAMES: Final[frozenset[str]] = frozenset(
     }
 )
 """Plugin names that stand for ATROX itself or for its other sources."""
+
+WINDOWS_DEVICE_NAMES: Final[frozenset[str]] = frozenset(
+    {"con", "prn", "aux", "nul", "conin$", "conout$"}
+    | {f"com{n}" for n in range(10)}
+    | {f"lpt{n}" for n in range(10)}
+)
+"""Names Windows treats as devices in any directory."""
 
 _NAME: Final[re.Pattern[str]] = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,62}[a-z0-9])?")
 _COMPONENT_KEYS: Final[frozenset[str]] = frozenset(
@@ -135,14 +144,24 @@ _OPENAI: Final[str] = "com.openai"
 
 
 def is_plugin_name(name: str) -> bool:
-    """Return whether ``name`` is a valid, unreserved plugin name."""
+    """Return whether ``name`` is a valid, unreserved plugin name.
+
+    Windows device names (``con``, ``nul``, ``com1`` ..., also before a ``.``) are
+    refused: the name becomes a directory below the ATROX home.
+    """
     return (
         _NAME.fullmatch(name) is not None
         and ".." not in name
         and "--" not in name
         and name not in RESERVED_PLUGIN_NAMES
         and not name.startswith("atrox")
+        and not is_device_name(name)
     )
+
+
+def is_device_name(name: str) -> bool:
+    """Return whether ``name`` is (or starts as) a Windows device name such as ``nul``."""
+    return name.split(".", 1)[0].lower() in WINDOWS_DEVICE_NAMES
 
 
 def detect_layout(root: Path) -> tuple[PluginLayout, Path | None]:

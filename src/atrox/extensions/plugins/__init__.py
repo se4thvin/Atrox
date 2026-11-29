@@ -48,8 +48,10 @@ from atrox.extensions.plugins.loader import (
 from atrox.extensions.plugins.manifest import (
     AGENT_PLUGINS_SCHEMA,
     RESERVED_PLUGIN_NAMES,
+    WINDOWS_DEVICE_NAMES,
     component_path,
     detect_layout,
+    is_device_name,
     is_plugin_name,
     read_manifest,
 )
@@ -60,6 +62,7 @@ from atrox.extensions.plugins.marketplace import (
     Marketplace,
     MarketplaceEntry,
     PluginSource,
+    check_git_url,
     is_marketplace_name,
     read_marketplace,
 )
@@ -85,8 +88,10 @@ from atrox.extensions.plugins.store import (
 from atrox.extensions.plugins.summary import (
     HOST_CAPABILITIES,
     PluginSummary,
+    environment_reads,
     summarize_plugin,
     summary_diff,
+    visible,
 )
 from atrox.extensions.plugins.tree import PluginTree, TreeEntry, copy_tree, scan_tree, tree_changes
 
@@ -98,6 +103,7 @@ __all__ = [
     "PLUGINS_DIR",
     "READ_ONLY_AGENT_TOOLS",
     "RESERVED_PLUGIN_NAMES",
+    "WINDOWS_DEVICE_NAMES",
     "ActivePlugins",
     "AgentSupport",
     "GitFetcher",
@@ -129,10 +135,13 @@ __all__ = [
     "TreeEntry",
     "TreeVerifier",
     "UserConfigOption",
+    "check_git_url",
     "check_user_config",
     "component_path",
     "copy_tree",
     "detect_layout",
+    "environment_reads",
+    "is_device_name",
     "is_marketplace_name",
     "is_plugin_name",
     "load_installed",
@@ -148,4 +157,5 @@ __all__ = [
     "summarize_plugin",
     "summary_diff",
     "tree_changes",
+    "visible",
 ]

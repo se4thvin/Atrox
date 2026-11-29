@@ -40,7 +40,7 @@ atrox audit verify                                # check the hash chain of ~/.a
 atrox mcp list [--probe] | import <tool> | trust [NAME] | login NAME   # MCP servers (~/.atrox/mcp.json)
 atrox memory show | garden [--apply]              # the workspace's memory in .agent/
 atrox skills list                                 # Agent Skills a session here would have
-atrox plugin install <dir|git-url|name@market> | list | update | remove | enable | disable NAME
+atrox plugin install <./dir|https/ssh git-url|name@market> | list | update | remove | enable | disable NAME
 atrox plugin marketplace add <dir|git-url> | list | remove NAME   # plugin catalogues
 ```
 

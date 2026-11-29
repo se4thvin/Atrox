@@ -166,7 +166,7 @@ def test_display_load_has_no_runnable_servers_and_keeps_references() -> None:
     assert "scripts: hooks/guard.sh" in text
     assert "network       issues.example.invalid" in text
     assert "config        TOKEN (sensitive, required)" in text
-    assert "agent         review-kit:fixer  tools: Read, Edit, Bash (listed, not run)" in text
+    assert "agent         review-kit:fixer  tools: Read, Edit, Bash (listed; not run)" in text
     assert summary.runs_programs
     assert summary.lines == summarize_plugin(load_plugin(FIXTURE_PLUGINS / "review-kit")).lines
 

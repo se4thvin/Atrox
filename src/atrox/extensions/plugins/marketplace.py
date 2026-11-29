@@ -31,7 +31,7 @@ from typing import Any, Final
 
 from atrox.core import PluginError
 from atrox.extensions.mcp.config import read_config_text
-from atrox.extensions.plugins.manifest import component_path, is_plugin_name
+from atrox.extensions.plugins.manifest import component_path, is_device_name, is_plugin_name
 
 __all__ = [
     "MARKETPLACE_FILES",
@@ -40,6 +40,7 @@ __all__ = [
     "Marketplace",
     "MarketplaceEntry",
     "PluginSource",
+    "check_git_url",
     "is_marketplace_name",
     "read_marketplace",
 ]
@@ -52,6 +53,7 @@ MARKETPLACE_FILES: Final[tuple[tuple[str, ...], ...]] = (
 
 _MARKETPLACE_NAME: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _SHA: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{40}")
+_SCP_LIKE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[^:/\\][^:]*")
 _GITHUB_REPO: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 
@@ -79,12 +81,15 @@ class GitSource:
         ref: A branch or tag to check out; ``None`` for the default branch.
         sha: A full commit id to check out (wins over ``ref``).
         subdir: The plugin's directory inside the repository; ``""`` for the root.
+        local: Whether a ``file://`` URL is allowed: only when the user typed it
+            on the command line, never from a marketplace.
     """
 
     url: str
     ref: str | None = None
     sha: str | None = None
     subdir: str = ""
+    local: bool = False
 
     def describe(self) -> str:
         """Return the source as one line."""
@@ -144,6 +149,38 @@ class Marketplace:
         return next((entry for entry in self.plugins if entry.name == name), None)
 
 
+def check_git_url(url: str, *, allow_local: bool) -> str:
+    """Return the protocol of the git URL ``url`` if it is one ATROX fetches from.
+
+    Every git source goes through this one check: the user's, a marketplace's
+    and an update's. Allowed: ``https://``, ``ssh://`` and ``user@host:path``;
+    ``file://`` only with ``allow_local`` (the user typed it). Refused: any other
+    scheme (``http://``, ``git://``), remote helpers (``<helper>::<address>``,
+    ``ext::``, ``fd::``, ``hg::``), a leading ``-``, whitespace and control
+    characters.
+
+    Raises:
+        PluginError: The URL is refused; the message says why.
+    """
+    text = url.strip()
+    if not text or text.startswith("-"):
+        raise PluginError(f"`{url}` is not a git URL")
+    if any(char.isspace() or not char.isprintable() for char in text):
+        raise PluginError("a git URL may not hold spaces or control characters")
+    if "::" in text:
+        raise PluginError("git remote helpers (`<helper>::<address>`) are refused")
+    lowered = text.lower()
+    if lowered.startswith("https://"):
+        return "https"
+    if lowered.startswith("ssh://") or _SCP_LIKE.fullmatch(text):
+        return "ssh"
+    if lowered.startswith("file://"):
+        if allow_local:
+            return "file"
+        raise PluginError("a `file://` git URL is accepted only when you type it yourself")
+    raise PluginError(f"`{url}`: only https://, ssh:// and user@host:path git URLs are fetched")
+
+
 def is_marketplace_name(name: str) -> bool:
     """Return whether ``name`` can name a marketplace (and is not one ATROX reserves)."""
     return (
@@ -151,6 +188,7 @@ def is_marketplace_name(name: str) -> bool:
         and ".." not in name
         and not name.lower().startswith("atrox")
         and name.lower() not in ("builtin", "inline", "local")
+        and not is_device_name(name)
     )
 
 
@@ -281,6 +319,7 @@ def _source(root: Path, value: object, plugin_root: object) -> PluginSource:
         subdir = value.get("path", "") if kind == "git-subdir" else ""
         if not isinstance(subdir, str):
             raise PluginError("`path` must be a string")
+        check_git_url(url, allow_local=False)
         return GitSource(url.strip(), ref, sha, _relative(subdir))
     raise PluginError(f"`{kind}` sources are not supported")
 

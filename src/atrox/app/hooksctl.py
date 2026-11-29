@@ -30,6 +30,7 @@ from typing import Final
 from atrox.app.mcpctl import TrustOutcome
 from atrox.app.parts import Contribution, SessionParts
 from atrox.app.paths import AppPaths
+from atrox.app.pluginsctl import active_plugins, plugins_of
 from atrox.app.safetyctl import record_user_action
 from atrox.core import AtroxConfig
 from atrox.extensions.hooks import (
@@ -41,7 +42,7 @@ from atrox.extensions.hooks import (
     hook_trust_store,
     load_hooks_config,
 )
-from atrox.extensions.plugins import ActivePlugins, PluginGuard, PluginStore, load_installed
+from atrox.extensions.plugins import ActivePlugins
 from atrox.sandbox import AsyncioProcessRunner
 
 __all__ = [
@@ -105,11 +106,14 @@ def _load(config: AtroxConfig, workspace: Path, env: Mapping[str, str]) -> Loade
 
 
 def _load_all(
-    config: AtroxConfig, workspace: Path, env: Mapping[str, str]
+    config: AtroxConfig,
+    workspace: Path,
+    env: Mapping[str, str],
+    plugins: ActivePlugins | None = None,
 ) -> tuple[LoadedHooks, ActivePlugins]:
     home = AppPaths.from_config(config).home
     loaded = load_hooks_config(home=home, project_dir=workspace, env=env)
-    active = load_installed(PluginStore(home), env=env)
+    active = plugins if plugins is not None else active_plugins(home, env, workspace)
     plugin_hooks = active.hooks
     if not plugin_hooks:
         return loaded, active
@@ -220,7 +224,9 @@ def approve_hooks(
 
 async def hooks_extension(parts: SessionParts) -> Contribution:
     """The extension that gives a session its lifecycle hooks."""
-    loaded, active = await asyncio.to_thread(_load_all, parts.config, parts.workspace, parts.env)
+    loaded, active = await asyncio.to_thread(
+        _load_all, parts.config, parts.workspace, parts.env, plugins_of(parts)
+    )
     for problem in loaded.problems:
         where = f"hook `{problem.hook_id}`" if problem.hook_id else "the file"
         parts.warn(
@@ -247,12 +253,14 @@ async def hooks_extension(parts: SessionParts) -> Contribution:
         project_dir=parts.workspace,
         env=parts.env,
         # A plugin hook runs only while its plugin is still the approved tree.
-        verify=PluginGuard.for_store(PluginStore(parts.paths.home)).check_hook,
+        verify=active.guard.check_hook,
         secrets=active.secrets,
     )
 
     async def reload(protect: Callable[[tuple[str, ...]], Awaitable[None]]) -> None:
-        again = await asyncio.to_thread(_load, parts.config, parts.workspace, parts.env)
+        again, _ = await asyncio.to_thread(
+            _load_all, parts.config, parts.workspace, parts.env, active
+        )
         # The scripts are protected before any hook that runs them can fire.
         await protect(again.script_paths)
         runner.replace_hooks(again.hooks)

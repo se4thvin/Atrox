@@ -35,6 +35,7 @@ from atrox.extensions.plugins import (
     UserConfigOption,
     load_installed,
     scan_tree,
+    visible,
 )
 
 __all__ = [
@@ -139,10 +140,10 @@ async def plugin_list(
     table.extend(
         [
             record.name,
-            record.version or "-",
+            visible(record.version) or "-",
             state(record.name, record.enabled),
             record.layout,
-            record.source,
+            visible(record.source),
         ]
         for record in records
     )
@@ -249,17 +250,17 @@ async def marketplace_list(
         console.err("no marketplaces (`atrox plugin marketplace add SOURCE`)")
         return _OK
     for record, market, error in found:
-        console.line(clean_text(f"{record.name}  ({record.source})"))
+        console.line(f"{record.name}  ({visible(record.source)})")
         if market is None:
             console.line(clean_text(f"    cannot be read: {error}"))
             continue
         for entry in market.plugins:
             text = f"    {entry.name}@{record.name}"
             if entry.description:
-                text += f"  {entry.description}"
-            console.line(clean_text(text))
+                text += f'  "{visible(entry.description)}"'
+            console.line(text)
         for problem in market.problems:
-            console.err(clean_text(f"atrox: {record.name}: {problem}"))
+            console.err(f"atrox: {record.name}: {visible(problem)}")
     return _OK
 
 
@@ -291,6 +292,17 @@ async def _approve(  # noqa: PLR0913 - the parts of one approval
     """Show ``plan``, ask for its options and the approval, install it if approved."""
     try:
         _show_plan(console, plan)
+        secret = sorted(
+            option.key
+            for option in plan.plugin.manifest.user_config
+            if option.sensitive and option.key in values
+        )
+        if secret:
+            console.error(
+                f"--set is refused for sensitive options ({', '.join(secret)}): it would "
+                "stay in your shell history; enter the value when asked"
+            )
+            return _USAGE
         chosen = dict(values)
         kept = (
             {**plan.previous.user_config, **installer.store.secrets(plan.name)}
@@ -336,11 +348,11 @@ async def _approve(  # noqa: PLR0913 - the parts of one approval
 
 def _show_plan(console: Console, plan: InstallPlan) -> None:
     manifest = plan.plugin.manifest
-    title = f"{plan.name} {manifest.version}".strip()
-    console.line(clean_text(f"Plugin   {title}  ({manifest.layout.value} layout)"))
+    title = f"{plan.name} {visible(manifest.version)}".strip()
+    console.line(f"Plugin   {title}  ({manifest.layout.value} layout)")
     if manifest.description:
-        console.line(clean_text(f"         {manifest.description}"))
-    console.line(clean_text(f"Source   {plan.source}"))
+        console.line(f'Says     "{visible(manifest.description)}"  (written by the plugin)')
+    console.line(f"Source   {visible(plan.source)}")
     if plan.commit:
         console.line(f"Commit   {plan.commit}")
     console.line(f"Files    {len(plan.tree.entries)}, {plan.tree.total_bytes} bytes")
@@ -348,34 +360,36 @@ def _show_plan(console: Console, plan: InstallPlan) -> None:
     if plan.previous is not None:
         console.line(f"Replaces {plan.previous.tree_hash}")
         for change, path in plan.file_changes[:_MAX_FILES_SHOWN]:
-            console.line(clean_text(f"  file {change:<8} {path}"))
+            console.line(f"  file {change:<8} {visible(path)}")
         if len(plan.file_changes) > _MAX_FILES_SHOWN:
             console.line(f"  ... and {len(plan.file_changes) - _MAX_FILES_SHOWN} more files")
         console.line("")
         console.line("Components added or changed:" if plan.added else "No new components.")
         for line in plan.added:
-            console.line(clean_text(f"  + {line}"))
+            console.line(f"  + {visible(line)}")
         for line in plan.removed:
-            console.line(clean_text(f"  - {line}"))
+            console.line(f"  - {visible(line)}")
     console.line("")
     console.line("Components and capabilities:" if plan.summary.lines else "No components.")
     for line in plan.summary.lines:
-        console.line(clean_text(f"  {line}"))
+        console.line(f"  {visible(line)}")
+    console.line(
+        "Quoted text and names come from the plugin; \\n, \\t and <U+XXXX> mark "
+        "characters it contains that would otherwise be invisible or break the line."
+    )
     if plan.summary.runs_programs:
         kinds = " and ".join(sorted(HOST_CAPABILITIES))
         console.line("")
         console.line(f"Its {kinds} entries are programs that run on this machine with your rights.")
     for problem in plan.summary.problems:
-        console.err(clean_text(f"atrox: skipped or doubtful: {problem}"))
+        console.err(f"atrox: skipped or doubtful: {visible(problem)}")
 
 
 def _ask_option(console: Console, stdin: TextIO, option: UserConfigOption) -> str:
-    label = option.title or option.key
-    console.out(
-        clean_text(
-            f"{label} ({option.key}){': ' + option.description if option.description else ''}: "
-        )
-    )
+    label = visible(option.title or option.key)
+    about = f': "{visible(option.description)}"' if option.description else ""
+    hidden = " (not shown as you type)" if option.sensitive and stdin is sys.stdin else ""
+    console.out(f"{label} ({visible(option.key)}){about}{hidden}: ")
     if option.sensitive and stdin is sys.stdin:
         return getpass.getpass(prompt="").strip()
     return stdin.readline().strip()

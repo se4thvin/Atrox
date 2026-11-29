@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
 from app_fixtures import make_config, make_workspace
 
 from atrox.app import build_session
@@ -211,3 +212,39 @@ async def test_the_overview_shows_a_plugin_server_as_written(tmp_path: Path) -> 
     assert row.definition is not None
     assert row.definition["env"] == {"K": "${user_config.KEY}"}
     assert "very-secret-value" not in json.dumps(row.definition)
+
+
+async def test_a_session_hashes_each_plugin_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from atrox.extensions.plugins import guard as guard_module  # noqa: PLC0415
+
+    workspace = make_workspace(tmp_path)
+    config = make_config(tmp_path, skills={"enabled": True})
+    await _install(config, _kit(tmp_path), workspace)
+    scans: list[Path] = []
+    real = guard_module.scan_tree
+
+    def counting(root: Path) -> Any:
+        scans.append(root)
+        return real(root)
+
+    monkeypatch.setattr(guard_module, "scan_tree", counting)
+    fakes = fake_wiring(response("Hi."))
+    session = build_session(
+        config, workspace=workspace, env=_home_env(tmp_path), wiring=fakes.wiring
+    )
+    async with session:
+        await session.run("hi")
+    assert len(scans) == 1
+
+
+async def test_project_servers_may_not_take_the_plugin_prefix(tmp_path: Path) -> None:
+    workspace = make_workspace(tmp_path)
+    config = make_config(tmp_path)
+    (workspace / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"plugin_kit_t": {"command": "fake"}}}), encoding="utf-8"
+    )
+    overview = mcp_overview(config, workspace, env=_home_env(tmp_path))
+    assert overview.servers == ()
+    assert any("reserved for plugin servers" in problem for problem in overview.problems)

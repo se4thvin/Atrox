@@ -24,7 +24,9 @@ REVIEW_OPTIONS = {"TOKEN": "s3cret"}
 
 def test_parse_source_forms(tmp_path: Path) -> None:
     (tmp_path / "local").mkdir()
-    assert parse_source("local", cwd=tmp_path) == PathRequest(tmp_path / "local")
+    local = PathRequest((tmp_path / "local").resolve())
+    assert parse_source("./local", cwd=tmp_path) == local
+    assert parse_source(str(tmp_path / "local"), cwd=tmp_path) == local
     git = parse_source("https://example.invalid/kit.git#v1", cwd=tmp_path)
     assert isinstance(git, GitRequest)
     assert (git.source.url, git.source.ref, git.source.sha) == (
@@ -47,6 +49,11 @@ def test_parse_source_forms(tmp_path: Path) -> None:
         "ext::sh -c evil",
         "https://x.invalid/r.git#--x",
         "nothing",
+        "local",  # a bare name is never looked up in the current directory
+        "http://x.invalid/r.git",
+        "git://x.invalid/r.git",
+        "fd::7",
+        "hg::https://x.invalid/r",
     ):
         with pytest.raises(PluginError):
             parse_source(bad, cwd=tmp_path)
@@ -195,7 +202,20 @@ async def test_install_from_git_pins_the_commit_and_drops_dot_git(tmp_path: Path
     assert record.commit == COMMIT
     assert record.origin["sha"] == COMMIT
     clone = next(call for call in git.calls if "clone" in call)
-    assert "protocol.ext.allow=never" in clone
+    for setting in (
+        "protocol.allow=never",
+        "protocol.https.allow=always",
+        "protocol.ssh.allow=always",
+        "submodule.recurse=false",
+        "core.fsmonitor=false",
+        "filter.lfs.smudge=",
+        "filter.lfs.required=false",
+    ):
+        assert setting in clone
+    assert "protocol.file.allow=always" not in clone
+    assert any(arg.startswith("core.hooksPath=") for arg in clone)
+    checkout = next(call for call in git.calls if "checkout" in call)
+    assert "protocol.allow=never" in checkout
     assert "--no-recurse-submodules" in clone
     assert any("checkout" in call and COMMIT in call for call in git.calls)
     # The staging clone is gone.
