@@ -67,6 +67,11 @@ class ActivePlugins:
         return tuple(item.hook for plugin in self.plugins for item in plugin.hooks)
 
     @property
+    def secrets(self) -> tuple[str, ...]:
+        """Sensitive option values of every plugin, to keep out of events."""
+        return tuple(value for plugin in self.plugins for value in plugin.secrets)
+
+    @property
     def commands(self) -> tuple[PluginCommand, ...]:
         """Slash commands of every plugin."""
         return tuple(command for plugin in self.plugins for command in plugin.commands)
@@ -106,7 +111,7 @@ def load_installed(store: PluginStore, *, env: Mapping[str, str]) -> ActivePlugi
                 directory,
                 name=record.name,
                 data_dir=store.data_dir(record.name),
-                user_config=record.user_config,
+                user_config={**record.user_config, **store.secrets(record.name)},
                 env=env,
             )
         except PluginError as exc:

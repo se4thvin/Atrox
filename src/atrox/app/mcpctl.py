@@ -50,7 +50,7 @@ from atrox.app.safetyctl import record_user_action
 from atrox.app.skillsctl import user_home
 from atrox.core import AtroxConfig, AtroxError, Clock, SystemClock
 from atrox.core.fsutil import atomic_write_text
-from atrox.extensions.plugins import PluginStore, load_installed
+from atrox.extensions.plugins import PluginGuard, PluginStore, load_installed
 
 if TYPE_CHECKING:
     from atrox.extensions.mcp import LoadedMcpConfig, McpManager, McpServerConfig, ServerStatus
@@ -167,9 +167,17 @@ def _manager(  # noqa: PLR0913 - keyword-only wiring
         LoopbackOAuthHandler,
         McpManager,
         SdkSettings,
+        sdk_session_factory,
     )
 
     limits = config.mcp
+    sdk = SdkSettings(
+        client_version=__version__,
+        home=home,
+        oauth=LoopbackOAuthHandler(announce) if announce is not None else None,
+    )
+    # A plugin's server starts (and restarts) only while its plugin is the approved tree.
+    guard = PluginGuard.for_store(PluginStore(home))
     return McpManager(
         servers,
         clock=clock,
@@ -180,11 +188,8 @@ def _manager(  # noqa: PLR0913 - keyword-only wiring
             shutdown_timeout_s=limits.shutdown_timeout_s,
             input_timeout_s=limits.input_timeout_s,
         ),
-        sdk=SdkSettings(
-            client_version=__version__,
-            home=home,
-            oauth=LoopbackOAuthHandler(announce) if announce is not None else None,
-        ),
+        sdk=sdk,
+        session_factory=guard.session_factory(sdk_session_factory(sdk)) if guard else None,
         observer_factory=parts.bus.state_observer if parts is not None else None,
         warn=parts.warn if parts is not None else None,
     )
@@ -441,6 +446,17 @@ def mcp_overview(config: AtroxConfig, workspace: Path, *, env: Mapping[str, str]
 
     home = AppPaths.from_config(config).home
     loaded = _load(home, workspace, env)
+    # A plugin server is shown as the plugin wrote it: its expanded form may hold
+    # a sensitive option value.
+    written = {
+        server.name: server.written
+        for server in load_installed(PluginStore(home), env=env).servers
+        if server.config is not None
+    }
+    shown = [
+        written.get(server.name, server) if _from_plugin(server) else server
+        for server in loaded.servers
+    ]
     rows = [
         ServerRow(
             name=server.name,
@@ -450,7 +466,7 @@ def mcp_overview(config: AtroxConfig, workspace: Path, *, env: Mapping[str, str]
             status="disabled" if server.disabled else "enabled",
             definition=server_to_json(server),
         )
-        for server in loaded.servers
+        for server in shown
     ]
     rows += [
         ServerRow(

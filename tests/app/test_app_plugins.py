@@ -180,3 +180,34 @@ async def test_install_disable_and_remove_are_audited(tmp_path: Path) -> None:
     assert remove_plugin(config, workspace, "kit") == (None, None)
     actions = [entry.action for entry in audit_log(config).records()]
     assert actions[-3:] == ["plugins.installed", "plugins.disabled", "plugins.removed"]
+
+
+async def test_the_overview_shows_a_plugin_server_as_written(tmp_path: Path) -> None:
+    workspace = make_workspace(tmp_path)
+    config = make_config(tmp_path)
+    source = _write(
+        tmp_path / "sources" / "secretive",
+        {
+            ".claude-plugin/plugin.json": {
+                "name": "secretive",
+                "userConfig": {"KEY": {"title": "Key", "description": "k", "sensitive": True}},
+            },
+            ".mcp.json": {
+                "mcpServers": {"s": {"command": "srv", "env": {"K": "${user_config.KEY}"}}}
+            },
+        },
+    )
+    installer = plugin_installer(config, env={}, cwd=workspace)
+    plan = await installer.prepare(str(source))
+    complete_install(
+        config,
+        workspace,
+        installer=installer,
+        plan=plan,
+        approved_digest=plan.digest,
+        user_config={"KEY": "very-secret-value"},
+    )
+    (row,) = mcp_overview(config, workspace, env=_home_env(tmp_path)).servers
+    assert row.definition is not None
+    assert row.definition["env"] == {"K": "${user_config.KEY}"}
+    assert "very-secret-value" not in json.dumps(row.definition)

@@ -4,6 +4,7 @@ Layout::
 
     <home>/plugins/installed.json          what is installed, pinned and enabled
     <home>/plugins/marketplaces.json       the marketplaces the user added
+    <home>/plugins/secrets/secrets.json    sensitive option values (owner only)
     <home>/plugins/cache/<name>/<digest>/  an installed plugin (never edited in place)
     <home>/plugins/marketplaces/<name>/    a marketplace cloned from git
     <home>/plugins/data/<name>/            ${PLUGIN_DATA}: kept across updates
@@ -18,6 +19,13 @@ Layout::
         "directory": "cache/review-kit/9c41...", "version": "1.2.0",
         "layout": "claude", "user_config": {...}, "summary": [...]}}}
 
+``user_config`` holds the values of options that are not ``sensitive``. Sensitive
+values are kept apart in ``secrets/secrets.json``, written the way the MCP OAuth
+tokens are (``atrox.extensions.mcp.auth``): replaced atomically, created private
+from the first byte, mode ``0600`` in a ``0700`` directory on POSIX and a
+protected owner-only access-control list on Windows. If that protection cannot be
+applied, nothing is written.
+
 ``tree_hash`` is the digest of the whole plugin tree the user approved
 (:mod:`atrox.extensions.plugins.tree`); ``summary`` is the list of components and
 capabilities that was shown (what ``atrox plugin update`` compares against).
@@ -26,7 +34,9 @@ installed: the failure closes, it never enables anything. This module keeps the
 record only; it fetches nothing and asks nobody.
 """
 
+import contextlib
 import json
+import os
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
@@ -34,6 +44,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from atrox.core.fsutil import atomic_write_text
+from atrox.extensions.mcp.auth import restrict_to_owner
 
 __all__ = [
     "PLUGINS_DIR",
@@ -49,6 +60,10 @@ _VERSION: Final[int] = 1
 _MAX_BYTES: Final[int] = 8 * 1024 * 1024
 _INSTALLED: Final[str] = "installed.json"
 _MARKETPLACES: Final[str] = "marketplaces.json"
+_SECRETS: Final[tuple[str, str]] = ("secrets", "secrets.json")
+_PRIVATE_DIR: Final[int] = 0o700
+_PRIVATE_FILE: Final[int] = 0o600
+_OPEN_FLAGS: Final[int] = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,7 +80,9 @@ class InstalledPlugin:
         commit: The git commit it was fetched at; ``None`` for a local path.
         version: The version its manifest gives.
         layout: The layout it was read with.
-        user_config: The values the user gave (``${user_config.KEY}``).
+        user_config: The values the user gave for options that are not
+            sensitive (``${user_config.KEY}``); the sensitive ones are in the
+            secrets file (:meth:`PluginStore.secrets`).
         summary: The components and capabilities that were approved, one per line.
     """
 
@@ -174,6 +191,66 @@ class PluginStore:
     def staging_dir(self) -> Path:
         """Return a new, not yet existing directory for one fetch."""
         return self._root / "staging" / secrets.token_hex(8)
+
+    # --- sensitive option values ------------------------------------------------------
+
+    def secrets(self, name: str) -> dict[str, str]:
+        """Return the sensitive option values of the plugin ``name`` (empty if none)."""
+        raw = self._read_secrets().get(name, {})
+        return {str(key): str(value) for key, value in raw.items()} if isinstance(raw, dict) else {}
+
+    def save_secrets(self, name: str, values: Mapping[str, str]) -> None:
+        """Replace the sensitive option values of ``name`` (none: forget them).
+
+        Raises:
+            OSError: The file cannot be written or protected; nothing is stored.
+        """
+        data = self._read_secrets()
+        if values:
+            data[name] = dict(sorted(values.items()))
+        elif name not in data:
+            return
+        else:
+            data.pop(name)
+        self._write_private(data)
+
+    def _read_secrets(self) -> dict[str, Any]:
+        path = self._root.joinpath(*_SECRETS)
+        try:
+            with path.open("rb") as handle:
+                raw = handle.read(_MAX_BYTES + 1)
+            data: object = json.loads(raw.decode("utf-8")) if len(raw) <= _MAX_BYTES else {}
+        except (OSError, ValueError, RecursionError):
+            return {}
+        if not isinstance(data, dict) or data.get("version") != _VERSION:
+            return {}
+        plugins = data.get("plugins")
+        return dict(plugins) if isinstance(plugins, dict) else {}
+
+    def _write_private(self, plugins: Mapping[str, Any]) -> None:
+        path = self._root.joinpath(*_SECRETS)
+        directory = path.parent
+        directory.mkdir(mode=_PRIVATE_DIR, parents=True, exist_ok=True)
+        # The directory lets nobody else in before the temporary file is created.
+        restrict_to_owner(directory)
+        payload = json.dumps(
+            {"version": _VERSION, "plugins": dict(sorted(plugins.items()))},
+            indent=2,
+            sort_keys=True,
+        ).encode("utf-8")
+        temp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+        try:
+            descriptor = os.open(temp, _OPEN_FLAGS, _PRIVATE_FILE)
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            restrict_to_owner(temp)
+            os.replace(temp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                temp.unlink()
+            raise
 
     # --- marketplaces -----------------------------------------------------------------
 

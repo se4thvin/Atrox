@@ -55,7 +55,15 @@ def test_install_shows_every_component_and_asks(tmp_path: Path) -> None:
     assert "s3cret" not in out.split("Install review-kit")[0]
     record = PluginStore(cli.home).get("review-kit")
     assert record is not None
-    assert record.user_config["TOKEN"] == "s3cret"
+    assert "TOKEN" not in record.user_config
+    assert PluginStore(cli.home).secrets("review-kit") == {"TOKEN": "s3cret"}
+    assert "s3cret" not in out
+    # Neither `plugin list` nor `mcp list` shows it.
+    assert cli("plugin", "list", "--json") == 0
+    assert "s3cret" not in cli.out
+    assert cli("mcp", "list", "--json") == 0
+    assert "plugin_review-kit_issues" in cli.out
+    assert "s3cret" not in cli.out
 
 
 def test_install_needs_a_terminal_and_a_yes(tmp_path: Path) -> None:

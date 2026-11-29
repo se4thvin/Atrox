@@ -15,13 +15,14 @@ secret passed through the environment does not appear there in the first place.
 """
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Final
 
 __all__ = ["REDACTED", "Redactor"]
 
 REDACTED: Final[str] = "[redacted]"
 _MIN_SECRET_CHARS: Final[int] = 8
+_MIN_EXTRA_CHARS: Final[int] = 4
 _SECRET_NAME: Final[re.Pattern[str]] = re.compile(
     r"(KEY|TOKEN|SECRET|PASSW(OR)?D|CREDENTIAL|AUTH|PRIVATE|SESSION|COOKIE)", re.IGNORECASE
 )
@@ -45,13 +46,18 @@ _ASSIGNMENT: Final[re.Pattern[str]] = re.compile(
 class Redactor:
     """Replaces secret-looking text by ``[redacted]``."""
 
-    def __init__(self, env: Mapping[str, str]) -> None:
-        """Remember the secret values of ``env`` (see the module docstring)."""
+    def __init__(self, env: Mapping[str, str], *, extra: Iterable[str] = ()) -> None:
+        """Remember the secret values of ``env`` (see the module docstring).
+
+        ``extra`` are further values known to be secret (a plugin's sensitive
+        options); they are replaced whatever their length, from 4 characters.
+        """
         values = {
             value
             for name, value in env.items()
             if _SECRET_NAME.search(name) and len(value) >= _MIN_SECRET_CHARS
         }
+        values.update(value for value in extra if len(value) >= _MIN_EXTRA_CHARS)
         # Longest first, so a secret that contains another is replaced whole.
         self._values: Final[tuple[str, ...]] = tuple(sorted(values, key=len, reverse=True))
 

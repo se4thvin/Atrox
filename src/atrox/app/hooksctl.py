@@ -41,7 +41,7 @@ from atrox.extensions.hooks import (
     hook_trust_store,
     load_hooks_config,
 )
-from atrox.extensions.plugins import PluginStore, load_installed
+from atrox.extensions.plugins import ActivePlugins, PluginGuard, PluginStore, load_installed
 from atrox.sandbox import AsyncioProcessRunner
 
 __all__ = [
@@ -101,14 +101,21 @@ class HooksOverview:
 
 
 def _load(config: AtroxConfig, workspace: Path, env: Mapping[str, str]) -> LoadedHooks:
+    return _load_all(config, workspace, env)[0]
+
+
+def _load_all(
+    config: AtroxConfig, workspace: Path, env: Mapping[str, str]
+) -> tuple[LoadedHooks, ActivePlugins]:
     home = AppPaths.from_config(config).home
     loaded = load_hooks_config(home=home, project_dir=workspace, env=env)
-    plugin_hooks = load_installed(PluginStore(home), env=env).hooks
+    active = load_installed(PluginStore(home), env=env)
+    plugin_hooks = active.hooks
     if not plugin_hooks:
-        return loaded
+        return loaded, active
     # Approved with their plugin (whose whole tree is pinned): they run like the
     # user's own hooks, after them.
-    return replace(loaded, hooks=(*loaded.hooks, *plugin_hooks))
+    return replace(loaded, hooks=(*loaded.hooks, *plugin_hooks)), active
 
 
 def _row(hook: HookCommand, status: str, fingerprint: str = "") -> HookRow:
@@ -213,7 +220,7 @@ def approve_hooks(
 
 async def hooks_extension(parts: SessionParts) -> Contribution:
     """The extension that gives a session its lifecycle hooks."""
-    loaded = await asyncio.to_thread(_load, parts.config, parts.workspace, parts.env)
+    loaded, active = await asyncio.to_thread(_load_all, parts.config, parts.workspace, parts.env)
     for problem in loaded.problems:
         where = f"hook `{problem.hook_id}`" if problem.hook_id else "the file"
         parts.warn(
@@ -239,6 +246,9 @@ async def hooks_extension(parts: SessionParts) -> Contribution:
         bus=parts.bus,
         project_dir=parts.workspace,
         env=parts.env,
+        # A plugin hook runs only while its plugin is still the approved tree.
+        verify=PluginGuard.for_store(PluginStore(parts.paths.home)).check_hook,
+        secrets=active.secrets,
     )
 
     async def reload(protect: Callable[[tuple[str, ...]], Awaitable[None]]) -> None:

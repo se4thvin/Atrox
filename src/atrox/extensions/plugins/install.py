@@ -373,7 +373,11 @@ class PluginInstaller:
                 )
             options = plan.plugin.manifest.user_config
             known = {option.key for option in options}
-            kept = plan.previous.user_config if plan.previous is not None else {}
+            kept = (
+                {**plan.previous.user_config, **self._store.secrets(plan.name)}
+                if plan.previous is not None
+                else {}
+            )
             values = {key: value for key, value in kept.items() if key in known}
             values.update(user_config or {})
             chosen = check_user_config(options, values)
@@ -387,6 +391,11 @@ class PluginInstaller:
             self.discard(plan)
             raise
         self._store.data_dir(plan.name).mkdir(parents=True, exist_ok=True)
+        sensitive = {option.key for option in options if option.sensitive}
+        # Sensitive values first: if they cannot be stored privately, nothing is recorded.
+        self._store.save_secrets(
+            plan.name, {key: value for key, value in chosen.items() if key in sensitive}
+        )
         record = InstalledPlugin(
             name=plan.name,
             source=plan.source,
@@ -397,7 +406,7 @@ class PluginInstaller:
             commit=plan.commit,
             version=plan.plugin.manifest.version,
             layout=plan.plugin.manifest.layout.value,
-            user_config=chosen,
+            user_config={key: value for key, value in chosen.items() if key not in sensitive},
             summary=plan.summary.lines,
         )
         self._store.save(record)
@@ -419,6 +428,7 @@ class PluginInstaller:
         if record is None:
             return None
         shutil.rmtree(self._store.plugin_dir(record), ignore_errors=True)
+        self._store.save_secrets(name, {})
         if not keep_data:
             shutil.rmtree(self._store.data_dir(name), ignore_errors=True)
         return record

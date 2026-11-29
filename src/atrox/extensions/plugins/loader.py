@@ -17,6 +17,9 @@ plugin's namespace:
 * **commands**: Markdown files in ``commands/`` (or the manifest's
   ``commands``); ``commands/review.md`` is ``/<plugin>:review``, a subfolder adds a
   segment (``commands/git/log.md`` is ``/<plugin>:git:log``).
+* **hooks** also get ``PLUGIN_ROOT``, ``PLUGIN_DATA`` (and the ``CLAUDE_``
+  spellings) and every option as ``CLAUDE_PLUGIN_OPTION_<KEY>`` and
+  ``ATROX_PLUGIN_OPTION_<KEY>`` in their environment.
 * **agents**: Markdown files in ``agents/`` (or the manifest's ``agents``) with a
   Claude Code subagent frontmatter (``name``, ``description``, ``tools``,
   ``model``); ``<plugin>:<name>``.
@@ -180,6 +183,7 @@ def load_plugin(
         commands=_commands(context),
         agents=_agents(context),
         problems=tuple(problems),
+        secrets=context.secrets(),
     )
 
 
@@ -215,6 +219,29 @@ class _Context:
             return self.variables.get(name, match.group(0))
 
         return _PLUGIN_VARIABLE.sub(known, markdown)
+
+    def hook_env(self) -> tuple[tuple[str, str], ...]:
+        """The environment a plugin hook gets on top of the session's.
+
+        ``PLUGIN_ROOT`` / ``PLUGIN_DATA`` and the ``CLAUDE_`` spellings, and each
+        option value as ``CLAUDE_PLUGIN_OPTION_<KEY>`` and ``ATROX_PLUGIN_OPTION_<KEY>``.
+        """
+        env = dict(self.variables)
+        for key, value in (self.user_config or {}).items():
+            env[f"CLAUDE_PLUGIN_OPTION_{key}"] = value
+            env[f"ATROX_PLUGIN_OPTION_{key}"] = value
+        return tuple(sorted(env.items()))
+
+    def secrets(self) -> tuple[str, ...]:
+        """The values of the sensitive options that were given."""
+        given = self.user_config or {}
+        return tuple(
+            sorted(
+                given[option.key]
+                for option in self.manifest.user_config
+                if option.sensitive and given.get(option.key)
+            )
+        )
 
     def substitute_all(self, text: str) -> str:
         """Substitute the plugin variables and the user's values in ``text``."""
@@ -377,7 +404,11 @@ def _hooks(context: _Context) -> tuple[PluginHook, ...]:
             if run is None:
                 continue
             found.append(
-                PluginHook(replace(run, written=hook.display), hook.display, _scripts(context, run))
+                PluginHook(
+                    replace(run, written=hook.display, env=context.hook_env()),
+                    hook.display,
+                    _scripts(context, run),
+                )
             )
     return tuple(found)
 

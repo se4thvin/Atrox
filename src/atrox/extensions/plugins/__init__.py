@@ -15,6 +15,8 @@ and subagent definitions, all namespaced by the plugin's name.
 * ``install``: fetching (local copy or git through the injected process runner),
   the two-step install with the user's answer in between, updates, removal.
 * ``active``: the plugins a session loads (enabled and unchanged).
+* ``guard``: the check made right before each plugin hook run and MCP server
+  start, so a plugin changed mid-session does not run either.
 
 Trust. Installing is always a person's decision: nothing here installs without
 :meth:`PluginInstaller.complete` being given the digest that was shown, and there
@@ -24,6 +26,7 @@ hashes to the approved digest. Any change disables it until approved again.
 """
 
 from atrox.extensions.plugins.active import ActivePlugins, load_installed
+from atrox.extensions.plugins.guard import PluginGuard, TreeVerifier, plugin_of
 from atrox.extensions.plugins.install import (
     DEFAULT_GIT_TIMEOUT_S,
     GitFetcher,
@@ -111,6 +114,7 @@ __all__ = [
     "PathRequest",
     "PluginAgent",
     "PluginCommand",
+    "PluginGuard",
     "PluginHook",
     "PluginInstaller",
     "PluginLayout",
@@ -123,6 +127,7 @@ __all__ = [
     "PluginTree",
     "SourceRequest",
     "TreeEntry",
+    "TreeVerifier",
     "UserConfigOption",
     "check_user_config",
     "component_path",
@@ -133,6 +138,7 @@ __all__ = [
     "load_installed",
     "load_plugin",
     "parse_source",
+    "plugin_of",
     "plugin_variables",
     "read_manifest",
     "read_marketplace",

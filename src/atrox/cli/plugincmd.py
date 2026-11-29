@@ -292,7 +292,11 @@ async def _approve(  # noqa: PLR0913 - the parts of one approval
     try:
         _show_plan(console, plan)
         chosen = dict(values)
-        kept = plan.previous.user_config if plan.previous is not None else {}
+        kept = (
+            {**plan.previous.user_config, **installer.store.secrets(plan.name)}
+            if plan.previous is not None
+            else {}
+        )
         for option in plan.plugin.manifest.user_config:
             given = option.key in chosen or option.key in kept
             if given or option.default is not None or not option.required:

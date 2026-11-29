@@ -258,6 +258,7 @@ class LoadedPlugin:
         commands: Slash commands, sorted by name.
         agents: Subagent definitions, sorted by name.
         problems: What was skipped or doubtful.
+        secrets: The values of its sensitive options, to keep out of events.
     """
 
     manifest: PluginManifest
@@ -268,6 +269,7 @@ class LoadedPlugin:
     commands: tuple[PluginCommand, ...] = ()
     agents: tuple[PluginAgent, ...] = ()
     problems: tuple[PluginProblem, ...] = ()
+    secrets: tuple[str, ...] = ()
 
     @property
     def name(self) -> str:

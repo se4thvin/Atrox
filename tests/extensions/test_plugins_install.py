@@ -1,5 +1,7 @@
 """Installing, updating and removing plugins; marketplaces; the active set of a session."""
 
+import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -77,13 +79,20 @@ async def test_install_from_a_path_is_staged_shown_then_installed(tmp_path: Path
     record = installer.complete(plan, approved_digest=plan.digest, user_config=REVIEW_OPTIONS)
     assert not plan.staging.exists()
     assert record.tree_hash == plan.digest
-    assert record.user_config == {"TOKEN": "s3cret", "LEVEL": "warn"}
+    # The sensitive value is kept apart, in the owner-only secrets file.
+    assert record.user_config == {"LEVEL": "warn"}
+    assert installer.store.secrets("review-kit") == {"TOKEN": "s3cret"}
+    installed = (installer.store.root / "installed.json").read_text(encoding="utf-8")
+    assert "s3cret" not in installed
     assert record.layout == "claude"
     assert installer.store.plugin_dir(record).joinpath("hooks", "guard.sh").is_file()
     assert installer.store.data_dir("review-kit").is_dir()
     active = load_installed(installer.store, env={})
     assert [plugin.name for plugin in active.plugins] == ["review-kit"]
-    assert active.servers[0].config is not None
+    server = active.servers[0].config
+    assert server is not None
+    assert getattr(server, "env", {}) == {"ISSUES_TOKEN": "s3cret"}
+    assert active.secrets == ("s3cret",)
     assert [command.name for command in active.commands] == [
         "review-kit:git:log",
         "review-kit:review",
@@ -333,3 +342,33 @@ async def test_an_update_keeps_the_options_the_new_version_still_has(tmp_path: P
     update = await installer.prepare_update("opts")
     record = installer.complete(update, approved_digest=update.digest)
     assert record.user_config == {"A": "1"}
+
+
+async def test_secrets_are_removed_with_the_plugin(tmp_path: Path) -> None:
+    installer, _ = make_installer(tmp_path / "home", tmp_path)
+    plan = await installer.prepare(str(FIXTURE_PLUGINS / "review-kit"))
+    installer.complete(plan, approved_digest=plan.digest, user_config=REVIEW_OPTIONS)
+    assert installer.store.secrets("review-kit")
+    installer.remove("review-kit")
+    assert installer.store.secrets("review-kit") == {}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+async def test_the_secrets_file_is_owner_only(tmp_path: Path) -> None:
+    installer, _ = make_installer(tmp_path / "home", tmp_path)
+    plan = await installer.prepare(str(FIXTURE_PLUGINS / "review-kit"))
+    installer.complete(plan, approved_digest=plan.digest, user_config=REVIEW_OPTIONS)
+    path = installer.store.root / "secrets" / "secrets.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+
+
+async def test_an_update_keeps_the_stored_secret(tmp_path: Path) -> None:
+    source = copy_fixture("review-kit", tmp_path / "src" / "review-kit")
+    installer, _ = make_installer(tmp_path / "home", tmp_path)
+    plan = await installer.prepare(str(source))
+    installer.complete(plan, approved_digest=plan.digest, user_config=REVIEW_OPTIONS)
+    (source / "commands" / "new.md").write_text("New.", encoding="utf-8")
+    update = await installer.prepare_update("review-kit")
+    installer.complete(update, approved_digest=update.digest)
+    assert installer.store.secrets("review-kit") == {"TOKEN": "s3cret"}
