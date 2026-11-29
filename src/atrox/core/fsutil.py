@@ -32,7 +32,13 @@ from typing import BinaryIO, Final
 
 from atrox.core.errors import FileLockedError
 
-__all__ = ["FileLock", "atomic_write_bytes", "atomic_write_text", "truncate_torn_line"]
+__all__ = [
+    "FileLock",
+    "atomic_write_bytes",
+    "atomic_write_text",
+    "truncate_torn_line",
+    "write_in_place_text",
+]
 
 _IS_WINDOWS: Final[bool] = os.name == "nt"
 # On Windows a rename fails with PermissionError while another process (an indexer,
@@ -93,6 +99,47 @@ def atomic_write_text(path: str | os.PathLike[str], text: str, *, encoding: str 
         UnicodeEncodeError: If ``text`` cannot be encoded; nothing is written.
     """
     atomic_write_bytes(path, text.encode(encoding))
+
+
+def write_in_place_text(
+    path: str | os.PathLike[str], text: str, *, encoding: str = "utf-8"
+) -> None:
+    """Replace the content of ``path`` with ``text``, keeping the same file (inode).
+
+    For files that may be bind-mounted on their own into a container: a bind mount of
+    a single file follows its inode, so a rename (as in :func:`atomic_write_text`)
+    would leave the container reading the old file. The new content is first written
+    to a temporary file next to the target and flushed to disk, then copied into the
+    existing file, which is truncated to the new length and flushed; the temporary
+    file is removed last. This is not atomic: a reader can see a partly rewritten
+    file, so call it under the lock that serialises the file's writers. After a crash
+    in the middle, the complete new content is still in the temporary file
+    (``.<name>.<hex>.tmp``).
+
+    A missing target, or one that is not a regular file (a symlink, say), is written
+    with :func:`atomic_write_text` instead.
+
+    Raises:
+        OSError: If the file cannot be written.
+        UnicodeEncodeError: If ``text`` cannot be encoded; nothing is written.
+    """
+    data = text.encode(encoding)
+    target = Path(path)
+    if target.is_symlink() or not target.is_file():
+        atomic_write_bytes(target, data)
+        return
+    temp = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
+    fd = os.open(temp, _OPEN_FLAGS, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    with target.open("r+b") as handle:
+        handle.write(data)
+        handle.truncate()
+        handle.flush()
+        os.fsync(handle.fileno())
+    temp.unlink()
 
 
 def _copy_mode(target: Path, temp: Path) -> None:

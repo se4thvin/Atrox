@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Final, Literal
 
 from atrox.core.clock import Clock
-from atrox.core.fsutil import atomic_write_text
+from atrox.core.fsutil import atomic_write_text, write_in_place_text
 from atrox.memory.errors import (
     MemoryConflictError,
     MemoryNotFoundError,
@@ -450,7 +450,12 @@ class MemoryStore:
     def _write(self, name: str, text: str) -> None:
         target = self.agent_dir.path(name)
         try:
-            atomic_write_text(target, text)
+            if name == INDEX_FILE:
+                # The sandbox may bind-mount MEMORY.md on its own (read-only); such a
+                # mount follows the inode, so the file is rewritten in place.
+                write_in_place_text(target, text)
+            else:
+                atomic_write_text(target, text)
         except OSError as exc:
             raise MemoryStoreError(f"cannot write {AGENT_DIR}/{name}: {exc}") from exc
 

@@ -17,6 +17,7 @@ from typing import Final
 import pytest
 
 from atrox.core import SandboxConfig, SandboxError
+from atrox.core.fsutil import write_in_place_text
 from atrox.sandbox import (
     AsyncioProcessRunner,
     ContainerState,
@@ -52,6 +53,7 @@ def _project(root: Path) -> Path:
     (root / ".envrc").write_text("export A=1\n", encoding="utf-8")
     (root / ".agent" / "notes").mkdir(parents=True)
     (root / ".agent" / "MEMORY.md").write_text("# Memory\n", encoding="utf-8")
+    (root / ".agent" / "progress.md").write_text("# Progress\n", encoding="utf-8")
     (root / "src").mkdir()
     return root
 
@@ -294,6 +296,27 @@ async def test_approved_writes_to_protected_paths_go_through_the_host(
     finally:
         (workspace / ".vscode" / "settings.json").unlink()
         (workspace / ".git" / "config").write_text("[core]\n\tbare = false\n", encoding="utf-8")
+
+
+async def test_memory_writes_on_the_host_reach_the_single_file_mounts(
+    backend: DockerBackend, workspace: Path
+) -> None:
+    """The memory store rewrites MEMORY.md and progress.md in place (PR #64)."""
+    mounts = (await backend.run("cat /proc/self/mountinfo")).stdout_text
+    assert "/workspace/.agent/MEMORY.md " in mounts
+    assert "/workspace/.agent/progress.md " in mounts
+    index = workspace / ".agent" / "MEMORY.md"
+    progress = workspace / ".agent" / "progress.md"
+    inodes = (index.stat().st_ino, progress.stat().st_ino)
+    try:
+        write_in_place_text(index, "# Memory\n\n- a new note\n")
+        write_in_place_text(progress, "# Progress\n\n## ses_x\n")
+        seen = await backend.run("cat .agent/MEMORY.md .agent/progress.md", cwd="/workspace")
+        assert seen.stdout_text == "# Memory\n\n- a new note\n# Progress\n\n## ses_x\n"
+        assert (index.stat().st_ino, progress.stat().st_ino) == inodes
+    finally:
+        write_in_place_text(index, "# Memory\n")
+        write_in_place_text(progress, "# Progress\n")
 
 
 async def test_a_different_spelling_on_a_case_insensitive_host(

@@ -174,3 +174,36 @@ def test_public_api_is_curated() -> None:
     for name in core.__all__:
         assert hasattr(core, name), name
     assert len(set(core.__all__)) == len(core.__all__)
+
+
+def test_write_in_place_keeps_the_file(tmp_path: Path) -> None:
+    target = tmp_path / "MEMORY.md"
+    target.write_bytes(b"a much longer old content\n")
+    inode = target.stat().st_ino
+
+    fsutil.write_in_place_text(target, "new\r\n")
+
+    assert target.read_bytes() == b"new\r\n"  # shorter: truncated; no newline translation
+    assert target.stat().st_ino == inode
+    assert leftovers(tmp_path) == []
+
+
+def test_write_in_place_creates_a_missing_file(tmp_path: Path) -> None:
+    target = tmp_path / "sub" / "progress.md"
+    fsutil.write_in_place_text(target, "x")
+    assert target.read_text(encoding="utf-8") == "x"
+    assert leftovers(target.parent) == []
+
+
+def test_write_in_place_does_not_write_through_a_symlink(tmp_path: Path) -> None:
+    outside = tmp_path / "outside.md"
+    outside.write_text("keep", encoding="utf-8")
+    link = tmp_path / "MEMORY.md"
+    try:
+        link.symlink_to(outside)
+    except OSError as exc:
+        pytest.skip(f"cannot create symbolic links here: {exc}")
+    fsutil.write_in_place_text(link, "new")
+    assert outside.read_text(encoding="utf-8") == "keep"
+    assert not link.is_symlink()
+    assert link.read_text(encoding="utf-8") == "new"
