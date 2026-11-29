@@ -33,6 +33,8 @@ def make_config(tmp_path: Path, **sections: Any) -> AtroxConfig:
     merged: dict[str, Any] = {
         "paths": {"home": str(tmp_path / "home")},
         "provider": {"model": MODEL},
+        # The handoff is written by the harness: no extra model request at close.
+        "memory": {"session_end_handoff": "harness"},
     }
     for name, value in sections.items():
         merged[name] = {**merged.get(name, {}), **value}
