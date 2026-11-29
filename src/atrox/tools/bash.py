@@ -4,15 +4,12 @@ import math
 from typing import Any, Final
 
 from atrox.core.messages import ToolResult, ToolSpec
+from atrox.tools._jobs import JOBS_DIR, SIGPIPE_EXIT_CODE, SIGPIPE_NOTE
 from atrox.tools.base import ERROR_COMMAND_FAILED, BaseTool, ToolContext, ToolFailure
 
 __all__ = ["BashTool"]
 
-# Where the backends keep a job's files, relative to the workspace root.
-_JOBS_DIR: Final[str] = ".agent/jobs"
 _MS_PER_S: Final[int] = 1000
-# 128 + SIGPIPE: with `pipefail`, a command whose reader stopped early (`| head`).
-_SIGPIPE_EXIT_CODE: Final[int] = 141
 
 _SPEC: Final[ToolSpec] = ToolSpec(
     name="bash",
@@ -62,7 +59,8 @@ class BashTool(BaseTool):
     failing ``pytest``. This also holds for background jobs (their ``exit_code``
     file) and does not change how a timeout is reported. The one side effect is
     ``producer | head``: a producer that is cut off exits with 141 (SIGPIPE), and
-    the result says that this is usually harmless. ``pipefail`` is an option of the
+    the result says that this is usually harmless (``read`` adds the same line to
+    a job's ``exit_code`` file that holds 141). ``pipefail`` is an option of the
     one shell that runs the command; scripts the command starts are not affected.
 
     A background job is reported to ``ToolContext.jobs`` (if any) as soon as it has
@@ -97,11 +95,8 @@ class BashTool(BaseTool):
         parts: list[str] = []
         if result.exit_code != 0 and not result.timed_out:
             parts.append(f"[exit {result.exit_code}]")
-            if result.exit_code == _SIGPIPE_EXIT_CODE:
-                parts.append(
-                    "[141 = a command in a pipeline was stopped because the next one "
-                    "(e.g. `head`) stopped reading; usually not a failure]"
-                )
+            if result.exit_code == SIGPIPE_EXIT_CODE:
+                parts.append(SIGPIPE_NOTE)
         body = len(parts)
         if result.stdout:
             parts.append(result.stdout_text.removesuffix("\n"))
@@ -130,7 +125,7 @@ class BashTool(BaseTool):
     @staticmethod
     async def _start_job(command: str, ctx: ToolContext) -> ToolResult:
         job_id = await ctx.backend.start_job(command)
-        job_dir = f"{_JOBS_DIR}/{job_id}"
+        job_dir = f"{JOBS_DIR}/{job_id}"
         lines = [
             f"Started background job {job_id}.",
             f"Output so far: read {job_dir}/output",
