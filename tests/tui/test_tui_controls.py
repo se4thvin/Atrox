@@ -14,7 +14,7 @@ from atrox.app.trust import fingerprint, read_project_config
 from atrox.core import SessionId
 from atrox.engine import CompactionRequest, CompactionResult
 from atrox.providers import TextDelta
-from atrox.providers.fake import Delay, response
+from atrox.providers.fake import Delay, Hold, response
 from atrox.safety import SnapshotMeta
 from atrox.tui.blocks import Notice, UserBlock
 from atrox.tui.trust import TrustCard
@@ -191,7 +191,10 @@ async def test_trust_and_revoke(tmp_path: Path) -> None:
 
 
 async def test_tab_queues_on_the_session_and_the_turn_runs_it(tmp_path: Path) -> None:
-    async with running(tmp_path, (TextDelta("first"), Delay(2.0)), response("second answer")) as ui:
+    release = asyncio.Event()
+    async with running(
+        tmp_path, (TextDelta("first"), Hold(release)), response("second answer")
+    ) as ui:
         await ui.send("first task")
         await ui.wait_for(lambda: ui.app.busy)
         await ui.type("second task")
@@ -199,6 +202,7 @@ async def test_tab_queues_on_the_session_and_the_turn_runs_it(tmp_path: Path) ->
         await ui.pilot.pause()
         assert [m.text for m in ui.app.session.queued()] == ["second task"]
         assert ui.app.statusbar.queued == 1
+        release.set()
         await ui.settle()
         tags = [(block.text, block.tag) for block in ui.app.query(UserBlock)]
         assert tags == [("first task", None), ("second task", "queued")]
