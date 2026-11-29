@@ -485,6 +485,7 @@ class Soak:
         self.service_runs = 0
         self.stopping = False
         self.fake_down_since: float | None = None
+        self.spawned: list[subprocess.Popen[bytes]] = []
         self.fake_port = free_port()
         self.proxy = Proxy(self.fake_port)
         self.caps = {
@@ -509,7 +510,15 @@ class Soak:
         return env
 
     def atrox(self, *argv: str) -> list[str]:
-        return [sys.executable, "-m", "atrox.cli.main", *argv]
+        # --workspace names the soak directory on the command line, so the leak
+        # check at the end finds every ATROX process the soak started.
+        return [sys.executable, "-m", "atrox.cli.main", *argv, "--workspace", str(self.workspace)]
+
+    def spawn(self, argv: list[str], log: Path) -> subprocess.Popen[bytes]:
+        """Start an ATROX process and remember it (all are stopped at the end)."""
+        process = spawn(argv, log, env=self.env(), cwd=self.workspace)
+        self.spawned.append(process)
+        return process
 
     def write_config(self) -> None:
         def q(value: str) -> str:
@@ -579,11 +588,8 @@ temp_max_age_s = 60
     def start_service(self, *, duplicate: bool = False) -> subprocess.Popen[bytes]:
         self.service_runs += 1
         name = "duplicate" if duplicate else f"service-{self.service_runs}"
-        return spawn(
-            self.atrox("goal", "resume", "--all", "--rescan", "5s"),
-            self.logs / f"{name}.log",
-            env=self.env(),
-            cwd=self.workspace,
+        return self.spawn(
+            self.atrox("goal", "resume", "--all", "--rescan", "5s"), self.logs / f"{name}.log"
         )
 
     def new_goal(self) -> None:
@@ -625,11 +631,8 @@ temp_max_age_s = 60
         self.goal_started[goal] = time.time()
         self.current = goal
         self.report.goals_created += 1
-        self.foreground = spawn(
-            self.atrox("goal", "start", goal),
-            self.logs / f"foreground-{tag}.log",
-            env=self.env(),
-            cwd=self.workspace,
+        self.foreground = self.spawn(
+            self.atrox("goal", "start", goal), self.logs / f"foreground-{tag}.log"
         )
 
     # --- faults -----------------------------------------------------------------------
@@ -847,6 +850,18 @@ temp_max_age_s = 60
             return
         with contextlib.suppress(OSError, ValueError):
             record = GoalRecord.from_json(json.loads(paths[0].read_bytes()))
+            foreground = self.foreground
+            if record.state is GoalState.DRAFT and (
+                foreground is None or foreground.poll() is not None
+            ):
+                # `goal start` was killed before it activated the goal: a draft waits
+                # for a person (the service never starts drafts), so start it again.
+                self.report.notes.append(f"{goal}: started again (killed while a draft)")
+                self.foreground = self.spawn(
+                    self.atrox("goal", "start", goal),
+                    self.logs / f"foreground-{self.tags[goal]}-again.log",
+                )
+                return
             if record.state is GoalState.COMPLETED:
                 minutes = (time.time() - self.goal_started[goal]) / 60
                 self.report.goals_completed += 1
@@ -941,8 +956,8 @@ temp_max_age_s = 60
         return count
 
     async def shut_down(self) -> None:
-        for process in (self.service, self.duplicate, self.foreground):
-            if process is not None and process.poll() is None:
+        for process in self.spawned:
+            if process.poll() is None:
                 hard_kill(process.pid)
         await asyncio.sleep(3)
         subprocess.run(

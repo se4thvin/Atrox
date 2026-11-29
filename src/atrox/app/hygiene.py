@@ -123,6 +123,7 @@ class HygieneReport:
         archived: Audit segments moved to ``archive/``.
         snapshots: Per workspace, the snapshots dropped and the bytes freed.
         errors: What could not be done (one line each); the rest still was.
+        locks: Empty lock files removed with their files (or left without one).
     """
 
     dry_run: bool = False
@@ -132,6 +133,7 @@ class HygieneReport:
     archived: list[str] = field(default_factory=list)
     snapshots: list[tuple[str, int, int]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    locks: int = 0
 
     @property
     def freed(self) -> int:
@@ -159,9 +161,16 @@ class HygieneReport:
             parts.append(f"rotated {len(self.rotated)} goal event stream(s)")
         if self.archived:
             parts.append(f"archived {len(self.archived)} audit segment(s)")
-        if not parts:
-            return "nothing to clean up"
-        return f"{verb} {', '.join(parts)}; {_size(self.freed)} freed"
+        if parts:
+            return f"{verb} {', '.join(parts)}; {_size(self.freed)} freed"
+        if self.snapshots:
+            return f"packed the snapshot store; {_size(self.freed)} freed"
+        return "nothing to clean up"
+
+    @property
+    def did_anything(self) -> bool:
+        """Whether anything was (or would be) removed, rotated, archived or packed."""
+        return bool(self.removed or self.rotated or self.archived or self.snapshots)
 
     def to_json(self) -> dict[str, Any]:
         """The JSON form (``atrox gc --json``)."""
@@ -179,6 +188,7 @@ class HygieneReport:
                 for ws, count, freed in self.snapshots
             ],
             "errors": list(self.errors),
+            "locks_removed": self.locks,
         }
 
 
@@ -329,24 +339,76 @@ class Hygiene:
                 return
         report.removed.append(Removed(kind, str(path), size, why))
 
+    def _drop(
+        self,
+        report: HygieneReport,
+        kind: str,
+        files: Sequence[tuple[Path, int]],
+        why: str,
+        lock: FileLock,
+    ) -> None:
+        """Remove ``files`` and then their lock file (``lock`` is held on entry, released)."""
+        try:
+            for path, size in files:
+                self._remove(report, kind, path, size, why)
+        finally:
+            self._drop_lock(report, lock)
+
+    def _drop_lock(self, report: HygieneReport, lock: FileLock) -> None:
+        """Release ``lock`` and remove its file.
+
+        Removed while still held where the system allows it (POSIX): whoever opens the
+        path afterwards gets a new file, so no two holders can ever lock different
+        files of one name. Windows refuses to remove an open file, so there it goes
+        after the release, and only if nobody opened it meanwhile.
+        """
+        path = lock.path
+        if self._dry:
+            lock.release()
+            report.locks += 1
+            return
+        try:
+            path.unlink()
+            gone = True
+        except OSError:
+            gone = False
+        lock.release()
+        if not gone:
+            try:
+                path.unlink()
+                gone = True
+            except OSError:
+                gone = False
+        if gone:
+            report.locks += 1
+
+    def _orphan_locks(self, report: HygieneReport, directory: Path) -> None:
+        """Lock files whose data file is gone (removed by an older ATROX, by hand)."""
+        for entry in sorted(directory.glob("*.jsonl.lock")):
+            if entry.with_name(entry.name.removesuffix(".lock")).exists():
+                continue
+            lock = _held(entry)
+            if lock is not None:
+                self._drop_lock(report, lock)
+
     def _traces(self, report: HygieneReport, now_s: float) -> None:
         directory = self._paths.traces
         if not directory.is_dir():
             return
-        groups: dict[str, list[tuple[Path, os.stat_result]]] = {}
+        groups: dict[str, list[tuple[Path, int, float]]] = {}
         for entry in directory.iterdir():
             match = _TRACE.match(entry.name)
             info = _stat(entry) if match is not None else None
             if match is not None and info is not None:
-                groups.setdefault(match.group(1), []).append((entry, info))
+                groups.setdefault(match.group(1), []).append((entry, info.st_size, info.st_mtime))
         policy = self._policy
         cutoff = now_s - policy.traces_max_age_days * _DAY_S
-        total = sum(info.st_size for files in groups.values() for _, info in files)
+        total = sum(size for files in groups.values() for _, size, _ in files)
         # Oldest first: by the newest write of each session's files.
-        ordered = sorted(groups.items(), key=lambda item: max(i.st_mtime for _, i in item[1]))
+        ordered = sorted(groups.items(), key=lambda item: max(f[2] for f in item[1]))
         for session_id, files in ordered:
-            newest = max(info.st_mtime for _, info in files)
-            size = sum(info.st_size for _, info in files)
+            newest = max(mtime for _, _, mtime in files)
+            size = sum(size for _, size, _ in files)
             if policy.traces_max_age_days and newest < cutoff:
                 why = "age"
             elif total > policy.traces_max_bytes:
@@ -357,35 +419,41 @@ class Hygiene:
             if lock is None:
                 report.live.append(str(directory / f"{session_id}.jsonl"))
                 continue
-            try:
-                for path, info in files:
-                    self._remove(report, "trace", path, info.st_size, why)
-            finally:
-                lock.release()
+            self._drop(report, "trace", [(path, size) for path, size, _ in files], why, lock)
             total -= size
+        self._orphan_locks(report, directory)
 
     def _sessions(self, report: HygieneReport, now_s: float) -> None:
-        days = self._policy.sessions_max_age_days
         directory = self._paths.sessions
-        if not days or not directory.is_dir():
+        if not directory.is_dir():
             return
-        cutoff = now_s - days * _DAY_S
+        policy = self._policy
+        cutoff = now_s - policy.sessions_max_age_days * _DAY_S
         needed = self._goal_sessions()
-        for entry in sorted(directory.iterdir()):
+        files: list[tuple[Path, int, float, str]] = []
+        for entry in directory.iterdir():
             match = _SESSION.match(entry.name)
             info = _stat(entry) if match is not None else None
-            if match is None or info is None or info.st_mtime >= cutoff:
+            if match is not None and info is not None:
+                files.append((entry, info.st_size, info.st_mtime, match.group(1)))
+        files.sort(key=lambda item: item[2])
+        total = sum(size for _, size, _, _ in files)
+        for entry, size, mtime, session_id in files:
+            if policy.sessions_max_age_days and mtime < cutoff:
+                why = "age"
+            elif total > policy.sessions_max_bytes:
+                why = "size"
+            else:
                 continue
-            if match.group(1) in needed:
+            if session_id in needed:
                 continue
             lock = _held(entry.with_name(entry.name + ".lock"))
             if lock is None:
                 report.live.append(str(entry))
                 continue
-            try:
-                self._remove(report, "session", entry, info.st_size, "age")
-            finally:
-                lock.release()
+            self._drop(report, "session", [(entry, size)], why, lock)
+            total -= size
+        self._orphan_locks(report, directory)
 
     def _goal_sessions(self) -> set[str]:
         """Sessions a goal still names as running (a crash's; kept for the report)."""
@@ -607,6 +675,6 @@ class AutoHousekeeper:
             report = await hygiene.collect()
         finally:
             lock.release()
-        if not (report.removed or report.rotated or report.archived or report.snapshots):
+        if not report.did_anything:
             return None
         return report.summary()

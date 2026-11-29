@@ -870,6 +870,8 @@ class HygieneConfig(_Section):
         traces_max_age_days: Traces older than this are removed (0 keeps all).
         sessions_max_age_days: Session files not written for this long are
             removed (0 keeps all).
+        sessions_max_bytes: Most bytes all session files together may hold; the
+            least recently written go first.
         spill_max_bytes: Most bytes of spilled tool output (``.agent/logs/out``)
             per workspace; the oldest go first.
         spill_max_age_days: Spilled output older than this is removed (0 keeps all).
@@ -892,6 +894,7 @@ class HygieneConfig(_Section):
     traces_max_bytes: int = Field(default=2 * 1024**3, gt=0, le=MAX_TRACE_BYTES)
     traces_max_age_days: int = Field(default=30, ge=0, le=36_500)
     sessions_max_age_days: int = Field(default=90, ge=0, le=36_500)
+    sessions_max_bytes: int = Field(default=2 * 1024**3, gt=0, le=MAX_TRACE_BYTES)
     spill_max_bytes: int = Field(default=512 * 1024**2, gt=0, le=MAX_TRACE_BYTES)
     spill_max_age_days: int = Field(default=14, ge=0, le=36_500)
     goal_events_max_bytes: int = Field(default=64 * 1024**2, ge=1024, le=MAX_TRACE_BYTES)

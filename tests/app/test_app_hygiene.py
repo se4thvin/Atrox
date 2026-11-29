@@ -201,3 +201,42 @@ async def test_the_automatic_clean_up_runs_once_per_interval(tmp_path: Path) -> 
     with FileLock(tmp_path / "home" / "hygiene" / "gc.lock"):
         now.advance(7200)
         assert await housekeeper.tidy() is None  # another process cleans up
+
+
+async def test_lock_files_go_with_their_files_and_orphans_go_too(tmp_path: Path) -> None:
+    cfg = config(tmp_path, traces_max_age_days=1, sessions_max_age_days=1)
+    traces, sessions = tmp_path / "home" / "traces", tmp_path / "home" / "sessions"
+    old, orphan, live = session_id(5), session_id(4), session_id(3)
+    aged(traces / f"{old}.jsonl", 5)
+    aged(traces / f"{old}.jsonl.lock", 5, data=b"")
+    aged(traces / f"{orphan}.jsonl.lock", 4, data=b"")  # its trace is long gone
+    aged(sessions / f"{old}.jsonl", 5)
+    aged(sessions / f"{old}.jsonl.lock", 5, data=b"")
+    aged(sessions / f"{live}.jsonl", 0)
+    with FileLock(sessions / f"{live}.jsonl.lock"):
+        report = await Hygiene(cfg, clock=clock()).collect()
+        assert (sessions / f"{live}.jsonl.lock").exists()
+    assert sorted(p.name for p in traces.iterdir()) == []
+    assert sorted(p.name for p in sessions.iterdir()) == [f"{live}.jsonl", f"{live}.jsonl.lock"]
+    assert report.locks == 3
+    assert "lock" not in report.counts()
+
+
+async def test_sessions_over_the_size_cap_go_oldest_first(tmp_path: Path) -> None:
+    cfg = config(tmp_path, sessions_max_age_days=0, sessions_max_bytes=2048)
+    sessions = tmp_path / "home" / "sessions"
+    ids = [session_id(days) for days in (4, 3, 2, 1)]
+    for index, sid in enumerate(ids):
+        aged(sessions / f"{sid}.jsonl", 4 - index, data=b"s" * 1024)
+    report = await Hygiene(cfg, clock=clock()).collect()
+    assert sorted(Path(r.path).name for r in report.removed) == sorted(
+        [f"{ids[0]}.jsonl", f"{ids[1]}.jsonl"]
+    )
+
+
+def test_a_summary_names_what_was_done() -> None:
+    assert HygieneReport().summary() == "nothing to clean up"
+    packed = HygieneReport(snapshots=[("ws", 0, 4096)])
+    assert packed.summary() == "packed the snapshot store; 4.0 KiB freed"
+    assert packed.did_anything
+    assert not HygieneReport(live=["x"]).did_anything

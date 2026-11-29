@@ -74,7 +74,7 @@ once per `auto_interval_s` (six hours) for the whole home.
 | What | Limit (default) | How |
 |---|---|---|
 | Traces (`~/.atrox/traces`) | `traces_max_age_days` (30), `traces_max_bytes` (2 GiB) | removed oldest first; one trace is also capped where it is written (`tracing.max_bytes`) |
-| Session files (`~/.atrox/sessions`) | `sessions_max_age_days` (90) | removed when not written for that long |
+| Session files (`~/.atrox/sessions`) | `sessions_max_age_days` (90), `sessions_max_bytes` (2 GiB) | removed when not written for that long, then the least recently written while over the cap |
 | Spilled tool output (`.agent/logs/out`) | `spill_max_age_days` (14), `spill_max_bytes` (512 MiB) per workspace | removed oldest first |
 | Goal event streams | `goal_events_max_bytes` (64 MiB) | rotated by the supervisor itself (`events.1.jsonl` keeps the previous part; `seq` goes on) |
 | Verifier logs | `verify_logs_kept` (50) per goal | the oldest removed |
@@ -82,6 +82,7 @@ once per `auto_interval_s` (six hours) for the whole home.
 | Audit log | `audit_archive_bytes` (256 MiB) | **archived**, never deleted: older segments move to `audit/archive/` behind a link record, and `atrox audit verify` still checks the whole chain |
 | Quarantined file versions | `quarantine_max_age_days` (90) | removed (they are also capped by count and size where they are kept) |
 | Temporary files of interrupted writes | `temp_max_age_s` (1 h) | removed |
+| Lock files of removed sessions and traces | - | removed with their file, and orphans whose file is gone |
 
 Nothing a running session needs is removed: a session or trace file is removed only
 while holding the lock its writer holds for as long as it runs, a goal's files only
