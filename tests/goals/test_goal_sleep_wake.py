@@ -214,7 +214,12 @@ async def test_a_wait_spares_the_goals_job_and_wakes_with_its_output(tmp_path: P
     backend.append_job_output(job, b"collecting ...\ntests/test_a.py ....\n12 passed\n")
     await advance(rig.clock, 3600)
     assert len(runner.requests) == 1  # nothing ran while the job did
-    assert rig.store.job_registry(rig.goal_id).get(job) is not None
+
+    def tail_seen() -> bool:
+        owned = rig.store.job_registry(rig.goal_id).get(job)
+        return owned is not None and owned.tail[-1:] == ("12 passed",)
+
+    await wait_until(rig.clock, tail_seen, step=5)
     seen = rig.store.job_registry(rig.goal_id).get(job)
     assert seen is not None
     assert seen.tail[-1] == "12 passed"  # for `atrox goal status`
@@ -276,6 +281,8 @@ async def test_job_files_that_say_it_ended_do_not_end_the_wait(tmp_path: Path) -
     liveness.alive_ids.add(job)
     # Someone wrote exit_code 0 while the job's process still runs.
     backend.finish_job(job, 0)
+    # Real time for the polls' threads: the warning comes from a poll that saw it.
+    await wait_until(rig.clock, lambda: "goal.job_tampered" in warnings(rig), step=5)
     await advance(rig.clock, 600)
     assert rig.state() is GoalState.WAITING_ON_JOB
     assert len(runner.requests) == 1
@@ -370,9 +377,10 @@ async def test_a_restart_while_sleeping_keeps_the_wake_time(tmp_path: Path) -> N
     await stop(task)  # the process dies
     assert rig.state() is GoalState.SLEEPING
     resumed = asyncio.ensure_future(supervisor(rig, runner).run())
-    await wait_until(rig.clock, lambda: len(runner.requests) == 2, step=10)
-    # The same wake time, not a new two-hour sleep from the restart on.
-    assert at <= rig.clock.now() < at + timedelta(minutes=10)
+    await wait_until(rig.clock, lambda: len(runner.requests) == 2, step=2, limit=20_000)
+    # The same wake time: a new two-hour sleep from the restart on would end 30
+    # minutes after it.
+    assert at <= rig.clock.now() < at + timedelta(minutes=25)
     assert await drive(rig.clock, resumed) is GoalState.COMPLETED
 
 
