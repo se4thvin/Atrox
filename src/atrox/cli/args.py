@@ -17,6 +17,7 @@ The grammar::
     atrox trust [DIR] | --list | --revoke [DIR]
     atrox doctor
     atrox eval run [--suite S] [--tasks T] [--repeat N] [--out DIR] | report R | compare A B
+    atrox mcp|undo|rewind|snapshots|audit|memory|skills ...   (atrox.cli.opsargs)
 
 The configuration options (``--model``, ``--sandbox`` ...) are accepted before and
 after a subcommand. They become the ``overrides`` of ``load_config``, the last and
@@ -31,6 +32,7 @@ from types import MappingProxyType
 from typing import Any, Final
 
 from atrox import __version__
+from atrox.cli.opsargs import OPS_COMMANDS, add_ops_commands, ops_command, ops_values
 
 __all__ = [
     "COMMANDS",
@@ -72,6 +74,7 @@ COMMANDS: Final[frozenset[str]] = frozenset(
         "eval.run",
         "eval.report",
         "eval.compare",
+        *OPS_COMMANDS,
     }
 )
 """Every value :attr:`Invocation.command` can take."""
@@ -84,6 +87,7 @@ examples:
   atrox --continue -p "now add a test"       carry on with this directory's last session
   atrox sessions list                        stored sessions of this directory
   atrox doctor                               check Docker, the sandbox and the model server
+  atrox undo                                 take back the agent's last write step
 
 exit codes of -p: 0 done, 1 failed, 2 usage or startup error,
 3 stopped at a limit (resumable), 130 interrupted.
@@ -127,6 +131,16 @@ class Invocation:
         eval_resume: ``eval run --resume``: continue the evaluation in ``--out``.
         no_fail: ``eval run --no-fail``: failed runs do not make the exit code 1.
         results: The results files of ``eval report`` (one) and ``eval compare`` (two).
+        names: The names of ``mcp trust|login|import`` and the snapshot ids of
+            ``snapshots diff``.
+        steps: ``rewind N``.
+        force: ``undo --force`` / ``rewind --force``.
+        probe: ``mcp list --probe``.
+        apply: ``memory garden --apply``.
+        overwrite: ``mcp import --overwrite``.
+        dry_run: ``mcp import --dry-run``.
+        everything: ``mcp trust --all``.
+        revoke: ``mcp trust --revoke``.
     """
 
     command: str
@@ -158,6 +172,15 @@ class Invocation:
     eval_resume: bool = False
     no_fail: bool = False
     results: tuple[Path, ...] = ()
+    names: tuple[str, ...] = ()
+    steps: int | None = None
+    force: bool = False
+    probe: bool = False
+    apply: bool = False
+    overwrite: bool = False
+    dry_run: bool = False
+    everything: bool = False
+    revoke: bool = False
 
 
 def _names(text: str) -> list[str]:
@@ -412,6 +435,7 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one block per 
     )
     _add_config_options(trust)
     _add_eval_commands(commands)
+    add_ops_commands(commands, _add_config_options)
     return parser
 
 
@@ -558,7 +582,10 @@ def parse(argv: Sequence[str] | None = None) -> Invocation:
         running = prompt is not None or resume is not None or continue_last
         command = "run" if running else "interactive"
     else:
-        if group == "doctor":
+        ops = ops_command(group, action)
+        if ops is not None:
+            command = ops
+        elif group == "doctor":
             command = "doctor"
         elif group == "trust":
             listing, revoke = bool(values.get("trust_list")), bool(values.get("revoke"))
@@ -604,4 +631,5 @@ def parse(argv: Sequence[str] | None = None) -> Invocation:
         eval_resume=bool(values.get("eval_resume")),
         no_fail=bool(values.get("no_fail")),
         results=tuple(values.get("results") or ()),
+        **ops_values(values),
     )

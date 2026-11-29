@@ -1,0 +1,202 @@
+"""The parser of the subcommands that look after a workspace's extensions and safety net.
+
+``atrox mcp``, ``undo``, ``rewind``, ``snapshots``, ``audit``, ``memory`` and
+``skills``. Kept apart from :mod:`atrox.cli.args` so that module stays the grammar
+of running a task; like it, this module imports nothing from ATROX's lower layers.
+
+The grammar::
+
+    atrox mcp list [--probe] [--json]
+    atrox mcp import SOURCE [--overwrite] [--dry-run]
+    atrox mcp trust [NAME ...] [--all] [--revoke]
+    atrox mcp login NAME
+    atrox undo [--force]
+    atrox rewind N [--force]
+    atrox snapshots list [--json]
+    atrox snapshots diff SNAPSHOT [OTHER]
+    atrox audit verify [--json]
+    atrox memory show
+    atrox memory garden [--apply]
+    atrox skills list [--json]
+"""
+
+import argparse
+from collections.abc import Callable, Mapping
+from typing import Any, Final
+
+__all__ = ["OPS_COMMANDS", "add_ops_commands", "ops_command", "ops_values"]
+
+OPS_COMMANDS: Final[frozenset[str]] = frozenset(
+    {
+        "mcp.list",
+        "mcp.import",
+        "mcp.trust",
+        "mcp.login",
+        "undo",
+        "rewind",
+        "snapshots.list",
+        "snapshots.diff",
+        "audit.verify",
+        "memory.show",
+        "memory.garden",
+        "skills.list",
+    }
+)
+"""The :attr:`~atrox.cli.args.Invocation.command` values of these subcommands."""
+
+_GROUPS_WITHOUT_ACTION: Final[frozenset[str]] = frozenset({"undo", "rewind"})
+
+AddOptions = Callable[[argparse.ArgumentParser], None]
+"""Adds the configuration options (``--workspace``, ``--model`` ...) to a parser."""
+
+
+def _steps(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a whole number: {text!r}") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
+def _json_flag(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--json", dest="as_json", action="store_true", help="one JSON object")
+
+
+def _force_flag(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="also overwrite files that are in the way although no snapshot holds them "
+        "(their content is lost)",
+    )
+
+
+def add_ops_commands(commands: Any, add_config_options: AddOptions) -> None:
+    """Add the subcommands of this module to ``commands`` (``add_subparsers()``)."""
+    _add_mcp(commands, add_config_options)
+
+    undo = commands.add_parser(
+        "undo",
+        help="restore the workspace to before the last write step of the agent",
+        description="Restore the workspace to the snapshot taken before the agent's last "
+        "write step (an edit, a write, a shell command ...). The undo is itself "
+        "undoable: the state it replaces is snapshotted first.",
+        allow_abbrev=False,
+    )
+    _force_flag(undo)
+    add_config_options(undo)
+    rewind = commands.add_parser(
+        "rewind",
+        help="undo the last N write steps at once",
+        allow_abbrev=False,
+    )
+    rewind.add_argument("steps", metavar="N", type=_steps, help="how many write steps")
+    _force_flag(rewind)
+    add_config_options(rewind)
+
+    snapshots = commands.add_parser(
+        "snapshots", help="list and compare the workspace's snapshots", allow_abbrev=False
+    )
+    snapshots_sub = snapshots.add_subparsers(dest="action", metavar="ACTION", required=True)
+    listing = snapshots_sub.add_parser("list", help="every snapshot, newest last")
+    _json_flag(listing)
+    add_config_options(listing)
+    diff = snapshots_sub.add_parser(
+        "diff",
+        help="what changed between two snapshots (default: between one and the next)",
+        allow_abbrev=False,
+    )
+    diff.add_argument("names", metavar="SNAPSHOT", nargs="+", help="one or two snapshot ids")
+    add_config_options(diff)
+
+    audit = commands.add_parser("audit", help="check the audit log", allow_abbrev=False)
+    audit_sub = audit.add_subparsers(dest="action", metavar="ACTION", required=True)
+    verify = audit_sub.add_parser(
+        "verify", help="check every record and the hash chain of the audit log"
+    )
+    _json_flag(verify)
+    add_config_options(verify)
+
+    memory = commands.add_parser(
+        "memory", help="show and clean up the workspace's memory (.agent/)", allow_abbrev=False
+    )
+    memory_sub = memory.add_subparsers(dest="action", metavar="ACTION", required=True)
+    add_config_options(memory_sub.add_parser("show", help="the memory index, inbox and handoff"))
+    garden = memory_sub.add_parser(
+        "garden", help="find superseded, duplicate and stale notes and propose a clean-up"
+    )
+    garden.add_argument("--apply", action="store_true", help="write the proposed changes")
+    add_config_options(garden)
+
+    skills = commands.add_parser("skills", help="list the Agent Skills", allow_abbrev=False)
+    skills_sub = skills.add_subparsers(dest="action", metavar="ACTION", required=True)
+    skills_list = skills_sub.add_parser(
+        "list", help="the skills a session here would have, and those held back"
+    )
+    _json_flag(skills_list)
+    add_config_options(skills_list)
+
+
+def _add_mcp(commands: Any, add_config_options: AddOptions) -> None:
+    mcp = commands.add_parser("mcp", help="manage MCP servers", allow_abbrev=False)
+    mcp_sub = mcp.add_subparsers(dest="action", metavar="ACTION", required=True)
+    listing = mcp_sub.add_parser("list", help="the configured servers", allow_abbrev=False)
+    listing.add_argument(
+        "--probe", action="store_true", help="connect to each usable server and count its tools"
+    )
+    _json_flag(listing)
+    add_config_options(listing)
+    importing = mcp_sub.add_parser(
+        "import",
+        help="copy the servers of another tool into ~/.atrox/mcp.json",
+        allow_abbrev=False,
+    )
+    importing.add_argument(
+        "names", metavar="SOURCE", nargs=1, help="claude, codex, cursor, goose or lmstudio"
+    )
+    importing.add_argument(
+        "--overwrite", action="store_true", help="replace servers of the same name"
+    )
+    importing.add_argument("--dry-run", action="store_true", help="show what would be added")
+    add_config_options(importing)
+    trust = mcp_sub.add_parser(
+        "trust",
+        help="approve servers defined by this project (without names: show them)",
+        description="Project servers (.mcp.json) run only after you approve their exact "
+        "definition. Without a name this lists what waits, with the definition each "
+        "approval would pin.",
+        allow_abbrev=False,
+    )
+    trust.add_argument("names", metavar="NAME", nargs="*", help="the servers to approve")
+    trust.add_argument("--all", dest="everything", action="store_true", help="every waiting server")
+    trust.add_argument("--revoke", action="store_true", help="take approvals back")
+    add_config_options(trust)
+    login = mcp_sub.add_parser(
+        "login", help="connect to a server and complete its OAuth sign-in", allow_abbrev=False
+    )
+    login.add_argument("names", metavar="NAME", nargs=1, help="the server")
+    add_config_options(login)
+
+
+def ops_command(group: str, action: str | None) -> str | None:
+    """Return the command name of ``group``/``action``, or ``None`` if not one of these."""
+    command = group if group in _GROUPS_WITHOUT_ACTION else f"{group}.{action}"
+    return command if command in OPS_COMMANDS else None
+
+
+def ops_values(values: Mapping[str, Any]) -> dict[str, Any]:
+    """Pick the parsed values these subcommands add to an ``Invocation``."""
+    names = values.get("names") or ()
+    return {
+        "names": tuple(str(name) for name in names),
+        "steps": values.get("steps"),
+        "force": bool(values.get("force")),
+        "probe": bool(values.get("probe")),
+        "apply": bool(values.get("apply")),
+        "overwrite": bool(values.get("overwrite")),
+        "dry_run": bool(values.get("dry_run")),
+        "everything": bool(values.get("everything")),
+        "revoke": bool(values.get("revoke")),
+    }

@@ -1,0 +1,520 @@
+"""The subcommands of :mod:`atrox.cli.opsargs`: MCP, undo, snapshots, audit, memory, skills.
+
+Each function takes the parsed :class:`~atrox.cli.args.Invocation`, the
+:class:`~atrox.cli.runtime.Runtime` and the :class:`~atrox.cli.console.Console` and
+returns the exit code: ``0`` on success, ``1`` when the subject is not in order (an
+audit log that does not verify, nothing to undo, a server that failed), ``2`` for a
+usage or configuration error. The work itself is done by ``atrox.app``; this module
+only words it.
+"""
+
+import asyncio
+import json
+from collections.abc import Awaitable, Callable, Mapping
+from types import MappingProxyType
+from typing import Any, Final
+
+from atrox.app.mcpctl import (
+    McpOverview,
+    approve_servers,
+    import_mcp_servers,
+    login_server,
+    mcp_overview,
+    probe_servers,
+    revoke_servers,
+)
+from atrox.app.memoryctl import garden_memory, memory_overview
+from atrox.app.paths import AppPaths
+from atrox.app.safetyctl import rewind_workspace, snapshot_diff, snapshots_overview, verify_audit
+from atrox.app.skillsctl import find_skills
+from atrox.cli.args import Invocation
+from atrox.cli.console import Console
+from atrox.cli.render import clean_text
+from atrox.cli.runtime import Runtime, Settings, load_settings
+from atrox.core import AtroxError, ConfigError, NothingToUndo
+from atrox.events import format_ts
+
+__all__ = ["OPS_HANDLERS", "run_ops"]
+
+_OK: Final[int] = 0
+_PROBLEM: Final[int] = 1
+_USAGE: Final[int] = 2
+_PATCH_LINES: Final[int] = 400
+
+Handler = Callable[[Invocation, Runtime, Console, Settings], Awaitable[int]]
+
+
+async def run_ops(invocation: Invocation, runtime: Runtime, console: Console) -> int:
+    """Run one of the subcommands of :data:`atrox.cli.opsargs.OPS_COMMANDS`."""
+    try:
+        settings = load_settings(invocation, runtime)
+    except ConfigError as exc:
+        console.error(str(exc))
+        return _USAGE
+    handler = OPS_HANDLERS[invocation.command]
+    try:
+        return await handler(invocation, runtime, console, settings)
+    except NothingToUndo as exc:
+        console.error(str(exc))
+        return _PROBLEM
+    except (AtroxError, OSError) as exc:
+        console.error(str(exc))
+        return _PROBLEM
+
+
+def _dump(console: Console, data: Any) -> None:
+    console.line(json.dumps(data, indent=2, ensure_ascii=False, default=str))
+
+
+def _table(console: Console, rows: list[list[str]]) -> None:
+    widths = [max(len(row[column]) for row in rows) for column in range(len(rows[0]))]
+    for row in rows:
+        console.line(
+            clean_text(
+                "  ".join(
+                    cell.ljust(width) for cell, width in zip(row, widths, strict=True)
+                ).rstrip()
+            )
+        )
+
+
+# --- mcp ------------------------------------------------------------------------------
+
+
+async def _mcp_list(
+    invocation: Invocation, runtime: Runtime, console: Console, settings: Settings
+) -> int:
+    config = settings.loaded.config
+    overview: McpOverview
+    if invocation.probe:
+        console.err("atrox: connecting to each usable server once ...")
+        overview = await probe_servers(config, settings.workspace, env=runtime.env)
+    else:
+        overview = await asyncio.to_thread(
+            mcp_overview, config, settings.workspace, env=runtime.env
+        )
+    if invocation.as_json:
+        _dump(
+            console,
+            {
+                "user_file": str(overview.user_file),
+                "servers": [
+                    {
+                        "name": row.name,
+                        "transport": row.transport,
+                        "target": row.target,
+                        "source": row.source,
+                        "status": row.status,
+                        "fingerprint": row.fingerprint or None,
+                        "state": row.state or None,
+                        "tools": row.tools if row.state else None,
+                        "error": row.error or None,
+                    }
+                    for row in overview.servers
+                ],
+                "problems": list(overview.problems),
+            },
+        )
+        return _OK
+    for problem in overview.problems:
+        console.err(clean_text(f"atrox: warning: {problem}"))
+    if not overview.servers:
+        console.err(f"no MCP servers (add them to {overview.user_file}, or `atrox mcp import`)")
+        return _OK
+    header = ["NAME", "STATUS", "TRANSPORT", "TARGET", "SOURCE"]
+    if invocation.probe:
+        header += ["STATE", "TOOLS"]
+    rows = [header]
+    for row in overview.servers:
+        cells = [row.name, row.status, row.transport, row.target, row.source]
+        if invocation.probe:
+            cells += [row.state or "-", str(row.tools) if row.state else "-"]
+        rows.append(cells)
+    _table(console, rows)
+    failed = [row for row in overview.servers if row.error]
+    for row in failed:
+        console.err(clean_text(f"atrox: {row.name}: {row.error}"))
+    if any(row.status in ("pending", "changed") for row in overview.servers):
+        console.err("atrox: project servers wait for approval: see `atrox mcp trust`")
+    return _PROBLEM if failed else _OK
+
+
+async def _mcp_import(
+    invocation: Invocation, runtime: Runtime, console: Console, settings: Settings
+) -> int:
+    outcome = await asyncio.to_thread(
+        import_mcp_servers,
+        settings.loaded.config,
+        settings.workspace,
+        invocation.names[0],
+        env=runtime.env,
+        overwrite=invocation.overwrite,
+        dry_run=invocation.dry_run,
+    )
+    for skipped in outcome.skipped:
+        console.err(clean_text(f"atrox: skipped {skipped}"))
+    if not outcome.added:
+        kept = f" ({', '.join(outcome.existing)} already defined; --overwrite replaces)"
+        console.line(
+            f"nothing to import from {outcome.source}" + (kept if outcome.existing else "")
+        )
+        return _OK
+    verb = "would add" if invocation.dry_run else "added"
+    console.line(clean_text(f"{verb} from {outcome.source}: {', '.join(outcome.added)}"))
+    if outcome.written is not None:
+        console.line(f"written to {outcome.written}")
+    return _OK
+
+
+async def _mcp_trust(
+    invocation: Invocation, runtime: Runtime, console: Console, settings: Settings
+) -> int:
+    config, workspace = settings.loaded.config, settings.workspace
+    if invocation.revoke:
+        if not invocation.names and not invocation.everything:
+            console.error("name the servers whose approval to take back, or give --all")
+            return _USAGE
+        outcome = await asyncio.to_thread(
+            revoke_servers, config, workspace, invocation.names, everything=invocation.everything
+        )
+        verb = "approval taken back"
+    elif invocation.names or invocation.everything:
+        outcome = await asyncio.to_thread(
+            approve_servers,
+            config,
+            workspace,
+            invocation.names,
+            env=runtime.env,
+            everything=invocation.everything,
+        )
+        verb = "approved"
+    else:
+        return _show_pending(console, mcp_overview(config, workspace, env=runtime.env))
+    if outcome.changed:
+        console.line(clean_text(f"{verb}: {', '.join(outcome.changed)}"))
+    for name in outcome.unknown:
+        console.err(clean_text(f"atrox: {name}: no such server waits here (see `atrox mcp list`)"))
+    if outcome.audit_problem is not None:
+        console.err(f"atrox: warning: not recorded in the audit log: {outcome.audit_problem}")
+    if not outcome.changed:
+        console.err("atrox: nothing changed")
+    return _OK if outcome.changed and not outcome.unknown else _PROBLEM
+
+
+def _show_pending(console: Console, overview: McpOverview) -> int:
+    pending = [row for row in overview.servers if row.status in ("pending", "changed")]
+    if not pending:
+        console.line("no project MCP server waits for approval")
+        return _OK
+    for row in pending:
+        note = " (CHANGED since you approved it)" if row.status == "changed" else ""
+        console.line(clean_text(f"{row.name}{note}  from {row.source}"))
+        definition = json.dumps(row.definition, indent=2, ensure_ascii=False)
+        for line in definition.splitlines():
+            console.line(clean_text(f"    {line}"))
+        console.line(f"    fingerprint {row.fingerprint}")
+    console.line("")
+    console.line("A project server runs on this machine as your user, outside the sandbox.")
+    console.line("Approve one with `atrox mcp trust NAME` (or all with `--all`).")
+    return _OK
+
+
+async def _mcp_login(
+    invocation: Invocation, runtime: Runtime, console: Console, settings: Settings
+) -> int:
+    async def announce(server: str, url: str) -> None:
+        console.line(clean_text(f"{server}: open this address to sign in:\n  {url}"))
+
+    row = await login_server(
+        settings.loaded.config,
+        settings.workspace,
+        invocation.names[0],
+        env=runtime.env,
+        announce=announce,
+    )
+    if row.error:
+        console.error(clean_text(f"{row.name}: {row.error}"))
+        return _PROBLEM
+    console.line(clean_text(f"{row.name}: {row.state or 'connected'}, {row.tools} tools"))
+    return _OK
+
+
+# --- undo, rewind, snapshots ----------------------------------------------------------
+
+
+async def _rewind(
+    invocation: Invocation, runtime: Runtime, console: Console, settings: Settings
+) -> int:
+    steps = invocation.steps if invocation.command == "rewind" and invocation.steps else 1
+    result, restored, problem = await rewind_workspace(
+        settings.loaded.config,
+        settings.workspace,
+        steps,
+        force=invocation.force,
+        env=runtime.env,
+    )
+    what = "the last write step" if steps == 1 else f"the last {steps} write steps"
+    console.line(clean_text(f"undid {what}: the workspace is as {restored.reason}"))
+    console.line(
+        f"restored {result.restored} ({format_ts(restored.created)}); "
+        f"the state before the undo is {result.undo_snapshot}"
+    )
+    if problem is not None:
+        console.err(f"atrox: warning: not recorded in the audit log: {problem}")
+    return _OK
+
+
+async def _snapshots_list(
+    invocation: Invocation, runtime: Runtime, console: Console, settings: Settings
+) -> int:
+    overview = await snapshots_overview(settings.loaded.config, settings.workspace, env=runtime.env)
+    undoable = {snapshot_id: index for index, snapshot_id in enumerate(overview.undoable, 1)}
+    if invocation.as_json:
+        _dump(
+            console,
+            {
+                "store": str(overview.store_dir),
+                "size_bytes": overview.size.bytes if overview.size is not None else None,
+                "snapshots": [
+                    {
+                        "id": snapshot.id,
+                        "kind": snapshot.kind.value,
+                        "reason": snapshot.reason,
+                        "created": format_ts(snapshot.created),
+                        "session_id": snapshot.session_id,
+                        "tool_call_id": snapshot.tool_call_id,
+                        "undo_steps": undoable.get(snapshot.id),
+                    }
+                    for snapshot in overview.snapshots
+                ],
+            },
+        )
+        return _OK
+    if not overview.snapshots:
+        console.err(f"no snapshots of {settings.workspace} yet")
+        return _OK
+    rows = [["SNAPSHOT", "CREATED (UTC)", "KIND", "UNDO", "REASON"]]
+    rows.extend(
+        [
+            snapshot.id,
+            format_ts(snapshot.created)[:19].replace("T", " "),
+            snapshot.kind.value,
+            f"rewind {undoable[snapshot.id]}" if snapshot.id in undoable else "",
+            snapshot.reason,
+        ]
+        for snapshot in overview.snapshots
+    )
+    _table(console, rows)
+    if overview.size is not None:
+        console.err(
+            f"atrox: {overview.size.snapshots} snapshots, "
+            f"{overview.size.bytes / (1024 * 1024):.1f} MiB in {overview.store_dir}"
+        )
+    return _OK
+
+
+async def _snapshots_diff(
+    invocation: Invocation, runtime: Runtime, console: Console, settings: Settings
+) -> int:
+    if len(invocation.names) > 2:  # noqa: PLR2004 - "one or two"
+        console.error("give one or two snapshots")
+        return _USAGE
+    second = invocation.names[1] if len(invocation.names) > 1 else None
+    old, new, diff = await snapshot_diff(
+        settings.loaded.config, settings.workspace, invocation.names[0], second, env=runtime.env
+    )
+    console.line(f"from {old.id} ({old.reason})")
+    console.line(f"to   {new.id} ({new.reason})")
+    if not diff.files:
+        console.line("no changes")
+        return _OK
+    for change in diff.files:
+        counts = (
+            f"+{change.added} -{change.deleted}"
+            if change.added is not None and change.deleted is not None
+            else "binary"
+        )
+        console.line(clean_text(f"  {counts:>12}  {change.path}"))
+    lines = diff.patch.splitlines()
+    console.line("")
+    for line in lines[:_PATCH_LINES]:
+        console.line(clean_text(line))
+    if diff.truncated or len(lines) > _PATCH_LINES:
+        console.err("atrox: the patch was cut")
+    return _OK
+
+
+# --- audit ----------------------------------------------------------------------------
+
+
+async def _audit_verify(
+    invocation: Invocation, runtime: Runtime, console: Console, settings: Settings
+) -> int:
+    del runtime
+    report = await asyncio.to_thread(verify_audit, settings.loaded.config)
+    location = AppPaths.from_config(settings.loaded.config).audit
+    if invocation.as_json:
+        _dump(
+            console,
+            {
+                "ok": report.ok,
+                "log": str(location),
+                "records": report.records,
+                "last_seq": report.last_seq,
+                "last_hash": report.last_hash,
+                "issues": [
+                    {"kind": str(issue.kind), "message": issue.message, "seq": issue.seq}
+                    for issue in report.issues
+                ],
+                "recovered": [issue.message for issue in report.recovered],
+            },
+        )
+        return _OK if report.ok else _PROBLEM
+    for issue in report.recovered:
+        console.err(clean_text(f"atrox: note: {issue.message}"))
+    if report.ok:
+        console.line(
+            f"audit log ok: {report.records} records, chain intact up to seq {report.last_seq} "
+            f"({location})"
+        )
+        return _OK
+    console.line(f"audit log DAMAGED ({location}):")
+    for issue in report.issues:
+        where = f" (seq {issue.seq})" if issue.seq is not None else ""
+        console.line(clean_text(f"  {issue.kind}: {issue.message}{where}"))
+    return _PROBLEM
+
+
+# --- memory ---------------------------------------------------------------------------
+
+
+async def _memory_show(
+    invocation: Invocation, runtime: Runtime, console: Console, settings: Settings
+) -> int:
+    del invocation, runtime
+    overview = await asyncio.to_thread(memory_overview, settings.workspace)
+    if not overview.exists:
+        console.line(f"no memory yet ({overview.directory} does not exist)")
+        return _OK
+    console.line(
+        f"{overview.directory}: {overview.notes} notes ({overview.active} active), "
+        f"{overview.inbox} in the inbox, {overview.sessions} handoff entries"
+    )
+    console.line("")
+    console.out(clean_text(overview.index.rstrip("\n") + "\n"))
+    for problem in overview.invalid:
+        console.err(clean_text(f"atrox: not a valid note: {problem}"))
+    if overview.inbox:
+        console.err(
+            f"atrox: {overview.inbox} notes wait in {overview.directory / 'inbox'} "
+            "(written by a session that read untrusted content)"
+        )
+    if overview.progress:
+        console.line("")
+        console.out(clean_text(overview.progress.rstrip("\n") + "\n"))
+    return _OK
+
+
+async def _memory_garden(
+    invocation: Invocation, runtime: Runtime, console: Console, settings: Settings
+) -> int:
+    del runtime
+    outcome = await asyncio.to_thread(garden_memory, settings.workspace, apply=invocation.apply)
+    report = outcome.report
+    console.line(clean_text(report.summary()))
+    diff = report.diff()
+    if diff:
+        console.line("")
+        console.out(clean_text(diff))
+    if invocation.apply:
+        console.line(f"\napplied: {outcome.applied} files changed")
+    elif report.edits:
+        console.err("atrox: nothing was changed; `atrox memory garden --apply` writes this")
+    return _OK
+
+
+# --- skills ---------------------------------------------------------------------------
+
+
+async def _skills_list(
+    invocation: Invocation, runtime: Runtime, console: Console, settings: Settings
+) -> int:
+    config = settings.loaded.config
+    catalog = await asyncio.to_thread(
+        find_skills,
+        settings.workspace,
+        atrox_home=AppPaths.from_config(config).home,
+        project_trusted=settings.loaded.project_trusted,
+        env=runtime.env,
+    )
+    if invocation.as_json:
+        _dump(
+            console,
+            {
+                "skills": [
+                    {
+                        "name": skill.name,
+                        "description": skill.description,
+                        "scope": str(skill.scope),
+                        "source": skill.source,
+                        "directory": str(skill.directory),
+                        "model_invocable": skill.model_invocable,
+                    }
+                    for skill in catalog.skills
+                ],
+                "pending_trust": [pending.skill.name for pending in catalog.pending_trust],
+                "problems": [
+                    {"name": problem.name, "source": problem.source, "reason": problem.reason}
+                    for problem in catalog.problems
+                ],
+            },
+        )
+        return _OK
+    if catalog.skills:
+        rows = [["NAME", "SOURCE", "DESCRIPTION"]]
+        rows.extend(
+            [
+                skill.name + ("" if skill.model_invocable else " (user only)"),
+                skill.source,
+                _one_line(skill.description),
+            ]
+            for skill in catalog.skills
+        )
+        _table(console, rows)
+    else:
+        console.err("no skills")
+    if catalog.pending_trust:
+        names = ", ".join(pending.skill.name for pending in catalog.pending_trust)
+        console.err(clean_text(f"atrox: held back, the project is not trusted: {names}"))
+        console.err("atrox: `atrox trust` lets sessions use the project's skills")
+    for problem in catalog.problems:
+        console.err(
+            clean_text(f"atrox: {problem.name or '?'} ({problem.source}): {problem.reason}")
+        )
+    if not config.skills.enabled:
+        console.err("atrox: note: skills.enabled is false, so sessions use none of these")
+    return _OK
+
+
+def _one_line(text: str, width: int = 80) -> str:
+    flat = " ".join(text.split())
+    return flat if len(flat) <= width else flat[: width - 3] + "..."
+
+
+OPS_HANDLERS: Final[Mapping[str, Handler]] = MappingProxyType(
+    {
+        "mcp.list": _mcp_list,
+        "mcp.import": _mcp_import,
+        "mcp.trust": _mcp_trust,
+        "mcp.login": _mcp_login,
+        "undo": _rewind,
+        "rewind": _rewind,
+        "snapshots.list": _snapshots_list,
+        "snapshots.diff": _snapshots_diff,
+        "audit.verify": _audit_verify,
+        "memory.show": _memory_show,
+        "memory.garden": _memory_garden,
+        "skills.list": _skills_list,
+    }
+)
+"""The function behind each command name."""

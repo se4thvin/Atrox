@@ -9,11 +9,10 @@ started and no generation request is sent to the model server.
 import os
 import shutil
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
-from enum import Enum
 from pathlib import Path
 from typing import Final
 
+from atrox.app.checks import CheckResult, CheckStatus, check_subsystems
 from atrox.app.paths import AppPaths
 from atrox.app.sandboxctl import DOCKER_CHECK_TIMEOUT_S, check_docker, image_exists
 from atrox.app.session import ServerProber
@@ -39,31 +38,6 @@ _GIB: Final[int] = 1024 * 1024 * 1024
 
 DiskUsage = Callable[[Path], int]
 """Returns the free bytes of the file system holding a path."""
-
-
-class CheckStatus(Enum):
-    """Outcome of one check."""
-
-    OK = "ok"
-    WARN = "warn"
-    FAIL = "fail"
-
-
-@dataclass(frozen=True, slots=True)
-class CheckResult:
-    """The outcome of one check.
-
-    Attributes:
-        name: Short name of what was checked.
-        status: The outcome.
-        detail: What was found.
-        fix: What to do about it; ``None`` when nothing needs doing.
-    """
-
-    name: str
-    status: CheckStatus
-    detail: str
-    fix: str | None = None
 
 
 async def run_doctor(  # noqa: PLR0913 - independent keyword options
@@ -99,6 +73,8 @@ async def run_doctor(  # noqa: PLR0913 - independent keyword options
     results.extend(_check_provider(config, probe, env))
     results.append(await _check_gpu(config, runner))
     results.extend(_check_disk(config, workspace, free_bytes or _free_bytes))
+    trusted = loaded.project_trusted if loaded is not None else False
+    results.extend(await check_subsystems(config, workspace, env=env, project_trusted=trusted))
     return tuple(results)
 
 

@@ -15,6 +15,10 @@ def make_config(tmp_path: Path, **sections: Any) -> AtroxConfig:
     merged: dict[str, Any] = {
         "paths": {"home": str(tmp_path / "home")},
         "provider": {"model": MODEL},
+        # The tests that are not about them run without memory and skills: both
+        # change the prompt and the tool list, and skills read the user's home.
+        "memory": {"enabled": False},
+        "skills": {"enabled": False},
     }
     for name, value in sections.items():
         merged[name] = {**merged.get(name, {}), **value}
