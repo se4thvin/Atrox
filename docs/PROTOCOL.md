@@ -650,6 +650,8 @@ Something unexpected happened that the harness handled.
 
 Codes published by the agent loop: `engine.recovery_nudge` (a response had no answer and no tool call; the model was asked again), `engine.verify_nudge` (the model finished after editing files without checking them and was reminded once), `engine.constrained_retry` (repeated unusable calls of one tool; the next response is constrained to a valid call), `engine.constrained_unsupported` (the server refused such a request; not tried again in this session) and `session.tools_changed` (a resumed session runs with other tools than it was started with).
 
+Codes published by the composition root (`atrox.app`) at the start of a session's first turn, for things found while the session was being set up: `config.ignored_setting` (a security-sensitive setting of an untrusted project file was not applied; `details` has `key`, `source`, `reason`), `guardrails.off` (guardrails are switched off for this session), `sandbox.host` (commands run on the host, without the sandbox), `provider.model_not_listed`, `provider.model_not_loaded`, `context.window_lowered` (the configured context window is larger than the one the model is loaded with; `details` has `configured` and `loaded`), `session.torn_line`, `session.workspace_changed` and `session.model_changed` (a resumed session continues after a crash, in another directory, or with another model).
+
 Codes published by the context layer: `context.cache_break` (the server reported fewer cached prompt tokens than the previous request had, with no masking or compaction in between: something changed the earlier prompt or the server lost its state; `details` has `prompt_tokens`, `cached_tokens`, `processed_tokens` and `previous_prompt_tokens`), `context.prompt_shrank` (the server counted a much smaller prompt although nothing was removed: it may be truncating), `context.pre_compaction_hook_failed` (the hook raised or timed out; compaction went on), `context.mask_rejected` (a masked history was not valid and was not applied) and `context.events_missed`. LM Studio reports no cached tokens, so `context.cache_break` can only appear with servers that do (llama-server, hosted APIs).
 
 | Field | Type | Required | Description |
@@ -667,6 +669,10 @@ Codes published by the context layer: `context.cache_break` (the server reported
 An operation failed.
 
 Codes published by the agent loop: `provider.unavailable`, `provider.error`, `context.length_exceeded`, `tool.crashed` (a tool raised instead of returning an error result; the model got an error result and the turn went on) and `engine.internal` (a bug below the loop; the turn ended with reason `"error"`). `context.length_exceeded` is also published when the harness itself refuses to send a history that is over the limit. Codes published around the context tiers: `context.mask_failed` (the masker raised; the history was left as it was) and `context.compaction_stopped` (compaction failed twice in a row and is only tried again when the context is full; `details.consecutive_failures`).
+
+The composition root publishes `trace.failed` when the session's tracer stopped (disk full, for example); the session itself goes on.
+
+Headless mode (`atrox -p --format jsonl`) writes exactly one `error` line, with `fatal: true`, when no session could be started (exit code 2): `startup.config` (the configuration or the trust store cannot be used), `startup.provider` (the model server is not reachable or has no model), `startup.sandbox` (Docker is missing or the sandbox did not start), `startup.session` (the session to continue does not exist, is damaged or is open elsewhere) or `startup.failed` (anything else, such as an unwritable home directory). No session exists then: the line has a `session_id` of its own and `seq` 1, and it is in no trace.
 
 | Field | Type | Required | Description |
 |---|---|---|---|

@@ -1,0 +1,326 @@
+"""Turns a session's events into output: JSONL for programs, text for people.
+
+Both renderers are fed envelopes one at a time (:meth:`handle`) and write through
+callables, so they are tested without a terminal and can replay a stored trace.
+
+``JsonlRenderer`` writes every envelope as one protocol line (``docs/PROTOCOL.md``).
+
+``TextRenderer`` writes a transcript::
+
+    I'll create the file and run it.            <- assistant text, as it streams
+    > write hello.py                            <- one line per tool call
+      ok (0.1 s)
+    > bash python hello.py
+      ok (0.4 s, exit 0)
+      | hello                                   <- capped preview of the result
+    The script prints "hello".
+    -- done: 3 steps, 6,594 in / 212 out tokens, 14.2 s
+
+The transcript goes to standard output. What is about the run rather than part of
+it (which session and model, warnings, errors, loop-guard and compaction notes)
+goes to the second callable, standard error.
+
+Text that came from the model or from a tool is stripped of control characters
+before it reaches the terminal: output that could move the cursor, recolour or
+retitle the terminal is not something a model (or a file it printed) gets to do.
+"""
+
+import json
+import re
+from collections.abc import Callable
+from datetime import datetime
+from typing import Any, Final
+
+from atrox.cli.console import Style
+from atrox.events import (
+    ApprovalRequested,
+    CompactionCompleted,
+    CompactionStarted,
+    Envelope,
+    ErrorEvent,
+    InterruptRequested,
+    LoopGuardTriggered,
+    ModelReasoningDelta,
+    ModelResponseComplete,
+    ModelTextDelta,
+    ModelToolCallComplete,
+    SessionStarted,
+    ToolCallCompleted,
+    ToolCallDenied,
+    ToolCallRequested,
+    ToolCallStarted,
+    TurnEnded,
+    TurnStarted,
+    WarningEvent,
+    encode,
+)
+
+__all__ = [
+    "DEFAULT_PREVIEW_LINES",
+    "DEFAULT_WIDTH",
+    "JsonlRenderer",
+    "TextRenderer",
+    "clean_text",
+    "summarize_arguments",
+]
+
+DEFAULT_PREVIEW_LINES: Final[int] = 8
+DEFAULT_WIDTH: Final[int] = 100
+"""Longest line of a tool-call summary or a result preview, in characters."""
+
+Write = Callable[[str], None]
+
+# C0 and C1 control characters except tab and newline, and DEL.
+_CONTROL: Final[re.Pattern[str]] = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+# The argument that says most about a call, by preference.
+_KEY_ARGUMENTS: Final[tuple[str, ...]] = ("command", "path", "file_path", "pattern", "query", "url")
+_MS_PER_S: Final[float] = 1000.0
+
+
+def clean_text(text: str) -> str:
+    """Return ``text`` without terminal control characters (tab and newline stay).
+
+    Carriage returns go too: a lone one would let later text overwrite a line.
+    """
+    return _CONTROL.sub("", text)
+
+
+def summarize_arguments(arguments: dict[str, Any] | None, width: int = DEFAULT_WIDTH) -> str:
+    """Return a one-line summary of a tool call's arguments.
+
+    The command of ``bash``, the path of the file tools, the pattern of the search
+    tools; for anything else the arguments as compact JSON. Cut to ``width``.
+    """
+    if not arguments:
+        return ""
+    for key in _KEY_ARGUMENTS:
+        value = arguments.get(key)
+        if isinstance(value, str) and value.strip():
+            return _one_line(value, width)
+    return _one_line(json.dumps(arguments, ensure_ascii=False, sort_keys=True), width)
+
+
+def _one_line(text: str, width: int) -> str:
+    lines = clean_text(text).strip().splitlines() or [""]
+    line = lines[0].replace("\t", " ")
+    more = len(lines) > 1
+    if len(line) > width:
+        return line[: max(1, width - 3)] + "..."
+    return line + (" ..." if more else "")
+
+
+class JsonlRenderer:
+    """Writes each envelope as one JSONL protocol line."""
+
+    def __init__(self, out: Write) -> None:
+        """Create a renderer that writes lines through ``out``."""
+        self._out: Final[Write] = out
+
+    def handle(self, envelope: Envelope) -> None:
+        """Write ``envelope`` as one line."""
+        self._out(encode(envelope) + "\n")
+
+    def finish(self) -> None:
+        """Nothing to complete: every line is whole when it is written."""
+
+
+class TextRenderer:
+    """Writes a human-readable transcript of a session; see the module docstring."""
+
+    def __init__(  # noqa: PLR0913 - independent display options
+        self,
+        out: Write,
+        err: Write,
+        *,
+        style: Style | None = None,
+        preview_lines: int = DEFAULT_PREVIEW_LINES,
+        show_reasoning: bool = False,
+        width: int = DEFAULT_WIDTH,
+    ) -> None:
+        """Create a renderer.
+
+        Args:
+            out: Writes transcript text (no newline is added).
+            err: Writes one line about the run (a newline is added by the callee).
+            style: Colouring; default none.
+            preview_lines: Lines of each tool result to show; 0 shows none.
+            show_reasoning: Whether the model's reasoning is shown.
+            width: Longest summary or preview line.
+        """
+        self._out: Final[Write] = out
+        self._err: Final[Write] = err
+        self._style: Final[Style] = style if style is not None else Style()
+        self._preview_lines: Final[int] = preview_lines
+        self._show_reasoning: Final[bool] = show_reasoning
+        self._width: Final[int] = width
+        # What the stream is in the middle of: None, "text" or "reasoning".
+        self._stream: str | None = None
+        self._at_line_start = True
+        self._summaries: dict[str, str] = {}
+        self._last_started: str | None = None
+        self._turn_started: datetime | None = None
+        self._input_tokens = 0
+        self._output_tokens = 0
+
+    # --- events -----------------------------------------------------------------------
+
+    def handle(self, envelope: Envelope) -> None:  # noqa: PLR0912 - one branch per event type
+        """Render one envelope."""
+        event = envelope.event
+        if isinstance(event, ModelTextDelta):
+            self._write_stream("text", event.text)
+        elif isinstance(event, ModelReasoningDelta):
+            if self._show_reasoning:
+                self._write_stream("reasoning", event.text)
+        elif isinstance(event, ToolCallRequested):
+            self._summaries[event.tool_call_id] = summarize_arguments(event.arguments, self._width)
+        elif isinstance(event, ToolCallStarted):
+            self._tool_started(event)
+        elif isinstance(event, ToolCallCompleted):
+            self._tool_completed(event)
+        elif isinstance(event, ToolCallDenied):
+            self._line(f"  {self._style.red('denied')} by {event.by}: {clean_text(event.reason)}")
+        elif isinstance(event, ModelToolCallComplete):
+            if event.parse_status == "failed":
+                self._line(
+                    self._style.yellow(
+                        f"  (unusable {clean_text(event.call.name)} call; the model was told)"
+                    )
+                )
+        elif isinstance(event, ModelResponseComplete):
+            self._input_tokens += event.usage.input_tokens or 0
+            self._output_tokens += event.usage.output_tokens or 0
+        elif isinstance(event, TurnStarted):
+            self._turn_started = envelope.ts
+            self._input_tokens = self._output_tokens = 0
+        elif isinstance(event, TurnEnded):
+            self._turn_ended(event, envelope.ts)
+        elif isinstance(event, SessionStarted):
+            self._session_started(envelope, event)
+        else:
+            self._handle_note(event)
+
+    def finish(self) -> None:
+        """End a line the stream left open."""
+        self._end_stream()
+
+    def _handle_note(self, event: object) -> None:
+        """Render the events that are about the run: one line on standard error."""
+        style = self._style
+        if isinstance(event, WarningEvent):
+            self._note(f"{style.yellow('warning:')} {clean_text(event.message)}")
+        elif isinstance(event, ErrorEvent):
+            self._note(f"{style.red('error:')} {clean_text(event.message)}")
+        elif isinstance(event, LoopGuardTriggered):
+            self._note(
+                f"{style.yellow('loop guard:')} {event.kind} x{event.count} -> {event.action}"
+            )
+        elif isinstance(event, InterruptRequested):
+            self._note(style.yellow("interrupting (press Ctrl+C again to quit now)"))
+        elif isinstance(event, CompactionStarted):
+            self._note(style.dim(f"compacting the context ({event.tokens_before:,} tokens)"))
+        elif isinstance(event, CompactionCompleted):
+            self._note(
+                style.dim(f"compacted: {event.tokens_before:,} -> {event.tokens_after:,} tokens")
+            )
+        elif isinstance(event, ApprovalRequested):
+            self._note(
+                f"{style.yellow('approval needed:')} {clean_text(event.summary)} "
+                "(nobody can answer in headless mode)"
+            )
+
+    def _session_started(self, envelope: Envelope, event: SessionStarted) -> None:
+        facts = [envelope.session_id, event.model]
+        if event.profile:
+            facts.append(f"profile {event.profile}")
+        if event.resumed:
+            facts.append("resumed")
+        elif event.parent_relation:
+            facts.append(f"{event.parent_relation} of {event.parent_session_id}")
+        self._note(self._style.dim("session " + " | ".join(facts)))
+
+    def _tool_started(self, event: ToolCallStarted) -> None:
+        summary = self._summaries.get(event.tool_call_id, "")
+        name = self._style.bold(clean_text(event.name))
+        self._line(f"{self._style.cyan('>')} {name} {summary}".rstrip())
+        self._last_started = event.tool_call_id
+
+    def _tool_completed(self, event: ToolCallCompleted) -> None:
+        style = self._style
+        facts = [f"{event.duration_ms / _MS_PER_S:.1f} s"]
+        if event.exit_code is not None:
+            facts.append(f"exit {event.exit_code}")
+        status = style.red("error") if event.is_error else style.green("ok")
+        # After parallel calls the result may not belong to the line just above it.
+        label = ""
+        if event.tool_call_id != self._last_started:
+            summary = self._summaries.get(event.tool_call_id, "")
+            label = f"{clean_text(event.name)} {summary}".rstrip() + ": "
+        self._line(f"  {label}{status} ({', '.join(facts)})")
+        self._summaries.pop(event.tool_call_id, None)
+        self._preview(event)
+
+    def _preview(self, event: ToolCallCompleted) -> None:
+        lines = clean_text(event.content).rstrip("\n").split("\n") if event.content.strip() else []
+        shown = lines[: self._preview_lines]
+        for line in shown:
+            text = line.replace("\t", "    ")
+            if len(text) > self._width:
+                text = text[: self._width - 3] + "..."
+            self._line(self._style.dim(f"  | {text}"))
+        hidden = len(lines) - len(shown)
+        notes = []
+        if hidden > 0:
+            notes.append(f"+{hidden} more line{'s' if hidden != 1 else ''}")
+        if event.raw_output_path:
+            notes.append(f"full output: {event.raw_output_path}")
+        if notes and (hidden > 0 or event.capped):
+            self._line(self._style.dim(f"  | ... {'; '.join(notes)}"))
+
+    def _turn_ended(self, event: TurnEnded, ended: datetime) -> None:
+        facts = [f"{event.steps} step{'s' if event.steps != 1 else ''}"]
+        facts.append(f"{self._input_tokens:,} in / {self._output_tokens:,} out tokens")
+        if self._turn_started is not None:
+            facts.append(f"{(ended - self._turn_started).total_seconds():.1f} s")
+        if event.reason == "completed":
+            head = self._style.green("done")
+        else:
+            head = self._style.red(f"stopped ({event.reason})")
+            if event.detail:
+                head += f": {clean_text(event.detail)}"
+        self._line(self._style.dim("-- ") + head + self._style.dim(": " + ", ".join(facts)))
+
+    # --- writing ----------------------------------------------------------------------
+
+    def _write_stream(self, kind: str, text: str) -> None:
+        """Write streamed model output, opening a new block when the kind changes."""
+        text = clean_text(text)
+        if not text:
+            return
+        if self._stream != kind:
+            self._end_stream()
+            if not text.strip():
+                # Models open with blank lines; do not start a block with them.
+                return
+            text = text.lstrip("\n")
+            self._stream = kind
+            if kind == "reasoning":
+                self._out(self._style.dim("thinking: "))
+        self._out(self._style.dim(text) if kind == "reasoning" else text)
+        self._at_line_start = text.endswith("\n")
+
+    def _end_stream(self) -> None:
+        if self._stream is not None and not self._at_line_start:
+            self._out("\n")
+        self._stream = None
+        self._at_line_start = True
+
+    def _line(self, text: str) -> None:
+        """Write one whole line to the transcript."""
+        self._end_stream()
+        self._out(text + "\n")
+
+    def _note(self, text: str) -> None:
+        """Write one line about the run, on its own line whatever was streaming."""
+        self._end_stream()
+        self._err(text)

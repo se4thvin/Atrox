@@ -1,0 +1,460 @@
+"""The ``atrox`` command line: its parser and the parsed result.
+
+Built on :mod:`argparse` from the standard library: the command line is small, a
+dependency would have to be imported on every start, and ``atrox --help`` should
+answer at once. For the same reason this module imports nothing from ATROX's lower
+layers (no pydantic, no HTTP client); the commands import what they need when they
+run.
+
+The grammar::
+
+    atrox [options] -p TASK                 run one task headless
+    atrox [options] --resume ID [-p TASK]   continue a stored session
+    atrox [options] --continue [-p TASK]    continue this workspace's last session
+    atrox sessions list|show|resume|fork
+    atrox config show [--sources]
+    atrox sandbox up|down|status|shell
+    atrox trust [DIR] | --list | --revoke [DIR]
+    atrox doctor
+
+The configuration options (``--model``, ``--sandbox`` ...) are accepted before and
+after a subcommand. They become the ``overrides`` of ``load_config``, the last and
+strongest configuration source.
+"""
+
+import argparse
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Final
+
+from atrox import __version__
+
+__all__ = [
+    "COMMANDS",
+    "PROVIDER_KINDS",
+    "Invocation",
+    "build_parser",
+    "config_overrides",
+    "parse",
+]
+
+PROVIDER_KINDS: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "chat_completions": "chat_completions",
+        "openai": "chat_completions",
+        "local": "chat_completions",
+        "anthropic": "anthropic",
+        "claude": "anthropic",
+    }
+)
+"""What ``--provider`` accepts, and the ``provider.kind`` each name stands for."""
+
+COMMANDS: Final[frozenset[str]] = frozenset(
+    {
+        "run",
+        "interactive",
+        "sessions.list",
+        "sessions.show",
+        "sessions.resume",
+        "sessions.fork",
+        "config.show",
+        "sandbox.up",
+        "sandbox.down",
+        "sandbox.status",
+        "sandbox.shell",
+        "trust.add",
+        "trust.list",
+        "trust.revoke",
+        "doctor",
+    }
+)
+"""Every value :attr:`Invocation.command` can take."""
+
+_DESCRIPTION: Final[str] = "ATROX: a local-LLM-first agent harness for the terminal."
+_EPILOG: Final[str] = """\
+examples:
+  atrox -p "fix the failing test"            run one task; events as JSONL when piped
+  atrox -p "explain this repo" --format text human-readable output
+  atrox --continue -p "now add a test"       carry on with this directory's last session
+  atrox sessions list                        stored sessions of this directory
+  atrox doctor                               check Docker, the sandbox and the model server
+
+exit codes of -p: 0 done, 1 failed, 2 usage or startup error,
+3 stopped at a limit (resumable), 130 interrupted.
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class Invocation:
+    """One parsed command line.
+
+    Attributes:
+        command: What to do; one of :data:`COMMANDS`. ``interactive`` is ``atrox``
+            with nothing to run.
+        prompt: The task of ``-p``; ``-`` means "read it from standard input".
+        output_format: ``--format``, or ``None`` to follow the configuration.
+        resume: The session ``--resume`` (or ``sessions resume``) names.
+        continue_last: Whether ``--continue`` was given.
+        workspace: ``--workspace``, or ``None`` for the current directory.
+        trust_project: Whether ``--trust-project`` was given.
+        show_reasoning: ``--show-reasoning``, or ``None`` to follow the
+            configuration.
+        overrides: The configuration options, as a nested mapping for
+            ``load_config``.
+        session: The session a ``sessions`` subcommand works on.
+        at: ``sessions fork --at``: how many messages to copy.
+        all_workspaces: ``sessions list --all``.
+        sources: ``config show --sources``.
+        as_json: ``--json`` of the listing commands.
+        build: ``sandbox up --build``.
+        replace: ``sandbox up --replace``.
+        volumes: ``sandbox down --volumes``.
+        path: The directory of ``atrox trust``; ``None`` means the workspace.
+    """
+
+    command: str
+    prompt: str | None = None
+    output_format: str | None = None
+    resume: str | None = None
+    continue_last: bool = False
+    workspace: Path | None = None
+    trust_project: bool = False
+    show_reasoning: bool | None = None
+    overrides: dict[str, Any] = field(default_factory=dict)
+    session: str | None = None
+    at: int | None = None
+    all_workspaces: bool = False
+    sources: bool = False
+    as_json: bool = False
+    build: bool = False
+    replace: bool = False
+    volumes: bool = False
+    path: Path | None = None
+
+
+def _positive(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a whole number: {text!r}") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
+def _non_negative(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a whole number: {text!r}") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError("must not be negative")
+    return value
+
+
+def _add_config_options(parser: argparse.ArgumentParser) -> None:
+    """Add the options that override configuration.
+
+    Every default is ``SUPPRESS``: an option that was not given leaves no attribute
+    behind, so a subcommand's parser cannot overwrite a value given before the
+    subcommand.
+    """
+    group = parser.add_argument_group("configuration (overrides config files and environment)")
+    suppress = argparse.SUPPRESS
+    group.add_argument(
+        "--workspace",
+        metavar="DIR",
+        type=Path,
+        default=suppress,
+        help="the project directory to work on (default: the current directory)",
+    )
+    group.add_argument("--model", metavar="ID", default=suppress, help="model id to request")
+    group.add_argument(
+        "--provider",
+        choices=sorted(PROVIDER_KINDS),
+        default=suppress,
+        help="API to speak: chat_completions (alias openai, local) or anthropic (alias claude)",
+    )
+    group.add_argument(
+        "--base-url",
+        metavar="URL",
+        default=suppress,
+        help="root URL of the model server (default: http://localhost:1234/v1, LM Studio)",
+    )
+    group.add_argument(
+        "--sandbox",
+        choices=("docker", "host"),
+        default=suppress,
+        help="where tool commands run: the docker sandbox (default) or this machine",
+    )
+    group.add_argument(
+        "--max-steps",
+        metavar="N",
+        type=_positive,
+        default=suppress,
+        help="most model requests in one turn",
+    )
+    group.add_argument(
+        "--no-guardrails",
+        action="store_true",
+        default=suppress,
+        help="turn the guardrails off (guardrails.mode = off): no approval prompts, no "
+        "policy checks. The sandbox stays on unless --sandbox host is given too",
+    )
+    group.add_argument(
+        "--trust-project",
+        action="store_true",
+        default=suppress,
+        help="apply security-sensitive settings from this project's .atrox/config.toml "
+        "for this run only (`atrox trust` remembers the decision)",
+    )
+
+
+def _add_run_options(parser: argparse.ArgumentParser) -> None:
+    suppress = argparse.SUPPRESS
+    group = parser.add_argument_group("running a task")
+    group.add_argument(
+        "-p",
+        "--print",
+        dest="prompt",
+        metavar="TASK",
+        default=suppress,
+        help="run TASK to completion without a UI and exit (`-` reads it from stdin)",
+    )
+    group.add_argument(
+        "--format",
+        dest="output_format",
+        choices=("jsonl", "text"),
+        default=suppress,
+        help="output of -p: the event stream as JSONL, or text for people "
+        "(default: text on a terminal, jsonl when piped)",
+    )
+    group.add_argument(
+        "--show-reasoning",
+        action="store_true",
+        default=suppress,
+        help="show the model's reasoning in text output",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one block per command
+    """Build the argument parser of the ``atrox`` command."""
+    parser = argparse.ArgumentParser(
+        prog="atrox",
+        description=_DESCRIPTION,
+        epilog=_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    _add_run_options(parser)
+    resume = parser.add_argument_group("continuing a session")
+    resume.add_argument(
+        "--resume",
+        metavar="SESSION",
+        default=argparse.SUPPRESS,
+        help="continue a stored session (an id, or an unambiguous start or end of one); "
+        "without -p an interrupted turn is carried on",
+    )
+    resume.add_argument(
+        "-c",
+        "--continue",
+        dest="continue_last",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="continue the most recent session of this workspace",
+    )
+    _add_config_options(parser)
+    commands = parser.add_subparsers(dest="group", metavar="COMMAND", title="commands")
+
+    sessions = commands.add_parser(
+        "sessions", help="list, show, resume and fork stored sessions", allow_abbrev=False
+    )
+    sessions_sub = sessions.add_subparsers(dest="action", metavar="ACTION", required=True)
+    listing = sessions_sub.add_parser(
+        "list", help="list the sessions of this workspace", allow_abbrev=False
+    )
+    listing.add_argument("--all", dest="all_workspaces", action="store_true", help="all workspaces")
+    listing.add_argument("--json", dest="as_json", action="store_true", help="one JSON object")
+    _add_config_options(listing)
+    show = sessions_sub.add_parser("show", help="show a session's turns", allow_abbrev=False)
+    show.add_argument("session", metavar="SESSION")
+    show.add_argument("--json", dest="as_json", action="store_true", help="one JSON object")
+    _add_config_options(show)
+    resume_cmd = sessions_sub.add_parser(
+        "resume", help="continue a session (same as --resume)", allow_abbrev=False
+    )
+    resume_cmd.add_argument("session", metavar="SESSION")
+    _add_run_options(resume_cmd)
+    _add_config_options(resume_cmd)
+    fork = sessions_sub.add_parser(
+        "fork", help="copy a session into a new one and print its id", allow_abbrev=False
+    )
+    fork.add_argument("session", metavar="SESSION")
+    fork.add_argument(
+        "--at",
+        metavar="N",
+        type=_non_negative,
+        default=None,
+        help="copy only the first N messages (default: all)",
+    )
+    _add_config_options(fork)
+
+    config = commands.add_parser("config", help="show the configuration", allow_abbrev=False)
+    config_sub = config.add_subparsers(dest="action", metavar="ACTION", required=True)
+    config_show = config_sub.add_parser(
+        "show", help="print the effective configuration", allow_abbrev=False
+    )
+    config_show.add_argument(
+        "--sources",
+        action="store_true",
+        help="say where each value comes from, and which settings were ignored",
+    )
+    config_show.add_argument("--json", dest="as_json", action="store_true", help="one JSON object")
+    _add_config_options(config_show)
+
+    sandbox = commands.add_parser(
+        "sandbox", help="manage the sandbox container", allow_abbrev=False
+    )
+    sandbox_sub = sandbox.add_subparsers(dest="action", metavar="ACTION", required=True)
+    up = sandbox_sub.add_parser(
+        "up", help="create and start the container (builds the image if needed)", allow_abbrev=False
+    )
+    up.add_argument("--build", action="store_true", help="rebuild the image first")
+    up.add_argument(
+        "--replace",
+        action="store_true",
+        help="take over a container that is running for another workspace",
+    )
+    _add_config_options(up)
+    down = sandbox_sub.add_parser("down", help="remove the container", allow_abbrev=False)
+    down.add_argument(
+        "--volumes", action="store_true", help="also delete its package volume (pip, npm installs)"
+    )
+    _add_config_options(down)
+    _add_config_options(
+        sandbox_sub.add_parser("status", help="show the container's state", allow_abbrev=False)
+    )
+    _add_config_options(
+        sandbox_sub.add_parser("shell", help="open a shell in the container", allow_abbrev=False)
+    )
+
+    doctor = commands.add_parser(
+        "doctor", help="check Docker, the sandbox, the model server and the configuration"
+    )
+    _add_config_options(doctor)
+
+    trust = commands.add_parser(
+        "trust",
+        help="trust a project, so the security-sensitive settings of its config apply",
+        description="Trust a project directory: the security-sensitive settings of its "
+        ".atrox/config.toml (guardrails, sandbox, provider address ...) then apply. Trust "
+        "holds for the file as it is now; if it changes, the project must be trusted again.",
+        allow_abbrev=False,
+    )
+    trust.add_argument(
+        "path",
+        metavar="DIR",
+        nargs="?",
+        type=Path,
+        default=None,
+        help="the project directory (default: the workspace)",
+    )
+    trust_action = trust.add_mutually_exclusive_group()
+    trust_action.add_argument(
+        "--list", dest="trust_list", action="store_true", help="list the trusted projects"
+    )
+    trust_action.add_argument("--revoke", action="store_true", help="stop trusting the project")
+    trust.add_argument(
+        "--json", dest="as_json", action="store_true", help="with --list: one JSON object"
+    )
+    _add_config_options(trust)
+    return parser
+
+
+def config_overrides(namespace: argparse.Namespace) -> dict[str, Any]:
+    """Turn the configuration options of a parsed command line into ``overrides``.
+
+    Only options that were given appear, so everything else keeps the value of the
+    configuration files and the environment.
+    """
+    values = vars(namespace)
+    overrides: dict[str, dict[str, Any]] = {}
+
+    def put(section: str, key: str, value: object) -> None:
+        overrides.setdefault(section, {})[key] = value
+
+    if "model" in values:
+        put("provider", "model", values["model"])
+    if "provider" in values:
+        put("provider", "kind", PROVIDER_KINDS[values["provider"]])
+    if "base_url" in values:
+        put("provider", "base_url", values["base_url"])
+    if "sandbox" in values:
+        put("sandbox", "backend", values["sandbox"])
+    if "workspace" in values:
+        put("sandbox", "workspace", str(values["workspace"]))
+    if "max_steps" in values:
+        put("engine", "max_steps", values["max_steps"])
+    if values.get("no_guardrails"):
+        put("guardrails", "mode", "off")
+    return dict(overrides)
+
+
+def parse(argv: Sequence[str] | None = None) -> Invocation:
+    """Parse ``argv`` (default ``sys.argv[1:]``) into an :class:`Invocation`.
+
+    ``--help``, ``--version`` and usage errors leave through the ``SystemExit``
+    argparse raises (exit code 0, 0 and 2).
+    """
+    parser = build_parser()
+    namespace = parser.parse_args(argv)
+    values = vars(namespace)
+    group, action = values.get("group"), values.get("action")
+    prompt: str | None = values.get("prompt")
+    resume: str | None = values.get("resume")
+    continue_last = bool(values.get("continue_last"))
+    if group is None:
+        if resume is not None and continue_last:
+            parser.error("--resume and --continue cannot be combined")
+        running = prompt is not None or resume is not None or continue_last
+        command = "run" if running else "interactive"
+    else:
+        if group == "doctor":
+            command = "doctor"
+        elif group == "trust":
+            listing, revoke = bool(values.get("trust_list")), bool(values.get("revoke"))
+            command = "trust.list" if listing else "trust.revoke" if revoke else "trust.add"
+            if listing and values.get("path") is not None:
+                parser.error("--list takes no directory")
+        else:
+            command = f"{group}.{action}"
+        if command == "sessions.resume":
+            resume = values["session"]
+        elif prompt is not None or resume is not None or continue_last:
+            name = command.replace(".", " ")
+            parser.error(f"-p, --resume and --continue cannot be used with `{name}`")
+    if prompt is not None and not prompt.strip():
+        parser.error("-p needs a task (the text is empty)")
+    return Invocation(
+        command=command,
+        prompt=prompt,
+        output_format=values.get("output_format"),
+        resume=resume,
+        continue_last=continue_last,
+        workspace=values.get("workspace"),
+        trust_project=bool(values.get("trust_project")),
+        show_reasoning=True if values.get("show_reasoning") else None,
+        overrides=config_overrides(namespace),
+        session=values.get("session"),
+        at=values.get("at"),
+        all_workspaces=bool(values.get("all_workspaces")),
+        sources=bool(values.get("sources")),
+        as_json=bool(values.get("as_json")),
+        build=bool(values.get("build")),
+        replace=bool(values.get("replace")),
+        volumes=bool(values.get("volumes")),
+        path=values.get("path"),
+    )

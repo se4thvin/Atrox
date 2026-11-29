@@ -10,7 +10,9 @@ Execution backends (Docker, host) behind one ``ExecBackend`` protocol.
 * :mod:`~atrox.sandbox.compose` - ``compose_up`` / ``compose_down`` /
   ``compose_status``, the functions behind ``atrox sandbox ...``.
 * :mod:`~atrox.sandbox.lifecycle` - the container state machine.
-* :mod:`~atrox.sandbox.process` - the only place that spawns host processes.
+* :mod:`~atrox.sandbox.process` - runs host processes and captures their output.
+* :mod:`~atrox.sandbox.interactive` - a shell attached to the terminal, for
+  ``atrox sandbox shell``. These two are the only places that start host processes.
 
 The image and compose files live in the repository's ``sandbox/`` directory.
 """

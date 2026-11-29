@@ -12,6 +12,9 @@ replaced):
 4. environment variables named ``ATROX_<SECTION>__<KEY>``;
 5. the ``overrides`` mapping given to :func:`load_config` (command-line flags).
 
+:attr:`LoadedConfig.sources` says, for every setting, which of these it came from
+(``atrox config show --sources``).
+
 The project file belongs to whatever repository the user happens to open, so it is
 not trusted by default: it may tune ordinary settings (model, profile, context
 budget ...) but the keys in :data:`PROJECT_RESTRICTED_KEYS`, which could weaken safety
@@ -53,8 +56,9 @@ Example ``config.toml``::
 import os
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -70,16 +74,21 @@ __all__ = [
     "MAX_RETRIES",
     "MAX_TIMEOUT_S",
     "PROJECT_RESTRICTED_KEYS",
+    "SOURCE_DEFAULT",
     "AtroxConfig",
+    "CliConfig",
     "ContextConfig",
     "EngineConfig",
     "GuardrailsConfig",
     "IgnoredSetting",
     "LoadedConfig",
+    "McpConfig",
     "PathsConfig",
     "ProviderConfig",
     "SandboxConfig",
     "TimeoutsConfig",
+    "ToolsConfig",
+    "TracingConfig",
     "load_config",
 ]
 
@@ -101,6 +110,12 @@ MAX_RETRIES: Final[int] = 100
 MAX_OUTPUT_BYTES: Final[int] = 1024 * 1024 * 1024
 MAX_PIDS_LIMIT: Final[int] = 65_536
 MAX_CPUS: Final[float] = 1024.0
+# Tool limits: the same idea for the built-in tools.
+MAX_TOOL_LINES: Final[int] = 1_000_000
+MAX_TEXT_FILE_BYTES: Final[int] = 1024 * 1024 * 1024
+MAX_TRACE_BYTES: Final[int] = 1024 * 1024 * 1024 * 1024
+SOURCE_DEFAULT: Final[str] = "default"
+"""The :attr:`LoadedConfig.sources` label of a setting no source has set."""
 _SIZE_PATTERN: Final[str] = r"^[1-9][0-9]{0,8}[kmg]$"
 # A docker container name that is also safe as an argument (no leading dash).
 _CONTAINER_NAME_PATTERN: Final[str] = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
@@ -124,6 +139,12 @@ PROJECT_RESTRICTED_KEYS: Final[frozenset[str]] = frozenset(
         "provider.kind",
         "provider.base_url",
         "provider.api_key_env",
+        "tools.bash_default_timeout_s",
+        "tools.bash_max_timeout_s",
+        "tools.helper_timeout_s",
+        "tools.max_text_file_bytes",
+        "mcp",
+        "tracing",
         "paths",
     }
 )
@@ -392,6 +413,119 @@ class EngineConfig(_Section):
         return self
 
 
+class ToolsConfig(_Section):
+    """Bounds the built-in tools apply (``atrox.tools.ToolLimits``).
+
+    Every limit is finite and has a ceiling, so a configuration file cannot switch
+    one off with an absurd value.
+
+    Attributes:
+        bash_default_timeout_s: Timeout of a ``bash`` call that gives none.
+        bash_max_timeout_s: Largest timeout a ``bash`` call may ask for; larger
+            values are lowered to it. Must not be below
+            ``bash_default_timeout_s``.
+        helper_timeout_s: Timeout of the short helper commands the file and search
+            tools run in the sandbox.
+        read_default_lines: Lines ``read`` returns when no ``limit`` is given.
+        read_max_line_chars: Longest line ``read`` shows before cutting it.
+        max_text_file_bytes: Largest file ``read`` and ``edit`` load.
+        grep_default_limit: Result lines ``grep`` returns when no ``limit`` is given.
+        grep_max_limit: Largest ``limit`` ``grep`` accepts. Must not be below
+            ``grep_default_limit``.
+        grep_max_columns: Longest matching line ``grep`` shows before cutting it.
+        glob_limit: Most paths ``glob`` returns.
+        todo_max_items: Most items a todo list may hold.
+        todo_max_chars: Longest text of one todo item.
+        edit_failures_before_hint: Consecutive failed edits of one file after which
+            ``edit`` suggests ``write``.
+        diff_max_lines: Longest diff snippet ``edit`` returns.
+    """
+
+    bash_default_timeout_s: float = Field(
+        default=120.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False
+    )
+    bash_max_timeout_s: float = Field(default=600.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    helper_timeout_s: float = Field(default=30.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    read_default_lines: int = Field(default=2000, gt=0, le=MAX_TOOL_LINES)
+    read_max_line_chars: int = Field(default=2000, gt=0, le=MAX_TOOL_LINES)
+    max_text_file_bytes: int = Field(default=16 * 1024 * 1024, gt=0, le=MAX_TEXT_FILE_BYTES)
+    grep_default_limit: int = Field(default=100, gt=0, le=MAX_TOOL_LINES)
+    grep_max_limit: int = Field(default=1000, gt=0, le=MAX_TOOL_LINES)
+    grep_max_columns: int = Field(default=300, gt=0, le=MAX_TOOL_LINES)
+    glob_limit: int = Field(default=200, gt=0, le=MAX_TOOL_LINES)
+    todo_max_items: int = Field(default=50, gt=0, le=MAX_TOOL_LINES)
+    todo_max_chars: int = Field(default=500, gt=0, le=MAX_TOOL_LINES)
+    edit_failures_before_hint: int = Field(default=2, ge=1, le=MAX_RETRIES)
+    diff_max_lines: int = Field(default=40, gt=0, le=MAX_TOOL_LINES)
+
+    @model_validator(mode="after")
+    def _check_order(self) -> "ToolsConfig":
+        if self.bash_default_timeout_s > self.bash_max_timeout_s:
+            raise ValueError("bash_default_timeout_s must not exceed bash_max_timeout_s")
+        if self.grep_default_limit > self.grep_max_limit:
+            raise ValueError("grep_default_limit must not exceed grep_max_limit")
+        return self
+
+
+class McpConfig(_Section):
+    """Time limits of MCP server connections.
+
+    Only the limits live here; which servers exist is read by the MCP client from
+    its own files. Nothing uses this section until the MCP client is wired into
+    the composition root: the keys are fixed now so configuration files written
+    today keep working.
+
+    Attributes:
+        connect_timeout_s: Limit for starting a server, negotiating the protocol
+            and listing its tools.
+        call_timeout_s: Limit for one tool call.
+        request_timeout_s: Limit for every other request (lists, resource reads,
+            prompts).
+        shutdown_timeout_s: Limit for closing a server's session.
+        input_timeout_s: Longest wait for the user (a form, an OAuth browser step)
+            that is not counted against a request's own limit.
+    """
+
+    connect_timeout_s: float = Field(default=30.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    call_timeout_s: float = Field(default=60.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    request_timeout_s: float = Field(default=30.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    shutdown_timeout_s: float = Field(default=15.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    input_timeout_s: float = Field(default=300.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+
+
+class TracingConfig(_Section):
+    """The run tracer, which writes every session's events under ``<home>/traces``.
+
+    Attributes:
+        enabled: Whether sessions are traced at all.
+        max_bytes: Size cap of one session's event file; past it the trace is
+            marked truncated and only metrics are written.
+    """
+
+    enabled: bool = True
+    max_bytes: int = Field(default=256 * 1024 * 1024, gt=0, le=MAX_TRACE_BYTES)
+
+
+class CliConfig(_Section):
+    """Defaults of the ``atrox`` command line; flags override them.
+
+    Attributes:
+        format: Output of headless mode (``-p``): ``jsonl`` is the event stream,
+            ``text`` is for people, ``auto`` picks ``text`` on a terminal and
+            ``jsonl`` when the output is piped.
+        color: Whether ``text`` output is coloured; ``auto`` colours on a terminal
+            unless ``NO_COLOR`` is set.
+        tool_preview_lines: Lines of each tool result shown in ``text`` output
+            (0 shows none).
+        show_reasoning: Whether the model's reasoning is shown in ``text`` output.
+    """
+
+    format: Literal["auto", "jsonl", "text"] = "auto"
+    color: Literal["auto", "always", "never"] = "auto"
+    tool_preview_lines: int = Field(default=8, ge=0, le=MAX_TOOL_LINES)
+    show_reasoning: bool = False
+
+
 class GuardrailsConfig(_Section):
     """The guardrails master switch.
 
@@ -433,6 +567,10 @@ class AtroxConfig(_Section):
         sandbox: Execution sandbox settings.
         context: Context budget settings.
         engine: Agent loop limits.
+        tools: Limits of the built-in tools.
+        mcp: Time limits of MCP server connections.
+        tracing: The run tracer.
+        cli: Defaults of the command line.
         guardrails: The guardrails master switch.
         paths: File locations.
     """
@@ -441,6 +579,10 @@ class AtroxConfig(_Section):
     sandbox: SandboxConfig = SandboxConfig()
     context: ContextConfig = ContextConfig()
     engine: EngineConfig = EngineConfig()
+    tools: ToolsConfig = ToolsConfig()
+    mcp: McpConfig = McpConfig()
+    tracing: TracingConfig = TracingConfig()
+    cli: CliConfig = CliConfig()
     guardrails: GuardrailsConfig = GuardrailsConfig()
     paths: PathsConfig = Field(default_factory=PathsConfig)
 
@@ -468,19 +610,35 @@ class LoadedConfig:
         config: The validated, frozen configuration.
         ignored: Settings that were skipped, sorted by key. Empty when nothing
             was skipped.
+        sources: Where each setting's value came from: dotted key (one per leaf
+            of the configuration, e.g. ``provider.timeouts.read_s``) to a label.
+            ``default`` (:data:`SOURCE_DEFAULT`) for a value no source set,
+            the path of the user or project file, ``env ATROX_...`` for an
+            environment variable, and the ``overrides_source`` given to
+            :func:`load_config` for an override.
+        user_config: The user file that was looked for (it may not exist).
+        project_config: The project file that was looked for (it may not exist);
+            ``None`` when it is the user file.
+        project_trusted: Whether the project file was applied in full.
     """
 
     config: AtroxConfig
     ignored: tuple[IgnoredSetting, ...] = ()
+    sources: Mapping[str, str] = field(default_factory=dict)
+    user_config: Path | None = None
+    project_config: Path | None = None
+    project_trusted: bool = False
 
 
-def load_config(
+def load_config(  # noqa: PLR0913 - one keyword per source
     *,
     project_dir: Path | None = None,
     user_config: Path | None = None,
     env: Mapping[str, str] | None = None,
     overrides: Mapping[str, Any] | None = None,
     project_trusted: bool = False,
+    overrides_source: str = "override",
+    project_content: bytes | None = None,
 ) -> LoadedConfig:
     """Build the configuration from all sources (see the module docstring for order).
 
@@ -498,6 +656,14 @@ def load_config(
         project_trusted: Whether the user has trusted this project. When false (the
             default), keys in :data:`PROJECT_RESTRICTED_KEYS` found in the project
             file are skipped and listed in the result instead of applied.
+        overrides_source: Label for values that come from ``overrides`` in
+            :attr:`LoadedConfig.sources` (the command line passes its own).
+        project_content: The bytes of the project file, if the caller has read
+            them already. The file is then *not* read here. A caller that decides
+            ``project_trusted`` from the file's content (a stored hash) must pass
+            the very bytes it hashed, so that what was checked is what is applied:
+            reading the file a second time would let it be swapped in between.
+            Empty bytes stand for "no project file".
 
     Returns:
         The configuration and the settings that were skipped.
@@ -514,18 +680,32 @@ def load_config(
     project_config = project_dir / CONFIG_DIR_NAME / CONFIG_FILE_NAME
 
     merged: dict[str, Any] = {}
-    _merge(merged, _read_toml(user_config))
+    set_by: dict[str, str] = {}
+    user = _read_toml(user_config)
+    _merge(merged, user)
+    _note_sources(set_by, user, str(user_config))
     # Started in the home directory, the project file *is* the user file: it has
     # been applied above with the user's authority and is not read again.
     same_file = _same_file(user_config, project_config)
-    project = {} if same_file else _read_toml(project_config)
+    if same_file:
+        project: dict[str, Any] = {}
+    elif project_content is not None:
+        project = _parse_toml(project_content, project_config)
+    else:
+        project = _read_toml(project_config)
     dropped: list[str] = []
     if not project_trusted:
         project = _without_restricted(project, "", dropped)
     _merge(merged, project)
-    _merge(merged, _from_env(os.environ if env is None else env))
+    _note_sources(set_by, project, str(project_config))
+    names: dict[str, str] = {}
+    from_env = _from_env(os.environ if env is None else env, names)
+    _merge(merged, from_env)
+    for key in _leaves_of(from_env):
+        _note_source(set_by, key, f"env {names[key]}")
     if overrides:
         _merge(merged, overrides)
+        _note_sources(set_by, overrides, overrides_source)
 
     try:
         config = AtroxConfig.model_validate(merged)
@@ -539,7 +719,51 @@ def load_config(
         IgnoredSetting(key=key, source=str(project_config), reason=_UNTRUSTED_REASON)
         for key in sorted(dropped)
     )
-    return LoadedConfig(config=config, ignored=ignored)
+    sources = {key: _source_of(key, set_by) for key in _leaves_of(config.model_dump(mode="python"))}
+    return LoadedConfig(
+        config=config,
+        ignored=ignored,
+        sources=MappingProxyType(sources),
+        user_config=user_config,
+        project_config=None if same_file else project_config,
+        project_trusted=project_trusted,
+    )
+
+
+def _leaves_of(table: Mapping[str, Any], prefix: str = "") -> list[str]:
+    """Return the dotted keys of every non-table value in ``table``."""
+    keys: list[str] = []
+    for name, value in table.items():
+        key = f"{prefix}{name}"
+        if isinstance(value, Mapping):
+            keys.extend(_leaves_of(value, f"{key}."))
+        else:
+            keys.append(key)
+    return keys
+
+
+def _note_source(set_by: dict[str, str], key: str, source: str) -> None:
+    """Record that ``key`` was set by ``source``, replacing what it overrides."""
+    # A value replaces everything recorded below its key, and a value below a key
+    # that held a plain value takes that key over.
+    for known in [k for k in set_by if k.startswith(f"{key}.") or key.startswith(f"{k}.")]:
+        del set_by[known]
+    set_by[key] = source
+
+
+def _note_sources(set_by: dict[str, str], table: Mapping[str, Any], source: str) -> None:
+    for key in _leaves_of(table):
+        _note_source(set_by, key, source)
+
+
+def _source_of(key: str, set_by: Mapping[str, str]) -> str:
+    """Return the source of ``key``: its own, or that of the nearest key above it."""
+    parts = key.split(".")
+    for end in range(len(parts), 0, -1):
+        source = set_by.get(".".join(parts[:end]))
+        if source is not None:
+            return source
+    return SOURCE_DEFAULT
 
 
 def _same_file(first: Path, second: Path) -> bool:
@@ -587,18 +811,29 @@ def _without_restricted(
 def _read_toml(path: Path) -> dict[str, Any]:
     """Return the parsed file, or an empty dict if it does not exist."""
     try:
-        with path.open("rb") as handle:
-            return tomllib.load(handle)
+        data = path.read_bytes()
     except FileNotFoundError:
         return {}
+    except OSError as exc:
+        raise ConfigError(f"{path}: cannot read config file: {exc}") from exc
+    return _parse_toml(data, path)
+
+
+def _parse_toml(data: bytes, path: Path) -> dict[str, Any]:
+    """Parse the content of the config file at ``path`` (named in error messages)."""
+    try:
+        return tomllib.loads(data.decode("utf-8"))
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"{path}: not valid TOML: {exc}") from exc
-    except (OSError, UnicodeDecodeError) as exc:
+    except UnicodeDecodeError as exc:
         raise ConfigError(f"{path}: cannot read config file: {exc}") from exc
 
 
-def _from_env(env: Mapping[str, str]) -> dict[str, Any]:
-    """Turn ``ATROX_<SECTION>__<KEY>`` variables into a nested mapping."""
+def _from_env(env: Mapping[str, str], names: dict[str, str] | None = None) -> dict[str, Any]:
+    """Turn ``ATROX_<SECTION>__<KEY>`` variables into a nested mapping.
+
+    If ``names`` is given, it receives the variable name behind each dotted key.
+    """
     result: dict[str, Any] = {}
     # Sorted, so a parent (A__B) is always seen before its children (A__B__C).
     for name in sorted(env):
@@ -617,6 +852,8 @@ def _from_env(env: Mapping[str, str]) -> dict[str, Any]:
                 raise ConfigError(f"environment variable {name}: conflicts with another variable")
             node = child
         node[keys[-1]] = env[name]
+        if names is not None:
+            names[".".join(keys)] = name
     return result
 
 

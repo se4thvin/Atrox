@@ -1,30 +1,48 @@
 """The ``atrox`` console entry point.
 
-Placeholder for the real CLI: it only understands ``--version`` and ``--help``.
+``main`` parses the command line and hands over to the command. The parser needs
+nothing but the standard library; the commands, and with them the rest of ATROX
+(pydantic models, the HTTP client), are imported only when one actually runs, so
+``atrox --help`` and usage errors answer at once.
+
+This package is the one place that writes to standard output and standard error
+(through :class:`~atrox.cli.console.Console`); everything below it emits events.
 """
 
-import argparse
+import asyncio
+import sys
 from collections.abc import Sequence
+from typing import TYPE_CHECKING, Final
 
-from atrox import __version__
+from atrox.cli.args import Invocation, parse
 
+if TYPE_CHECKING:
+    from atrox.cli.console import Console
+    from atrox.cli.runtime import Runtime
 
-def build_parser() -> argparse.ArgumentParser:
-    """Build the top-level argument parser for the ``atrox`` command."""
-    parser = argparse.ArgumentParser(
-        prog="atrox",
-        description="ATROX: a local-LLM-first agent harness for the terminal.",
-    )
-    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    return parser
+__all__ = ["INTERACTIVE_MESSAGE", "main", "run"]
+
+INTERACTIVE_MESSAGE: Final[str] = """\
+The interactive terminal UI arrives with milestone M5.
+Until then, run a task headless:
+
+  atrox -p "create hello.py that prints hello, run it, and tell me the output"
+
+`atrox --help` lists everything else; `atrox doctor` checks your setup.
+"""
+
+_EXIT_OK: Final[int] = 0
+_EXIT_INTERNAL: Final[int] = 1
+_EXIT_USAGE: Final[int] = 2
+_EXIT_INTERRUPTED: Final[int] = 130
+_DEBUG_VARIABLE: Final[str] = "ATROX_DEBUG"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the ``atrox`` command and return its process exit code.
 
     ``--version``, ``--help`` and usage errors leave through the ``SystemExit`` that
-    argparse raises. With no arguments there is nothing to run yet, so the help text
-    is shown.
+    argparse raises.
 
     Args:
         argv: Arguments without the program name. Defaults to ``sys.argv[1:]``.
@@ -32,7 +50,65 @@ def main(argv: Sequence[str] | None = None) -> int:
     Returns:
         The process exit code.
     """
-    parser = build_parser()
-    parser.parse_args(argv)
-    parser.print_help()
-    return 0
+    invocation = parse(argv)
+    # Imported late: see the module docstring.
+    from atrox.cli.console import system_console  # noqa: PLC0415
+    from atrox.cli.runtime import Runtime  # noqa: PLC0415
+
+    return run(invocation, Runtime(), system_console())
+
+
+def run(invocation: Invocation, runtime: "Runtime", console: "Console") -> int:
+    """Run a parsed command with the given runtime and console (the testable core).
+
+    This is the process boundary: an exception no command handled is reported in
+    one line (the traceback with ``ATROX_DEBUG=1``) and becomes exit code 1.
+    """
+    try:
+        return _dispatch(invocation, runtime, console)
+    except KeyboardInterrupt:
+        console.err("atrox: interrupted")
+        return _EXIT_INTERRUPTED
+    except Exception as exc:
+        if runtime.env.get(_DEBUG_VARIABLE):
+            raise
+        console.error(
+            f"internal error: {type(exc).__name__}: {exc} "
+            f"(set {_DEBUG_VARIABLE}=1 for the traceback)"
+        )
+        return _EXIT_INTERNAL
+
+
+def _dispatch(  # noqa: PLR0911 - one return per command
+    invocation: Invocation, runtime: "Runtime", console: "Console"
+) -> int:
+    from atrox.cli import commands  # noqa: PLC0415
+    from atrox.cli.headless import run_headless  # noqa: PLC0415
+
+    command = invocation.command
+    if command == "interactive":
+        # The TUI (issue #24) replaces this branch.
+        if console.stdout_is_terminal:
+            console.out(INTERACTIVE_MESSAGE)
+            return _EXIT_OK
+        console.error("nothing to do: give a task with -p (see `atrox --help`)")
+        return _EXIT_USAGE
+    if command in ("run", "sessions.resume"):
+        return asyncio.run(run_headless(invocation, runtime, console))
+    if command == "sessions.list":
+        return commands.sessions_list(invocation, runtime, console)
+    if command == "sessions.show":
+        return commands.sessions_show(invocation, runtime, console)
+    if command == "sessions.fork":
+        return commands.sessions_fork(invocation, runtime, console)
+    if command == "config.show":
+        return commands.config_show(invocation, runtime, console)
+    if command == "doctor":
+        return asyncio.run(commands.doctor(invocation, runtime, console))
+    if command.startswith("trust."):
+        return commands.trust_command(invocation, runtime, console)
+    return asyncio.run(commands.sandbox_command(invocation, runtime, console))
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())
