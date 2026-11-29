@@ -57,6 +57,12 @@ If the log is found *shorter* than its head says (tampering), appending continue
 from the head's ``seq`` and ``hash``, so the gap stays visible in the chain forever,
 and an ``audit.recovery`` record of kind ``truncated`` marks the spot.
 
+If there are records but no head file, appending also continues (the log is always
+on) and writes an ``audit.recovery`` record of kind ``head_missing``. ``verify``
+treats that record as an error forever, because cutting the log and deleting the
+head would otherwise look like a clean log after the next append. The one
+exception is a log with a single record: a crash during the very first append.
+
 These calls block (file locking, ``fsync``; about a millisecond on an SSD). From
 async code call them through ``asyncio.to_thread``.
 """
@@ -110,6 +116,8 @@ ARCHIVE_ACTION: Final[str] = "audit.archive"
 """``action`` of the record that links a live log to its archived segments."""
 
 _HEAD_NAME: Final[str] = "head.json"
+# Seq of the recovery record after a crash in the very first append (one record, no head).
+_FIRST_APPEND_RECOVERY_SEQ: Final[int] = 2
 _ARCHIVE_DIR: Final[str] = "archive"
 _LOCK_NAME: Final[str] = "lock"
 _SEGMENT_RE: Final[re.Pattern[str]] = re.compile(r"^audit-(\d{6,})\.jsonl$")
@@ -173,7 +181,9 @@ class IssueKind(StrEnum):
     TRUNCATED = "truncated"
     """The log ends before the record the head file names: its tail was cut off."""
     HEAD_MISSING = "head_missing"
-    """There are records but no readable head file."""
+    """There are records but no readable head file, or the log once continued
+    without one (permanent: a crash cannot remove the head of a log that holds more
+    than one record)."""
     HEAD_MISMATCH = "head_mismatch"
     """The head file disagrees with the record it names."""
     TORN_TAIL = "torn_tail"
@@ -189,8 +199,8 @@ class IssueKind(StrEnum):
     the archived segments before it are not in ``archive/``, so only the live part
     was checked."""
     RECOVERY_RECORD = "recovery_record"
-    """Note, not an error by itself: the log contains an ``audit.recovery`` record of
-    another kind (it once found its head file missing, or itself truncated)."""
+    """Note, not an error: the log contains an ``audit.recovery`` record for
+    damage a crash can cause (the first append of a new log lost its head file)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -787,18 +797,48 @@ class _Verifier:
         if self._head is not None and record.seq == self._head.seq:
             self._hash_at_head = record.hash
         if record.action == RECOVERY_ACTION and record.details.get("kind") != "torn_tail":
+            self._recovery_record(record, file, number)
+        self._count += 1
+        self._expected = record.seq + 1
+        self._prev = record.hash
+
+    def _recovery_record(self, record: AuditRecord, file: str, number: int) -> None:
+        """Judge a record in which the log noted that it found itself damaged.
+
+        The head file is replaced atomically, so a crash can leave a log without a
+        head only during the very first append, when the log holds one record. A
+        missing head with more records than that, or a log shorter than its head,
+        is not crash damage: someone removed data. The append that found it kept
+        the log going, but it stays an error for good.
+        """
+        kind = record.details.get("kind")
+        if kind == "head_missing" and record.seq > _FIRST_APPEND_RECOVERY_SEQ:
+            self._issue(
+                IssueKind.HEAD_MISSING,
+                f"the head file was missing when record {record.seq} was appended; records "
+                "before it may have been removed",
+                file,
+                number,
+                record.seq,
+            )
+        elif kind == "truncated":
+            self._issue(
+                IssueKind.TRUNCATED,
+                f"the log was shorter than its head file when record {record.seq} was appended",
+                file,
+                number,
+                record.seq,
+            )
+        else:
             self._notes.append(
                 AuditIssue(
                     IssueKind.RECOVERY_RECORD,
-                    f"the log recorded damage of kind {record.details.get('kind')!r} here",
+                    f"the log recorded damage of kind {kind!r} here",
                     file,
                     number,
                     record.seq,
                 )
             )
-        self._count += 1
-        self._expected = record.seq + 1
-        self._prev = record.hash
 
     def _flush_bad(self, following: AuditRecord | None) -> None:
         """Classify the malformed lines seen since the last record."""

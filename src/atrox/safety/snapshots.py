@@ -13,25 +13,43 @@ and ``GIT_INDEX_FILE`` pointing there: the user's ``.git`` (if the workspace is 
 repository) and its index are never opened. The workspace is a host directory (the
 container only bind-mounts it), so all of this runs on the host.
 
-**What a snapshot is.** ``git status`` (one walk of the tree, answered mostly from
-the shadow index's stat cache and the untracked cache), ``git add -A`` only if
-something changed, then ``write-tree`` and ``commit-tree``. Each snapshot is a
-parentless commit under its own ref, ``refs/atrox/snapshots/<id>``, with its
-metadata (session, turn, tool call, reason) as canonical JSON in the commit message.
-Unchanged files cost a ``stat`` and no I/O; identical content is stored once.
+**What a snapshot is.** ``git ls-files`` lists what changed (one walk of the tree
+against the shadow index's stat cache), ``git update-index`` stages exactly those
+paths, then ``write-tree`` and ``commit-tree``. Each snapshot is a parentless commit
+under its own ref, ``refs/atrox/snapshots/<id>``, with its metadata (session, turn,
+tool call, reason) as canonical JSON in the commit message. Unchanged files cost a
+``stat`` and no I/O; identical content is stored once.
 
-**What is captured.** Every file git would track: the workspace's ``.gitignore``
-files are respected, plus the store's own excludes (``.agent/logs/`` by default) and
-files larger than ``max_file_bytes``. ``.git`` directories are never captured, but
-the *files* of nested repositories and submodules are (git alone would record only a
-commit pointer). Content is stored byte for byte: line-ending conversion, filters
-and ``ident`` are switched off whatever ``.gitattributes`` says. Symbolic links are
-stored as links and never followed. Of the permission bits, git keeps the executable
-bit (POSIX). Anything excluded is neither saved nor touched by a restore.
+**What is captured.** Every file in the workspace except what the *store's own*
+exclude list names (``node_modules/``, ``.venv/``, ``__pycache__/`` and
+``.agent/logs/`` by default) and files larger than ``max_file_bytes``. The exclude
+list comes from the user's configuration only. Nothing inside the workspace can
+change it: ``.gitignore`` files are deliberately **not** honoured, because the agent
+can write them, and because ignored files (``.env``, local databases) are exactly
+the ones the user's own git cannot bring back. ``.git`` directories are never
+captured, but the *files* of nested repositories and submodules are (git alone would
+record only a commit pointer). Content is stored byte for byte: line-ending
+conversion, filters and ``ident`` are switched off whatever ``.gitattributes`` says.
+Of the permission bits, git keeps the executable bit (POSIX). Anything excluded is
+neither saved nor touched by a restore.
+
+**Links.** Nothing is ever read, written or deleted *through* a link. Every snapshot
+first finds the links in the workspace: symbolic links, and on Windows also
+junctions and volume mount points, which git itself would walk like ordinary
+directories. Paths beneath a link are never staged, and index entries left beneath
+a path that has become a link are dropped. On POSIX a symbolic link is stored as a
+link (its target text). On Windows links are left out of snapshots altogether,
+since git cannot recreate them reliably there. A restore is refused, with or
+without ``force``, if any path it would change lies beneath a link: remove the link
+and retry.
+
+On file systems that fold case (Windows, default macOS), renaming a file only by
+case is not seen as a change.
 
 **Restore** first snapshots the current state (so a restore can itself be undone),
 then moves the tracked files to the target with git's checkout rules: it refuses to
-overwrite a file that is in the way but in no snapshot, instead of destroying it.
+overwrite a file that is in the way but in no snapshot, instead of destroying it
+(``force`` overrides that, for restores a person asked for).
 
 **Undo** is a cursor over the *step* snapshots. Each snapshot taken before a write
 step is an undo target; undoing restores it and steps the cursor back, a new write
@@ -42,7 +60,7 @@ one workspace take turns. A git process killed by a timeout or a crash can leave
 ``index.lock`` behind; since the store lock is held whenever git runs, such a file is
 stale by definition and is removed when the lock is next taken.
 
-Needs git 2.32 or newer on the host.
+Needs git 2.32 or newer on the host (2.37 or newer for fast bulk adds).
 """
 
 import asyncio
@@ -52,6 +70,7 @@ import json
 import os
 import re
 import stat
+import sys
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -72,9 +91,10 @@ from atrox.core.ids import IdGenerator, SessionId, ToolCallId, TurnId
 from atrox.core.serialization import canonical_json
 from atrox.safety._git import Git, decode_path, encode_path, stderr_text
 from atrox.safety._lock import LOCK_POLL_S, FileLock
-from atrox.sandbox.process import ProcessResult, ProcessRunner
+from atrox.sandbox.process import ProcessRunner
 
 __all__ = [
+    "DEFAULT_EXCLUDES",
     "FileChange",
     "GcReport",
     "RestoreResult",
@@ -104,8 +124,21 @@ _MAX_NESTING: Final[int] = 32
 _MAX_WARNING_CHARS: Final[int] = 2000
 _KIB: Final[int] = 1024
 _MAX_LISTED: Final[int] = 5
-# From this many changed paths on, `git add` writes one pack instead of loose objects.
+# From this many changed paths on, blobs go into one pack instead of loose objects.
 _BULK_ADD_PATHS: Final[int] = 256
+# `git update-index` keeps one pack open across a whole run from this version on.
+_BULK_GIT_VERSION: Final[tuple[int, int]] = (2, 37)
+# Unreadable files tolerated (and reported as warnings) in one snapshot.
+_MAX_UNREADABLE: Final[int] = 50
+_LS_FILES_CHUNK: Final[int] = 200
+_UNPROCESSED: Final[str] = "fatal: Unable to process path "
+DEFAULT_EXCLUDES: Final[tuple[str, ...]] = (
+    "node_modules/",
+    ".venv/",
+    "__pycache__/",
+    ".agent/logs/",
+)
+"""What snapshots leave out unless the user's configuration says otherwise."""
 _CONFIG_MARK: Final[str] = "# --- managed by atrox: do not edit below ---"
 # The work tree's own .gitattributes must not change what is stored or restored.
 _ATTRIBUTES: Final[str] = "* -text -eol -filter -ident -working-tree-encoding\n"
@@ -278,9 +311,11 @@ class SnapshotOptions:
     Attributes:
         max_file_bytes: Files larger than this are left out of snapshots (and left
             alone by restores). ``None`` captures files of any size.
-        excludes: Extra ignore patterns, in ``.gitignore`` syntax, relative to the
-            workspace root. Add ``node_modules/`` here to skip dependencies that the
-            project itself does not ignore.
+        excludes: The complete list of patterns snapshots leave out, in
+            ``.gitignore`` syntax, relative to the workspace root. This is the only
+            ignore list there is: the composition root must fill it from *user-level*
+            configuration, never from a project file or anything else inside the
+            workspace, or the agent could decide what undo covers.
         git_executable: The git program.
         git_timeout_s: Deadline of one git call.
         bulk_timeout_s: Deadline of the calls that scale with the amount of data:
@@ -291,7 +326,7 @@ class SnapshotOptions:
     """
 
     max_file_bytes: int | None = 50 * 1024 * 1024
-    excludes: tuple[str, ...] = (".agent/logs/",)
+    excludes: tuple[str, ...] = DEFAULT_EXCLUDES
     git_executable: str = "git"
     git_timeout_s: float = 120.0
     bulk_timeout_s: float = 900.0
@@ -300,8 +335,10 @@ class SnapshotOptions:
 
 
 @dataclass(frozen=True, slots=True)
-class _StatusEntry:
-    code: str
+class _Change:
+    """One line of ``git ls-files -t``: ``?`` untracked, ``C`` changed, ``R`` removed."""
+
+    tag: str
     path: str
 
 
@@ -665,7 +702,6 @@ class SnapshotStore:
         text = config.read_text(encoding="utf-8").split(_CONFIG_MARK)[0].rstrip("\n")
         atomic_write_text(config, f"{text}\n{_CONFIG_MARK}\n{self._config_text()}")
         atomic_write_text(self._git_dir / "info" / "attributes", _ATTRIBUTES)
-        self._write_excludes(())
         blob = await self._git.run("hash-object", "-w", "--stdin")
         atomic_write_text(
             marker,
@@ -690,7 +726,6 @@ class SnapshotStore:
             "\tlongPaths = true",
             "\tfscache = true",
             "\tpreloadIndex = true",
-            "\tuntrackedCache = true",
             "\tfsmonitor = false",
             f"\thooksPath = {_config_quote(self._store / 'no-hooks')}",
             f"\texcludesFile = {empty}",
@@ -712,19 +747,39 @@ class SnapshotStore:
         ]
         return "\n".join(lines) + "\n"
 
-    def _write_excludes(self, oversize: Iterable[str]) -> None:
-        lines = ["# managed by atrox", *self._options.excludes]
-        lines += [_literal_pattern(path) for path in sorted(oversize) if "\n" not in path]
-        atomic_write_text(self._git_dir / "info" / "exclude", "\n".join(lines) + "\n")
+    def _sync_excludes(self, oversize: Iterable[str], links: Iterable[str]) -> bool:
+        """Write the store's exclude file if its content changed; say whether it did.
 
-    def _read_oversize(self) -> tuple[str, ...]:
+        The file holds the configured patterns plus one exact pattern per file over
+        the size limit and (on Windows) per link. It is passed to git explicitly;
+        git's standard ignore sources, the workspace's ``.gitignore`` files among
+        them, are never consulted.
+        """
+        exact = sorted({*oversize, *(links if os.name == "nt" else ())})
+        lines = ["# managed by atrox", *self._options.excludes]
+        lines += [_literal_pattern(path) for path in exact if "\n" not in path]
+        wanted = "\n".join(lines) + "\n"
+        target = self._store / "excludes"
         try:
-            data = json.loads((self._store / "oversize.json").read_text(encoding="utf-8"))
+            if target.read_text(encoding="utf-8") == wanted:
+                return False
+        except (OSError, ValueError):
+            pass
+        atomic_write_text(target, wanted)
+        return True
+
+    def _read_list(self, name: str) -> tuple[str, ...]:
+        """Read one of the store's JSON lists of paths (empty if missing)."""
+        try:
+            data = json.loads((self._store / name).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return ()
         if not isinstance(data, list):
             return ()
         return tuple(item for item in data if isinstance(item, str))
+
+    def _write_list(self, name: str, paths: Iterable[str]) -> None:
+        atomic_write_text(self._store / name, canonical_json(sorted(paths)) + "\n")
 
     def _empty_blob(self) -> str:
         data = json.loads((self._store / "store.json").read_text(encoding="utf-8"))
@@ -732,15 +787,26 @@ class SnapshotStore:
 
     # --- taking a snapshot -----------------------------------------------------------
 
-    async def _status(self) -> tuple[_StatusEntry, ...]:
+    async def _changes(self) -> tuple[_Change, ...]:
+        """List untracked, changed and removed paths, by the store's excludes only."""
         result = await self._git.run(
-            "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"
+            "ls-files",
+            "-z",
+            "-t",
+            "--others",
+            "--modified",
+            "--deleted",
+            f"--exclude-from={self._store / 'excludes'}",
         )
-        entries: list[_StatusEntry] = []
+        seen: set[str] = set()
+        changes: list[_Change] = []
         for item in result.stdout.split(b"\0"):
-            if len(item) > len("XY "):
-                entries.append(_StatusEntry(item[:2].decode("ascii"), decode_path(item[3:])))
-        return tuple(entries)
+            tag, _, raw = item.partition(b" ")
+            name = decode_path(raw)
+            if raw and name not in seen:
+                seen.add(name)
+                changes.append(_Change(tag.decode("ascii", "replace"), name))
+        return tuple(changes)
 
     async def _take(
         self,
@@ -750,19 +816,48 @@ class SnapshotStore:
         restored_to: SnapshotId | None,
     ) -> _Taken:
         """Snapshot the work tree; the caller holds the lock."""
-        entries = await self._seed_nested_repositories(await self._status())
-        changed = [entry for entry in entries if not entry.path.endswith(("/", "/" + _SEED_NAME))]
-        excludes_changed = await self._apply_size_limit(changed)
-        dirty = excludes_changed or bool(entries)
+        links = await asyncio.to_thread(
+            _find_links, self._workspace, _prunable_names(self._options.excludes)
+        )
+        oversize = frozenset(self._read_list("oversize.json"))
+        self._sync_excludes(oversize, links)
+        changes = await self._seed_nested_repositories(await self._changes())
+        now_oversize = await self._oversize(changes, oversize)
+        if now_oversize != oversize:
+            self._write_list("oversize.json", now_oversize)
+            if self._sync_excludes(now_oversize, links):
+                # A file that shrank below the limit is only listed with the new excludes.
+                changes = await self._changes()
 
-        warnings: tuple[str, ...] = ()
-        tree = "HEAD^{tree}"
-        if dirty:
-            added = await self._add(bulk=len(entries) >= _BULK_ADD_PATHS)
-            if added.exit_code != 0:
-                warnings = (stderr_text(added)[-_MAX_WARNING_CHARS:] or "git add failed",)
-            tree = (await self._git.run("write-tree")).stdout.decode("ascii").strip()
+        link_set = frozenset(links)
+        known_links = self._read_list("links.json")
+        beneath = [change.path for change in changes if _beneath_link(change.path, link_set)]
+        dropped = [c.path for c in changes if c.tag != "?" and c.path in now_oversize]
+        if links and (beneath or tuple(links) != known_links):
+            dropped += await self._tracked_at_links(links)
+        if dropped:
+            await self._git.run(
+                "update-index",
+                "--force-remove",
+                "-z",
+                "--stdin",
+                stdin=b"".join(encode_path(path) + b"\0" for path in dropped),
+            )
+        if tuple(links) != known_links:
+            self._write_list("links.json", links)
 
+        skip = {*beneath, *dropped, *now_oversize}
+        # Tracked paths first: a file that became a directory (or the reverse) has to
+        # leave the index before the paths that take its place are added.
+        stage = [
+            c.path
+            for c in sorted(changes, key=lambda change: change.tag == "?")
+            if c.path not in skip and not c.path.endswith("/")
+        ]
+        warnings = await self._stage(stage) if stage else ()
+        tree = (await self._git.run("write-tree")).stdout.decode("ascii").strip()
+
+        counted = {*stage, *dropped}
         snapshot_id = SnapshotId(f"snap_{self._ids.ulid()}")
         now = self._clock.now()
         record: dict[str, Any] = {
@@ -775,75 +870,111 @@ class SnapshotStore:
             "turn_id": meta.turn_id,
             "tool_call_id": meta.tool_call_id,
             "restored_to": restored_to,
-            "changes": len(changed),
+            "changes": sum(1 for name in counted if not name.endswith("/" + _SEED_NAME)),
             "warnings": list(warnings),
             "extra": dict(meta.extra),
         }
         message = f"atrox snapshot {snapshot_id}\n\n{canonical_json(record)}\n"
         stamp = f"@{int(now.timestamp())} +0000"
-        dates = {"GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp}
         made = await self._git.run(
-            "commit-tree", tree, stdin=message.encode("utf-8"), env=dates, check=dirty
+            "commit-tree",
+            tree,
+            stdin=message.encode("utf-8"),
+            env={"GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp},
         )
-        if made.exit_code != 0:
-            # Nothing changed but there is no earlier snapshot to share a tree with.
-            tree = (await self._git.run("write-tree")).stdout.decode("ascii").strip()
-            made = await self._git.run(
-                "commit-tree", tree, stdin=message.encode("utf-8"), env=dates
-            )
         commit = made.stdout.decode("ascii").strip()
         await self._git.run(
             "update-ref",
             "--stdin",
-            stdin=f"create {_SNAPSHOT_REFS}{snapshot_id} {commit}\nupdate HEAD {commit}\n".encode(),
+            stdin=f"create {_SNAPSHOT_REFS}{snapshot_id} {commit}\n".encode(),
         )
         return _Taken(snapshot_id, commit)
 
-    async def _add(self, *, bulk: bool) -> ProcessResult:
-        """Stage every change in the work tree (``git add -A``).
+    async def _stage(self, paths: Sequence[str]) -> tuple[str, ...]:
+        """Bring the index entries of ``paths`` in line with the work tree.
+
+        ``git update-index`` takes the exact list of paths, so no ignore rule of any
+        kind is involved. It stops at the first file it cannot read; that file is
+        then left out (and reported as a warning) and the rest is staged again.
 
         Git normally writes one loose object file per new blob, which is slow for
         thousands of files (minutes on Windows). For a bulk add, blobs are streamed
         into a single pack instead: git does that for files above
-        ``core.bigFileThreshold``, so the threshold is lowered for this one call. It
-        is not lowered in general, because each such add makes a pack of its own and
-        many tiny packs would slow every later lookup until the next ``gc``.
+        ``core.bigFileThreshold``, so the threshold is lowered for this one call
+        (where git keeps one pack open for the whole run). It is not lowered in
+        general, because each such call makes a pack of its own and many tiny packs
+        would slow every later lookup until the next ``gc``.
+
+        Returns:
+            One warning per file that could not be read.
+
+        Raises:
+            SnapshotError: If git fails for any other reason, or too many files are
+                unreadable.
         """
-        if not bulk:
-            return await self._git.run("add", "-A", "--ignore-errors", "--", ".", check=False)
-        return await self._git.run(
-            "add",
-            "-A",
-            "--ignore-errors",
-            "--",
-            ".",
-            check=False,
-            timeout_s=self._options.bulk_timeout_s,
-            env={
-                "GIT_CONFIG_COUNT": "1",
-                "GIT_CONFIG_KEY_0": "core.bigFileThreshold",
-                "GIT_CONFIG_VALUE_0": "1",
-            },
+        bulk = len(paths) >= _BULK_ADD_PATHS and await self._bulk_capable()
+        remaining = list(paths)
+        warnings: list[str] = []
+        while True:
+            result = await self._git.run(
+                "update-index",
+                "--add",
+                "--remove",
+                "-z",
+                "--stdin",
+                stdin=b"".join(encode_path(path) + b"\0" for path in remaining),
+                check=False,
+                timeout_s=self._options.bulk_timeout_s if bulk else None,
+                env={
+                    "GIT_CONFIG_COUNT": "1",
+                    "GIT_CONFIG_KEY_0": "core.bigFileThreshold",
+                    "GIT_CONFIG_VALUE_0": "1",
+                }
+                if bulk
+                else None,
+            )
+            if result.exit_code == 0:
+                return tuple(warnings)
+            message = stderr_text(result)
+            failed = next(
+                (
+                    line.removeprefix(_UNPROCESSED)
+                    for line in reversed(message.splitlines())
+                    if line.startswith(_UNPROCESSED)
+                ),
+                None,
+            )
+            if failed not in remaining or len(warnings) >= _MAX_UNREADABLE:
+                raise SnapshotError(
+                    f"git update-index failed with status {result.exit_code}: {message}"
+                )
+            remaining.remove(failed)
+            warnings.append(f"not captured: {failed}: {message[-_MAX_WARNING_CHARS:]}")
+
+    async def _bulk_capable(self) -> bool:
+        """True if this git keeps one pack open across an ``update-index`` run."""
+        result = await self._git.run("version")
+        match = re.search(rb"(\d+)\.(\d+)", result.stdout)
+        return match is not None and (int(match.group(1)), int(match.group(2))) >= (
+            _BULK_GIT_VERSION
         )
 
-    async def _seed_nested_repositories(
-        self, entries: tuple[_StatusEntry, ...]
-    ) -> tuple[_StatusEntry, ...]:
+    async def _seed_nested_repositories(self, changes: tuple[_Change, ...]) -> tuple[_Change, ...]:
         """Make git treat nested repositories as plain directories.
 
-        ``git add`` records a directory that has its own ``.git`` as a pointer to
-        that repository's commit, not as files (and fails if it has no commit). It
-        only does so while the index has nothing under the directory, so each nested
-        repository gets one placeholder index entry; the ``add -A`` that follows
-        then walks it like any directory and drops the placeholder again. Status
-        reports such a directory as an untracked path ending in ``/``.
+        Git does not look inside a directory that has its own ``.git``: it lists it
+        as one untracked path ending in ``/``. It only does so while the index has
+        nothing under the directory, so each nested repository gets one placeholder
+        index entry and is then listed file by file like any directory. The
+        placeholder names no real file, shows up as removed, and is dropped again
+        when the changes are staged.
         """
         seeded: set[str] = set()
         for _ in range(_MAX_NESTING):
             nested = [
-                entry.path
-                for entry in entries
-                if entry.code == "??" and entry.path.endswith("/") and entry.path not in seeded
+                change.path
+                for change in changes
+                if change.tag == "?" and change.path.endswith("/") and change.path not in seeded
             ]
             if not nested:
                 break
@@ -854,35 +985,34 @@ class SnapshotStore:
             )
             await self._git.run("update-index", "--add", "-z", "--index-info", stdin=lines)
             seeded.update(nested)
-            entries = await self._status()
-        return entries
+            changes = await self._changes()
+        return changes
 
-    async def _apply_size_limit(self, changed: Sequence[_StatusEntry]) -> bool:
-        """Exclude files over the size limit; return whether the excludes changed."""
+    async def _oversize(
+        self, changes: Sequence[_Change], previous: frozenset[str]
+    ) -> frozenset[str]:
+        """Return the files over the size limit among the changes and the known ones."""
         limit = self._options.max_file_bytes
-        previous = self._read_oversize()
-        if limit is None and not previous:
-            return False
-        candidates = [entry.path for entry in changed if not entry.path.endswith("/")]
-        oversize = (
-            await asyncio.to_thread(_oversize, self._workspace, [*candidates, *previous], limit)
-            if limit is not None
-            else frozenset[str]()
-        )
-        tracked = [e.path for e in changed if e.path in oversize and e.code != "??"]
-        if tracked:
-            await self._git.run(
-                "update-index",
-                "--force-remove",
-                "-z",
-                "--stdin",
-                stdin=b"".join(encode_path(path) + b"\0" for path in tracked),
-            )
-        if oversize == frozenset(previous):
-            return False
-        self._write_excludes(oversize)
-        atomic_write_text(self._store / "oversize.json", canonical_json(sorted(oversize)) + "\n")
-        return True
+        if limit is None:
+            return frozenset()
+        candidates = [change.path for change in changes if not change.path.endswith("/")]
+        return await asyncio.to_thread(_oversize, self._workspace, [*candidates, *previous], limit)
+
+    async def _tracked_at_links(self, links: Sequence[str]) -> tuple[str, ...]:
+        """Return the index entries that lie beneath a link (and, on Windows, at one).
+
+        They are left over from before the path became a link. Keeping them would
+        make git read, and a later restore delete, files *through* the link.
+        """
+        found: list[str] = []
+        for start in range(0, len(links), _LS_FILES_CHUNK):
+            chunk = links[start : start + _LS_FILES_CHUNK]
+            specs = [f"{link}/" for link in chunk]
+            if os.name == "nt":
+                specs += chunk
+            result = await self._git.run("ls-files", "-z", "--", *specs)
+            found += [decode_path(item) for item in result.stdout.split(b"\0") if item]
+        return tuple(found)
 
     # --- reading the history ---------------------------------------------------------
 
@@ -954,10 +1084,7 @@ class SnapshotStore:
                     target.commit,
                     timeout_s=self._options.bulk_timeout_s,
                 )
-                done = (
-                    f"update HEAD {target.commit}\n"
-                    f"create {_APPLIED_REFS}{before.id} {before.commit}\n"
-                )
+                done = f"create {_APPLIED_REFS}{before.id} {before.commit}\n"
                 await self._git.run("update-ref", "--stdin", stdin=done.encode("ascii"))
             else:
                 await self._git.run(
@@ -980,37 +1107,136 @@ class SnapshotStore:
     async def _clear_the_way(
         self, before: _Taken, target: Snapshot, paths: Sequence[str] | None, *, force: bool
     ) -> None:
-        """Fail if the restore would write over a file that no snapshot holds.
+        """Fail if the restore would go through a link or over an unsaved file.
 
-        A path the target has and ``before`` (the state just captured) has not must
-        not exist in the workspace. If it does, it is a file snapshots leave out
-        (ignored, excluded or over the size limit) and overwriting it could not be
-        undone. With ``force`` such files are deleted instead, so that the restore
-        behaves the same on every git version.
+        Two checks on the paths that differ between ``before`` (the state just
+        captured) and the target:
+
+        * No changed path may lie beneath a link (symbolic link, junction, mount
+          point). Git would create or delete files through it, outside the
+          workspace. This is refused even with ``force``.
+        * A path the target has and ``before`` has not must not exist in the
+          workspace. If it does, it is a file snapshots leave out (excluded or over
+          the size limit) and overwriting it could not be undone. With ``force``
+          such files are deleted first, so the restore behaves the same on every
+          git version.
         """
-        added = await self._git.run(
+        listed = await self._git.run(
             "diff-tree",
             "-r",
             "-z",
             "--no-renames",
-            "--name-only",
-            "--diff-filter=A",
+            "--name-status",
             before.commit,
             target.commit,
             "--",
             *(paths if paths is not None else ()),
         )
-        names = [decode_path(item) for item in added.stdout.split(b"\0") if item]
-        blocked = await asyncio.to_thread(_existing, self._workspace, names)
+        fields = [decode_path(item) for item in listed.stdout.split(b"\0") if item]
+        changed = list(zip(fields[0::2], fields[1::2], strict=False))
+        through = await asyncio.to_thread(
+            _link_ancestors, self._workspace, [name for _, name in changed]
+        )
+        if through:
+            raise SnapshotError(
+                f"would change files beneath a link ({_shown(through)}); nothing is written "
+                "or deleted through links: remove the link and retry"
+            )
+        added = [name for status, name in changed if status == "A"]
+        leaving = frozenset(name for status, name in changed if status == "D")
+        blocked = await asyncio.to_thread(_unsaved, self._workspace, added, leaving)
         if blocked and force:
             await asyncio.to_thread(_remove_files, self._workspace, blocked)
         elif blocked:
-            shown = ", ".join(blocked[:_MAX_LISTED])
-            more = f" and {len(blocked) - _MAX_LISTED} more" if len(blocked) > _MAX_LISTED else ""
             raise SnapshotError(
-                f"would overwrite files that are in no snapshot ({shown}{more}); "
+                f"would overwrite files that are in no snapshot ({_shown(blocked)}); "
                 "move them away and retry"
             )
+
+
+def _shown(paths: Sequence[str]) -> str:
+    """Name the first few of ``paths`` for an error message."""
+    more = f" and {len(paths) - _MAX_LISTED} more" if len(paths) > _MAX_LISTED else ""
+    return ", ".join(paths[:_MAX_LISTED]) + more
+
+
+def _is_link(info: os.stat_result) -> bool:
+    """True for a symbolic link and, on Windows, a junction or volume mount point.
+
+    ``info`` must come from ``lstat`` (or ``DirEntry.stat(follow_symlinks=False)``).
+    Other reparse points (cloud placeholders, deduplicated files) are ordinary files
+    to every program and are not links.
+    """
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    if sys.platform == "win32":
+        return bool(info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT) and (
+            info.st_reparse_tag in (stat.IO_REPARSE_TAG_SYMLINK, stat.IO_REPARSE_TAG_MOUNT_POINT)
+        )
+    else:
+        return False
+
+
+def _find_links(workspace: Path, prune: frozenset[str]) -> list[str]:
+    """Return every link in the workspace, sorted, without ever entering one.
+
+    ``.git`` directories and directories named in ``prune`` (excluded from snapshots
+    anyway) are not searched.
+    """
+    links: list[str] = []
+    pending = [""]
+    while pending:
+        parent = pending.pop()
+        try:
+            entries = os.scandir(workspace / parent if parent else workspace)
+        except OSError:
+            continue
+        with entries:
+            for entry in entries:
+                name = f"{parent}/{entry.name}" if parent else entry.name
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if _is_link(info):
+                    links.append(name)
+                elif (
+                    stat.S_ISDIR(info.st_mode) and entry.name != ".git" and entry.name not in prune
+                ):
+                    pending.append(name)
+    return sorted(links)
+
+
+def _prunable_names(excludes: Sequence[str]) -> frozenset[str]:
+    """Return the plain directory names among the exclude patterns (``name/``)."""
+    return frozenset(
+        pattern[:-1]
+        for pattern in excludes
+        if pattern.endswith("/") and not set(pattern[:-1]) & set("/*?[]!\\")
+    )
+
+
+def _beneath_link(path: str, links: frozenset[str]) -> bool:
+    """True if a proper ancestor of ``path`` is one of ``links``."""
+    if not links:
+        return False
+    parts = path.rstrip("/").split("/")
+    return any("/".join(parts[:end]) in links for end in range(1, len(parts)))
+
+
+def _link_ancestors(workspace: Path, paths: Sequence[str]) -> list[str]:
+    """Return the directories above ``paths`` that are links on disk right now."""
+    checked: dict[str, bool] = {}
+    for path in paths:
+        parts = path.split("/")
+        for end in range(1, len(parts)):
+            ancestor = "/".join(parts[:end])
+            if ancestor not in checked:
+                try:
+                    checked[ancestor] = _is_link(os.lstat(workspace / ancestor))
+                except (OSError, ValueError):
+                    checked[ancestor] = False
+    return sorted(ancestor for ancestor, linked in checked.items() if linked)
 
 
 def _require(known: Mapping[SnapshotId, Snapshot], snapshot_id: SnapshotId) -> Snapshot:
@@ -1088,9 +1314,33 @@ def _oversize(workspace: Path, paths: Sequence[str], limit: int) -> frozenset[st
     return frozenset(found)
 
 
-def _existing(workspace: Path, paths: Sequence[str]) -> list[str]:
-    """Return those of ``paths`` that exist in the workspace (links included)."""
-    return [path for path in paths if os.path.lexists(workspace / path)]
+def _unsaved(workspace: Path, added: Sequence[str], leaving: frozenset[str]) -> list[str]:
+    """Return what a restore would destroy without any snapshot holding it.
+
+    ``added`` are the paths the restore creates, ``leaving`` the tracked files it
+    deletes. A file or link already at an added path is unsaved. A directory there
+    is fine as long as every file in it is one the restore deletes anyway (a
+    directory being replaced by a file); any other file inside it is unsaved.
+    """
+    found: list[str] = []
+    for name in added:
+        try:
+            info = os.lstat(workspace / name)
+        except (OSError, ValueError):
+            continue
+        if not stat.S_ISDIR(info.st_mode) or _is_link(info):
+            found.append(name)
+            continue
+        for directory, subdirs, files in os.walk(workspace / name):
+            inside = Path(directory).relative_to(workspace).as_posix()
+            linked = [sub for sub in subdirs if _is_link(os.lstat(Path(directory) / sub))]
+            subdirs[:] = [sub for sub in subdirs if sub not in linked]
+            found += [
+                f"{inside}/{entry}"
+                for entry in [*files, *linked]
+                if f"{inside}/{entry}" not in leaving
+            ]
+    return found
 
 
 def _remove_files(workspace: Path, paths: Sequence[str]) -> None:

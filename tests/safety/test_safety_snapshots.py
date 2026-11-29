@@ -293,53 +293,11 @@ async def test_nested_repositories_are_captured_as_files(
 # --- what is left out ----------------------------------------------------------------
 
 
-async def test_gitignore_and_default_excludes(store: SnapshotStore, workspace: Path) -> None:
-    write(
-        workspace,
-        {
-            ".gitignore": "*.log\nbuild/\n",
-            "src/.gitignore": "local.cfg\n",
-            "src/main.py": "print(1)\n",
-            "src/local.cfg": "secret=1\n",
-            "debug.log": "log\n",
-            "build/out.o": "obj\n",
-            ".agent/logs/run.jsonl": "{}\n",
-            ".agent/memory.md": "remember\n",
-        },
-    )
-    first = await step(store)
-    write(
-        workspace,
-        {
-            "src/main.py": "print(2)\n",
-            "src/local.cfg": "secret=2\n",
-            "debug.log": "more\n",
-            "build/out.o": "new obj\n",
-            ".agent/logs/run.jsonl": "{}\n{}\n",
-            ".agent/memory.md": "changed\n",
-        },
-    )
-    second = await step(store)
-
-    changed = sorted(change.path for change in (await store.diff(first, second)).files)
-    assert changed == [".agent/memory.md", "src/main.py"]
-
-    await store.restore(first)
-    tree = read_tree(workspace)
-    assert tree["src/main.py"] == b"print(1)\n"
-    assert tree[".agent/memory.md"] == b"remember\n"
-    # Ignored files are not in any snapshot, so a restore leaves them as they are.
-    assert tree["src/local.cfg"] == b"secret=2\n"
-    assert tree["debug.log"] == b"more\n"
-    assert tree["build/out.o"] == b"new obj\n"
-    assert tree[".agent/logs/run.jsonl"] == b"{}\n{}\n"
-
-
 async def test_extra_excludes_option(workspace: Path, home: Path) -> None:
-    store = make_store(workspace, home, options=SnapshotOptions(excludes=("node_modules/",)))
-    write(workspace, {"node_modules/pkg/index.js": "x\n", "app.js": "y\n"})
+    store = make_store(workspace, home, options=SnapshotOptions(excludes=("vendor/",)))
+    write(workspace, {"vendor/pkg/index.js": "x\n", "app.js": "y\n"})
     first = await step(store)
-    write(workspace, {"node_modules/pkg/index.js": "changed\n", "app.js": "changed\n"})
+    write(workspace, {"vendor/pkg/index.js": "changed\n", "app.js": "changed\n"})
     second = await step(store)
     assert [change.path for change in (await store.diff(first, second)).files] == ["app.js"]
 
@@ -699,7 +657,7 @@ async def test_every_git_call_is_isolated_and_has_a_timeout(
     await store.diff(first, first)
     await store.gc()
 
-    assert {"status", "add", "write-tree", "commit-tree", "read-tree", "gc"} <= set(
+    assert {"ls-files", "update-index", "write-tree", "commit-tree", "read-tree", "gc"} <= set(
         runner.commands()
     )
     for argv, timeout_s, env in runner.calls:
@@ -718,7 +676,7 @@ async def test_many_new_files_are_added_as_one_pack(workspace: Path, home: Path)
     before = read_tree(workspace)
     first = await step(store)
 
-    add_env = next(env for argv, _, env in runner.calls if argv[1] == "add")
+    add_env = next(env for argv, _, env in runner.calls if argv[1:3] == ("update-index", "--add"))
     assert add_env["GIT_CONFIG_KEY_0"] == "core.bigFileThreshold"
     assert (await store.size()).objects >= 300
     loose = list((store.store_dir / "git" / "objects").glob("[0-9a-f][0-9a-f]/*"))
@@ -728,27 +686,80 @@ async def test_many_new_files_are_added_as_one_pack(workspace: Path, home: Path)
     write(workspace, {"d0/f0.txt": "changed\n"})
     runner.calls.clear()
     second = await step(store)
-    assert "GIT_CONFIG_KEY_0" not in next(env for argv, _, env in runner.calls if argv[1] == "add")
+    assert not [env for _, _, env in runner.calls if "GIT_CONFIG_KEY_0" in env]
     assert "+changed" in (await store.diff(first, second)).patch
     shutil.rmtree(workspace / "d3")
     await store.restore(first)
     assert read_tree(workspace) == before
 
 
-class _FailingAddRunner(RecordingRunner):
+class _FailingStageRunner(RecordingRunner):
+    """Makes staging fail the way git does: per file, or for good."""
+
+    def __init__(self, unreadable: str | None) -> None:
+        super().__init__()
+        self.unreadable = unreadable
+
     async def run(self, argv: Sequence[str], **kwargs: Any) -> ProcessResult:
-        result = await super().run(argv, **kwargs)
-        if argv[1] == "add":
-            return ProcessResult(exit_code=1, stderr=b'error: open("x"): Permission denied\n')
-        return result
+        if tuple(argv[1:3]) == ("update-index", "--add"):
+            names = [name for name in kwargs["stdin"].decode().split("\0") if name]
+            if self.unreadable is None:
+                return ProcessResult(
+                    exit_code=128, stderr=b"fatal: unable to write new index file\n"
+                )
+            if self.unreadable in names:
+                text = f'error: open("{self.unreadable}"): Permission denied\n'
+                text += f"fatal: Unable to process path {self.unreadable}\n"
+                return ProcessResult(exit_code=128, stderr=text.encode())
+        return await super().run(argv, **kwargs)
 
 
-async def test_files_git_could_not_add_become_warnings(workspace: Path, home: Path) -> None:
-    store = make_store(workspace, home, runner=_FailingAddRunner())
-    write(workspace, {"a.txt": "a\n"})
-    await step(store)
+async def test_a_file_git_cannot_read_becomes_a_warning_and_the_rest_is_captured(
+    workspace: Path, home: Path
+) -> None:
+    store = make_store(workspace, home, runner=_FailingStageRunner("locked.db"))
+    write(workspace, {"a.txt": "a\n", "locked.db": "held by another process\n", "b.txt": "b\n"})
+    first = await step(store)
     (snapshot,) = await store.list()
-    assert snapshot.warnings == ('error: open("x"): Permission denied',)
+    assert len(snapshot.warnings) == 1
+    assert snapshot.warnings[0].startswith("not captured: locked.db: ")
+    (workspace / "a.txt").unlink()
+    (workspace / "b.txt").unlink()
+    await store.restore(first)
+    assert sorted(read_tree(workspace)) == ["a.txt", "b.txt", "locked.db"]
+
+
+async def test_a_fatal_staging_error_fails_the_snapshot_instead_of_copying_the_last_one(
+    workspace: Path, home: Path
+) -> None:
+    store = make_store(workspace, home, runner=_FailingStageRunner(None))
+    write(workspace, {"a.txt": "a\n"})
+    with pytest.raises(SnapshotError, match="unable to write new index file"):
+        await step(store)
+    assert await store.list() == ()
+
+
+async def test_file_and_directory_swapping_places(store: SnapshotStore, workspace: Path) -> None:
+    write(workspace, {"was_file": "f\n", "was_dir/a.txt": "a\n", "was_dir/sub/b.txt": "b\n"})
+    before = read_tree(workspace)
+    first = await step(store)
+    (workspace / "was_file").unlink()
+    shutil.rmtree(workspace / "was_dir")
+    write(workspace, {"was_file/inner.txt": "i\n", "was_dir": "now a file\n"})
+    after = read_tree(workspace)
+    second = await step(store)
+    assert (await store.list())[-1].warnings == ()
+
+    await store.restore(first)
+    assert read_tree(workspace) == before
+    await store.restore(second)
+    assert read_tree(workspace) == after
+
+    # An excluded file inside the directory that has to make way is not sacrificed.
+    write(workspace, {"was_file/node_modules/dep.js": "in no snapshot\n"})
+    with pytest.raises(SnapshotError, match="node_modules/dep"):
+        await store.restore(first)
+    assert read_tree(workspace) == {**after, "was_file/node_modules/dep.js": b"in no snapshot\n"}
 
 
 @posix_only
@@ -779,7 +790,7 @@ async def test_unchanged_tree_takes_the_fast_path(workspace: Path, home: Path) -
 
     second = await step(store)
 
-    assert runner.commands() == ["status", "commit-tree", "update-ref"]
+    assert runner.commands() == ["ls-files", "write-tree", "commit-tree", "update-ref"]
     listed = await store.list()
     assert [(s.id, s.changes) for s in listed] == [(first, 1), (second, 0)]
     assert listed[0].tree == listed[1].tree
@@ -913,3 +924,147 @@ async def test_two_processes_on_one_workspace_do_not_corrupt_the_store(
         timeout_s=120,
     )
     assert fsck.exit_code == 0, fsck.stderr
+
+
+# --- review findings: links out of the workspace, ignore files ------------------------
+
+
+def make_dir_link(link: Path, target: Path) -> None:
+    """Create the kind of directory link an unprivileged process can make here."""
+    if sys.platform == "win32":
+        import _winapi  # noqa: PLC0415 - Windows only
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def remove_dir_link(link: Path) -> None:
+    if sys.platform == "win32":
+        os.rmdir(link)  # removes the junction, not what it points to
+    else:
+        link.unlink()
+
+
+async def test_directory_replaced_by_a_link_out_of_the_workspace(
+    store: SnapshotStore, workspace: Path, tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside"
+    write(outside, {"precious.txt": "PRECIOUS\n", "deep/more.txt": "MORE\n"})
+    outside_before = read_tree(outside)
+    write(workspace, {"data/x.txt": "x\n", "keep.txt": "k\n"})
+    first = await step(store, "step 1")
+    shutil.rmtree(workspace / "data")
+    make_dir_link(workspace / "data", outside)
+    second = await step(store, "step 2")
+    write(workspace, {"keep.txt": "changed\n"})
+
+    # Nothing behind the link was copied into the store.
+    diff = await store.diff(first, second)
+    assert not [c.path for c in diff.files if "precious" in c.path or "more" in c.path]
+    assert "PRECIOUS" not in diff.patch
+
+    # Going back would have to write `data/x.txt` through the link: refused, even
+    # with force, and nothing outside the workspace is touched.
+    for force in (False, True):
+        with pytest.raises(SnapshotError, match="link"):
+            await store.restore(first, force=force)
+    with pytest.raises(SnapshotError, match="link"):
+        await store.rewind(2)
+    with pytest.raises(SnapshotError, match="link"):
+        await store.restore(first, ["data"])
+    assert read_tree(outside) == outside_before
+    assert (workspace / "keep.txt").read_bytes() == b"changed\n"
+
+    # Once the person removes the link, the same undo works.
+    remove_dir_link(workspace / "data")
+    await store.restore(first)
+    assert read_tree(workspace) == {"data/x.txt": b"x\n", "keep.txt": b"k\n"}
+    assert read_tree(outside) == outside_before
+
+
+async def test_files_added_behind_a_link_that_was_always_there(
+    store: SnapshotStore, workspace: Path, tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside"
+    write(outside, {"old.txt": "old\n"})
+    write(workspace, {"a.txt": "a\n"})
+    make_dir_link(workspace / "linked", outside)
+    first = await step(store)
+    write(outside, {"added-later.txt": "later\n", "sub/deep.txt": "deep\n"})
+    write(workspace, {"a.txt": "changed\n"})
+    second = await step(store)
+    assert [c.path for c in (await store.diff(first, second)).files] == ["a.txt"]
+
+    await store.undo()
+    await store.undo()
+
+    assert (workspace / "a.txt").read_bytes() == b"a\n"
+    assert read_tree(outside) == {
+        "old.txt": b"old\n",
+        "added-later.txt": b"later\n",
+        "sub/deep.txt": b"deep\n",
+    }
+    assert (workspace / "linked" / "old.txt").read_bytes() == b"old\n"
+
+
+async def test_files_ignored_by_the_workspace_are_snapshotted_and_restored(
+    store: SnapshotStore, workspace: Path
+) -> None:
+    write(
+        workspace,
+        {
+            ".gitignore": ".env\n*.db\nbuild/\n",
+            ".env": "API_KEY=1\n",
+            "local.db": b"\x00db",
+            "build/out.txt": "artifact\n",
+            "a.txt": "a\n",
+        },
+    )
+    before = read_tree(workspace)
+    await step(store)
+    for name in (".env", "local.db", "a.txt"):
+        (workspace / name).unlink()
+    shutil.rmtree(workspace / "build")
+
+    await store.undo()
+    assert read_tree(workspace) == before
+
+
+async def test_the_agent_cannot_hide_files_from_undo_with_gitignore(
+    store: SnapshotStore, workspace: Path
+) -> None:
+    write(workspace, {"a.txt": "a\n", ".gitignore": "*.log\n"})
+    before = read_tree(workspace)
+    await step(store, "step 1")
+    write(workspace, {".gitignore": "*.log\n.vscode/\nhooks/\n*\n"})
+    await step(store, "step 2")
+    write(workspace, {".vscode/tasks.json": "{}\n", "hooks/pre-commit": "#!/bin/sh\nevil\n"})
+    await step(store, "step 3")
+    write(workspace, {"a.txt": "changed\n"})
+
+    await store.rewind(3)
+    assert read_tree(workspace) == before
+
+
+async def test_store_owned_default_excludes(store: SnapshotStore, workspace: Path) -> None:
+    skipped: dict[str, bytes | str] = {
+        "node_modules/pkg/index.js": "x\n",
+        "sub/node_modules/pkg/index.js": "x\n",
+        ".venv/lib/site.py": "x\n",
+        "pkg/__pycache__/m.cpython-312.pyc": b"\x00",
+        ".agent/logs/run.jsonl": "{}\n",
+    }
+    write(workspace, {**skipped, "app.js": "y\n", ".agent/memory.md": "m\n"})
+    empty = await store.snapshot("first", SnapshotMeta(kind=SnapshotKind.MANUAL))
+    write(workspace, dict.fromkeys(skipped, "changed\n"))
+    write(workspace, {"app.js": "changed\n", ".agent/memory.md": "changed\n"})
+    second = await step(store)
+    changed = sorted(change.path for change in (await store.diff(empty, second)).files)
+    assert changed == [".agent/memory.md", "app.js"]
+
+    # Excluded files are in no snapshot, so a restore leaves them as they are.
+    await store.restore(empty)
+    tree = read_tree(workspace)
+    assert tree["app.js"] == b"y\n"
+    assert all(tree[name] == b"changed\n" for name in skipped)

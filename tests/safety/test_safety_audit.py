@@ -291,14 +291,15 @@ def test_missing_or_edited_head_is_detected(log: AuditLog) -> None:
     head.unlink()
     assert kinds(log.verify()) == {IssueKind.HEAD_MISSING}
 
-    # Appending rebuilds the head from the log and says so in the chain.
+    # Appending still works and says in the chain that the head was gone; that
+    # record keeps the log from ever verifying clean again.
     record = fill(log, 1)[0]
     assert record.seq == 5
     recovery = next(r for r in log.records() if r.action == RECOVERY_ACTION)
     assert (recovery.seq, recovery.details["kind"]) == (4, "head_missing")
     report = log.verify()
-    assert report.ok
-    assert notes(report) == {IssueKind.RECOVERY_RECORD}
+    assert kinds(report) == {IssueKind.HEAD_MISSING}
+    assert report.recovered == ()
 
 
 def test_garbage_line_is_malformed(log: AuditLog) -> None:
@@ -717,3 +718,48 @@ def test_repeated_archiving_and_a_crash_between_link_and_move(tmp_path: Path) ->
     archived = sorted(p.name for p in (log.directory / "archive").iterdir())
     assert archived == sorted({*first.files, *third.files})
     assert len(segments(log)) == 1
+
+
+# --- review finding: truncation plus a deleted head must not heal ---------------------
+
+
+def test_truncating_the_log_and_deleting_the_head_stays_an_error(log: AuditLog) -> None:
+    fill(log, 10)
+    path = segments(log)[0]
+    path.write_bytes(b"".join(lines(path)[:4]))
+    (log.directory / "head.json").unlink()
+    assert kinds(log.verify()) == {IssueKind.HEAD_MISSING}
+
+    # Appending must keep working (the log is always on) but must not launder the cut.
+    after = fill(log, 1)[0]
+    assert after.seq == 6
+    report = log.verify()
+    assert not report.ok
+    assert kinds(report) == {IssueKind.HEAD_MISSING}
+    assert [issue.seq for issue in report.issues] == [5]
+
+    fill(log, 5)
+    log.archive()
+    fill(log, 2)
+    assert kinds(log.verify()) == {IssueKind.HEAD_MISSING}
+
+
+def test_truncation_recovery_record_is_an_error_by_itself(log: AuditLog) -> None:
+    fill(log, 5)
+    path = segments(log)[0]
+    path.write_bytes(b"".join(lines(path)[:3]))
+    fill(log, 1)
+    report = log.verify()
+    assert {IssueKind.SEQ_GAP, IssueKind.TRUNCATED} <= kinds(report)
+
+
+def test_crash_during_the_very_first_append_is_the_only_headless_start(log: AuditLog) -> None:
+    first = fill(log, 1)[0]
+    (log.directory / "head.json").unlink()  # the first head was never written
+
+    second = fill(log, 1)[0]
+    assert (second.seq, list(log.records())[1].details["kind"]) == (3, "head_missing")
+    report = log.verify()
+    assert report.ok
+    assert notes(report) == {IssueKind.RECOVERY_RECORD}
+    assert first.seq == 1

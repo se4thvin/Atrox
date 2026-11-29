@@ -40,6 +40,7 @@ from atrox.safety.audit import (
     VerifyReport,
 )
 from atrox.safety.snapshots import (
+    DEFAULT_EXCLUDES,
     FileChange,
     GcReport,
     RestoreResult,
@@ -59,6 +60,7 @@ from atrox.safety.snapshots import (
 
 __all__ = [
     "ARCHIVE_ACTION",
+    "DEFAULT_EXCLUDES",
     "GENESIS_HASH",
     "RECOVERY_ACTION",
     "Actor",
