@@ -20,6 +20,7 @@ __all__ = [
     "latest_session",
     "list_sessions",
     "load_session",
+    "why_not_resumable",
 ]
 
 
@@ -118,6 +119,29 @@ def load_session(paths: AppPaths, session_id: SessionId) -> StoredSession:
         SessionError: If the session does not exist or its file is damaged.
     """
     return SessionStore(paths.sessions).load(session_id)
+
+
+def why_not_resumable(stored: StoredSession) -> str | None:
+    """Return why a session has no turn to carry on, or ``None`` if it has one.
+
+    A turn can be carried on (``Session.resume_turn``) when the last one ended as
+    interrupted (Ctrl+C, a step, token or time limit, the model server going away),
+    or when the process died in the middle of one: the file then holds messages
+    after the last finished turn. A session whose last turn completed or failed,
+    and a fork that has not run yet, need a new task instead.
+    """
+    session_id = stored.header.session_id
+    recorded = stored.turns[-1].message_count if stored.turns else 0
+    forked = stored.header.forked_at_message or 0
+    if len(stored.messages) > max(recorded, forked):
+        return None  # an unfinished turn: the process died in it
+    if not stored.turns:
+        return f"{session_id} has no turn to carry on yet"
+    last = stored.turns[-1]
+    if last.state == "interrupted":
+        return None
+    how = "completed" if last.state == "done" else f"failed ({last.reason})"
+    return f"the last turn of {session_id} {how}"
 
 
 def fork_session(

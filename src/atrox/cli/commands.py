@@ -8,6 +8,7 @@ a usage or configuration error.
 """
 
 import json
+import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -26,6 +27,7 @@ from atrox.app import (
     sandbox_status,
     sandbox_up,
 )
+from atrox.app.trust import fingerprint, read_project_config
 from atrox.cli.args import Invocation
 from atrox.cli.console import Console, Style
 from atrox.cli.render import clean_text
@@ -379,8 +381,17 @@ def trust_command(invocation: Invocation, runtime: Runtime, console: Console) ->
                 return _OK
             console.error(f"{target} is not a trusted project (see `atrox trust --list`)")
             return _PROBLEM
-        before = load_config(project_dir=target, user_config=runtime.user_config, env=runtime.env)
-        entry = store.trust(target, format_ts(SystemClock().now()))
+        # One read: the settings shown below and the recorded hash are of the
+        # same bytes.
+        content = read_project_config(target)
+        before = load_config(
+            project_dir=target,
+            user_config=runtime.user_config,
+            env=runtime.env,
+            project_content=content,
+        )
+        values = _flatten(tomllib.loads(content.decode("utf-8")))
+        entry = store.trust(target, format_ts(SystemClock().now()), fingerprint(content))
     except (AtroxError, OSError) as exc:
         console.error(str(exc))
         return _USAGE
@@ -388,13 +399,25 @@ def trust_command(invocation: Invocation, runtime: Runtime, console: Console) ->
     if before.ignored:
         console.line("these settings of its .atrox/config.toml now apply:")
         for item in before.ignored:
-            console.line(f"  {item.key}")
+            shown = json.dumps(values.get(item.key), ensure_ascii=False, default=str)
+            console.line(clean_text(f"  {item.key} = {shown}"))
     else:
         console.line("its .atrox/config.toml has no security-sensitive settings right now")
     console.err(
         "atrox: trust holds for the file as it is now; if it changes, run `atrox trust` again"
     )
     return _OK
+
+
+def _flatten(table: Mapping[str, Any], prefix: str = "") -> dict[str, Any]:
+    """Return ``table`` as dotted key -> value, tables flattened."""
+    flat: dict[str, Any] = {}
+    for key, value in table.items():
+        if isinstance(value, dict) and value:
+            flat.update(_flatten(value, f"{prefix}{key}."))
+        else:
+            flat[f"{prefix}{key}"] = value
+    return flat
 
 
 def _trust_list(store: TrustStore, console: Console, *, as_json: bool) -> int:

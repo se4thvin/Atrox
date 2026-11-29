@@ -11,6 +11,13 @@ one), the project counts as :attr:`TrustState.CHANGED` and is treated as untrust
 until the user trusts it again. A project without a configuration file is recorded
 with the hash of no content, so a file that appears later needs trusting too.
 
+Check and use must see the same bytes. The workspace is writable from inside
+the sandbox, whose background jobs outlive a session, so the file could be swapped
+between a hash check and a later read. Callers therefore read the file once
+(:func:`read_project_config`), pass :func:`fingerprint` of those bytes to
+:meth:`TrustStore.state` / :meth:`TrustStore.trust`, and hand the same bytes to
+``load_config(project_content=...)``. The file is never read a second time.
+
 Nothing here ever trusts a project on its own: entries are only written by
 :meth:`TrustStore.trust`, which the ``atrox trust`` command calls.
 
@@ -45,6 +52,8 @@ __all__ = [
     "TrustStore",
     "TrustedProject",
     "config_fingerprint",
+    "fingerprint",
+    "read_project_config",
 ]
 
 TRUST_FORMAT_VERSION: Final[int] = 1
@@ -76,22 +85,39 @@ class TrustedProject:
     trusted_at: str
 
 
-def config_fingerprint(project_dir: Path) -> str:
-    """Return the SHA-256 of ``<project_dir>/.atrox/config.toml`` as hex.
+def read_project_config(project_dir: Path) -> bytes:
+    """Return the bytes of ``<project_dir>/.atrox/config.toml``; empty if there is none.
 
-    A missing file gives the hash of no content.
+    Read it once per decision and use the result for both the trust check and
+    ``load_config(project_content=...)``.
 
     Raises:
         ConfigError: If the file exists and cannot be read.
     """
     path = project_dir / CONFIG_DIR_NAME / CONFIG_FILE_NAME
     try:
-        data = path.read_bytes()
-    except FileNotFoundError:
-        data = b""
+        return path.read_bytes()
+    except (FileNotFoundError, NotADirectoryError):
+        return b""
     except OSError as exc:
         raise ConfigError(f"{path}: cannot read config file: {exc}") from exc
-    return hashlib.sha256(data).hexdigest()
+
+
+def fingerprint(content: bytes) -> str:
+    """Return the SHA-256 of a project configuration's bytes, as hex."""
+    return hashlib.sha256(content).hexdigest()
+
+
+def config_fingerprint(project_dir: Path) -> str:
+    """Return :func:`fingerprint` of the project's configuration file as it is now.
+
+    For display and tests. A trust decision must use :func:`read_project_config`
+    and :func:`fingerprint`, so the bytes it hashed are the bytes it applies.
+
+    Raises:
+        ConfigError: If the file exists and cannot be read.
+    """
+    return fingerprint(read_project_config(project_dir))
 
 
 class TrustStore:
@@ -113,8 +139,14 @@ class TrustStore:
         """
         return tuple(sorted(self._read().values(), key=lambda entry: entry.path))
 
-    def state(self, project_dir: Path) -> TrustState:
-        """Return whether ``project_dir`` is trusted with its configuration as it is now.
+    def state(self, project_dir: Path, config_sha256: str | None = None) -> TrustState:
+        """Return whether ``project_dir`` is trusted with the given configuration.
+
+        Args:
+            project_dir: The project directory.
+            config_sha256: :func:`fingerprint` of the configuration bytes the
+                caller is about to apply. ``None`` reads the file now, which is
+                only right when nothing is loaded afterwards (listings).
 
         Raises:
             ConfigError: If the store or the project's configuration cannot be read.
@@ -122,12 +154,21 @@ class TrustStore:
         entry = self._read().get(workspace_key(project_dir))
         if entry is None:
             return TrustState.UNTRUSTED
-        if entry.config_sha256 != config_fingerprint(project_dir):
+        current = config_sha256 if config_sha256 is not None else config_fingerprint(project_dir)
+        if entry.config_sha256 != current:
             return TrustState.CHANGED
         return TrustState.TRUSTED
 
-    def trust(self, project_dir: Path, trusted_at: str) -> TrustedProject:
-        """Record that the user trusts ``project_dir`` as it is now.
+    def trust(
+        self, project_dir: Path, trusted_at: str, config_sha256: str | None = None
+    ) -> TrustedProject:
+        """Record that the user trusts ``project_dir``.
+
+        Args:
+            project_dir: The project directory.
+            trusted_at: When, as text.
+            config_sha256: :func:`fingerprint` of the configuration bytes the user
+                was shown. ``None`` hashes the file as it is now.
 
         Raises:
             ConfigError: If ``project_dir`` is not a directory, or the store or the
@@ -140,7 +181,9 @@ class TrustStore:
         entries = self._read()
         entry = TrustedProject(
             path=str(resolved),
-            config_sha256=config_fingerprint(resolved),
+            config_sha256=(
+                config_sha256 if config_sha256 is not None else config_fingerprint(resolved)
+            ),
             trusted_at=trusted_at,
         )
         entries[workspace_key(resolved)] = entry

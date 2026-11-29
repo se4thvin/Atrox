@@ -52,6 +52,7 @@ from atrox.events import (
     SessionStarted,
     StateChanged,
     ToolCallDenied,
+    TurnEnded,
     WarningEvent,
     encode,
 )
@@ -653,6 +654,16 @@ async def test_cancelling_the_caller_leaves_a_resumable_session(tmp_path: Path) 
 
     assert state_of(session) is SessionState.CLOSED
     assert fakes.provider.close_calls == 1
+    # No TurnResult came back, but the session must not claim it completed: the
+    # event and the session file's end record both say interrupted.
+    events = trace_events(tmp_path / "home", session.session_id)
+    turn_end = next(e.event for e in events if isinstance(e.event, TurnEnded))
+    assert turn_end.reason == "interrupted"
+    ended = events[-1].event
+    assert isinstance(ended, SessionEnded)
+    assert ended.reason == "interrupted"
+    last_record = json.loads(session.session_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert (last_record["record"], last_record["reason"]) == ("end", "interrupted")
     again = build_session(
         config,
         workspace=workspace,
@@ -661,6 +672,27 @@ async def test_cancelling_the_caller_leaves_a_resumable_session(tmp_path: Path) 
     )
     async with again:
         assert [m.role for m in again.history] == ["user"]
+
+
+async def test_a_turn_after_a_cancelled_one_decides_the_end_reason_again(tmp_path: Path) -> None:
+    clock = FakeClock()
+    fakes = fake_wiring((Delay(3600.0),), response("Second try."), clock=clock)
+    session = build_session(
+        make_config(tmp_path), workspace=make_workspace(tmp_path), wiring=fakes.wiring
+    )
+    await session.start()
+    turn = asyncio.create_task(session.run("think for an hour"))
+    await _until(lambda: len(fakes.provider.calls) == 1)
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+
+    assert (await session.run("again, quickly")).completed
+    await session.close()
+
+    ended = trace_events(tmp_path / "home", session.session_id)[-1].event
+    assert isinstance(ended, SessionEnded)
+    assert ended.reason == "completed"
 
 
 # --- the model server -----------------------------------------------------------------

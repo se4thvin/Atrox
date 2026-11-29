@@ -45,7 +45,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final
 
-from atrox.app import Session, build_session, find_session, latest_session
+from atrox.app import (
+    Session,
+    build_session,
+    find_session,
+    latest_session,
+    load_session,
+    why_not_resumable,
+)
 from atrox.app.paths import AppPaths
 from atrox.cli.args import Invocation
 from atrox.cli.console import Console
@@ -164,6 +171,8 @@ async def run_headless(invocation: Invocation, runtime: Runtime, console: Consol
         resume = _session_to_resume(invocation, settings)
         if prompt is None and resume is None:
             raise AtroxError("nothing to run: give a task with -p")
+        if prompt is None and resume is not None:
+            _require_unfinished_turn(settings, resume)
     except AtroxError as exc:
         return _startup_failure(console, exc, jsonl=not text_mode)
     if not config.guardrails.enabled and not text_mode:
@@ -275,10 +284,30 @@ def _read_prompt(invocation: Invocation, runtime: Runtime) -> str | None:
     """Return the task; ``-`` reads it from standard input."""
     if invocation.prompt != "-":
         return invocation.prompt
-    text = runtime.stdin.read().strip()
+    # A task is UTF-8 whatever the platform's code page is (a redirected stdin
+    # is cp1252 on Windows), possibly with the byte order mark PowerShell adds.
+    binary = getattr(runtime.stdin, "buffer", None)
+    raw: str | bytes = binary.read() if binary is not None else runtime.stdin.read()
+    text = raw.decode("utf-8-sig", errors="replace") if isinstance(raw, bytes) else raw
+    text = text.removeprefix("\ufeff").strip()
     if not text:
         raise AtroxError("-p - was given but standard input is empty")
     return text
+
+
+def _require_unfinished_turn(settings: Settings, session_id: SessionId) -> None:
+    """Refuse to "carry on" a session that has nothing unfinished.
+
+    Carrying on tells the model its last response was interrupted; after a turn
+    that completed that would be false, and it would be written into the history.
+
+    Raises:
+        SessionError: If the session's last turn was not interrupted.
+    """
+    paths = AppPaths.from_config(settings.loaded.config)
+    reason = why_not_resumable(load_session(paths, session_id))
+    if reason is not None:
+        raise SessionError(f"nothing to carry on: {reason}; give a task with -p")
 
 
 def _session_to_resume(invocation: Invocation, settings: Settings) -> SessionId | None:

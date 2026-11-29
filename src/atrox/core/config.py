@@ -597,6 +597,7 @@ def load_config(  # noqa: PLR0913 - one keyword per source
     overrides: Mapping[str, Any] | None = None,
     project_trusted: bool = False,
     overrides_source: str = "override",
+    project_content: bytes | None = None,
 ) -> LoadedConfig:
     """Build the configuration from all sources (see the module docstring for order).
 
@@ -616,6 +617,12 @@ def load_config(  # noqa: PLR0913 - one keyword per source
             file are skipped and listed in the result instead of applied.
         overrides_source: Label for values that come from ``overrides`` in
             :attr:`LoadedConfig.sources` (the command line passes its own).
+        project_content: The bytes of the project file, if the caller has read
+            them already. The file is then *not* read here. A caller that decides
+            ``project_trusted`` from the file's content (a stored hash) must pass
+            the very bytes it hashed, so that what was checked is what is applied:
+            reading the file a second time would let it be swapped in between.
+            Empty bytes stand for "no project file".
 
     Returns:
         The configuration and the settings that were skipped.
@@ -639,7 +646,12 @@ def load_config(  # noqa: PLR0913 - one keyword per source
     # Started in the home directory, the project file *is* the user file: it has
     # been applied above with the user's authority and is not read again.
     same_file = _same_file(user_config, project_config)
-    project = {} if same_file else _read_toml(project_config)
+    if same_file:
+        project: dict[str, Any] = {}
+    elif project_content is not None:
+        project = _parse_toml(project_content, project_config)
+    else:
+        project = _read_toml(project_config)
     dropped: list[str] = []
     if not project_trusted:
         project = _without_restricted(project, "", dropped)
@@ -758,13 +770,21 @@ def _without_restricted(
 def _read_toml(path: Path) -> dict[str, Any]:
     """Return the parsed file, or an empty dict if it does not exist."""
     try:
-        with path.open("rb") as handle:
-            return tomllib.load(handle)
+        data = path.read_bytes()
     except FileNotFoundError:
         return {}
+    except OSError as exc:
+        raise ConfigError(f"{path}: cannot read config file: {exc}") from exc
+    return _parse_toml(data, path)
+
+
+def _parse_toml(data: bytes, path: Path) -> dict[str, Any]:
+    """Parse the content of the config file at ``path`` (named in error messages)."""
+    try:
+        return tomllib.loads(data.decode("utf-8"))
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"{path}: not valid TOML: {exc}") from exc
-    except (OSError, UnicodeDecodeError) as exc:
+    except UnicodeDecodeError as exc:
         raise ConfigError(f"{path}: cannot read config file: {exc}") from exc
 
 

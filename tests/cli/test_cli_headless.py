@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import json
 import signal
 import sys
 from collections.abc import Callable
@@ -10,7 +11,7 @@ from pathlib import Path
 import pytest
 from cli_fixtures import Cli, Stream, call
 
-from atrox.app import AppPaths, Wiring, load_session
+from atrox.app import AppPaths, Wiring, load_session, why_not_resumable
 from atrox.app.testing import FakeDocker, fake_wiring, fixed_prober
 from atrox.cli.args import parse
 from atrox.cli.console import Console, system_console
@@ -25,9 +26,9 @@ from atrox.cli.headless import (
 )
 from atrox.cli.main import run
 from atrox.cli.runtime import install_sigint
-from atrox.core import ProviderError, SessionId, TurnId
+from atrox.core import ProviderError, SessionId, TurnId, UserMessage
 from atrox.engine import LoopState, TurnResult
-from atrox.events import decode
+from atrox.events import SessionEnded, decode
 from atrox.providers.fake import Fail, response
 from atrox.sandbox import ExecResult
 from atrox.sandbox.fake import FakeCall, ScriptedProcessRunner, fake_result
@@ -446,6 +447,15 @@ def test_a_second_ctrl_c_quits_at_once_and_the_session_is_still_resumable(
     (session_id,) = session_ids(cli)
     stored = load_session(AppPaths(home=cli.home), session_id)
     assert stored.messages[0].role == "user"
+    # What the trace and the session file say agrees with exit code 130.
+    traced = list(read_trace(cli.home / "traces" / f"{session_id}.jsonl"))
+    assert [e.type for e in traced][-1] == "session.ended"
+    ended = traced[-1].event
+    assert isinstance(ended, SessionEnded)
+    assert ended.reason == "interrupted"
+    session_file = cli.home / "sessions" / f"{session_id}.jsonl"
+    last_record = json.loads(session_file.read_text(encoding="utf-8").splitlines()[-1])
+    assert (last_record["record"], last_record["reason"]) == ("end", "interrupted")
     cli.wiring = fake_wiring(response("Back again.")).wiring
     cli.interrupt_installer = None
     assert cli("--resume", session_id, "-p", "carry on") == EXIT_OK
@@ -557,3 +567,112 @@ def test_system_console_writes_utf8_with_unix_line_ends(monkeypatch: pytest.Monk
     assert raw_out.getvalue() == "naïve → ✓\n".encode()
     assert raw_err.getvalue() == "ünïcode\n".encode()
     assert not console.stdout_is_terminal
+
+
+# --- carrying on needs something unfinished -------------------------------------------
+
+
+def test_resume_without_a_task_refuses_a_session_whose_last_turn_completed(
+    tmp_path: Path,
+) -> None:
+    cli = Cli(tmp_path, wiring=fake_wiring(response("All done.")).wiring)
+    assert cli("-p", "do it") == EXIT_OK
+    (session_id,) = session_ids(cli)
+    session_file = cli.home / "sessions" / f"{session_id}.jsonl"
+    before = session_file.read_bytes()
+
+    for argv in (["--continue"], ["--resume", session_id], ["sessions", "resume", session_id]):
+        untouched = fake_wiring(response("must not be asked"))
+        cli.wiring = untouched.wiring
+        assert cli(*argv) == EXIT_USAGE
+        assert "nothing to carry on" in cli.err
+        assert f"the last turn of {session_id} completed; give a task with -p" in cli.err
+        (event,) = cli.events()
+        assert (event["type"], event["code"], event["fatal"]) == ("error", "startup.session", True)
+        # The model was not asked and nothing was appended to the history.
+        assert untouched.provider.calls == []
+        assert session_file.read_bytes() == before
+
+    # With a task the same session continues as before.
+    cli.wiring = fake_wiring(response("More.")).wiring
+    assert cli("--continue", "-p", "one more thing") == EXIT_OK
+
+
+def test_resume_without_a_task_refuses_a_failed_turn_and_a_fresh_fork(tmp_path: Path) -> None:
+    failing = fake_wiring((Fail(ProviderError("the model server said no", status_code=400)),))
+    cli = Cli(tmp_path, wiring=failing.wiring)
+    assert cli("-p", "hello") == EXIT_FAILED
+    (failed,) = session_ids(cli)
+    cli.wiring = fake_wiring().wiring
+    assert cli("--resume", failed) == EXIT_USAGE
+    assert f"the last turn of {failed} failed (error); give a task with -p" in cli.err
+
+    assert cli("sessions", "fork", failed) == 0
+    fork = cli.out.strip()
+    assert cli("--resume", fork) == EXIT_USAGE
+    assert f"{fork} has no turn to carry on yet" in cli.err
+
+
+def test_a_turn_cut_short_by_a_crash_can_be_carried_on(tmp_path: Path) -> None:
+    cli = Cli(tmp_path, wiring=fake_wiring(response("First.")).wiring)
+    assert cli("-p", "first") == EXIT_OK
+    (session_id,) = session_ids(cli)
+    paths = AppPaths(home=cli.home)
+    assert why_not_resumable(load_session(paths, session_id)) is not None
+    # The process died in a second turn: its user message reached the file, no
+    # turn record and no end record did.
+    session_file = cli.home / "sessions" / f"{session_id}.jsonl"
+    lines = [
+        line
+        for line in session_file.read_text(encoding="utf-8").splitlines()
+        if json.loads(line)["record"] != "end"
+    ]
+    message = {
+        "record": "message",
+        "index": 2,
+        "message": UserMessage.from_text("second, never answered").model_dump(mode="json"),
+    }
+    lines.append(json.dumps(message))
+    session_file.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    assert why_not_resumable(load_session(paths, session_id)) is None
+
+    carried = fake_wiring(response("Second."))
+    cli.wiring = carried.wiring
+    assert cli("--resume", session_id) == EXIT_OK
+    assert carried.provider.calls[0].messages[-1].text == "second, never answered"
+
+
+# --- standard input is UTF-8 everywhere -----------------------------------------------
+
+
+@pytest.mark.parametrize("bom", [b"", b"\xef\xbb\xbf"])
+def test_a_task_from_standard_input_is_read_as_utf8_whatever_the_code_page(
+    tmp_path: Path, bom: bytes
+) -> None:
+    task = "résumé naïve ✓ 日本語"
+    # What a redirected stdin is on Windows: bytes behind a cp1252 text layer.
+    piped = io.TextIOWrapper(io.BytesIO(bom + task.encode("utf-8") + b"\r\n"), encoding="cp1252")
+    assert piped.encoding == "cp1252"
+    fakes = fake_wiring(response("Read."))
+    cli = Cli(tmp_path, wiring=fakes.wiring, stdin_stream=piped)
+
+    assert cli("-p", "-") == EXIT_OK
+
+    assert fakes.provider.calls[0].messages[-1].text == task
+    started = next(e for e in cli.events() if e["type"] == "session.started")
+    stored = load_session(AppPaths(home=cli.home), SessionId(started["session_id"]))
+    assert stored.messages[0].text == task
+
+
+def test_system_console_reads_standard_input_as_utf8_with_or_without_a_bom(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = b"\xef\xbb\xbfh\xc3\xa9llo \xe2\x9c\x93\n"
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data), encoding="cp1252"))
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(io.BytesIO(), encoding="cp1252"))
+    monkeypatch.setattr(sys, "stderr", io.TextIOWrapper(io.BytesIO(), encoding="cp1252"))
+
+    system_console()
+
+    assert sys.stdin.read() == "héllo ✓\n"
+    assert (sys.stdout.encoding, sys.stderr.encoding) == ("utf-8", "utf-8")

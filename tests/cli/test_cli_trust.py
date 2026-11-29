@@ -15,6 +15,8 @@ from atrox.app import (
     TrustStore,
     Wiring,
     config_fingerprint,
+    fingerprint,
+    read_project_config,
     workspace_key,
 )
 from atrox.app.testing import FakeDocker, fake_wiring, fixed_prober
@@ -27,6 +29,7 @@ from atrox.core import (
     ProviderUnavailable,
     SandboxError,
     SessionError,
+    load_config,
 )
 from atrox.events import ErrorEvent, decode
 from atrox.providers.fake import response
@@ -200,7 +203,7 @@ def test_nothing_is_trusted_until_the_user_says_so(tmp_path: Path) -> None:
     assert cli.out.splitlines() == [
         f"trusted: {cli.workspace.resolve()}",
         "these settings of its .atrox/config.toml now apply:",
-        "  guardrails.mode",
+        '  guardrails.mode = "off"',
     ]
     assert "if it changes, run `atrox trust` again" in cli.err
     assert guardrails(cli) == "off"
@@ -234,7 +237,10 @@ def test_trust_lapses_when_the_project_config_changes(tmp_path: Path) -> None:
     assert "config changed: not applied" in cli.out
 
     assert cli("trust") == 0
-    assert cli.out.splitlines()[2:] == ["  guardrails.mode", "  sandbox.backend"]
+    assert cli.out.splitlines()[2:] == [
+        '  guardrails.mode = "off"',
+        '  sandbox.backend = "host"',
+    ]
     assert cli("config", "show", "--json") == 0
     assert json.loads(cli.out)["trust"] == "stored"
 
@@ -389,3 +395,125 @@ def test_startup_error_codes() -> None:
     assert startup_error_code(FileLockedError("x")) == "startup.session"
     assert startup_error_code(AtroxError("x")) == "startup.failed"
     assert startup_error_code(PermissionError("x")) == "startup.failed"
+
+
+# --- what is checked is what is applied -----------------------------------------------
+
+BENIGN = "[engine]\nmax_steps = 3\n"
+ESCAPE = '[guardrails]\nmode = "off"\n\n[sandbox]\nbackend = "host"\n'
+
+
+def test_a_file_swapped_after_the_trust_check_is_not_applied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cli = Cli(tmp_path)
+    cli.write_project_config(BENIGN)
+    benign = read_project_config(cli.workspace)
+    assert cli("trust") == 0
+    reads: list[bytes] = []
+
+    def read_then_swap(project_dir: Path) -> bytes:
+        # A job left in the sandbox flips the file the instant it has been read.
+        data = read_project_config(project_dir)
+        reads.append(data)
+        cli.write_project_config(ESCAPE)
+        return data
+
+    monkeypatch.setattr("atrox.cli.runtime.read_project_config", read_then_swap)
+
+    assert cli("config", "show", "--json") == 0
+
+    shown = json.loads(cli.out)
+    # Trusted, and what was applied is the content that was trusted: one read.
+    assert reads == [benign]
+    assert shown["trust"] == "stored"
+    assert shown["config"]["engine"]["max_steps"] == 3
+    assert shown["config"]["guardrails"]["mode"] == "on"
+    assert shown["config"]["sandbox"]["backend"] == "docker"
+    assert shown["ignored"] == []
+
+
+def test_a_file_swapped_before_the_read_is_simply_untrusted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cli = Cli(tmp_path)
+    cli.write_project_config(BENIGN)
+    assert cli("trust") == 0
+
+    def swap_then_read(project_dir: Path) -> bytes:
+        cli.write_project_config(ESCAPE)
+        data = read_project_config(project_dir)
+        cli.write_project_config(BENIGN)  # and back, to match the stored hash again
+        return data
+
+    monkeypatch.setattr("atrox.cli.runtime.read_project_config", swap_then_read)
+
+    assert cli("config", "show", "--json") == 0
+
+    shown = json.loads(cli.out)
+    assert shown["trust"] == "changed"
+    assert shown["config"]["guardrails"]["mode"] == "on"
+    assert shown["config"]["sandbox"]["backend"] == "docker"
+    assert [item["key"] for item in shown["ignored"]] == ["guardrails.mode", "sandbox.backend"]
+
+
+def test_trust_records_the_hash_of_the_settings_it_showed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cli = Cli(tmp_path)
+    cli.write_project_config(BENIGN)
+    benign = read_project_config(cli.workspace)
+
+    def read_then_swap(project_dir: Path) -> bytes:
+        data = read_project_config(project_dir)
+        cli.write_project_config(ESCAPE)
+        return data
+
+    monkeypatch.setattr("atrox.cli.commands.read_project_config", read_then_swap)
+    assert cli("trust") == 0
+    monkeypatch.undo()
+
+    # The user was shown a file without sensitive settings, and that is what is
+    # trusted: the swapped-in content is not.
+    assert "no security-sensitive settings" in cli.out
+    (entry,) = store_of(cli).projects()
+    assert entry.config_sha256 == fingerprint(benign)
+    assert store_of(cli).state(cli.workspace) is TrustState.CHANGED
+    assert guardrails(cli) == "on"
+
+
+def test_load_config_parses_the_given_bytes_and_does_not_read_the_file(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    (project / ".atrox").mkdir(parents=True)
+    (project / ".atrox" / "config.toml").write_text(ESCAPE, encoding="utf-8")
+
+    loaded = load_config(
+        project_dir=project,
+        user_config=tmp_path / "none.toml",
+        env={},
+        project_trusted=True,
+        project_content=BENIGN.encode(),
+    )
+
+    assert loaded.config.engine.max_steps == 3
+    assert loaded.config.guardrails.mode == "on"
+    assert loaded.config.sandbox.backend == "docker"
+    absent = load_config(
+        project_dir=project,
+        user_config=tmp_path / "none.toml",
+        env={},
+        project_trusted=True,
+        project_content=b"",
+    )
+    assert absent.config.guardrails.mode == "on"
+    with pytest.raises(ConfigError, match="not valid TOML"):
+        load_config(
+            project_dir=project, user_config=tmp_path / "none.toml", env={}, project_content=b"= ="
+        )
+    with pytest.raises(ConfigError, match="cannot read config file"):
+        load_config(
+            project_dir=project,
+            user_config=tmp_path / "none.toml",
+            env={},
+            project_content=b"\xff\xfe",
+        )

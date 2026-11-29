@@ -5,7 +5,7 @@ import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from atrox.app import Wiring
 from atrox.cli.args import parse
@@ -34,6 +34,7 @@ class Cli:
     wiring: Wiring | None = None
     terminal: bool = False
     stdin: str = ""
+    stdin_stream: TextIO | None = None
     env: dict[str, str] = field(default_factory=dict)
     interrupt_installer: Callable[[Callable[[], None]], Callable[[], None]] | None = None
     out: str = ""
@@ -55,7 +56,11 @@ class Cli:
         return Runtime(
             env=env,
             cwd=self.workspace,
-            stdin=Stream(terminal=self.terminal, initial=self.stdin),
+            stdin=(
+                self.stdin_stream
+                if self.stdin_stream is not None
+                else Stream(terminal=self.terminal, initial=self.stdin)
+            ),
             user_config=self.tmp_path / "user" / "config.toml",
             wiring=self.wiring,
             on_interrupt=self.interrupt_installer or (lambda callback: lambda: None),

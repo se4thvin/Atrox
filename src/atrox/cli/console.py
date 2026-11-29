@@ -126,7 +126,13 @@ def system_console() -> Console:
     The event protocol is UTF-8 with LF line ends whatever the platform's
     default encoding is, and model output is full of characters a legacy code page
     cannot write; characters a stream still cannot show are replaced, not raised.
+    Standard input is read as UTF-8 as well (``-p -``), with or without a byte order
+    mark.
     """
+    reconfigure_input = getattr(sys.stdin, "reconfigure", None)
+    if reconfigure_input is not None:
+        with contextlib.suppress(OSError, ValueError):
+            reconfigure_input(encoding="utf-8-sig", errors="replace")
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is not None:

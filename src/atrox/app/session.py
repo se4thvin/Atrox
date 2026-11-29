@@ -366,6 +366,9 @@ class Session:
         self._unpublished: list[Notice] = []
         self._live: _Live | None = None
         self._last: TurnResult | None = None
+        # How the latest turn ended if it did not return a result: cancelled
+        # ("interrupted") or raised ("error"). None after a turn that returned.
+        self._abandoned: str | None = None
         self._trace_error: str | None = None
 
     # --- inspection -------------------------------------------------------------------
@@ -491,7 +494,9 @@ class Session:
 
         Args:
             reason: The ``session.ended`` reason. By default it follows the last
-                turn: ``completed``, ``interrupted``, ``limit`` or ``error``.
+                turn: ``completed``, ``interrupted``, ``limit`` or ``error``; a
+                turn that was cancelled counts as ``interrupted`` and one that
+                raised as ``error``.
             detail: Optional human-readable detail for ``session.ended``.
 
         Raises:
@@ -962,9 +967,22 @@ class Session:
             raise IllegalTransition(LOOP_MACHINE_NAME, live.agent.state, LoopState.AWAITING_MODEL)
         async with self._turn_lock:
             self._publish_notices(live.bus)
-            yield
+            try:
+                yield
+            except asyncio.CancelledError:
+                # The engine has ended the turn as interrupted; no TurnResult
+                # reached us, so remember it for `session.ended`.
+                self._abandoned = "interrupted"
+                raise
+            except BaseException:
+                self._abandoned = "error"
+                raise
+            else:
+                self._abandoned = None
 
     def _end_reason(self) -> str:
+        if self._abandoned is not None:
+            return self._abandoned
         last = self._last
         if last is None or last.completed:
             return "completed"

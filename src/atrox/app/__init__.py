@@ -48,8 +48,16 @@ from atrox.app.sessions import (
     latest_session,
     list_sessions,
     load_session,
+    why_not_resumable,
 )
-from atrox.app.trust import TrustedProject, TrustState, TrustStore, config_fingerprint
+from atrox.app.trust import (
+    TrustedProject,
+    TrustState,
+    TrustStore,
+    config_fingerprint,
+    fingerprint,
+    read_project_config,
+)
 
 __all__ = [
     "SESSION_MACHINE_NAME",
@@ -75,15 +83,18 @@ __all__ = [
     "check_docker",
     "config_fingerprint",
     "find_session",
+    "fingerprint",
     "fork_session",
     "image_exists",
     "latest_session",
     "list_sessions",
     "load_session",
+    "read_project_config",
     "resume_seq",
     "run_doctor",
     "sandbox_down",
     "sandbox_status",
     "sandbox_up",
+    "why_not_resumable",
     "workspace_key",
 ]

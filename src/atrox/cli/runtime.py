@@ -16,6 +16,7 @@ from types import FrameType
 from typing import Final, TextIO
 
 from atrox.app import AppPaths, TrustState, TrustStore, Wiring
+from atrox.app.trust import fingerprint, read_project_config
 from atrox.cli.args import Invocation
 from atrox.core import LoadedConfig, load_config
 
@@ -109,11 +110,16 @@ def load_settings(invocation: Invocation, runtime: Runtime) -> Settings:
     since. The trust store is found through a first, untrusted load: where the
     ATROX home is must not depend on the file whose trust is in question.
 
+    The project file is read exactly once. The bytes that are hashed for the trust
+    check are the bytes that are parsed, so a file swapped in between (the
+    workspace is writable from the sandbox) cannot be applied as trusted.
+
     Raises:
         ConfigError: If a file cannot be read, the merged configuration is not
             valid, or the trust store is damaged.
     """
     project_dir = (invocation.workspace or runtime.cwd).resolve()
+    content = read_project_config(project_dir)
 
     def load(trusted: bool) -> LoadedConfig:
         return load_config(
@@ -123,13 +129,14 @@ def load_settings(invocation: Invocation, runtime: Runtime) -> Settings:
             overrides=invocation.overrides,
             project_trusted=trusted,
             overrides_source=OVERRIDES_SOURCE,
+            project_content=content,
         )
 
     loaded = load(invocation.trust_project)
     trust = "flag" if invocation.trust_project else "none"
     if not invocation.trust_project and loaded.project_config is not None:
         store = TrustStore(AppPaths.from_config(loaded.config).trust_file)
-        state = store.state(project_dir)
+        state = store.state(project_dir, fingerprint(content))
         if state is TrustState.TRUSTED:
             loaded, trust = load(True), "stored"
         elif state is TrustState.CHANGED:

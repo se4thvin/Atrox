@@ -183,7 +183,9 @@ class TextRenderer:
         elif isinstance(event, ModelToolCallComplete):
             if event.parse_status == "failed":
                 self._line(
-                    self._style.yellow(f"  (unusable {event.call.name} call; the model was told)")
+                    self._style.yellow(
+                        f"  (unusable {clean_text(event.call.name)} call; the model was told)"
+                    )
                 )
         elif isinstance(event, ModelResponseComplete):
             self._input_tokens += event.usage.input_tokens or 0
@@ -239,7 +241,8 @@ class TextRenderer:
 
     def _tool_started(self, event: ToolCallStarted) -> None:
         summary = self._summaries.get(event.tool_call_id, "")
-        self._line(f"{self._style.cyan('>')} {self._style.bold(event.name)} {summary}".rstrip())
+        name = self._style.bold(clean_text(event.name))
+        self._line(f"{self._style.cyan('>')} {name} {summary}".rstrip())
         self._last_started = event.tool_call_id
 
     def _tool_completed(self, event: ToolCallCompleted) -> None:
@@ -252,7 +255,7 @@ class TextRenderer:
         label = ""
         if event.tool_call_id != self._last_started:
             summary = self._summaries.get(event.tool_call_id, "")
-            label = f"{event.name} {summary}".rstrip() + ": "
+            label = f"{clean_text(event.name)} {summary}".rstrip() + ": "
         self._line(f"  {label}{status} ({', '.join(facts)})")
         self._summaries.pop(event.tool_call_id, None)
         self._preview(event)
