@@ -1,0 +1,727 @@
+# ATROX event protocol
+
+The ATROX engine never prints. It emits **events**, and everything else (the TUI, headless `-p` mode, the tracer, other programs) consumes them. This document is the reference for that stream: the wire format, every event type with its fields and an example line, and the versioning policy.
+
+Current protocol version: **1** (`atrox.events.PROTOCOL_VERSION`).
+
+The Python types live in `atrox.events`. The examples below are the events returned by `atrox.events.testing.sample_events()`; a test (`tests/events/test_events_protocol_doc.py`) fails if this document and the code disagree.
+
+## Wire format
+
+- **JSON Lines.** One event is one JSON object on one line. Lines end with a single `\n` (LF) and never contain one. Text may contain other Unicode line separators (U+2028, U+0085) unescaped, so split a stream on `\n` only.
+- **UTF-8**, non-ASCII text written as itself.
+- **Canonical JSON.** Keys are sorted by code point, there is no insignificant whitespace, and every field is written, defaults included. The same event always serialises to the same bytes.
+- **No floats.** Durations are whole milliseconds (`*_ms`), sizes and counts are integers.
+- **Flat.** The envelope fields and the event's own fields sit side by side in the same object.
+
+### Envelope
+
+Every line has these fields, whatever its type:
+
+| Field | Type | Description |
+|---|---|---|
+| `type` | string | The event type, e.g. `"turn.started"`. Decides which other fields are present. |
+| `session_id` | string | The session the event belongs to. |
+| `seq` | integer ≥ 1 | Sequence number within the session: starts at 1 and increases by exactly 1 per event published. A resumed session continues where it stopped. |
+| `ts` | string | When the event was published: UTC, always `YYYY-MM-DDTHH:MM:SS.ffffffZ`. Readers accept any ISO 8601 timestamp with an offset. |
+| `protocol_version` | integer ≥ 1 | Version of this protocol the line was written with. |
+
+`seq` and `ts` are assigned in one place, the session's event bus, at the moment of publishing. Order by `seq`, not by `ts`: the wall clock can step.
+
+### Conventions
+
+- **Ids** are opaque strings. Ids made by ATROX are a prefix and a ULID (`ses_…`, `turn_…`, `call_…`, `goal_…`); a tool-call id chosen by a model server is passed through unchanged.
+- **Open vocabularies.** Fields such as `reason`, `finish_reason`, `kind` or `by` are strings whose known values are listed here. New values can be added without a version bump, so readers must tolerate values they do not know. Fields whose type is written as a list of quoted values (`"approved" | "denied"`) are closed.
+- **`null`** means "not applicable" or "not reported", never zero.
+- **Required** in the tables below means the field must be present for the line to decode. Writers emit every field.
+
+## Versioning
+
+`protocol_version` is a single integer.
+
+**Compatible changes do not change the version:**
+
+- adding an event type;
+- adding an optional field (one with a default) to an existing type;
+- adding a value to an open vocabulary.
+
+**Incompatible changes increase the version by one:** removing or renaming a type or a field, changing a field's type or meaning, making an optional field required, or changing the envelope.
+
+**What readers must do** (and what `atrox.events.decode` does):
+
+1. A `type` the reader does not know is not an error. `decode` returns an `UnknownEvent` that keeps the type and all fields, and encodes back to the same line.
+2. A line whose `protocol_version` is higher than the reader's is treated the same way whatever its type, because the meaning of known types may have changed.
+3. Unknown fields of a known type are ignored.
+4. Anything else that does not fit (not JSON, not an object, a missing or mistyped field, a missing envelope field) is a protocol error.
+
+Every change to this protocol is listed under [Changes](#changes).
+
+## Delivery
+
+Inside the process, events travel on one event bus per session (`atrox.events.EventBus`). Publishing never blocks the engine. Each subscriber has its own bounded queue, and what a slow subscriber receives depends on the kind of event (the **Kind** column below):
+
+- **Lifecycle** events are never dropped. A subscriber that falls so far behind that its queue reaches the hard limit is disconnected with an error instead of silently missing one.
+- **Delta** events (`model.text_delta`, `model.reasoning_delta`, `model.tool_call_delta`, `tool.output_chunk`) are a live preview. For a subscriber whose queue is full, consecutive deltas of the same stream are merged into one event (texts joined, `seq` and `ts` of the last one), and deltas that cannot be merged are dropped. No content is lost by that: `model.response_complete` carries the whole message and `tool.completed` the result.
+
+So a consumer may see **gaps in `seq`** (deltas merged or dropped for it) but never a reordering, and a consumer that only needs final results can ignore delta events altogether.
+
+## Event index
+
+| Type | Kind | Meaning |
+|---|---|---|
+| [`session.started`](#sessionstarted) | lifecycle | A session began. |
+| [`session.ended`](#sessionended) | lifecycle | A session ended. |
+| [`turn.started`](#turnstarted) | lifecycle | A turn began: a user message arrived and the agent starts answering it. |
+| [`turn.ended`](#turnended) | lifecycle | A turn ended. |
+| [`model.request_started`](#modelrequest_started) | lifecycle | A request was sent to the model. |
+| [`model.text_delta`](#modeltext_delta) | delta | A piece of answer text arrived from the model. |
+| [`model.reasoning_delta`](#modelreasoning_delta) | delta | A piece of reasoning ("thinking") text arrived from the model. |
+| [`model.tool_call_delta`](#modeltool_call_delta) | delta | A piece of a tool call arrived from the model. |
+| [`model.tool_call_complete`](#modeltool_call_complete) | lifecycle | The model finished one tool call and the harness parsed it. |
+| [`model.response_complete`](#modelresponse_complete) | lifecycle | A model request ended. |
+| [`tool.requested`](#toolrequested) | lifecycle | The engine accepted a tool call from the model and is about to check policy. |
+| [`tool.awaiting_approval`](#toolawaiting_approval) | lifecycle | A tool call is paused until a person decides. |
+| [`tool.approved`](#toolapproved) | lifecycle | A tool call may run. |
+| [`tool.denied`](#tooldenied) | lifecycle | A tool call was refused. |
+| [`tool.started`](#toolstarted) | lifecycle | A tool started running. |
+| [`tool.output_chunk`](#tooloutput_chunk) | delta | A piece of live output from a running tool. |
+| [`tool.completed`](#toolcompleted) | lifecycle | A tool call finished and its result is about to be appended to history. |
+| [`state.changed`](#statechanged) | lifecycle | A state machine moved to a new state. |
+| [`context.budget_updated`](#contextbudget_updated) | lifecycle | The context budget was recomputed (normally once per model request). |
+| [`context.mask_applied`](#contextmask_applied) | lifecycle | Old tool results were replaced by one-line stubs (tier 1). |
+| [`context.compaction_started`](#contextcompaction_started) | lifecycle | Compaction of the history began (tier 2). |
+| [`context.compaction_completed`](#contextcompaction_completed) | lifecycle | Compaction finished and the history was rebuilt. |
+| [`context.compaction_failed`](#contextcompaction_failed) | lifecycle | Compaction failed. |
+| [`approval.requested`](#approvalrequested) | lifecycle | The harness needs a person to decide something. |
+| [`approval.resolved`](#approvalresolved) | lifecycle | An approval request was answered. |
+| [`memory.written`](#memorywritten) | lifecycle | The harness wrote a memory file under `.agent/`. |
+| [`goal.started`](#goalstarted) | lifecycle | Work on a long-horizon goal began in this session. |
+| [`goal.progress`](#goalprogress) | lifecycle | A goal reported progress or changed status. |
+| [`goal.ended`](#goalended) | lifecycle | Work on a goal ended in this session. |
+| [`loop_guard.triggered`](#loop_guardtriggered) | lifecycle | The loop guard saw the agent repeating itself. |
+| [`warning`](#warning) | lifecycle | Something unexpected happened that the harness handled. |
+| [`error`](#error) | lifecycle | An operation failed. |
+| [`trace.truncated`](#tracetruncated) | lifecycle | A trace file reached its size cap. |
+
+## Events: session and turn
+
+### `session.started`
+
+A session began; always the first event of a session.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `model` | string | yes | Name of the model the session talks to. |
+| `profile` | string \| null | no | Name of the model profile in use, if any. |
+| `workspace` | string \| null | no | Workspace directory as the agent sees it, if any. |
+| `parent_session_id` | string \| null | no | The session this one was resumed or forked from. |
+
+```json
+{"model":"qwen3.8-27b","parent_session_id":null,"profile":"qwen3","protocol_version":1,"seq":1,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:00.000000Z","type":"session.started","workspace":"/workspace"}
+```
+
+### `session.ended`
+
+A session ended; always the last event of a session.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `reason` | string | yes | Why: `"completed"`, `"interrupted"`, `"error"` or `"limit"`. |
+| `detail` | string \| null | no | Optional human-readable detail. |
+
+```json
+{"detail":null,"protocol_version":1,"reason":"completed","seq":32,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:07.750000Z","type":"session.ended"}
+```
+
+### `turn.started`
+
+A turn began: a user message arrived and the agent starts answering it.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `turn_id` | string | yes | Id of the turn. |
+
+```json
+{"protocol_version":1,"seq":3,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:00.500000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"turn.started"}
+```
+
+### `turn.ended`
+
+A turn ended.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `turn_id` | string | yes | Id of the turn. |
+| `reason` | string | yes | Why: `"completed"` (the model replied without a tool call), `"interrupted"`, `"error"`, `"step_limit"`, `"token_limit"`, `"time_limit"` or `"loop_guard"`. |
+| `steps` | integer | yes | Number of model requests made in the turn. |
+
+```json
+{"protocol_version":1,"reason":"completed","seq":30,"session_id":"ses_01JDV5Q8K0000000000000000A","steps":1,"ts":"2026-11-28T12:00:07.250000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"turn.ended"}
+```
+
+## Events: model stream
+
+### `model.request_started`
+
+A request was sent to the model.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `turn_id` | string | yes | Id of the turn. |
+| `step` | integer | yes | Number of this request within the turn, starting at 1. |
+| `attempt` | integer | no | 1 for the first try, higher for retries of the same step. |
+| `model` | string | yes | Name of the model called. |
+| `message_count` | integer | yes | Number of messages sent. |
+| `tool_count` | integer | yes | Number of tool definitions sent. |
+
+```json
+{"attempt":1,"message_count":3,"model":"qwen3.8-27b","protocol_version":1,"seq":6,"session_id":"ses_01JDV5Q8K0000000000000000A","step":1,"tool_count":9,"ts":"2026-11-28T12:00:01.250000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"model.request_started"}
+```
+
+### `model.text_delta`
+
+A piece of answer text arrived from the model (stream delta).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `turn_id` | string | yes | Id of the turn. |
+| `step` | integer | yes | Request number within the turn. |
+| `text` | string | yes | The new text. |
+
+```json
+{"protocol_version":1,"seq":8,"session_id":"ses_01JDV5Q8K0000000000000000A","step":1,"text":"Running the tests.","ts":"2026-11-28T12:00:01.750000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"model.text_delta"}
+```
+
+### `model.reasoning_delta`
+
+A piece of reasoning ("thinking") text arrived from the model (stream delta).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `turn_id` | string | yes | Id of the turn. |
+| `step` | integer | yes | Request number within the turn. |
+| `text` | string | yes | The new reasoning text. |
+
+```json
+{"protocol_version":1,"seq":7,"session_id":"ses_01JDV5Q8K0000000000000000A","step":1,"text":"Run the tests first.","ts":"2026-11-28T12:00:01.500000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"model.reasoning_delta"}
+```
+
+### `model.tool_call_delta`
+
+A piece of a tool call arrived from the model (stream delta).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `turn_id` | string | yes | Id of the turn. |
+| `step` | integer | yes | Request number within the turn. |
+| `index` | integer | yes | Position of the tool call within the response, starting at 0. |
+| `tool_call_id` | string \| null | no | The call's id, once the model server has sent it. |
+| `name` | string \| null | no | The tool's name, once the model server has sent it. |
+| `arguments_delta` | string | no | The new piece of the raw arguments text. |
+
+```json
+{"arguments_delta":"{\"command\":","index":0,"name":"bash","protocol_version":1,"seq":9,"session_id":"ses_01JDV5Q8K0000000000000000A","step":1,"tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:02.000000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"model.tool_call_delta"}
+```
+
+### `model.tool_call_complete`
+
+The model finished one tool call and the harness parsed it.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `turn_id` | string | yes | Id of the turn. |
+| `step` | integer | yes | Request number within the turn. |
+| `index` | integer | yes | Position of the tool call within the response, starting at 0. |
+| `call` | [`ToolCallPart`](#toolcallpart) | yes | The call: id, name, raw arguments and the parsed arguments (`null` when they could not be parsed). |
+| `parse_status` | `"ok"` \| `"repaired"` \| `"failed"` | no | `"ok"` (parsed as sent), `"repaired"` (parsed after the repair layer fixed it) or `"failed"` (not parseable; the error is fed back to the model). |
+| `source` | string | no | Where the call was found: `"native"` (the `tool_calls` field), `"content"` or `"reasoning"` (leaked into text). |
+
+```json
+{"call":{"arguments":"{\"command\":\"pytest -q\"}","id":"call_01JDV5Q8K0000000000000000C","name":"bash","parsed":{"command":"pytest -q"},"type":"tool_call"},"index":0,"parse_status":"ok","protocol_version":1,"seq":10,"session_id":"ses_01JDV5Q8K0000000000000000A","source":"native","step":1,"ts":"2026-11-28T12:00:02.250000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"model.tool_call_complete"}
+```
+
+### `model.response_complete`
+
+A model request ended. Emitted for every `model.request_started`.
+
+A request that failed or was cancelled still gets this event, with `finish_reason` `"error"` or `"cancelled"` and whatever arrived so far.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `turn_id` | string | yes | Id of the turn. |
+| `step` | integer | yes | Request number within the turn. |
+| `finish_reason` | string | yes | `"stop"`, `"tool_calls"`, `"length"`, `"content_filter"`, `"error"` or `"cancelled"`. |
+| `message` | [assistant message](#nested-objects) | yes | The complete assistant message (text, reasoning, tool calls). |
+| `usage` | [`Usage`](#usage) | yes | Token counts, including tokens served from the prompt cache. |
+| `timings` | [`ModelTimings`](#modeltimings) | yes | Durations of the request. |
+
+```json
+{"finish_reason":"tool_calls","message":{"content":[{"signature":null,"text":"Run the tests first.","type":"reasoning"},{"text":"Running the tests.","type":"text"},{"arguments":"{\"command\":\"pytest -q\"}","id":"call_01JDV5Q8K0000000000000000C","name":"bash","parsed":{"command":"pytest -q"},"type":"tool_call"}],"role":"assistant"},"protocol_version":1,"seq":11,"session_id":"ses_01JDV5Q8K0000000000000000A","step":1,"timings":{"first_token_ms":950,"server_generation_ms":1200,"server_prompt_ms":900,"total_ms":2150},"ts":"2026-11-28T12:00:02.500000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"model.response_complete","usage":{"cached_input_tokens":4800,"input_tokens":6000,"output_tokens":40,"reasoning_tokens":6}}
+```
+
+## Events: tool call lifecycle
+
+### `tool.requested`
+
+The engine accepted a tool call from the model and is about to check policy.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `turn_id` | string | yes | Id of the turn. |
+| `tool_call_id` | string | yes | Id of the call. |
+| `name` | string | yes | Name of the tool. |
+| `arguments` | object \| null | no | The parsed arguments, or `null` if they could not be parsed. |
+
+```json
+{"arguments":{"command":"pytest -q"},"name":"bash","protocol_version":1,"seq":12,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:02.750000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"tool.requested"}
+```
+
+### `tool.awaiting_approval`
+
+A tool call is paused until a person decides.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `turn_id` | string | yes | Id of the turn. |
+| `tool_call_id` | string | yes | Id of the call. |
+| `approval_id` | string | yes | Id of the matching `approval.requested` event. |
+
+```json
+{"approval_id":"apr_1","protocol_version":1,"seq":13,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:03.000000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"tool.awaiting_approval"}
+```
+
+### `tool.approved`
+
+A tool call may run.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `turn_id` | string | yes | Id of the turn. |
+| `tool_call_id` | string | yes | Id of the call. |
+| `by` | string | yes | Who allowed it: `"policy"`, `"user"` or `"guardrails_off"`. |
+| `rule` | string \| null | no | Identifier of the policy rule that allowed it, if any. |
+
+```json
+{"by":"user","protocol_version":1,"rule":null,"seq":16,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:03.750000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"tool.approved"}
+```
+
+### `tool.denied`
+
+A tool call was refused; the model receives the reason as an error result.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `turn_id` | string | yes | Id of the turn. |
+| `tool_call_id` | string | yes | Id of the call. |
+| `by` | string | yes | Who refused it: `"policy"` or `"user"`. |
+| `rule` | string \| null | no | Identifier of the policy rule that refused it, if any. |
+| `reason` | string | yes | Human-readable reason. |
+
+```json
+{"by":"policy","protocol_version":1,"reason":"pushing needs approval","rule":"deny.git_push","seq":17,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:04.000000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"tool.denied"}
+```
+
+### `tool.started`
+
+A tool started running.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `turn_id` | string | yes | Id of the turn. |
+| `tool_call_id` | string | yes | Id of the call. |
+| `name` | string | yes | Name of the tool. |
+
+```json
+{"name":"bash","protocol_version":1,"seq":18,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:04.250000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"tool.started"}
+```
+
+### `tool.output_chunk`
+
+A piece of live output from a running tool (stream delta).
+
+This is the raw output as it is produced, for display. What the model sees is the capped `content` of `tool.completed`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `turn_id` | string | yes | Id of the turn. |
+| `tool_call_id` | string | yes | Id of the call. |
+| `stream` | `"stdout"` \| `"stderr"` | no | `"stdout"` or `"stderr"`. |
+| `text` | string | yes | The new output. |
+
+```json
+{"protocol_version":1,"seq":19,"session_id":"ses_01JDV5Q8K0000000000000000A","stream":"stdout","text":"12 passed\n","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:04.500000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"tool.output_chunk"}
+```
+
+### `tool.completed`
+
+A tool call finished and its result is about to be appended to history.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `turn_id` | string | yes | Id of the turn. |
+| `tool_call_id` | string | yes | Id of the call. |
+| `name` | string | yes | Name of the tool. |
+| `is_error` | boolean | yes | Whether the call failed (the model sees the error text). |
+| `content` | string | yes | The result as shown to the model, after the output cap. |
+| `capped` | boolean | no | Whether `content` was shortened by the output pipeline. |
+| `raw_output_path` | string \| null | no | Where the full, uncapped output was saved, if it was. |
+| `exit_code` | integer \| null | no | Exit status, for tools that run a process. |
+| `duration_ms` | integer | yes | How long the tool ran. |
+
+```json
+{"capped":false,"content":"12 passed\n","duration_ms":830,"exit_code":0,"is_error":false,"name":"bash","protocol_version":1,"raw_output_path":".agent/logs/out/call_01JDV5Q8K0000000000000000C.log","seq":20,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:04.750000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"tool.completed"}
+```
+
+## Events: state
+
+### `state.changed`
+
+A state machine moved to a new state.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `machine` | string | yes | Name of the state machine, e.g. `"agent_loop"`. |
+| `old` | string | yes | The state it left. |
+| `new` | string | yes | The state it entered. |
+| `reason` | string \| null | no | Optional human-readable cause. |
+
+```json
+{"machine":"agent_loop","new":"requesting","old":"idle","protocol_version":1,"reason":"user message","seq":4,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:00.750000Z","type":"state.changed"}
+```
+
+## Events: context
+
+### `context.budget_updated`
+
+The context budget was recomputed (normally once per model request).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `window_tokens` | integer | yes | Size of the model's context window. |
+| `prefix_tokens` | integer | yes | Tokens used by the frozen prompt prefix. |
+| `history_tokens` | integer | yes | Tokens used by the conversation history. |
+| `history_budget_tokens` | integer | yes | Tokens the history may use. |
+
+```json
+{"history_budget_tokens":33000,"history_tokens":1200,"prefix_tokens":4800,"protocol_version":1,"seq":5,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:01.000000Z","type":"context.budget_updated","window_tokens":49152}
+```
+
+### `context.mask_applied`
+
+Old tool results were replaced by one-line stubs (tier 1).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `masked_results` | integer | yes | Number of tool results masked. |
+| `tokens_before` | integer | yes | History tokens before masking. |
+| `tokens_after` | integer | yes | History tokens after masking. |
+
+```json
+{"masked_results":14,"protocol_version":1,"seq":22,"session_id":"ses_01JDV5Q8K0000000000000000A","tokens_after":12500,"tokens_before":21000,"ts":"2026-11-28T12:00:05.250000Z","type":"context.mask_applied"}
+```
+
+### `context.compaction_started`
+
+Compaction of the history began (tier 2).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `trigger` | string | yes | `"threshold"`, `"context_exceeded"` or `"manual"`. |
+| `tokens_before` | integer | yes | History tokens before compaction. |
+
+```json
+{"protocol_version":1,"seq":23,"session_id":"ses_01JDV5Q8K0000000000000000A","tokens_before":27000,"trigger":"threshold","ts":"2026-11-28T12:00:05.500000Z","type":"context.compaction_started"}
+```
+
+### `context.compaction_completed`
+
+Compaction finished and the history was rebuilt.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `tokens_before` | integer | yes | History tokens before compaction. |
+| `tokens_after` | integer | yes | History tokens after compaction. |
+| `summary_tokens` | integer | yes | Size of the handoff summary. |
+| `duration_ms` | integer | yes | How long compaction took. |
+
+```json
+{"duration_ms":41000,"protocol_version":1,"seq":24,"session_id":"ses_01JDV5Q8K0000000000000000A","summary_tokens":1400,"tokens_after":16000,"tokens_before":27000,"ts":"2026-11-28T12:00:05.750000Z","type":"context.compaction_completed"}
+```
+
+### `context.compaction_failed`
+
+Compaction failed; the history is unchanged.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `reason` | string | yes | Human-readable reason. |
+| `consecutive_failures` | integer | yes | Failed compactions in a row, this one included. |
+
+```json
+{"consecutive_failures":1,"protocol_version":1,"reason":"summary request timed out","seq":25,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:06.000000Z","type":"context.compaction_failed"}
+```
+
+## Events: approvals
+
+### `approval.requested`
+
+The harness needs a person to decide something.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `approval_id` | string | yes | Id of the request; `approval.resolved` carries the same value. |
+| `kind` | string | yes | What is asked: `"tool_call"`, `"memory_write"`, `"plugin_install"` and so on. |
+| `summary` | string | yes | One line describing the action. |
+| `payload` | object | no | The exact action to be approved, as JSON data. |
+| `tool_call_id` | string \| null | no | The tool call this is about, if any. |
+
+```json
+{"approval_id":"apr_1","kind":"tool_call","payload":{"command":"pytest -q"},"protocol_version":1,"seq":14,"session_id":"ses_01JDV5Q8K0000000000000000A","summary":"bash: pytest -q","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:03.250000Z","type":"approval.requested"}
+```
+
+### `approval.resolved`
+
+An approval request was answered.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `approval_id` | string | yes | Id of the request. |
+| `decision` | `"approved"` \| `"denied"` | yes | `"approved"` or `"denied"`. |
+| `by` | string | yes | Who decided: `"user"`, `"policy"` or `"timeout"`. |
+| `reason` | string \| null | no | Optional human-readable reason. |
+
+```json
+{"approval_id":"apr_1","by":"user","decision":"approved","protocol_version":1,"reason":null,"seq":15,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:03.500000Z","type":"approval.resolved"}
+```
+
+## Events: memory
+
+### `memory.written`
+
+The harness wrote a memory file under `.agent/`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `path` | string | yes | Path of the file, relative to the workspace. |
+| `kind` | string | yes | `"note"`, `"index"`, `"progress"`, `"task"` or `"log"`. |
+| `bytes_written` | integer | yes | Size of the content written. |
+| `quarantined` | boolean | no | Whether the write went to the approval inbox because the session is tainted. |
+
+```json
+{"bytes_written":512,"kind":"progress","path":".agent/progress.md","protocol_version":1,"quarantined":false,"seq":26,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:06.250000Z","type":"memory.written"}
+```
+
+## Events: goals
+
+### `goal.started`
+
+Work on a long-horizon goal began in this session. Placeholder until M7.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `goal_id` | string | yes | Id of the goal. |
+| `objective` | string | yes | The goal's objective. |
+
+```json
+{"goal_id":"goal_01JDV5Q8K0000000000000000D","objective":"Make the test suite pass","protocol_version":1,"seq":2,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:00.250000Z","type":"goal.started"}
+```
+
+### `goal.progress`
+
+A goal reported progress or changed status. Placeholder until M7.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `goal_id` | string | yes | Id of the goal. |
+| `status` | string | yes | Status of the goal, e.g. `"working"`, `"sleeping"`, `"verifying"`. |
+| `detail` | string \| null | no | Optional human-readable detail. |
+
+```json
+{"detail":"running verify.sh","goal_id":"goal_01JDV5Q8K0000000000000000D","protocol_version":1,"seq":27,"session_id":"ses_01JDV5Q8K0000000000000000A","status":"verifying","ts":"2026-11-28T12:00:06.500000Z","type":"goal.progress"}
+```
+
+### `goal.ended`
+
+Work on a goal ended in this session. Placeholder until M7.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `goal_id` | string | yes | Id of the goal. |
+| `outcome` | string | yes | `"completed"`, `"blocked"`, `"failed"` or `"cancelled"`. |
+| `detail` | string \| null | no | Optional human-readable detail. |
+
+```json
+{"detail":null,"goal_id":"goal_01JDV5Q8K0000000000000000D","outcome":"completed","protocol_version":1,"seq":31,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:07.500000Z","type":"goal.ended"}
+```
+
+## Events: diagnostics
+
+### `loop_guard.triggered`
+
+The loop guard saw the agent repeating itself.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `turn_id` | string | yes | Id of the turn. |
+| `kind` | string | yes | What repeated: `"identical_call"`, `"identical_error"` or `"repeated_text"`. |
+| `count` | integer | yes | How many repetitions were seen. |
+| `action` | string | yes | What the guard did: `"nudge"` (told the model to try something else) or `"stop"` (ended the turn). |
+
+```json
+{"action":"nudge","count":3,"kind":"identical_call","protocol_version":1,"seq":21,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:05.000000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"loop_guard.triggered"}
+```
+
+### `warning`
+
+Something unexpected happened that the harness handled.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `code` | string | yes | Stable machine-readable code, e.g. `"provider.retry"`. |
+| `message` | string | yes | Human-readable message. |
+| `details` | object | no | Extra JSON data. |
+
+```json
+{"code":"provider.retry","details":{"attempt":2},"message":"model server returned 503, retrying","protocol_version":1,"seq":28,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:06.750000Z","type":"warning"}
+```
+
+### `error`
+
+An operation failed.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `code` | string | yes | Stable machine-readable code, e.g. `"provider.unavailable"`. |
+| `message` | string | yes | Human-readable message. |
+| `error_type` | string \| null | no | Name of the exception class, if an exception caused it. |
+| `fatal` | boolean | no | Whether the session cannot continue. |
+| `details` | object | no | Extra JSON data. |
+
+```json
+{"code":"provider.unavailable","details":{},"error_type":"ProviderUnavailable","fatal":true,"message":"model server is not reachable","protocol_version":1,"seq":29,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:07.000000Z","type":"error"}
+```
+
+## Events: trace marker
+
+### `trace.truncated`
+
+A trace file reached its size cap; no further events were written to it.
+
+Written by the tracer as the last line of a trace file. It is never published on the bus. Its `seq` and `ts` are those of the first event left out.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `limit_bytes` | integer | yes | The size cap that was reached. |
+
+```json
+{"limit_bytes":268435456,"protocol_version":1,"seq":33,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:08.000000Z","type":"trace.truncated"}
+```
+
+## Nested objects
+
+`message` in `model.response_complete` is an assistant message as stored in the session log: `{"role":"assistant","content":[…]}`, where each content part is `{"type":"text","text":…}`, `{"type":"reasoning","text":…,"signature":…}` or a [`ToolCallPart`](#toolcallpart).
+
+### `ToolCallPart`
+
+A request by the model to run a tool.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `type` | `"tool_call"` | no | Tag of this part kind. |
+| `id` | string | yes | Call id; the answering `ToolMessage` carries the same value. |
+| `name` | string | yes | Name of the tool. |
+| `arguments` | string | yes | The arguments exactly as the model wrote them (normally a JSON object as text). |
+| `parsed` | object \| null | no | `arguments` parsed into an object, or `null` if they could not be parsed (the engine then feeds the parse error back to the model). `parsed` is what the tool runs with and `arguments` is what is replayed; after tool-call repair the two differ on purpose, so nothing checks that they agree. |
+
+### `Usage`
+
+Token counts reported for one model call. `null` means "not reported".
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `input_tokens` | integer \| null | no | Prompt tokens, cached ones included. |
+| `output_tokens` | integer \| null | no | Generated tokens, reasoning included. |
+| `cached_input_tokens` | integer \| null | no | Prompt tokens served from the provider's cache. |
+| `reasoning_tokens` | integer \| null | no | Generated tokens spent on reasoning. |
+
+### `ModelTimings`
+
+How long one model request took. `null` means "not measured / not reported".
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `total_ms` | integer | yes | Time from sending the request to the end of the response. |
+| `first_token_ms` | integer \| null | no | Time from sending the request to the first streamed token. |
+| `server_prompt_ms` | integer \| null | no | Prompt-processing time reported by the model server. |
+| `server_generation_ms` | integer \| null | no | Generation time reported by the model server. |
+
+## Trace files
+
+The tracer (`atrox.tracing.Tracer`) is an ordinary subscriber that writes two files per session into the trace directory:
+
+- `<session_id>.jsonl`: the event stream exactly as specified above, one line per event in `seq` order. Read it with `atrox.tracing.read_trace`.
+- `<session_id>.metrics.jsonl`: derived metrics, one JSON object per line in the same canonical form. These lines are **not** protocol events (no `seq`, `ts` or `type`); they have a `record` field instead.
+
+Rules for the event file:
+
+- It is append-only. A resumed session appends to the same file.
+- A reader must ignore a final line that does not end in `\n`: it was torn by a crash in mid-write. The tracer removes such a line before it appends to an existing file.
+- It has a size cap (256 MiB by default). The first event that does not fit is replaced by a [`trace.truncated`](#tracetruncated) line and nothing is written after it. Metrics keep being written.
+- If the bus had to merge or drop deltas for the tracer, the file has gaps in `seq` and the session record says how many events are missing (`missed_events`).
+- An event that cannot be serialised (for example text holding a lone surrogate) is replaced, under the same `seq`, by an [`error`](#error) line with code `trace.unencodable_event`.
+
+Durability: complete lines are handed to the operating system after every batch, so a process crash loses nothing that was written. By default the files are forced to disk (`fsync`) at the end of every turn and session, after a fatal error, and on close; this is configurable (`FsyncPolicy`: `turn`, `always`, `never`).
+
+### Metrics records
+
+A line with `"record":"turn"` is written when a turn ends (or, with `"complete":false`, when the tracer stops while a turn is open). One line with `"record":"session"` is written when the tracer closes. Both also carry `session_id`. Metrics are computed from lifecycle events only, so merged or dropped deltas do not change them. Ratios and rates are the only floats (`cache_hit_ratio` rounded to 4 digits, `tokens_per_second` to 2).
+
+Fields of both kinds of line:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `requests` | integer | yes | Model requests made (retries included). |
+| `input_tokens` | integer | yes | Prompt tokens, cached ones included. |
+| `output_tokens` | integer | yes | Generated tokens, reasoning included. |
+| `cached_input_tokens` | integer | yes | Prompt tokens served from the model server's cache. |
+| `reasoning_tokens` | integer | yes | Generated tokens spent on reasoning. |
+| `cache_hit_ratio` | number \| null | yes | `cached_input_tokens / input_tokens`, or `null` when no input tokens were reported. A sudden drop means the prompt prefix changed. |
+| `generation_ms` | integer | yes | Time spent generating: the server-reported generation time where there is one, else total time minus time to first token. |
+| `tokens_per_second` | number \| null | yes | `output_tokens` per second of `generation_ms`, or `null` when either is zero. |
+| `tool_calls` | integer | yes | Tool calls requested by the model. |
+| `tool_errors` | integer | yes | Tool calls that completed with `is_error`. |
+| `tool_denials` | integer | yes | Tool calls refused by policy or the user. |
+| `parse_failures` | integer | yes | Tool calls whose arguments could not be parsed. |
+| `parse_repairs` | integer | yes | Tool calls that parsed only after repair. |
+| `loop_guard_triggers` | integer | yes | Times the loop guard fired. |
+| `compactions` | integer | yes | Compactions completed. |
+| `compaction_failures` | integer | yes | Compactions that failed. |
+| `masks` | integer | yes | Times old tool results were masked. |
+| `warnings` | integer | yes | `warning` events. |
+| `errors` | integer | yes | `error` events. |
+
+Further fields of a `"record":"turn"` line:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `turn_id` | string | yes | Id of the turn. |
+| `complete` | boolean | yes | Whether `turn.ended` was seen. `false` for a turn that was still open when the tracer stopped (crash, cancellation). |
+| `end_reason` | string \| null | yes | The `reason` of `turn.ended`, if it was seen. |
+| `duration_ms` | integer | yes | Time from `turn.started` to `turn.ended` (or to the last event seen, for an incomplete turn). |
+| `time_to_first_token_ms` | integer \| null | yes | Time to first token of the turn's first model request that reported one. |
+
+Further fields of a `"record":"session"` line:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `session_id` | string | yes | Id of the session. |
+| `turns` | integer | yes | Turns started. |
+| `events` | integer | yes | Envelopes seen by the tracer. |
+| `missed_events` | integer | yes | Events the tracer did not see, counted from gaps in `seq`. Non-zero only if the tracer fell behind and the bus coalesced or dropped stream deltas for it. |
+| `truncated` | boolean | yes | Whether the trace file hit its size cap. |
+
+## Changes
+
+| Version | Change |
+|---|---|
+| 1 | First version: the envelope and the 33 event types above. |
