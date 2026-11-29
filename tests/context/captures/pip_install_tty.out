@@ -1,0 +1,22 @@
+Collecting numpy
+  Downloading numpy-2.5.5-cp312-cp312-win_amd64.whl.metadata (6.6 kB)
+Collecting requests
+  Downloading requests-2.34.2-py3-none-any.whl.metadata (4.8 kB)
+Collecting charset_normalizer<4,>=2 (from requests)
+  Downloading charset_normalizer-3.5.3-cp312-cp312-win_amd64.whl.metadata (44 kB)
+Collecting idna<4,>=2.5 (from requests)
+  Downloading idna-3.20-py3-none-any.whl.metadata (7.2 kB)
+Collecting urllib3<3,>=1.26 (from requests)
+  Downloading urllib3-2.8.0-py3-none-any.whl.metadata (7.4 kB)
+Collecting certifi>=2023.5.7 (from requests)
+  Downloading certifi-2026.11.20-py3-none-any.whl.metadata (2.5 kB)
+Downloading numpy-2.5.5-cp312-cp312-win_amd64.whl (12.6 MB)
+   ---------------------------------------- 0.0/12.6 MB ? eta -:--:--   ---------------------------------------- 12.6/12.6 MB 98.5 MB/s  0:00:00
+Downloading requests-2.34.2-py3-none-any.whl (73 kB)
+Downloading charset_normalizer-3.5.3-cp312-cp312-win_amd64.whl (214 kB)
+Downloading idna-3.20-py3-none-any.whl (69 kB)
+Downloading urllib3-2.8.0-py3-none-any.whl (135 kB)
+Downloading certifi-2026.11.20-py3-none-any.whl (127 kB)
+Installing collected packages: urllib3, numpy, idna, charset_normalizer, certifi, requests
+   ---------------------------------------- 0/6 [urllib3]   ---------------------------------------- 0/6 [urllib3]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------ --------------------------------- 1/6 [numpy]   ------------- -------------------------- 2/6 [idna]   -------------------- ------------------- 3/6 [charset_normalizer]   --------------------------------- ------ 5/6 [requests]   ---------------------------------------- 6/6 [requests]
+Successfully installed certifi-2026.11.20 charset_normalizer-3.5.3 idna-3.20 numpy-2.5.5 requests-2.34.2 urllib3-2.8.0

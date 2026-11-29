@@ -31,3 +31,6 @@
 
 # Generated; keep it out of diffs and language statistics.
 uv.lock linguist-generated=true
+
+# Captured tool output for the output pipeline tests: kept byte for byte (CR, CRLF, escapes).
+tests/context/captures/* -text
