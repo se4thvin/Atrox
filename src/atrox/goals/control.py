@@ -20,7 +20,7 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Final
 
-from atrox.core import Clock, FileLockedError, GoalId, IllegalTransition
+from atrox.core import Clock, GoalId, IllegalTransition
 from atrox.events import format_ts
 from atrox.goals.ending import stop_goal_jobs
 from atrox.goals.errors import GoalBusyError, GoalError, GoalFileError, GoalNotFoundError
@@ -29,7 +29,7 @@ from atrox.goals.ports import GoalAudit, JobHost
 from atrox.goals.record import GoalRecord, SessionEntry
 from atrox.goals.spec import GoalSpec, definition_digest, format_duration
 from atrox.goals.states import ENDED_STATES, GoalState
-from atrox.goals.store import GoalStore
+from atrox.goals.store import GoalStore, take_lock
 from atrox.goals.supervisor import CANCEL, PAUSE, WAKE
 
 __all__ = [
@@ -436,10 +436,8 @@ class GoalControl:
     @contextlib.asynccontextmanager
     async def _locked(self, goal_id: GoalId) -> AsyncIterator[GoalKeeper]:
         lock = self._store.run_lock(goal_id)
-        try:
-            lock.acquire()
-        except FileLockedError:
-            raise GoalBusyError(f"{goal_id} is being run by a supervisor right now") from None
+        if not await take_lock(lock):
+            raise GoalBusyError(f"{goal_id} is being run by a supervisor right now")
         keeper: GoalKeeper | None = None
         try:
             record = self._store.load_record(goal_id)

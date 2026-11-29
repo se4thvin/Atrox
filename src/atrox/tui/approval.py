@@ -304,7 +304,7 @@ class ApprovalCard(Vertical, can_focus=True):
     ApprovalCard Input.-hidden { display: none; }
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - keyword options of one card
         self,
         prompt: ApprovalPrompt,
         body: ApprovalBody,
@@ -312,6 +312,7 @@ class ApprovalCard(Vertical, can_focus=True):
         quiet_s: float = QUIET_S,
         tainted: bool = False,
         taint_source: str = "",
+        origin: str = "",
     ) -> None:
         """Create the card.
 
@@ -322,6 +323,8 @@ class ApprovalCard(Vertical, can_focus=True):
             tainted: Whether the session has read untrusted content; the card
                 says so, since the request may come from that content.
             taint_source: What tainted the session, if the request does not say.
+            origin: Whose request it is, when it is not the UI's own session's (a
+                goal's work session); shown in the header.
         """
         super().__init__(classes="approval")
         self.prompt: Final[ApprovalPrompt] = prompt
@@ -333,6 +336,7 @@ class ApprovalCard(Vertical, can_focus=True):
         self._quiet_s: Final[float] = quiet_s
         self.tainted: Final[bool] = tainted or prompt.taint is not None
         self._taint_source: Final[str] = taint_source
+        self.origin: Final[str] = origin
         self._last_input: float = time.monotonic()
         self._head: Final[Static] = Static("", classes="approval-head")
         self._view: Final[Static] = Static("", classes="approval-body")
@@ -378,6 +382,8 @@ class ApprovalCard(Vertical, can_focus=True):
         head.append(visible(prompt.action.tool), style=f"bold {palette.foreground}")
         head.append(f"  {GLYPH.dot}  mode {prompt.mode.value}", style=palette.muted)
         lines: list[RenderableType] = [head]
+        if self.origin:
+            lines.append(Text(f"  from {visible(self.origin)}", style=f"bold {palette.secondary}"))
         lines.append(_escaped_text(f"  {prompt.reason}", palette, palette.foreground))
         for finding in prompt.findings:
             lines.append(_escaped_text(f"  {GLYPH.dot} {finding.detail}", palette, palette.warning))

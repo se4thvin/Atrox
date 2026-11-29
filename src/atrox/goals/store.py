@@ -29,6 +29,7 @@ refuses paths that run through a link, and is reported to the integrity witness 
 the manifest knows the exact bytes (``atrox.safety.integrity``).
 """
 
+import asyncio
 import contextlib
 import json
 import os
@@ -63,6 +64,13 @@ _STATE: Final[str] = "state.json"
 _EVENTS: Final[str] = "events.jsonl"
 _CONTROL: Final[str] = "control.json"
 _LOCK: Final[str] = "run.lock"
+_WORKSPACE_LOCK: Final[str] = "supervisor.lock"
+_ACTIVE: Final[str] = "active"
+_PROBE_RETRY_S: Final[float] = 0.02
+_PROBE_ATTEMPTS: Final[int] = 100
+"""Taking a lock retries this often (two seconds in all): a probe such as
+:meth:`GoalStore.running` holds it for an instant, which must not make a supervisor
+or a user's operation fail."""
 _VERIFY_LOGS: Final[str] = "verify"
 _CONTROL_REQUESTS: Final[frozenset[str]] = frozenset({"pause", "cancel", "wake"})
 _WAKE: Final[str] = "wake"
@@ -126,6 +134,35 @@ class GoalStore:
     def run_lock(self, goal_id: GoalId) -> FileLock:
         """The lock a running supervisor holds (not acquired)."""
         return FileLock(self.home(goal_id) / _LOCK)
+
+    def workspace_lock(self) -> FileLock:
+        """The lock the one running supervisor of the workspace holds (not acquired).
+
+        One active goal per workspace: two goals' sessions would both write it.
+        """
+        return FileLock(self.root / _WORKSPACE_LOCK)
+
+    def mark_active(self, goal_id: GoalId) -> None:
+        """Record which goal holds the workspace lock (its holder calls this)."""
+        atomic_write_bytes(self.root / _ACTIVE, goal_id.encode("ascii", errors="replace"))
+
+    def active_goal(self) -> GoalId | None:
+        """The goal a supervisor runs in this workspace right now, if any.
+
+        Probes the workspace lock for an instant (supervisors retry, see
+        :func:`take_lock`). A holder whose goal cannot be read is reported as ``?``.
+        """
+        lock = self.workspace_lock()
+        try:
+            lock.acquire()
+        except (FileLockedError, OSError):
+            try:
+                text = (self.root / _ACTIVE).read_text(encoding="ascii", errors="replace").strip()
+            except OSError:
+                text = ""
+            return GoalId(text or "?")
+        lock.release()
+        return None
 
     def running(self, goal_id: GoalId) -> bool:
         """Whether a supervisor holds the goal's run lock right now."""
@@ -411,3 +448,21 @@ class GoalStore:
         for goal_id in self.ids():
             with contextlib.suppress(GoalFileError, GoalNotFoundError):
                 yield self.load_record(goal_id)
+
+
+async def take_lock(lock: FileLock) -> bool:
+    """Take ``lock``, retrying for a moment while a probe holds it; ``False`` if it stays held.
+
+    Waits on the event loop (never blocks it); the probes of :meth:`GoalStore.running`
+    and :meth:`GoalStore.active_goal` hold a lock only for an instant.
+    """
+    for attempt in range(_PROBE_ATTEMPTS):
+        try:
+            lock.acquire()
+        except FileLockedError:
+            if attempt + 1 == _PROBE_ATTEMPTS:
+                return False
+            await asyncio.sleep(_PROBE_RETRY_S)
+        else:
+            return True
+    return False

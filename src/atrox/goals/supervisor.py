@@ -87,10 +87,10 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Final, TypeVar
 
-from atrox.core import AtroxError, Clock, FileLockedError, GoalId
+from atrox.core import AtroxError, Clock, GoalId
 from atrox.events import GoalEnded, GoalStarted, GoalVerified, Subscription, format_ts
 from atrox.goals.ending import JOB_STOPPING_STATES, stop_goal_jobs
-from atrox.goals.errors import GoalBusyError, GoalError, GoalFileError
+from atrox.goals.errors import GoalBusyError, GoalError, GoalFileError, WorkspaceBusyError
 from atrox.goals.jobs import GoalJobs, JobRegistry, JobSeen
 from atrox.goals.keeper import GoalKeeper, parse_ts
 from atrox.goals.ports import (
@@ -109,7 +109,7 @@ from atrox.goals.prompt import BudgetLeft, build_prompt, read_context
 from atrox.goals.record import Claim, SessionEntry, VerifierRun, WakeRecord
 from atrox.goals.spec import GoalSpec, definition_digest
 from atrox.goals.states import ENDED_STATES, RUNNABLE_STATES, GoalState
-from atrox.goals.store import GoalStore
+from atrox.goals.store import GoalStore, take_lock
 from atrox.goals.tools import JOB_WAKE, TIMER_WAKE, GoalReport, WakeLimits
 from atrox.goals.wake import ClockWakes, Wake, WakeSettings, WakeSource
 from atrox.memory import AgentDir
@@ -326,11 +326,17 @@ class GoalSupervisor:
             GoalError: If the goal is still a draft (approve and start it first).
         """
         lock = self._store.run_lock(self.goal_id)
+        if not await take_lock(lock):
+            raise GoalBusyError(f"{self.goal_id} is already running in another process")
+        workspace = self._store.workspace_lock()
+        if not await take_lock(workspace):
+            lock.release()
+            other = self._store.active_goal() or "another goal"
+            raise WorkspaceBusyError(
+                f"{other} is running in this workspace: one goal at a time (pause it first)"
+            )
         try:
-            lock.acquire()
-        except FileLockedError:
-            raise GoalBusyError(f"{self.goal_id} is already running in another process") from None
-        try:
+            self._store.mark_active(self.goal_id)
             record = self._store.load_record(self.goal_id)
             spec, _ = self._store.pristine(self.goal_id)
             keeper = GoalKeeper(self._store, record, spec, clock=self._clock, audit=self._audit)
@@ -368,6 +374,7 @@ class GoalSupervisor:
                 keeper.close()
             return keeper.state
         finally:
+            workspace.release()
             lock.release()
 
     async def _loop(self, keeper: GoalKeeper) -> None:

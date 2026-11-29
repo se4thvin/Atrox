@@ -2,7 +2,13 @@
 
 from atrox.core.errors import AtroxError
 
-__all__ = ["GoalBusyError", "GoalError", "GoalFileError", "GoalNotFoundError"]
+__all__ = [
+    "GoalBusyError",
+    "GoalError",
+    "GoalFileError",
+    "GoalNotFoundError",
+    "WorkspaceBusyError",
+]
 
 
 class GoalError(AtroxError):
@@ -19,3 +25,7 @@ class GoalNotFoundError(GoalError):
 
 class GoalBusyError(GoalError):
     """Another supervisor is already running the goal (its run lock is held)."""
+
+
+class WorkspaceBusyError(GoalBusyError):
+    """A supervisor runs another goal of the same workspace (one active goal at a time)."""

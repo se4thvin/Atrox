@@ -115,6 +115,7 @@ async def running(  # noqa: PLR0913 - keyword options of one fixture
     extensions: Sequence[Extension] | None = None,
     project_trusted: bool = True,
     offer_trust: bool = False,
+    goal_poll_s: float = 0.05,
     **sections: Any,
 ) -> AsyncIterator[Harness]:
     """Start a fake session for ``scripts`` and run the app over it."""
@@ -140,6 +141,7 @@ async def running(  # noqa: PLR0913 - keyword options of one fixture
         frame_s=0.0,
         approval_quiet_s=quiet_s,
         offer_trust=offer_trust,
+        goal_poll_s=goal_poll_s,
     )
     try:
         async with app.run_test(size=size) as pilot:

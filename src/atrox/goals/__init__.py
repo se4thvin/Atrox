@@ -23,7 +23,13 @@ log; the CLI (``atrox goal ...``) and the TUI (``/goal``) use that.
 """
 
 from atrox.goals.control import BUDGET_FAILURE, GoalControl, Outcome
-from atrox.goals.errors import GoalBusyError, GoalError, GoalFileError, GoalNotFoundError
+from atrox.goals.errors import (
+    GoalBusyError,
+    GoalError,
+    GoalFileError,
+    GoalNotFoundError,
+    WorkspaceBusyError,
+)
 from atrox.goals.jobs import (
     BackendJobHost,
     GoalJobs,
@@ -151,6 +157,7 @@ __all__ = [
     "WorkOutcome",
     "WorkRequest",
     "WorkRunner",
+    "WorkspaceBusyError",
     "WorkspaceContext",
     "build_prompt",
     "claims_completion",
