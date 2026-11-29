@@ -1,0 +1,4 @@
+tags = ["python", "implement"]
+timeout_s = 900
+max_steps = 40
+difficulty = "medium"

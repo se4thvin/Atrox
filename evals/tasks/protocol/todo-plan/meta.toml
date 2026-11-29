@@ -1,0 +1,4 @@
+tags = ["todo", "bash", "write"]
+timeout_s = 420
+max_steps = 25
+difficulty = "easy"

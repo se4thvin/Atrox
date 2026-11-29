@@ -1,0 +1,4 @@
+tags = ["read", "paging", "grep"]
+timeout_s = 420
+max_steps = 20
+difficulty = "easy"

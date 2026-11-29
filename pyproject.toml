@@ -58,6 +58,9 @@ packages = ["src/atrox"]
 line-length = 100
 target-version = "py311"
 src = ["src", "tests"]
+# The fixtures of the evaluation tasks are data: some are broken or oddly formatted
+# on purpose, and the tasks' verifiers compare them byte for byte.
+extend-exclude = ["evals/tasks"]
 
 [tool.ruff.format]
 line-ending = "lf"
@@ -156,6 +159,7 @@ containers = ["atrox"]
 exhaustive = true
 layers = [
     "cli | tui",
+    "evals",
     "app",
     "goals",
     "engine",

@@ -25,17 +25,19 @@ src/atrox/
   engine/        L4  agent loop state machine, tool dispatch, subagents
   goals/         L5  goal supervisor (long-horizon runs, sleep/wake, verification)
   app/           L6  composition root: builds a Session from config, wires layers
+  evals/         L6b evaluation runner: task format, fresh-workspace runs through
+                     `app`, results, summary and comparison (may import app)
   tui/           L7  terminal UI (Textual)
   cli/           L7  `atrox` entry point, headless `-p` mode, subcommands
 ```
 
 ## 2. Dependency rules (enforced)
 
-1. **Layers only import downward.** A module in layer *N* may import from layers < *N*, never from ≥ *N* except its own package. Packages that share a layer label never import each other. `tracing` (L1b) sits one step above `events` (L1): it may import `events`, and `events` may not import it. `import-linter` `layers` contract.
+1. **Layers only import downward.** A module in layer *N* may import from layers < *N*, never from ≥ *N* except its own package. Packages that share a layer label never import each other. `tracing` (L1b) sits one step above `events` (L1): it may import `events`, and `events` may not import it. Likewise `evals` (L6b) sits one step above `app` (L6): it builds its sessions through `app`, and `app` may not import it; the front ends (L7) may import `evals`. `import-linter` `layers` contract.
 2. **Peers in L3 are independent.** `safety`, `tools`, `context`, `memory`, `extensions` never import each other. They talk through protocols in `core` and are composed by `engine`/`app`. `import-linter` `independence` contract.
 3. **No import cycles** anywhere, including inside a package. `import-linter` `acyclic_siblings` contract + a module-graph cycle test (`tests/test_import_graph.py`) that also catches a package `__init__` ↔ child-module cycle.
 4. **`core` imports nothing from `atrox`** and only the standard library + pydantic. Checked by `tests/test_import_graph.py`.
-5. **Only `app` constructs concrete implementations of cross-layer dependencies.** Everything else receives them through constructor parameters typed as protocols. No service locators, no module-level singletons.
+5. **Only `app` constructs concrete implementations of cross-layer dependencies.** Everything else receives them through constructor parameters typed as protocols. No service locators, no module-level singletons. (`evals` obtains its sessions from `app.build_session`; its replay mode passes the test fakes of `app.testing` as `Wiring`, as the tests do.)
 6. **Third-party SDKs stay at the edge:** `httpx` only in `providers`; `mcp` only in `extensions/mcp`; `docker`/subprocess only in `sandbox`; `textual` only in `tui`. `import-linter` `forbidden` contracts for `httpx`, `mcp` (package level: `extensions`) and `textual`.
 
 ## 3. State
@@ -84,7 +86,7 @@ These come from research reports 02 and 06 and protect the llama.cpp prompt cach
 
 - `pytest` + `pytest-asyncio`. Unit tests never touch the network, Docker or a real model: use `providers.fake.ScriptedProvider`, `sandbox.fake.FakeBackend` and the fake `Clock`.
 - Integration tests are marked `@pytest.mark.docker` / `@pytest.mark.llm` and skipped unless enabled.
-- Evals live in `evals/` (task dirs with `task.md` + `verify.sh`) and run through `atrox eval`.
+- Evals live in `evals/tasks/<suite>/<task-id>/` (`task.md`, `verify.sh`, optional `fixture/`, `verify/`, `meta.toml`, `replay.json`; see `evals/README.md`) and run through `atrox eval run|report|compare`, implemented in `atrox.evals`. A run the infrastructure kept from being judged is an `infra_error`, never a failed attempt. Their fixtures are data and are excluded from `ruff`. CI replays two protocol tasks with `ScriptedProvider` + `FakeBackend` (`atrox eval run --replay`) on every PR, so the runner itself stays tested without a model or Docker.
 - New behaviour comes with tests; bug fixes come with a regression test.
 
 ## 9. Tooling (enforced in CI)

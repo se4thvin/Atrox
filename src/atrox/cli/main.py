@@ -107,6 +107,14 @@ def _dispatch(  # noqa: PLR0911 - one return per command
         return asyncio.run(commands.doctor(invocation, runtime, console))
     if command.startswith("trust."):
         return commands.trust_command(invocation, runtime, console)
+    if command.startswith("eval."):
+        from atrox.cli import evalcmd  # noqa: PLC0415
+
+        if command == "eval.run":
+            return asyncio.run(evalcmd.eval_run(invocation, runtime, console))
+        if command == "eval.report":
+            return evalcmd.eval_report(invocation, console)
+        return evalcmd.eval_compare(invocation, console)
     return asyncio.run(commands.sandbox_command(invocation, runtime, console))
 
 

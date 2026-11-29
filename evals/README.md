@@ -1,0 +1,72 @@
+# Evals
+
+Task suites for `atrox eval` (design: `docs/DESIGN.md` section 11). The runner is `atrox.evals`.
+
+```bash
+atrox eval run                                   # every suite, once
+atrox eval run --suite protocol --repeat 3       # one suite, three runs per task
+atrox eval run --tasks grep-glob,coding-small/add-cli-flag --model <id> --out results/try-1
+atrox eval report results/try-1                  # the summary table again
+atrox eval compare results/before results/after  # task by task
+atrox eval run --out results/try-1 --resume      # continue: keep judged runs, make the rest
+atrox eval run --replay --tasks create-and-edit  # no model, no Docker (what CI runs)
+```
+
+Each run gets a fresh temporary workspace and its own sandbox container (Docker only; the host backend is refused); both are removed afterwards. `--out` keeps `results.json` (one record per run), `summary.md`, and the session files and event traces of every run under `home/`. Keep `--parallel 1` (the default) for a model server with one slot.
+
+### Verdicts
+
+| status | meaning |
+| --- | --- |
+| `passed` | `verify.sh` exited with 0, however the turn ended |
+| `failed` | `verify.sh` said no or timed out, or the agent left the sandbox in a state in which the verifier could not even be installed |
+| `infra_error` | the infrastructure kept the run from being judged: the session did not start, the model server went away (`provider_unavailable`), the engine or the runner raised, the sandbox broke while verifying |
+
+An `infra_error` is not an attempt: it is left out of every pass rate, interval and median, counted in its own column and listed below the table. One broken run never ends the evaluation, but after three infrastructure errors in a row no further run is started. `--resume` continues the evaluation in `--out`: judged runs are kept, missing runs and infrastructure errors are made (again). Without `--resume`, an `--out` that already holds results is refused.
+
+Exit code of `eval run`: 0 if every run passed; 1 if a run failed, ended in an infrastructure error or was not made; 2 for a usage error. With `--no-fail`, failed runs do not count (for jobs that only collect numbers); infrastructure errors still give 1.
+
+### Reading the numbers
+
+The summary reports, per task, per suite and overall: passes over judged runs, the pass rate with its Wilson 95% interval, medians of steps, tokens in/out, time and time to first token, and sums of tool errors, parse failures, repaired calls, loop-guard triggers, compactions and denials. The suite and overall intervals pool the runs of all their tasks as if they were independent; tasks differ in difficulty, so those intervals are somewhat too narrow.
+
+`eval compare` tests each task with Fisher's exact test (two-sided, 0.05) and says `better`, `worse` or `no significant difference`; when the run counts are too small for any outcome to be significant it says `insufficient samples` instead (3 runs against 3 can never show a difference: use at least 4, better 10). The suite and overall rows cover only the tasks both runs judged and use a paired sign test over those tasks, which needs at least six of them; tasks only one run has are listed and left out. Differences in model, mode, version, context window or sandbox between the two runs are pointed out.
+
+## Suites
+
+| suite | tasks | what it checks |
+| --- | --- | --- |
+| `protocol` | 10 | each tool and failure path once: write/edit, an edit that must be retried, paging a long file, grep/glob, a failing command, a noisy installer, `todo`, a background job, an error hidden in spilled output, multi-line code in an edit |
+| `coding-small` | 5 | small fixes and features in tiny Python and Node.js projects (fix failing tests, implement from docstrings, refactor, add a CLI flag, fix from a stack trace), judged by tests the agent never sees |
+
+## Task format
+
+`evals/tasks/<suite>/<task-id>/` (lower-case names joined by `-`):
+
+| file | |
+| --- | --- |
+| `task.md` | The prompt, given to the agent word for word. |
+| `verify.sh` | Run with `bash` from `/workspace` in the same sandbox after the turn, whatever its outcome. Exit 0 = pass. Deterministic, no network. It is read from the task directory after the turn and run from `$EVAL_DIR`. |
+| `fixture/` | Optional. Copied into the fresh workspace before the agent starts. |
+| `verify/` | Optional. Files only the verifier sees (pristine tests, expected output). Unpacked into `$EVAL_DIR` together with `verify.sh` after the turn, so the agent can neither read nor edit them. |
+| `meta.toml` | Optional. `tags`, `timeout_s` (600), `max_steps` (40), `difficulty` (`easy`, `medium`, `hard`), `verify_timeout_s` (120). |
+| `replay.json` | Optional. A scripted solution (`steps`) and what the workspace must hold afterwards (`expect`), for `--replay`. |
+
+`$EVAL_DIR` is a directory outside the workspace with a random name (`/tmp/atrox-eval-<token>`) that does not exist while the agent works, so nothing the agent does to the workspace can block, replace or pre-seed the verifier.
+
+The runner also writes `$EVAL_DIR/run.json` before the verifier runs: `end_reason` and `tool_calls` (name and parsed arguments of every call). Use it only when a task is about *how* the agent worked (it used `todo`, it started a background job); judge everything else by what is in the workspace.
+
+Writing a task:
+
+- The verifier must fail on the untouched fixture and pass on a correct solution; check both before committing.
+- Restore anything the agent could have edited to cheat (tests, the build script) from `verify/` before judging.
+- Compare content, not formatting accidents: ignore a missing final newline unless the task is about it.
+- Avoid directory names that `.gitignore` drops (`lib/`, `parts/`, `dist/`, `build/` ...).
+- Tasks must be your own: no problem from a public problem set, however it is reworded. Models have those memorised.
+- Every real-world failure of the agent should become a task.
+
+## Known limits
+
+- The verifier runs in the container the agent used: background jobs the agent started are still alive, `~/.local` is writable by the agent, and the network is open unless configured otherwise. That is fine for a cooperative model and these suites; a safety suite needs the verifier in a second container.
+- `run.json` is built from the session's history. After a compaction the early tool calls are no longer in it, so tasks that judge behaviour must stay short.
+- A workspace that could not be removed is reported in the record (`leftover_workspace`) and below the summary table.

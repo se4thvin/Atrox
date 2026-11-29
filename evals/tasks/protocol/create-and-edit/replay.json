@@ -1,0 +1,68 @@
+{
+  "steps": [
+    {
+      "tool_calls": [
+        {
+          "name": "write",
+          "arguments": {
+            "path": "notes/release.txt",
+            "content": "version: 2.4.1\ncodename: heron\nstatus: ready\n"
+          }
+        },
+        {
+          "name": "read",
+          "arguments": {
+            "path": "app.cfg"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "edit",
+          "arguments": {
+            "path": "app.cfg",
+            "old_text": "port = 8080",
+            "new_text": "port = 9090"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "edit",
+          "arguments": {
+            "path": "app.cfg",
+            "old_text": "debug = true",
+            "new_text": "debug = false"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "bash",
+          "arguments": {
+            "command": "cat notes/release.txt app.cfg"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Created notes/release.txt and updated port and debug in app.cfg."
+    }
+  ],
+  "expect": [
+    {
+      "path": "notes/release.txt",
+      "equals": "version: 2.4.1\ncodename: heron\nstatus: ready\n"
+    },
+    {
+      "path": "app.cfg",
+      "equals": "# service configuration\n[server]\nhost = 0.0.0.0\nport = 9090\nworkers = 4\n\n[logging]\ndebug = false\nlevel = info\n"
+    }
+  ]
+}

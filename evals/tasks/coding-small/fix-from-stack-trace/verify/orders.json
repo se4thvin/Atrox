@@ -1,0 +1,81 @@
+[
+  {
+    "id": "A-1001",
+    "customer": {
+      "name": "Okafor Ltd",
+      "tier": "gold"
+    },
+    "lines": [
+      {
+        "sku": "bolt-m8",
+        "quantity": 200,
+        "unit_price": 0.35
+      },
+      {
+        "sku": "nut-m8",
+        "quantity": 200,
+        "unit_price": 0.12
+      }
+    ]
+  },
+  {
+    "id": "A-1002",
+    "customer": {
+      "name": "Brightwell",
+      "tier": "silver"
+    },
+    "lines": [
+      {
+        "sku": "bracket-l",
+        "quantity": 12,
+        "unit_price": 4.75
+      }
+    ]
+  },
+  {
+    "id": "A-1003",
+    "customer": {
+      "name": "Walk-in sale"
+    },
+    "lines": [
+      {
+        "sku": "washer-m8",
+        "quantity": 50,
+        "unit_price": 0.05
+      },
+      {
+        "sku": "bolt-m8",
+        "quantity": 10,
+        "unit_price": 0.35
+      }
+    ]
+  },
+  {
+    "id": "A-1004",
+    "customer": {
+      "name": "Tannery Co",
+      "tier": "platinum"
+    },
+    "lines": [
+      {
+        "sku": "hinge-90",
+        "quantity": 8,
+        "unit_price": 12.4
+      }
+    ]
+  },
+  {
+    "id": "A-1005",
+    "customer": {
+      "name": "Reyes & Co",
+      "tier": "bronze"
+    },
+    "lines": [
+      {
+        "sku": "bracket-l",
+        "quantity": 3,
+        "unit_price": 4.75
+      }
+    ]
+  }
+]

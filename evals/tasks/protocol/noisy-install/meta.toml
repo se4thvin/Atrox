@@ -1,0 +1,4 @@
+tags = ["bash", "long-output", "spill", "quiet-install"]
+timeout_s = 480
+max_steps = 20
+difficulty = "medium"

@@ -1,0 +1,61 @@
+{
+  "steps": [
+    {
+      "tool_calls": [
+        {
+          "name": "edit",
+          "arguments": {
+            "path": "settings.py",
+            "old_text": "    RETRY_LIMIT = 3  # attempts before giving up",
+            "new_text": "    RETRY_LIMIT = 5  # attempts before giving up"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "read",
+          "arguments": {
+            "path": "settings.py"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "edit",
+          "arguments": {
+            "path": "settings.py",
+            "old_text": "\tRETRY_LIMIT  = 3    # attempts before giving up",
+            "new_text": "\tRETRY_LIMIT  = 5    # attempts before giving up"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "bash",
+          "arguments": {
+            "command": "python3 -c 'import settings'"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Sync.RETRY_LIMIT is now 5; the first edit did not match and was retried."
+    }
+  ],
+  "expect": [
+    {
+      "path": "settings.py",
+      "contains": "\tRETRY_LIMIT  = 5    # attempts before giving up"
+    },
+    {
+      "path": "settings.py",
+      "contains": "class Upload:\n\tRETRY_LIMIT = 3\n"
+    }
+  ]
+}
