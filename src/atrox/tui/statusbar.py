@@ -4,9 +4,11 @@ It draws a :class:`~atrox.tui.model.StatusModel` and holds no logic of its own::
 
     ◈ thinking 4s     qwen3 · ctx ━━━━┃━ 41% of 30k · 31 tok/s · docker · default  GUARDRAILS OFF
 
-Parts that do not fit are dropped from the right, except the guardrails badge,
-which is always drawn (first, if the line is too narrow for both). The badge is bold
-reversed text, so it stands out without colour too (``NO_COLOR``).
+Parts that do not fit are dropped from the right, except the two badges, which are
+always drawn (first, if the line is too narrow for everything): ``UNTRUSTED`` while
+the session has read untrusted content and ``GUARDRAILS OFF`` while the master
+switch is off. Both are bold reversed text, so they stand out without colour too
+(``NO_COLOR``); hovering the line shows where the untrusted content came from.
 """
 
 from typing import ClassVar, Final
@@ -27,6 +29,7 @@ SPINNER: Final[tuple[str, ...]] = ("◇", "◈", "◆", "◈")
 """Frames of the activity mark while the agent works."""
 
 _BADGE: Final[str] = " GUARDRAILS OFF "
+_TAINT_BADGE: Final[str] = " UNTRUSTED "
 _PERCENT: Final[int] = 100
 _WARN_FRACTION: Final[float] = 0.9
 
@@ -68,7 +71,13 @@ def status_line(  # noqa: PLR0913 - the parts of one line
     """
     left = _activity(status, palette, busy=busy, frame=frame, elapsed_s=elapsed_s, queued=queued)
     badge = Text()
+    if status.tainted:
+        # Untrusted content was read: outward actions ask every time, memory goes to
+        # the inbox. Kept like the guardrails badge; its source is in the detail view.
+        badge.append(_TAINT_BADGE, style=f"bold reverse {palette.warning}")
     if not status.guardrails:
+        if badge.cell_len:
+            badge.append(" ")
         badge.append(_BADGE, style=f"bold reverse {palette.error}")
     budget = width - badge.cell_len - left.cell_len - 3
     right = Text(no_wrap=True, overflow="ellipsis")
@@ -162,6 +171,7 @@ class StatusBar(Static):
         """Draw the line again from the model and the activity fields."""
         if not self.is_mounted:
             return
+        self.tooltip = self.taint_text() or None
         self.update(
             status_line(
                 self.status,
@@ -177,6 +187,16 @@ class StatusBar(Static):
     def on_mount(self) -> None:
         """Draw the line for the first time."""
         self.paint()
+
+    def taint_text(self) -> str:
+        """The detail behind the UNTRUSTED badge (the line's tooltip), or ``""``."""
+        status = self.status
+        if not status.tainted:
+            return ""
+        text = f"untrusted content: {status.taint_source}"
+        if status.taint_detail:
+            text += f" ({status.taint_detail})"
+        return text + ". Outward-facing actions ask every time; memory writes go to the inbox."
 
     def on_resize(self) -> None:
         """Fit the line to the new width."""

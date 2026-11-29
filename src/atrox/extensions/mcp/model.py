@@ -7,9 +7,12 @@ adapter and the tests work with stable shapes even when the SDK changes its own.
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Final, Literal, Protocol
+
+from atrox.core.serialization import nested_deeper_than
 
 __all__ = [
+    "MAX_DEFINITION_DEPTH",
     "CallResult",
     "ContentReference",
     "McpSession",
@@ -21,7 +24,11 @@ __all__ = [
     "RemoteTool",
     "ResourceContent",
     "ServerIdentity",
+    "screen_tool",
 ]
+
+MAX_DEFINITION_DEPTH: Final[int] = 64
+"""Most levels of nesting a tool definition (schemas, annotations) may have."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +61,8 @@ class RemoteTool:
         annotations: The tool's hints under their wire names (``readOnlyHint``,
             ``destructiveHint``, ``idempotentHint``, ``openWorldHint``, ``title``).
             They are untrusted claims by the server, never guarantees.
+        rejected: Why the definition was refused where it came in (see
+            :func:`screen_tool`); ``None`` for a definition that was kept.
     """
 
     name: str
@@ -62,6 +71,26 @@ class RemoteTool:
     title: str | None = None
     output_schema: Mapping[str, Any] | None = None
     annotations: Mapping[str, Any] = field(default_factory=dict)
+    rejected: str | None = None
+
+
+def screen_tool(tool: RemoteTool) -> RemoteTool:
+    """Return ``tool``, or a stub of it if its definition is nested too deeply.
+
+    Called once, where a tool list comes in. A definition nested deeper than
+    :data:`MAX_DEFINITION_DEPTH` (a hostile server can send one thousands of levels
+    deep) is replaced by a stub that keeps the name and says why in ``rejected``,
+    so nothing later (comparing tool lists, hashing, ``repr``) walks that depth.
+    """
+    parts = (tool.input_schema, tool.output_schema, tool.annotations)
+    if not any(nested_deeper_than(part, MAX_DEFINITION_DEPTH) for part in parts):
+        return tool
+    return RemoteTool(
+        name=tool.name,
+        description="",
+        input_schema={},
+        rejected=f"the definition is nested deeper than {MAX_DEFINITION_DEPTH} levels",
+    )
 
 
 @dataclass(frozen=True, slots=True)

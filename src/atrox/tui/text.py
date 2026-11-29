@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Final
 
 __all__ = [
+    "NOTE_PREFIX",
     "clean",
     "display_path",
     "format_duration",
@@ -15,6 +16,9 @@ __all__ = [
     "plural",
     "summarize_arguments",
 ]
+
+NOTE_PREFIX: Final[str] = "[note from the user's terminal]"
+"""Starts a message the UI hands the agent on its own (after an undo, say)."""
 
 # C0 and C1 control characters except tab and newline, and DEL.
 _CONTROL: Final[re.Pattern[str]] = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")

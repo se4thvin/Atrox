@@ -12,7 +12,9 @@ Trust. Skills in the project's own directories (``.agents/skills``,
 ``.claude/skills``, ``.atrox/skills``) are used only when the user has trusted the
 project (``atrox trust`` or ``--trust-project``). Otherwise they are held back
 and the session says which (``skills.pending_trust``). The user's own skills
-(``~/.atrox/skills``, ``~/.agents/skills``, ``~/.claude/skills``) always load.
+(``~/.atrox/skills``, ``~/.agents/skills``, ``~/.claude/skills``) always load, and
+so do those of installed plugins (``<plugin>:<skill>``) while the plugin is as
+approved.
 
 Startup. The search reads the disk, so it runs in a worker thread and is bounded
 twice: by the directory limits of ``atrox.extensions.skills.discovery`` and by
@@ -27,7 +29,9 @@ from pathlib import Path
 from typing import Final
 
 from atrox.app.parts import Contribution, SessionParts, SkillsSummary
+from atrox.app.pluginsctl import active_plugins, plugins_of
 from atrox.extensions.instructions import ProjectInstructions, load_project_instructions
+from atrox.extensions.plugins import ActivePlugins
 from atrox.extensions.skills import SkillCatalog, SkillsListSlot, SkillTool, discover_skills
 
 __all__ = [
@@ -76,13 +80,21 @@ def find_skills(
     atrox_home: Path,
     project_trusted: bool,
     env: Mapping[str, str] | None = None,
+    plugins: ActivePlugins | None = None,
 ) -> SkillCatalog:
-    """Search the skill directories of ``workspace`` and of the user. Reads the disk."""
+    """Search the skill directories of ``workspace``, of the user and of the plugins.
+
+    Plugin skills come from the installed, enabled plugins whose files are as
+    approved (``atrox.extensions.plugins.load_installed``). Reads the disk.
+    """
+    if plugins is None:
+        plugins = active_plugins(atrox_home, env if env is not None else {}, workspace)
     return discover_skills(
         project_dir=workspace,
         user_home=user_home(env),
         atrox_home=atrox_home,
         project_trusted=project_trusted,
+        plugin_roots=plugins.skill_roots,
     )
 
 
@@ -121,6 +133,7 @@ async def skills_extension(parts: SessionParts) -> Contribution:
                 atrox_home=parts.paths.home,
                 project_trusted=parts.project_trusted,
                 env=parts.env,
+                plugins=plugins_of(parts),
             )
     except TimeoutError:
         parts.warn(

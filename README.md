@@ -40,9 +40,11 @@ atrox audit verify                                # check the hash chain of ~/.a
 atrox mcp list [--probe] | import <tool> | trust [NAME] | login NAME   # MCP servers (~/.atrox/mcp.json)
 atrox memory show | garden [--apply]              # the workspace's memory in .agent/
 atrox skills list                                 # Agent Skills a session here would have
+atrox plugin install <./dir|https/ssh git-url|name@market> | list | update | remove | enable | disable NAME
+atrox plugin marketplace add <dir|git-url> | list | remove NAME   # plugin catalogues
 ```
 
-Sessions use memory (`.agent/`), the project's `AGENTS.md`, Agent Skills (`~/.atrox/skills`, `~/.agents/skills`, `~/.claude/skills`; a project's own only once it is trusted), and the MCP servers of `~/.atrox/mcp.json` (a project's `.mcp.json` servers only after `atrox mcp trust` approves their exact definition). MCP tools are found with `tool_search` and run through `call_tool`, so the tool list never changes during a session.
+Sessions use memory (`.agent/`), the project's `AGENTS.md`, Agent Skills (`~/.atrox/skills`, `~/.agents/skills`, `~/.claude/skills`; a project's own only once it is trusted), and the MCP servers of `~/.atrox/mcp.json` (a project's `.mcp.json` servers only after `atrox mcp trust` approves their exact definition), and installed plugins: Agent Plugins 1.0, Claude Code (`.claude-plugin/`) and Codex (`.codex-plugin/`) packages whose skills, MCP servers, hooks, slash commands and subagents are namespaced `plugin:component`. Installing shows every component and asks; a plugin whose files change afterwards stays off until `atrox plugin update` is approved, and nothing updates on its own. A plugin's slash commands complete in the TUI (`/plugin:command`) and send the command's prompt, fenced as the plugin's text (it taints the session); its read-only subagents run through the deferred `agent` tool like `explore`. Git fetches are bounded by `[plugins] clone_timeout_s`, `clone_max_mb` and `clone_max_files`. MCP tools are found with `tool_search` and run through `call_tool`, so the tool list never changes during a session.
 
 Useful options: `--model`, `--base-url`, `--provider chat_completions|anthropic`, `--sandbox docker|host`, `--workspace DIR`, `--max-steps N`, and `--no-guardrails`. Exit codes of `-p`: `0` done, `1` failed, `2` usage or startup error, `3` stopped at a limit (resumable), `130` interrupted. Ctrl+C once stops the turn cleanly; twice quits. Either way the session can be resumed.
 

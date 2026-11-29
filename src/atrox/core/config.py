@@ -107,13 +107,16 @@ __all__ = [
     "CliConfig",
     "ContextConfig",
     "EngineConfig",
+    "ExploreConfig",
     "GuardrailsConfig",
     "IgnoredSetting",
+    "IntegrityConfig",
     "LoadedConfig",
     "McpConfig",
     "MemoryConfig",
     "PathsConfig",
     "PermissionsConfig",
+    "PluginsConfig",
     "ProjectPermissions",
     "ProviderConfig",
     "RelaxRule",
@@ -183,6 +186,7 @@ PROJECT_RESTRICTED_KEYS: Final[frozenset[str]] = frozenset(
         "memory",
         "skills",
         "snapshots",
+        "integrity",
         "tracing",
         "paths",
         "permissions",
@@ -199,11 +203,13 @@ USER_ONLY_KEYS: Final[frozenset[str]] = frozenset(
         "sandbox.workspace",
         "sandbox.container_name",
         "snapshots",
+        "integrity",
     }
 )
 """Dotted keys no project file may set, trusted or not: the guardrails master switch,
 the choice of sandbox (backend, network, the directory it mounts and the
-container it uses) and what undo covers (snapshots). They decide whether anything
+container it uses), what undo covers (snapshots) and the caps of the integrity
+check (integrity). They decide whether anything
 stands between the model and the machine, so only the user's own file, the
 environment and the command line set them. (Trusting a project means running its
 tools and settings *inside* that choice.)
@@ -483,6 +489,61 @@ class EngineConfig(_Section):
         return self
 
 
+class ExploreConfig(_Section):
+    """The read-only ``explore`` subagent (``atrox.engine.explore``).
+
+    The main agent hands it a question; it answers from a fresh context with the
+    read-only tools and returns a short report, so the files it reads never reach
+    the main agent's context.
+
+    Attributes:
+        enabled: Whether new sessions get the ``explore`` tool. Turning it off
+            changes the tool list, so it applies to new sessions only.
+        max_steps: Most model requests of one exploration (the model may ask for
+            fewer with the tool's ``max_steps`` argument, never for more).
+        max_tokens: Most tokens (prompt plus output, summed over the requests)
+            one exploration may use.
+        max_seconds: Longest wall-clock time of one exploration, before the
+            helper is told to write its report. Keep it below
+            ``engine.tool_timeout_s``, which ends the call outright.
+        report_max_tokens: Longest report handed back to the main agent; a longer
+            one is cut by the harness.
+        concurrency: Explorations that may run at the same time when the main
+            agent asks for several at once. 1 (the default) runs them one after
+            another, which a single-slot local model server needs.
+        agents_md: Whether the helper's prompt includes the project's AGENTS.md.
+    """
+
+    enabled: bool = True
+    max_steps: int = Field(default=12, gt=1, le=100)
+    max_tokens: int = Field(default=400_000, gt=0)
+    max_seconds: float = Field(default=420.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    report_max_tokens: int = Field(default=1_000, ge=200, le=8_000)
+    concurrency: int = Field(default=1, ge=1, le=16)
+    agents_md: bool = False
+
+
+class PluginsConfig(_Section):
+    """Installed plugins (``atrox.extensions.plugins``).
+
+    Attributes:
+        agents: Whether sessions offer the plugins' read-only agents through the
+            ``agent`` tool (deferred in the tool catalogue). They run like the
+            ``explore`` helper, with its caps (``[explore]``). Applies to new
+            sessions only.
+        clone_timeout_s: Longest time one git fetch of a plugin or marketplace
+            may take, all git commands together.
+        clone_max_mb: Most disk space one such clone may take (the checkout and
+            its ``.git`` together); a larger one is stopped and removed.
+        clone_max_files: Most files and directories one such clone may hold.
+    """
+
+    agents: bool = True
+    clone_timeout_s: float = Field(default=300.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    clone_max_mb: int = Field(default=100, ge=1, le=10_000)
+    clone_max_files: int = Field(default=20_000, ge=100, le=1_000_000)
+
+
 class ToolsConfig(_Section):
     """Bounds the built-in tools apply (``atrox.tools.ToolLimits``).
 
@@ -648,6 +709,34 @@ class SkillsConfig(_Section):
     discovery_timeout_s: float = Field(default=5.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
 
 
+class IntegrityConfig(_Section):
+    """The caps of the integrity check's scans (``[integrity]``; ``atrox.safety.integrity``).
+
+    Only the user's own configuration, the environment and the command line set
+    this section: a project must not be able to lower the caps (to make its files
+    unverifiable) or raise them (to make every step slow). Reaching a cap is not an
+    attack: the session goes on, but every host-executed write needs a person's
+    answer for the rest of it (``integrity.unverifiable``). Raise the caps for a
+    monorepo; each check then takes longer.
+
+    Attributes:
+        max_tree_entries: Entries tracked one by one in a host-executed tree
+            (``.vscode/``, a hooks directory).
+        max_hash_seconds: Time one scan may spend hashing host-executed files.
+        max_git_dirs: Git directories tracked (repository, submodules, worktrees,
+            nested repositories).
+        max_includes: Git config ``include``/``includeIf`` targets tracked.
+        max_nested_directories: Directories searched for nested repositories and
+            instruction files.
+    """
+
+    max_tree_entries: int = Field(default=512, ge=1, le=1_000_000)
+    max_hash_seconds: float = Field(default=5.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    max_git_dirs: int = Field(default=64, ge=1, le=100_000)
+    max_includes: int = Field(default=64, ge=1, le=100_000)
+    max_nested_directories: int = Field(default=5000, ge=1, le=10_000_000)
+
+
 class SnapshotsConfig(_Section):
     """Workspace snapshots, the store behind ``atrox undo`` (``[snapshots]``).
 
@@ -757,13 +846,23 @@ class PermissionsConfig(ProjectPermissions):
         trusted_hosts: Hosts (``api.example.com``, ``*.example.com``) that
             mutating HTTP requests may go to without asking.
         unattended: What is answered when a call needs approval and nobody can be
-            asked (headless runs): ``deny`` (default) or ``allow``.
+            asked (headless runs): ``deny`` (default) or ``allow``. A tainted
+            session denies whatever this says.
+        trusted_sources: Tool-name patterns (``mcp__docs__*``, ``web_fetch``)
+            whose output does not taint the session (``atrox.safety.taint``).
+        workspace: Whether sessions in the workspace start tainted
+            (``atrox.safety.taint``). ``auto`` (default) follows project trust:
+            a workspace the user has not trusted (``atrox trust``,
+            ``--trust-project``) starts tainted. ``trusted`` and ``untrusted``
+            override that.
     """
 
     mode: Literal["default", "accept-edits", "plan"] = "default"
     relax: tuple[RelaxRule, ...] = ()
     trusted_hosts: tuple[str, ...] = ()
     unattended: Literal["deny", "allow"] = "deny"
+    trusted_sources: tuple[str, ...] = ()
+    workspace: Literal["auto", "trusted", "untrusted"] = "auto"
 
 
 class PathsConfig(_Section):
@@ -790,6 +889,8 @@ class AtroxConfig(_Section):
         sandbox: Execution sandbox settings.
         context: Context budget settings.
         engine: Agent loop limits.
+        explore: The read-only ``explore`` subagent.
+        plugins: Installed plugins: their agents, the bounds of a git fetch.
         tools: Limits of the built-in tools.
         mcp: Time limits of MCP server connections.
         tool_search: Which extension tools are deferred behind ``tool_search``.
@@ -807,12 +908,15 @@ class AtroxConfig(_Section):
     sandbox: SandboxConfig = SandboxConfig()
     context: ContextConfig = ContextConfig()
     engine: EngineConfig = EngineConfig()
+    explore: ExploreConfig = ExploreConfig()
+    plugins: PluginsConfig = PluginsConfig()
     tools: ToolsConfig = ToolsConfig()
     mcp: McpConfig = McpConfig()
     tool_search: ToolSearchConfig = ToolSearchConfig()
     memory: MemoryConfig = MemoryConfig()
     skills: SkillsConfig = SkillsConfig()
     snapshots: SnapshotsConfig = SnapshotsConfig()
+    integrity: IntegrityConfig = IntegrityConfig()
     tracing: TracingConfig = TracingConfig()
     cli: CliConfig = CliConfig()
     guardrails: GuardrailsConfig = GuardrailsConfig()

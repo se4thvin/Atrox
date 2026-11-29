@@ -41,6 +41,7 @@ from atrox.extensions.toolsearch import ToolEntry, ToolSearchSettings, setup_too
 from atrox.providers.fake import RawToolCall, ScriptStep, response
 from atrox.safety import (
     ApprovalChoice,
+    ApprovalOrigin,
     ApprovalPrompt,
     ApprovalResponse,
     AuditLog,
@@ -94,7 +95,7 @@ class Desk:
     async def respond(self, prompt: ApprovalPrompt) -> ApprovalResponse:
         self.prompts.append(prompt)
         await asyncio.sleep(0.2)  # long enough for a Notification hook to start
-        return ApprovalResponse(self.choice, approver="user")
+        return ApprovalResponse(self.choice, ApprovalOrigin.HUMAN, approver="user")
 
 
 class Harness:

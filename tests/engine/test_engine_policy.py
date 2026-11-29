@@ -22,6 +22,7 @@ from atrox.events import (
 from atrox.providers.fake import RawToolCall, ScriptStep, response
 from atrox.safety import (
     ApprovalChoice,
+    ApprovalOrigin,
     ApprovalPrompt,
     ApprovalResponse,
     AuditError,
@@ -138,7 +139,7 @@ async def test_an_always_ask_command_shows_the_exact_payload_and_waits(tmp_path:
     assert prompt.action.arguments == {"command": "git push origin  main", "timeout_s": 30}
     assert prompt.action.tool_call_id == requested.tool_call_id
 
-    desk.answer.set_result(ApprovalResponse(ApprovalChoice.ALLOW_ONCE))
+    desk.answer.set_result(ApprovalResponse(ApprovalChoice.ALLOW_ONCE, ApprovalOrigin.HUMAN))
     result = await task
 
     assert result.completed
@@ -164,7 +165,11 @@ async def test_a_denial_with_feedback_reaches_the_model(tmp_path: Path) -> None:
 
     task = asyncio.create_task(rig.agent.run_turn("release"))
     await wait_until(desk.waiting.is_set)
-    desk.answer.set_result(ApprovalResponse(ApprovalChoice.DENY, feedback="bump the version first"))
+    desk.answer.set_result(
+        ApprovalResponse(
+            ApprovalChoice.DENY, ApprovalOrigin.HUMAN, feedback="bump the version first"
+        )
+    )
     result = await task
 
     assert result.completed
@@ -259,7 +264,7 @@ async def test_allow_for_session_does_not_ask_again(tmp_path: Path) -> None:
 
     task = asyncio.create_task(rig.agent.run_turn("go"))
     await wait_until(desk.waiting.is_set)
-    desk.answer.set_result(ApprovalResponse(ApprovalChoice.ALLOW_SESSION))
+    desk.answer.set_result(ApprovalResponse(ApprovalChoice.ALLOW_SESSION, ApprovalOrigin.HUMAN))
     result = await task
 
     assert result.completed

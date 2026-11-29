@@ -54,6 +54,7 @@ It has to be selected explicitly and is meant for people who know they want that
 | `cpus` | CPU is capped (ATROX default: half the host's cores). |
 | `init: true` | A minimal init reaps finished background jobs. |
 | no Docker socket, no host mounts except the workspace | The container cannot reach the host's Docker or files outside the project. |
+| read-only mounts of host-executed files (guardrails on) | `.git/hooks`, `.git/config`, `.vscode`, `.github/workflows`, `.envrc`, `.atrox`, `.mcp.json`, `.claude` and the rest of the list in `docs/SECURITY.md`, plus the agent's memory files, are read-only inside the container when ATROX starts it with guardrails on, and the directories holding them (`.git`, `.github`, `.agent`) cannot be renamed. Only paths that exist at start are covered; `.git` is only partly protected (see `docs/SECURITY.md`). |
 
 Writable places:
 
@@ -75,7 +76,8 @@ when the agent handles untrusted content. Secrets are never put into the contain
 
 This reduces what a hijacked agent can do; it is not a guarantee. A container shares
 the host kernel. For a stronger boundary run it under gVisor (`runtime: runsc`) or in
-a VM.
+a VM; `docs/SECURITY.md` has the threat model, the known limits and how to report a
+vulnerability.
 
 ## Installing packages
 
@@ -128,10 +130,10 @@ With `compose.egress.yaml` and the `egress-proxy` profile:
 * the sandbox is attached only to an internal network that has no route out;
 * the one thing it can reach is a squid proxy (`atrox-sandbox-egress`), and
   `HTTP_PROXY` / `HTTPS_PROXY` point at it;
-* the proxy allows the domains in `egress/allowlist.txt` (PyPI, npm, GitHub by
-  default) on ports 80 and 443 and refuses everything else. GitHub is there because
-  most projects need it, but it is also a place data can be *sent* to (pushes,
-  gists, issues): remove it from the list if that matters for your work;
+* the proxy allows the domains in `egress/allowlist.txt` (PyPI and npm by default)
+  on ports 80 and 443 and refuses everything else. GitHub is in the file but
+  commented out: it is also a place data can be *sent* to (pushes, gists, issues).
+  Uncomment it if your work needs it (git over HTTPS, packages from GitHub URLs);
 * private (RFC 1918), loopback, link-local and cloud-metadata addresses
   (`169.254.169.254`) are refused even if an allowed name resolves to them;
 * every request is logged: `docker logs atrox-sandbox-egress`.
@@ -158,7 +160,9 @@ When ATROX starts the container it sets these from its configuration (the
 | `ATROX_TMP_SIZE` / `ATROX_CACHE_SIZE` | `2g` | tmpfs sizes (`sandbox.tmp_size`, `sandbox.cache_size`). |
 | `ATROX_ALLOWLIST` | `./egress/allowlist.txt` | Allowlist file for the proxy. |
 
-Build arguments of the image: `BASE_IMAGE`, `NODE_VERSION`, `ATROX_UID`, `ATROX_GID`.
+Build arguments of the image: `BASE_IMAGE`, `NODE_VERSION` with `NODE_SHA256_AMD64` and
+`NODE_SHA256_ARM64` (the tarball hashes; change all three together), `ATROX_UID`,
+`ATROX_GID`.
 On a Linux host where your uid is not 1000, build with your own uid so files the agent
 creates in the workspace belong to you, and change the tmpfs `uid`/`gid` in
 `compose.yaml` to match.
@@ -170,13 +174,22 @@ creates in the workspace belong to you, and change the tmpfs `uid`/`gid` in
   Afterwards anything still carrying the command's id is killed too. A process that
   detaches itself *and* wipes its environment (`env -i setsid ...`) escapes that
   clean-up; it stays inside the container and its limits.
+* Commands longer than 16 KiB are written to a file in `/tmp/.atrox-exec/` first and
+  run from there (Windows limits a command line to 32 767 characters).
+* `put_file` / `get_file` resolve links inside the container and refuse a path that
+  ends up outside `/workspace`.
+* The container carries an `atrox.config` label (a digest of its configuration,
+  including the guardrails mode and the protected paths found). When it no longer
+  matches, ATROX stops the container and recreates it; jobs and `/tmp` are lost.
 * If the container stops answering or runs out of process slots (a fork bomb), ATROX
   kills it from the host and starts it again on the next command. Background jobs
   and the contents of `/tmp` and `~/.cache` are lost when that happens.
 * Background jobs are detached with `setsid` and keep their state in
   `/workspace/.agent/jobs/<id>/` (`command`, `pid`, `output`, `exit_code`), so they
   outlive the harness and are found again after a restart. Stopping the container
-  ends them.
+  ends them. With guardrails on, the end of an ATROX session kills every process of
+  the agent's user in the container (seen from the host with `docker top`); the
+  container keeps running.
 * One container serves one workspace. By default ATROX names the container (and its
   compose project) `atrox-sandbox-<hash>`, where the hash is derived from the
   workspace path, so every project gets its own container, package volume and

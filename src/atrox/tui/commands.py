@@ -4,7 +4,8 @@ No Textual here. The application runs the commands
 (``atrox.tui.app``); this module knows their names, what they take, how a line of
 input is recognised as one, and what to offer while the user types:
 
-* ``/he`` at the start of the prompt completes command names;
+* ``/he`` at the start of the prompt completes command names, the plugins'
+  commands (``/review-kit:review``, given by the application) included;
 * ``/mode `` completes the command's arguments, if it has a fixed set;
 * ``@src/ma`` anywhere completes paths of the workspace
   (``atrox.tui.mentions``).
@@ -37,6 +38,8 @@ class SlashCommand:
         usage: What follows the name, for ``/help``.
         choices: The fixed arguments it completes, if it has a fixed set.
         aliases: Other names it answers to.
+        plugin: For a plugin's command: the plugin. Running it sends the
+            command's prompt (``Session.render_command``) as a message.
     """
 
     name: str
@@ -44,17 +47,31 @@ class SlashCommand:
     usage: str = ""
     choices: tuple[str, ...] = ()
     aliases: tuple[str, ...] = ()
+    plugin: str = ""
 
 
 COMMANDS: Final[tuple[SlashCommand, ...]] = (
     SlashCommand("help", "show the commands and the keys"),
-    SlashCommand("compact", "summarise the conversation to free context"),
-    SlashCommand("undo", "take back the files changed by the last step"),
-    SlashCommand("rewind", "go back to an earlier snapshot of the workspace", "[SNAPSHOT]"),
+    SlashCommand("compact", "summarise the conversation now to free context"),
+    SlashCommand("undo", "take back the files changed by the last write step", "[force]"),
+    SlashCommand("rewind", "take back the last N write steps", "N [force]"),
+    SlashCommand("snapshots", "list the workspace snapshots /undo and /rewind restore"),
+    SlashCommand(
+        "queue", "list the queued messages; drop one or all", "[drop N | drop all]", ("drop",)
+    ),
     SlashCommand("model", "show the model, its profile and the context window"),
-    SlashCommand("mcp", "show the MCP servers of this session"),
+    SlashCommand(
+        "mcp", "show the MCP servers and what waits for approval", "[approve NAME]", ("approve",)
+    ),
+    SlashCommand("hooks", "show project hooks waiting for approval", "[approve ID]", ("approve",)),
     SlashCommand("memory", "show what the agent remembers about this project"),
     SlashCommand("skills", "show the skills the agent can load"),
+    SlashCommand(
+        "trust",
+        "trust this project's settings and skills (next session on)",
+        "[revoke]",
+        ("revoke",),
+    ),
     SlashCommand(
         "sessions",
         "list this project's sessions; resume or fork one",
@@ -70,7 +87,12 @@ COMMANDS: Final[tuple[SlashCommand, ...]] = (
     SlashCommand(
         "guardrails", "show or turn the guardrails master switch", "[on | off]", ("on", "off")
     ),
-    SlashCommand("goal", "long-horizon goals (arrives with milestone M7)"),
+    SlashCommand(
+        "goal",
+        "long-horizon goals: list, define, start, pause, resume, cancel",
+        "[status ID | new OBJECTIVE | start ID | pause ID | resume ID | cancel ID]",
+        ("list", "status", "new", "start", "pause", "resume", "cancel", "confirm"),
+    ),
     SlashCommand("continue", "carry on with a turn that was interrupted"),
     SlashCommand("theme", "switch the colours", "[dark | light]", ("dark", "light")),
     SlashCommand("clear", "clear the screen (the conversation itself is kept)"),
@@ -79,9 +101,13 @@ COMMANDS: Final[tuple[SlashCommand, ...]] = (
 """Every command, in the order ``/help`` lists them."""
 
 # A command is a slash, a name, and then nothing or white space: `/usr/bin/env` and
-# `/etc/hosts is wrong` are ordinary messages.
-_COMMAND: Final[re.Pattern[str]] = re.compile(r"/([a-z][a-z-]*)(?:\s+(.*))?", re.DOTALL)
-_NAME_PREFIX: Final[re.Pattern[str]] = re.compile(r"/([a-z-]*)")
+# `/etc/hosts is wrong` are ordinary messages. A plugin's command is namespaced:
+# `/review-kit:review`, `/kit:git:log` (a colon is never part of a built-in name).
+_PLUGIN_NAME: Final[str] = r"[A-Za-z0-9][A-Za-z0-9._-]*(?::[A-Za-z0-9][A-Za-z0-9._-]*)+"
+_COMMAND: Final[re.Pattern[str]] = re.compile(
+    rf"/([a-z][a-z-]*|{_PLUGIN_NAME})(?:\s+(.*))?", re.DOTALL
+)
+_NAME_PREFIX: Final[re.Pattern[str]] = re.compile(r"/([A-Za-z0-9._:-]*)")
 _ARGUMENT: Final[re.Pattern[str]] = re.compile(r"/([a-z][a-z-]*) +(\S*)")
 _MENTION: Final[re.Pattern[str]] = re.compile(r"(?:^|(?<=\s))@(\S*)$")
 
@@ -162,20 +188,31 @@ def find_context(line: str, *, first_line: bool) -> CompletionContext | None:
     return None
 
 
-def complete_command(context: CompletionContext) -> Sequence[Completion]:
-    """Return the completions of a command name or of a command's argument."""
+def complete_command(
+    context: CompletionContext, plugins: Sequence[SlashCommand] = ()
+) -> Sequence[Completion]:
+    """Return the completions of a command name or of a command's argument.
+
+    ``plugins`` are the plugins' commands; they come after the built-in ones,
+    their note says which plugin they are from, and a plugin command whose name
+    is a built-in one's is left out.
+    """
     if context.kind == "command":
+        builtin = {command.name for command in COMMANDS}
+        offered = (*COMMANDS, *(command for command in plugins if command.name not in builtin))
         matches = [
             command
-            for command in COMMANDS
+            for command in offered
             if command.name.startswith(context.query)
             or any(alias.startswith(context.query) for alias in command.aliases)
         ]
         return [
             Completion(
                 f"/{command.name}",
-                command.summary,
-                f"/{command.name} " if command.usage else f"/{command.name}",
+                f"{command.summary} (plugin {command.plugin})"
+                if command.plugin
+                else command.summary,
+                f"/{command.name} " if command.usage or command.plugin else f"/{command.name}",
             )
             for command in matches
         ]

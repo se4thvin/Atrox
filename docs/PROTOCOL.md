@@ -102,10 +102,12 @@ So a consumer may see **gaps in `seq`** (deltas merged or dropped for it) but ne
 | [`approval.requested`](#approvalrequested) | lifecycle | The harness needs a person to decide something. |
 | [`approval.resolved`](#approvalresolved) | lifecycle | An approval request was answered. |
 | [`policy.mode_changed`](#policymode_changed) | lifecycle | The permission mode or the guardrails master switch was set or changed. |
+| [`session.tainted`](#sessiontainted) | lifecycle | The session read content that someone else wrote. |
 | [`memory.written`](#memorywritten) | lifecycle | The harness wrote a memory file under `.agent/`. |
-| [`goal.started`](#goalstarted) | lifecycle | Work on a long-horizon goal began in this session. |
-| [`goal.progress`](#goalprogress) | lifecycle | A goal reported progress or changed status. |
-| [`goal.ended`](#goalended) | lifecycle | Work on a goal ended in this session. |
+| [`goal.started`](#goalstarted) | lifecycle | A goal supervisor began running a goal (goal stream). |
+| [`goal.progress`](#goalprogress) | lifecycle | A goal changed status (goal stream). |
+| [`goal.verified`](#goalverified) | lifecycle | The goal's approved `verify.sh` ran (goal stream). |
+| [`goal.ended`](#goalended) | lifecycle | A goal supervisor stopped running a goal (goal stream). |
 | [`steering.queued`](#steeringqueued) | lifecycle | A message for the agent was accepted while it may be busy. |
 | [`steering.delivered`](#steeringdelivered) | lifecycle | A steering message became part of the history. |
 | [`interrupt.requested`](#interruptrequested) | lifecycle | Someone asked the agent to stop what it is doing. |
@@ -113,6 +115,9 @@ So a consumer may see **gaps in `seq`** (deltas merged or dropped for it) but ne
 | [`hook.started`](#hookstarted) | lifecycle | A lifecycle hook command was started. |
 | [`hook.completed`](#hookcompleted) | lifecycle | A lifecycle hook command finished, failed or was stopped. |
 | [`hook.blocked`](#hookblocked) | lifecycle | Hooks denied, held back or stopped something. |
+| [`subagent.started`](#subagentstarted) | lifecycle | A subagent began work for a tool call of this session. |
+| [`subagent.event`](#subagentevent) | lifecycle | An event of a running subagent, passed on to show it nested. |
+| [`subagent.ended`](#subagentended) | lifecycle | A subagent finished; its report becomes the tool call's result. |
 | [`warning`](#warning) | lifecycle | Something unexpected happened that the harness handled. |
 | [`error`](#error) | lifecycle | An operation failed. |
 | [`trace.truncated`](#tracetruncated) | lifecycle | A trace file reached its size cap. |
@@ -509,7 +514,7 @@ The harness needs a person to decide something.
 | `approval_id` | string | yes | Id of the request; `approval.resolved` carries the same value. |
 | `kind` | string | yes | What is asked: `"tool_call"`, `"memory_write"`, `"plugin_install"` and so on. |
 | `summary` | string | yes | One line describing the action. |
-| `payload` | object | no | The exact action to be approved, as JSON data. For a tool call: `name`, the unchanged `arguments`, and the `rule` and `reason` that make the policy ask. |
+| `payload` | object | no | The exact action to be approved, as JSON data. For a tool call: `name`, the unchanged `arguments`, and the `rule` and `reason` that make the policy ask; in a tainted session also `taint` (`kind`, `name`, `detail`, `tool_call_id` of what tainted it): only a person's answer settles such a request, and it counts for that one call. |
 | `tool_call_id` | string \| null | no | The tool call this is about, if any. |
 
 ```json
@@ -547,6 +552,23 @@ The permission mode or the guardrails master switch was set or changed. Publishe
 {"by":"config","guardrails":"on","mode":"default","previous":null,"previous_guardrails":null,"protocol_version":1,"seq":38,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:09.250000Z","type":"policy.mode_changed"}
 ```
 
+### `session.tainted`
+
+The session read content that someone else wrote: the output of a web or fetch tool, of an MCP server the user has not marked trusted, of a shell command that fetched network content, or a workspace marked untrusted (see `docs/PERMISSIONS.md`, "Tainted sessions"). Published once per session, when it becomes tainted, or at the start of a session that is tainted already. Taint is never cleared within a session. While it is `gated`, every always-ask action needs a person's answer (no session approval, `relax` entry or allow rule stands in for it, and a run where nobody can be asked denies it) and memory writes go to the approval inbox. With guardrails off it is tracked but not `gated`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `source_kind` | string | yes | `"tool"`, `"mcp"`, `"shell_network"`, `"workspace"`, `"memory_inbox"` (a read of `.agent/inbox`) or `"tampering"` (a protected file changed without leave). |
+| `source` | string | yes | The tool (`mcp__github__get_issue`, `bash`) or the workspace. |
+| `detail` | string | yes | Why, in words. |
+| `tool_call_id` | string \| null | no | The tool call whose result brought the content, if any. |
+| `inherited` | boolean | no | Whether the taint was carried over from the stored session (resume, fork). Default `false`. |
+| `gated` | boolean | no | Whether the guardrails act on it (`false` with guardrails off). Default `true`. |
+
+```json
+{"detail":"output of the MCP server 'github', which is not marked trusted","gated":true,"inherited":false,"protocol_version":1,"seq":42,"session_id":"ses_01JDV5Q8K0000000000000000A","source":"mcp__github__get_issue","source_kind":"mcp","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:10.250000Z","type":"session.tainted"}
+```
+
 ## Events: memory
 
 ### `memory.written`
@@ -566,41 +588,67 @@ The harness wrote a memory file under `.agent/`.
 
 ## Events: goals
 
+A goal (`docs/DESIGN.md` section 12a) has an event stream of its own, written by its supervisor to `<home>/goals/<workspace id>/<goal id>/events.jsonl` and followed by `atrox goal watch`. On that stream the envelope's `session_id` is the **goal id** (`goal_…`), and `seq` continues across supervisor restarts. Besides the four types below it carries `state.changed` (machine `goal`, one per transition, with the same `old`/`new` values as `goal.progress`) and `warning` events with the codes `goal.definition_changed` (the workspace copy of the goal files differs from the approved one; the approved copy is used and the workspace copy restored), `goal.approved`, `goal.backoff`, `goal.session_failed`, `goal.waiting_for_infrastructure` (an outage of the model server or the sandbox: `details` has `attempt` and `problem`), `goal.infrastructure_back`, `goal.mirror_failed` and `goal.audit_failed`. Each work session is an ordinary session with a stream and trace of its own.
+
 ### `goal.started`
 
-Work on a long-horizon goal began in this session. Placeholder until M7.
+A goal supervisor began (or resumed) running a goal.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `goal_id` | string | yes | Id of the goal. |
-| `objective` | string | yes | The goal's objective. |
+| `objective` | string | yes | The goal's title. |
+| `status` | string \| null | no | The state the goal was in when the supervisor took it up. |
 
 ```json
-{"goal_id":"goal_01JDV5Q8K0000000000000000D","objective":"Make the test suite pass","protocol_version":1,"seq":2,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:00.250000Z","type":"goal.started"}
+{"goal_id":"goal_01JDV5Q8K0000000000000000D","objective":"Make the test suite pass","protocol_version":1,"seq":2,"session_id":"ses_01JDV5Q8K0000000000000000A","status":"active","ts":"2026-11-28T12:00:00.250000Z","type":"goal.started"}
 ```
 
 ### `goal.progress`
 
-A goal reported progress or changed status. Placeholder until M7.
+A goal changed status: one event per transition of its state machine. `failed` is final except after a budget ran out: `atrox goal extend` moves the goal from `failed` back to `active`.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `goal_id` | string | yes | Id of the goal. |
-| `status` | string | yes | Status of the goal, e.g. `"working"`, `"sleeping"`, `"verifying"`. |
-| `detail` | string \| null | no | Optional human-readable detail. |
+| `status` | string | yes | The new status: `"draft"`, `"active"`, `"working"`, `"sleeping"`, `"waiting_on_job"`, `"verifying"`, `"paused"`, `"blocked"`, `"completed"`, `"failed"` or `"cancelled"`. |
+| `detail` | string \| null | no | Why, in a line. |
+| `previous` | string \| null | no | The status before. |
+| `work_session_id` | string \| null | no | The work session concerned, if any. |
+| `sessions` | integer | no | Work sessions started so far. |
+| `tokens` | integer | no | Tokens spent so far, over all sessions. |
 
 ```json
-{"detail":"running verify.sh","goal_id":"goal_01JDV5Q8K0000000000000000D","protocol_version":1,"seq":30,"session_id":"ses_01JDV5Q8K0000000000000000A","status":"verifying","ts":"2026-11-28T12:00:07.250000Z","type":"goal.progress"}
+{"detail":"session 2 claims completion","goal_id":"goal_01JDV5Q8K0000000000000000D","previous":"working","protocol_version":1,"seq":30,"session_id":"ses_01JDV5Q8K0000000000000000A","sessions":2,"status":"verifying","tokens":48210,"ts":"2026-11-28T12:00:07.250000Z","type":"goal.progress","work_session_id":null}
+```
+
+### `goal.verified`
+
+The supervisor ran the goal's approved `verify.sh` in the sandbox. Only a pass completes a goal.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `goal_id` | string | yes | Id of the goal. |
+| `passed` | boolean | yes | Exit status 0 within the time limit. |
+| `exit_code` | integer \| null | no | The exit status; `null` if it did not run to an exit. |
+| `duration_ms` | integer | no | How long it ran. |
+| `timed_out` | boolean | no | Whether it was stopped at its time limit. |
+| `output` | string | no | The end of its output (at most 4000 characters); the whole output is kept under the goal's directory. |
+| `error` | string \| null | no | Why it could not run at all (the sandbox is down), if so. |
+| `sha256` | string | no | Hash of the script that ran: the approved copy. |
+
+```json
+{"duration_ms":8200,"error":null,"exit_code":1,"goal_id":"goal_01JDV5Q8K0000000000000000D","output":"FAILED tests/test_calc.py::test_add - assert -1 == 5","passed":false,"protocol_version":1,"seq":46,"session_id":"ses_01JDV5Q8K0000000000000000A","sha256":"9f2c1e0b7d3a4c5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6","timed_out":false,"ts":"2026-11-28T12:00:11.250000Z","type":"goal.verified"}
 ```
 
 ### `goal.ended`
 
-Work on a goal ended in this session. Placeholder until M7.
+A goal supervisor stopped running a goal.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `goal_id` | string | yes | Id of the goal. |
-| `outcome` | string | yes | `"completed"`, `"blocked"`, `"failed"` or `"cancelled"`. |
+| `outcome` | string | yes | The goal's status then: `"completed"`, `"blocked"`, `"failed"`, `"cancelled"` or `"paused"`; `"stopped"` if the supervisor stopped while the goal could still run (`atrox goal resume` carries on). |
 | `detail` | string \| null | no | Optional human-readable detail. |
 
 ```json
@@ -705,6 +753,65 @@ The hooks of one event decided something that changes what the harness does.
 
 ```json
 {"decision":"deny","hook_event":"PreToolUse","hook_ids":["user:PreToolUse[0][0]"],"protocol_version":1,"reason":"pushing is not allowed from this machine","seq":41,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:10.000000Z","type":"hook.blocked"}
+```
+
+## Events: subagents
+
+A tool call can hand work to a **subagent**: a session of its own, with a fresh context, that runs while the call runs and whose answer becomes the call's result. Subagents are read-only helpers: `explore` (`atrox.engine.explore`), which investigates the workspace and returns a short report, and the read-only agents of installed plugins (`atrox.engine.agents`), run through the `agent` tool with the same machinery.
+
+The subagent has its own `session_id`, its own `seq` numbering and its own session file. Its `session.started` names the session that started it in `parent_session_id`, with `parent_relation: "subagent"`. Its events reach the parent's stream wrapped in `subagent.event`, between a `subagent.started` and a `subagent.ended` of the parent, so the parent's stream keeps one `session_id` and one gap-free `seq`, and a reader that does not know these types skips the whole nested stream. To show the subagent nested under its tool call, group by `tool_call_id` and decode each `envelope` as a line of its own. Stream deltas and `state.changed` events of the subagent are not passed on; its `model.response_complete` and `tool.*` events carry the same content. So the inner `seq` of the wrapped envelopes has gaps (they are the subagent's own numbers, increasing but not consecutive); order the nested stream by it, and do not count its gaps as missed events.
+
+Subagents never nest: a subagent has no tool that starts another one. On a single-slot local model server they run one at a time, while the parent waits (`explore.concurrency`, 1 by default).
+
+### `subagent.started`
+
+A subagent began work for a tool call of this session.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `tool_call_id` | string \| null | no | The call of this session the subagent works for. |
+| `child_session_id` | string | yes | The subagent's session. |
+| `agent` | string | yes | Which subagent: `"explore"`, or a plugin agent's `<plugin>:<agent>` name. |
+| `task` | string | yes | What it was asked to do; bounded. |
+
+```json
+{"agent":"explore","child_session_id":"ses_01JDV5Q8K0000000000000000F","protocol_version":1,"seq":43,"session_id":"ses_01JDV5Q8K0000000000000000A","task":"Where is the retry delay configured?","tool_call_id":"call_01JDV5Q8K0000000000000000E","ts":"2026-11-28T12:00:10.500000Z","type":"subagent.started"}
+```
+
+### `subagent.event`
+
+An event of a running subagent, passed on so front ends can show it nested.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `tool_call_id` | string \| null | no | The call of this session the subagent works for. |
+| `child_session_id` | string | yes | The subagent's session. |
+| `envelope` | object | yes | The subagent's event as one wire object (this protocol, with the subagent's `session_id`, `seq` and `ts`). A free JSON field: decode it with the same rules as a line. |
+
+```json
+{"child_session_id":"ses_01JDV5Q8K0000000000000000F","envelope":{"arguments":{"pattern":"retry"},"name":"grep","protocol_version":1,"routed_name":null,"seq":4,"session_id":"ses_01JDV5Q8K0000000000000000F","tool_call_id":"call_1","ts":"2026-11-28T12:00:10.400000Z","turn_id":"turn_01JDV5Q8K0000000000000000G","type":"tool.requested"},"protocol_version":1,"seq":44,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000E","ts":"2026-11-28T12:00:10.750000Z","type":"subagent.event"}
+```
+
+### `subagent.ended`
+
+A subagent finished; its report is about to become the tool call's result (`tool.completed` follows).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `tool_call_id` | string \| null | no | The call of this session the subagent worked for. |
+| `child_session_id` | string | yes | The subagent's session. |
+| `agent` | string | yes | As in `subagent.started`. |
+| `reason` | string | yes | How its work ended: the subagent's `turn.ended` reason (`completed`, `step_limit`, `token_limit`, `time_limit`, `denial_limit`, `context_overflow`, `provider_unavailable`, `error` ...), or `interrupted` when the call was cancelled. |
+| `steps` | integer | no | Model requests it made. |
+| `tool_calls` | integer | no | Tool calls it ran. |
+| `input_tokens` | integer | no | Prompt tokens it used, summed over its requests. |
+| `output_tokens` | integer | no | Output tokens it used, summed over its requests. |
+| `report_tokens` | integer | no | Estimated size of the report handed back; 0 if there is none. |
+| `truncated` | boolean | no | Whether the harness cut the report to `explore.report_max_tokens`. |
+| `duration_ms` | integer | no | How long it worked. |
+
+```json
+{"agent":"explore","child_session_id":"ses_01JDV5Q8K0000000000000000F","duration_ms":64000,"input_tokens":21000,"output_tokens":900,"protocol_version":1,"reason":"completed","report_tokens":310,"seq":45,"session_id":"ses_01JDV5Q8K0000000000000000A","steps":4,"tool_call_id":"call_01JDV5Q8K0000000000000000E","tool_calls":5,"truncated":false,"ts":"2026-11-28T12:00:11.000000Z","type":"subagent.ended"}
 ```
 
 ## Events: diagnostics
@@ -904,3 +1011,7 @@ Further fields of a `"record":"session"` line:
 | 1 | Added the event type `policy.mode_changed`. `turn.ended`: new `reason` value `denial_limit`. `approval.requested`: the `payload` of a tool call also carries `rule` and `reason`. |
 | 1 | Warning codes of the standard extensions: `memory.unavailable`, `instructions.problem`, `skills.*`, `mcp.*`, `tools.*` and `snapshots.*`; state machines `mcp:<server>`. |
 | 1 | Added the event types `hook.started`, `hook.completed` and `hook.blocked`. `turn.ended`: new `reason` values `hook_blocked` and `hook_stopped`. `tool.approved` / `tool.denied`: new `by` value `hook`. |
+| 1 | Added the event type `session.tainted`. `approval.requested`: the `payload` of a tool call in a tainted session also carries `taint`. Error codes `taint.audit_failed` and `session.taint_not_saved`. `approval.requested`: kind `file_change` (an instruction file changed in a tool step; payload `path`, `change`, `tool`, `diff`, `rule`, `reason`). Warning codes `integrity.restored` and `integrity.changed`; error codes `integrity.unrestorable`, `integrity.audit_failed`, `integrity.check_failed`. The `file_change` payload also carries `diff`. |
+| 1 | Added the event types `subagent.started`, `subagent.event` and `subagent.ended` (the `explore` subagent); `session.started` with `parent_relation: "subagent"`. |
+| 1 | Integrity of host-executed files: warning `integrity.restored` and `integrity.changed` details carry `files: "host-executed"`, `quarantined` (path -> quarantine id of the rejected version) and `quarantine_dropped` (older kept versions dropped to stay within the cap); `integrity.changed` is also published with guardrails off when a host-executed file changes. Startup notice `integrity.host_changed` (host-executed files changed since the last session). Audit action `integrity.quarantine_restored` (`atrox integrity restore`). Warning code `integrity.unverifiable` (details `problems`, `tool`): a scan may have missed something; host-executed writes need a person for the rest of the session. |
+| 1 | Goals (M7): the goal event stream (envelope `session_id` is the goal id). Added the event type `goal.verified`; `goal.started`: optional field `status`; `goal.progress`: optional fields `previous`, `work_session_id`, `sessions` and `tokens`. Warning codes `goal.*`; state machine `goal`. |

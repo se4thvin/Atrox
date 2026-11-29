@@ -31,6 +31,19 @@ container is healthy the result is returned as the command's own.
 leaves its pid, merged output and exit code in ``/workspace/.agent/jobs/<id>/``.
 Nothing about a job is kept in this object, so jobs survive a harness restart and any
 new ``DockerBackend`` for the same container finds them again.
+
+**Host-executed and memory files are read-only while guardrails are on.** With
+``protect_host_paths`` (the default; the application turns it off together with the
+guardrails) the container gets read-only mounts of ``.git/hooks``, ``.git/config``,
+``.vscode``, the agent's memory files and the other paths in
+:mod:`atrox.sandbox.protected`. ``put_file`` to such
+a path, which the file tools only do after the policy engine let the write through,
+is written from the host instead.
+
+**Long commands.** A command line is one argument of ``docker exec``, and Windows
+limits a whole command line to 32 767 characters (Linux limits one argument to
+128 KiB). A longer script is first written to a file in the container's ``/tmp`` and
+run from there.
 """
 
 import asyncio
@@ -80,20 +93,23 @@ from atrox.sandbox.compose import (
     compose_stop,
     compose_up,
     container_name_for,
+    host_workspace,
     inspect_container,
 )
 from atrox.sandbox.lifecycle import ContainerState, new_container_machine
 from atrox.sandbox.process import AsyncioProcessRunner, ProcessResult, ProcessRunner
+from atrox.sandbox.protected import is_protected, write_host_file
 
 __all__ = ["DockerBackend", "DockerOptions"]
 
 
 _EXIT_NOT_FOUND: Final[int] = 3
 _EXIT_EXISTS: Final[int] = 4
+_EXIT_OUTSIDE: Final[int] = 5
 _EXIT_SURVIVORS: Final[int] = 7
 # Every exit status the bookkeeping scripts produce on purpose.
 _SCRIPT_EXIT_CODES: Final[frozenset[int]] = frozenset(
-    {0, _EXIT_NOT_FOUND, _EXIT_EXISTS, _EXIT_SURVIVORS}
+    {0, _EXIT_NOT_FOUND, _EXIT_EXISTS, _EXIT_OUTSIDE, _EXIT_SURVIVORS}
 )
 _KILLED_EXIT_CODES: Final[frozenset[int]] = frozenset({TIMEOUT_EXIT_CODE, 137})
 _STATUS_FIELDS: Final[int] = 5
@@ -268,21 +284,68 @@ _SH_JOB_OUTPUT: Final[str] = r"""
 tail -c "+$2" "$1" | head -c "$3"
 """
 
-# args: PATH   (contents on stdin)
-_SH_PUT_FILE: Final[str] = r"""
-set -eu
-mkdir -p "$(dirname "$1")"
-tmp="$1.atrox-tmp.$$"
-trap 'rm -f "$tmp"' EXIT
-cat > "$tmp"
-mv -f "$tmp" "$1"
+# inside_workspace PATH: print PATH with every link resolved (GNU `realpath -m`, the
+# same resolution the policy's path resolver uses); exit 5 if it leads out of the
+# workspace. The file transfers below go to the resolved path, so a link in the
+# workspace cannot carry them elsewhere in the container.
+_SH_RESOLVE: Final[str] = r"""
+inside_workspace() {
+  local real
+  real="$(realpath -m -- "$1")" || exit 5
+  case "$real" in
+    /workspace/?*) printf '%s\n' "$real" ;;
+    *) echo "atrox: $1 resolves to $real, outside the workspace" >&2; exit 5 ;;
+  esac
+}
 """
 
-# args: PATH MAX_BYTES_PLUS_ONE
-_SH_GET_FILE: Final[str] = r"""
-[ -f "$1" ] || exit 3
-head -c "$2" "$1"
+# args: PATH   (contents on stdin)
+_SH_PUT_FILE: Final[str] = (
+    _SH_RESOLVE
+    + r"""
+set -eu
+target="$(inside_workspace "$1")"
+mkdir -p "$(dirname "$target")"
+tmp="$target.atrox-tmp.$$"
+trap 'rm -f "$tmp"' EXIT
+cat > "$tmp"
+mv -f "$tmp" "$target"
 """
+)
+
+# args: PATH MAX_BYTES_PLUS_ONE
+_SH_GET_FILE: Final[str] = (
+    _SH_RESOLVE
+    + r"""
+target="$(inside_workspace "$1")" || exit 5
+[ -f "$target" ] || exit 3
+head -c "$2" "$target"
+"""
+)
+
+# args: PATH   (script on stdin). Private to the user, removed by the runner below.
+_SH_STAGE: Final[str] = r"""
+set -eu
+umask 077
+mkdir -p "$(dirname "$1")"
+cat > "$1"
+"""
+
+# Runs a staged script: read it, delete it, then run it in this shell. Used as
+# `bash -o pipefail -c RUNNER bash PATH`; `shift` drops PATH from the arguments.
+_SH_RUN_STAGED: Final[str] = 'script="$(< "$1")" && rm -f -- "$1" && shift && eval "$script"'
+_STAGE_DIR: Final[str] = "/tmp/.atrox-exec"
+# Command lines longer than this go through a staged file. Well below Windows'
+# 32 767-character limit for a whole command line, leaving room for the flags.
+_INLINE_COMMAND_LIMIT: Final[int] = 16 * 1024
+# Error text with which the kernel refuses a write to a read-only mount (or a rename
+# over a single-file mount).
+_READ_ONLY_ERRORS: Final[tuple[bytes, ...]] = (
+    b"read-only file system",
+    b"device or resource busy",
+)
+_INIT_UID: Final[str] = "65534"
+"""The user of the container's init and keep-alive process (``compose.yaml``)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,6 +390,7 @@ class DockerBackend:
         new_id: Callable[[], str] | None = None,
         options: DockerOptions | None = None,
         assets: Path | None = None,
+        protect_host_paths: bool = True,
     ) -> None:
         """Create a backend; nothing is started until the first operation.
 
@@ -338,6 +402,10 @@ class DockerBackend:
                 jobs; default is a ULID generator.
             options: Behaviour knobs; default :class:`DockerOptions`.
             assets: Directory with the compose files; default is the shipped one.
+            protect_host_paths: Mount the workspace's host-executed files read-only
+                in the container (see :mod:`atrox.sandbox.protected`). The
+                application passes whether guardrails are on. A container created
+                with the other setting is recreated.
         """
         self._config: Final[SandboxConfig] = config
         self._container: Final[str] = container_name_for(config)
@@ -350,6 +418,7 @@ class DockerBackend:
         )
         self._options: Final[DockerOptions] = options if options is not None else DockerOptions()
         self._assets: Final[Path | None] = assets
+        self._protect: Final[bool] = protect_host_paths
         self._machine: Final[StateMachine[ContainerState]] = new_container_machine()
         self._lock: Final[asyncio.Lock] = asyncio.Lock()
 
@@ -461,14 +530,21 @@ class DockerBackend:
         before = await inspect_container(
             self._container, runner=self._runner, docker=self._options.docker
         )
-        # `compose up` is idempotent: it leaves a running container with the same
-        # configuration alone (so its jobs survive), recreates one whose settings
-        # changed, and refuses a container that belongs to something else or serves
-        # another workspace.
-        await compose_up(self._config, runner=self._runner, assets=self._assets)
-        if before.running:
-            return "adopted running container"
-        return "started existing container" if before.exists else "created container"
+        # `compose_up` leaves a running container with the same configuration alone
+        # (so its jobs survive), recreates one whose configuration differs (its
+        # `atrox.config` label), and refuses a container that belongs to something
+        # else or serves another workspace.
+        after = await compose_up(
+            self._config,
+            runner=self._runner,
+            assets=self._assets,
+            protect_host_paths=self._protect,
+        )
+        if not before.exists:
+            return "created container"
+        if before.id != after.id:
+            return "recreated container (configuration changed)"
+        return "adopted running container" if before.running else "started existing container"
 
     # --- commands --------------------------------------------------------------------
 
@@ -515,17 +591,19 @@ class DockerBackend:
     ) -> ExecResult:
         check_command(cmd)
         limit = check_timeout(timeout_s, self._config.default_timeout_s)
-        marker = f"{EXEC_ID_VAR}={self._new_id()}"
+        exec_id = self._new_id()
+        marker = f"{EXEC_ID_VAR}={exec_id}"
         grace = self._options.kill_grace_s
+        prefix = self._exec_prefix(workspace_path(cwd), check_env(env), marker, stdin is not None)
+        await self.ensure_running()
         argv = [
-            *self._exec_prefix(workspace_path(cwd), check_env(env), marker, stdin is not None),
+            *prefix,
             "timeout",
             "--signal=TERM",
             f"--kill-after={grace:.3f}",
             f"{limit:.3f}",
-            *self._command_argv(cmd),
+            *await self._runnable(cmd, exec_id),
         ]
-        await self.ensure_running()
         try:
             result = await self._runner.run(
                 argv,
@@ -556,6 +634,22 @@ class DockerBackend:
 
     def _command_argv(self, cmd: Command) -> list[str]:
         return [*self._options.shell, cmd] if isinstance(cmd, str) else list(cmd)
+
+    async def _runnable(self, cmd: Command, exec_id: str) -> list[str]:
+        """Return the argument vector for ``cmd``, staging a long one in a file first.
+
+        A staged script runs through the configured shell like a short one; an
+        argument vector is quoted into an equivalent script first.
+        """
+        argv = self._command_argv(cmd)
+        if sum(len(arg) + 1 for arg in argv) <= _INLINE_COMMAND_LIMIT:
+            return argv
+        script = cmd if isinstance(cmd, str) else shlex.join(cmd)
+        path = f"{_STAGE_DIR}/{exec_id}.sh"
+        result = await self._control(_SH_STAGE, path, stdin=script.encode("utf-8"))
+        if result.exit_code != 0:
+            raise SandboxError(_script_failure("staging a long command", result))
+        return [*self._options.shell, _SH_RUN_STAGED, "bash", path]
 
     def _exec_prefix(
         self, cwd: PurePosixPath | None, env: Mapping[str, str], marker: str | None, stdin: bool
@@ -688,6 +782,53 @@ class DockerBackend:
         if self._is_running():
             self._machine.transition(ContainerState.FAILED, reason=reason[:_STDERR_TAIL])
 
+    # --- what is left running ----------------------------------------------------------
+
+    async def agent_processes(self) -> tuple[str, ...]:
+        """The processes in the container that are not its init, seen from the host.
+
+        Read with ``docker top`` (the host's view of the container's processes),
+        never from files in the workspace, which the agent can write. Every
+        process whose user is not the init's (uid 65534) counts, whatever it
+        calls itself. A container that does not exist or is stopped has none.
+
+        Raises:
+            SandboxError: If Docker does not answer.
+        """
+        argv = [self._options.docker, "top", self._container, "-o", "pid,uid,args"]
+        result = await self._runner.run(argv, timeout_s=self._options.control_timeout_s)
+        if result.timed_out:
+            raise SandboxError("docker top did not answer in time")
+        if result.exit_code != 0:
+            text = result.stderr.decode("utf-8", "replace").lower()
+            if "no such container" in text or "not running" in text:
+                return ()
+            raise SandboxError(_script_failure("listing the container's processes", result))
+        processes: list[str] = []
+        for line in result.stdout.decode("utf-8", "replace").splitlines()[1:]:
+            fields = line.split(None, 2)
+            if len(fields) >= 2 and fields[1] != _INIT_UID:  # noqa: PLR2004 - pid, uid
+                processes.append(line.strip())
+        return tuple(processes)
+
+    async def end_agent_processes(self) -> tuple[str, ...]:
+        """Kill every process of the agent's user in the container; return what survived.
+
+        For the end of a session with guardrails on: nothing the agent started may
+        go on writing the workspace once the session that watched it has ended.
+        The container itself keeps running. What is still alive afterwards (seen
+        from the host) is returned; empty means the session ended cleanly.
+
+        Raises:
+            SandboxError: If Docker does not answer.
+        """
+        if not await self.agent_processes():
+            return ()
+        argv = [*self._exec_prefix(None, {}, None, False), "kill", "-KILL", "-1"]
+        with suppress(SandboxError):
+            await self._runner.run(argv, timeout_s=self._options.control_timeout_s)
+        return await self.agent_processes()
+
     # --- jobs ------------------------------------------------------------------------
 
     async def start_job(
@@ -781,11 +922,31 @@ class DockerBackend:
     # --- files -----------------------------------------------------------------------
 
     async def put_file(self, path: str, data: bytes) -> None:
-        """Write a file in the workspace (temporary name, then rename)."""
+        """Write a file in the workspace (temporary name, then rename).
+
+        The path is resolved inside the container first and refused if a link leads
+        it out of the workspace. A host-executed file (see
+        :mod:`atrox.sandbox.protected`) is read-only in the container while
+        ``protect_host_paths`` is on; it is written from the host instead, never
+        through a link. The file tools reach this only after the policy engine
+        allowed the write, which for such a file means a person approved it.
+        """
         target = _file_path(path)
+        relative = PurePosixPath(target.relative_to(WORKSPACE_ROOT))
+        if self._protect and is_protected(relative):
+            workspace = host_workspace(self._config)
+            await asyncio.to_thread(write_host_file, workspace, relative, data)
+            return
         result = await self._control(
             _SH_PUT_FILE, str(target), stdin=data, timeout_s=self._options.transfer_timeout_s
         )
+        if result.exit_code not in {0, _EXIT_OUTSIDE} and any(
+            error in result.stderr.lower() for error in _READ_ONLY_ERRORS
+        ):
+            raise SandboxError(
+                f"{target} is read-only in the sandbox: it lies in a file the host runs, "
+                "which is mounted read-only while guardrails are on"
+            )
         if result.exit_code != 0:
             raise SandboxError(_script_failure(f"writing {target}", result))
 
@@ -803,6 +964,7 @@ class DockerBackend:
         if result.exit_code == _EXIT_NOT_FOUND:
             raise SandboxFileNotFound(f"no such file: {target}")
         if result.exit_code != 0:
+            # Includes a link that leads out of the workspace (exit 5).
             raise SandboxError(_script_failure(f"reading {target}", result))
         if len(result.stdout) > limit:
             raise SandboxError(f"{target} is larger than the {limit}-byte transfer limit")

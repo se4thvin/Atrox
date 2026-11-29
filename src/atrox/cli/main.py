@@ -72,7 +72,7 @@ def run(invocation: Invocation, runtime: "Runtime", console: "Console") -> int:
         return _EXIT_INTERNAL
 
 
-def _dispatch(  # noqa: PLR0911 - one return per command
+def _dispatch(  # noqa: PLR0911, PLR0912 - one return per command
     invocation: Invocation, runtime: "Runtime", console: "Console"
 ) -> int:
     from atrox.cli import commands  # noqa: PLC0415
@@ -104,6 +104,10 @@ def _dispatch(  # noqa: PLR0911 - one return per command
         if command == "eval.report":
             return evalcmd.eval_report(invocation, console)
         return evalcmd.eval_compare(invocation, console)
+    if command.startswith("goal."):
+        from atrox.cli.goalcmd import run_goal  # noqa: PLC0415
+
+        return asyncio.run(run_goal(invocation, runtime, console))
     if command in OPS_COMMANDS:
         from atrox.cli.ops import run_ops  # noqa: PLC0415
 

@@ -11,7 +11,9 @@ so a different container that happens to have the configured name is never stopp
 removed or adopted.
 """
 
+import dataclasses
 import hashlib
+import json
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -21,9 +23,12 @@ from typing import Final
 from atrox.core.config import SandboxConfig
 from atrox.core.errors import SandboxError
 from atrox.sandbox.process import AsyncioProcessRunner, ProcessResult, ProcessRunner
+from atrox.sandbox.protected import ProtectedPath, find_protected_paths, prepare_memory_dirs
 
 __all__ = [
+    "CONFIG_LABEL",
     "CONTAINER_NAME_PREFIX",
+    "PROTECTED_LABEL",
     "ComposeProject",
     "ContainerInfo",
     "assets_dir",
@@ -34,6 +39,7 @@ __all__ = [
     "compose_stop",
     "compose_up",
     "container_name_for",
+    "host_workspace",
     "inspect_container",
 ]
 
@@ -54,15 +60,22 @@ CONTROL_TIMEOUT_S: Final[float] = 120.0
 
 _PROJECT_LABEL: Final[str] = "com.docker.compose.project"
 _WORKSPACE_LABEL: Final[str] = "atrox.workspace"
+CONFIG_LABEL: Final[str] = "atrox.config"
+"""Label holding a digest of everything ATROX configured for the container."""
+PROTECTED_LABEL: Final[str] = "atrox.protected"
+"""Label listing the host-executed paths mounted read-only (space-separated)."""
 _INSPECT_FORMAT: Final[str] = "\t".join(
     (
         "{{.State.Status}}",
         '{{index .Config.Labels "' + _PROJECT_LABEL + '"}}',
         "{{.Config.Image}}",
         '{{index .Config.Labels "' + _WORKSPACE_LABEL + '"}}',
+        "{{.Id}}",
+        '{{index .Config.Labels "' + CONFIG_LABEL + '"}}',
     )
 )
-_INSPECT_FIELDS: Final[int] = 4
+_INSPECT_FIELDS: Final[int] = 6
+_CONFIG_DIGEST_LENGTH: Final[int] = 16
 _PACKAGED_ASSETS: Final[str] = "_assets"
 _STDERR_TAIL: Final[int] = 2000
 
@@ -79,6 +92,11 @@ class ComposeProject:
         profiles: Compose profiles to activate.
         env: The ``ATROX_*`` variables the compose files interpolate.
         docker: The docker executable.
+        override: A generated compose file (JSON, which compose reads as YAML),
+            passed on standard input after ``files``; ``None`` for none.
+        config_digest: Digest of the whole configuration, stored on the container
+            as the ``atrox.config`` label; empty if there is no override.
+        protected: The host-executed paths the override mounts read-only.
     """
 
     name: str
@@ -88,15 +106,24 @@ class ComposeProject:
     profiles: tuple[str, ...]
     env: Mapping[str, str]
     docker: str = "docker"
+    override: str | None = None
+    config_digest: str = ""
+    protected: tuple[ProtectedPath, ...] = ()
 
     def argv(self, *args: str) -> list[str]:
         """Return the docker command line for a compose subcommand."""
         command = [self.docker, "compose", "-p", self.name]
         for name in self.files:
             command += ["-f", str(self.directory / name)]
+        if self.override is not None:
+            command += ["-f", "-"]
         for profile in self.profiles:
             command += ["--profile", profile]
         return [*command, *args]
+
+    def stdin(self) -> bytes | None:
+        """Return what compose must read on standard input (the override), if anything."""
+        return None if self.override is None else self.override.encode("utf-8")
 
     def process_env(self) -> dict[str, str]:
         """Return the harness environment plus this project's variables."""
@@ -114,6 +141,8 @@ class ContainerInfo:
         project: The compose project the container belongs to, if any.
         image: The image it was created from, if it exists.
         workspace: The host directory it was created for (from its label), if known.
+        id: The container id, if it exists.
+        config: The ``atrox.config`` label (digest of its configuration), if set.
     """
 
     name: str
@@ -121,6 +150,8 @@ class ContainerInfo:
     project: str | None = None
     image: str | None = None
     workspace: str | None = None
+    id: str | None = None
+    config: str | None = None
 
     @property
     def exists(self) -> bool:
@@ -149,7 +180,8 @@ def assets_dir() -> Path:
     raise SandboxError("the sandbox compose files are missing from this installation")
 
 
-def _workspace_dir(config: SandboxConfig) -> Path:
+def host_workspace(config: SandboxConfig) -> Path:
+    """Return the resolved host directory that is mounted at ``/workspace``."""
     return (config.workspace if config.workspace is not None else Path.cwd()).resolve()
 
 
@@ -175,7 +207,7 @@ def container_name_for(config: SandboxConfig) -> str:
     if config.container_name is not None:
         return config.container_name
     # normcase: on Windows `C:\Work` and `c:\work` are the same directory.
-    key = os.path.normcase(_workspace_dir(config).as_posix())
+    key = os.path.normcase(host_workspace(config).as_posix())
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:_NAME_HASH_LENGTH]
     return f"{CONTAINER_NAME_PREFIX}-{digest}"
 
@@ -186,6 +218,7 @@ def compose_project(
     assets: Path | None = None,
     require_workspace: bool = True,
     docker: str = "docker",
+    protect_host_paths: bool | None = None,
 ) -> ComposeProject:
     """Work out the compose invocation for ``config``.
 
@@ -199,11 +232,16 @@ def compose_project(
         require_workspace: Whether the workspace directory must exist. Only starting
             the container needs it; stopping and removing do not.
         docker: The docker executable.
+        protect_host_paths: For commands that create the container: whether the
+            host-executed paths in the workspace are mounted read-only (guardrails
+            on). Either way a generated override is added that labels the container
+            with a digest of its configuration. ``None`` (stop, down, build,
+            status) adds no override.
 
     Raises:
         SandboxError: If the workspace is required and is not an existing directory.
     """
-    workspace = _workspace_dir(config)
+    workspace = host_workspace(config)
     if require_workspace and not workspace.is_dir():
         # Docker would create a missing bind-mount source itself, owned by root.
         raise SandboxError(f"workspace directory does not exist: {workspace}")
@@ -215,27 +253,89 @@ def compose_project(
         files.append("compose.egress.yaml")
         profiles.append(EGRESS_PROFILE)
     name = container_name_for(config)
-    return ComposeProject(
+    env = {
+        # Forward slashes: Docker Desktop accepts `C:/Users/...`, and a backslash
+        # would be an escape character in some compose contexts.
+        "ATROX_WORKSPACE": workspace.as_posix(),
+        "ATROX_CONTAINER_NAME": name,
+        "ATROX_IMAGE": config.image,
+        "ATROX_PIDS_LIMIT": str(config.pids_limit),
+        "ATROX_MEMORY_LIMIT": config.memory_limit,
+        "ATROX_CPUS": f"{_cpus(config):g}",
+        "ATROX_TMP_SIZE": config.tmp_size,
+        "ATROX_CACHE_SIZE": config.cache_size,
+    }
+    project = ComposeProject(
         # Compose project names allow lower-case letters, digits, `-` and `_`.
         name=name.lower().replace(".", "-"),
         container_name=name,
         directory=assets if assets is not None else assets_dir(),
         files=tuple(files),
         profiles=tuple(profiles),
-        env={
-            # Forward slashes: Docker Desktop accepts `C:/Users/...`, and a backslash
-            # would be an escape character in some compose contexts.
-            "ATROX_WORKSPACE": workspace.as_posix(),
-            "ATROX_CONTAINER_NAME": name,
-            "ATROX_IMAGE": config.image,
-            "ATROX_PIDS_LIMIT": str(config.pids_limit),
-            "ATROX_MEMORY_LIMIT": config.memory_limit,
-            "ATROX_CPUS": f"{_cpus(config):g}",
-            "ATROX_TMP_SIZE": config.tmp_size,
-            "ATROX_CACHE_SIZE": config.cache_size,
-        },
+        env=env,
         docker=docker,
     )
+    if protect_host_paths is None:
+        return project
+    if protect_host_paths and require_workspace:
+        prepare_memory_dirs(workspace)
+    protected = find_protected_paths(workspace) if protect_host_paths else ()
+    digest = _config_digest(project, protect_host_paths=protect_host_paths, protected=protected)
+    return dataclasses.replace(
+        project,
+        override=_override(digest, protected),
+        config_digest=digest,
+        protected=protected,
+    )
+
+
+def _config_digest(
+    project: ComposeProject, *, protect_host_paths: bool, protected: tuple[ProtectedPath, ...]
+) -> str:
+    """Return a short digest of everything that decides how the container is made."""
+    document = {
+        "env": dict(sorted(project.env.items())),
+        "files": list(project.files),
+        "profiles": list(project.profiles),
+        "protect_host_paths": protect_host_paths,
+        "protected": [[path.relative, path.is_dir, path.read_only] for path in protected],
+        # The compose files' contents, not just their names: compose recreates the
+        # container on its own when they change.
+        "file_digests": [
+            hashlib.sha256((project.directory / name).read_bytes()).hexdigest()
+            for name in project.files
+        ],
+    }
+    encoded = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:_CONFIG_DIGEST_LENGTH]
+
+
+def _override(digest: str, protected: tuple[ProtectedPath, ...]) -> str:
+    """Return the generated compose override: labels plus the mounts.
+
+    Protected paths are mounted read-only; the directories that contain them are
+    mounted onto themselves, writable, so they cannot be renamed away.
+    """
+    volumes = [
+        {
+            "type": "bind",
+            # `$` would start a compose interpolation; `$$` is a literal dollar.
+            "source": path.source.as_posix().replace("$", "$$"),
+            "target": str(path.target),
+            "read_only": path.read_only,
+            "bind": {"create_host_path": False},
+        }
+        for path in protected
+    ]
+    service: dict[str, object] = {
+        "labels": {
+            CONFIG_LABEL: digest,
+            PROTECTED_LABEL: " ".join(path.relative for path in protected if path.read_only),
+        }
+    }
+    if volumes:
+        service["volumes"] = volumes
+    return json.dumps({"services": {"sandbox": service}}, sort_keys=True)
 
 
 async def inspect_container(
@@ -258,13 +358,15 @@ async def inspect_container(
     fields = result.stdout.decode("utf-8", errors="replace").strip("\r\n").split("\t")
     if len(fields) != _INSPECT_FIELDS:
         raise SandboxError(f"unexpected docker inspect output: {result.stdout!r}")
-    status, project, image, workspace = fields
+    status, project, image, workspace, container_id, config = fields
     return ContainerInfo(
         name=name,
         status=status,
         project=project or None,
         image=image or None,
         workspace=workspace or None,
+        id=container_id or None,
+        config=config or None,
     )
 
 
@@ -303,17 +405,32 @@ async def compose_up(  # noqa: PLR0913 - independent keyword options
     build: bool = False,
     replace: bool = False,
     timeout_s: float = UP_TIMEOUT_S,
+    protect_host_paths: bool = True,
 ) -> ContainerInfo:
     """Create and start the sandbox container (and the proxy in allowlist mode).
 
     The image is built first if it does not exist yet, or always with ``build``.
-    Calling this while the container runs is harmless: compose leaves it alone unless
-    its configuration (GPU, network mode, compose files) changed, in which case it is
-    recreated.
+    Calling this while the container runs is harmless: it is left alone (its jobs
+    survive) as long as its ``atrox.config`` label matches the configuration asked
+    for. If anything changed (GPU, network mode, limits, the guardrails mode, the set
+    of host-executed paths to protect), the container is stopped first and then
+    recreated. Stopping first matters: the read-only mounts are worked out from the
+    workspace, and nothing running in the old container may change the workspace in
+    between (for instance swap a directory for a link to elsewhere on the host).
 
     A running container that was created for a *different* workspace is not taken
     over silently, because recreating it would kill that workspace's jobs: the call
     fails unless ``replace`` is true.
+
+    Args:
+        config: The sandbox settings.
+        runner: Process runner; default is the real one.
+        assets: Directory with the compose files; default :func:`assets_dir`.
+        build: Rebuild the image first.
+        replace: Take over a container that serves another workspace.
+        timeout_s: Limit for ``compose up``.
+        protect_host_paths: Mount the workspace's host-executed paths read-only
+            (:mod:`atrox.sandbox.protected`). On whenever guardrails are on.
 
     Raises:
         SandboxError: If the workspace is missing, a foreign container already uses
@@ -321,7 +438,7 @@ async def compose_up(  # noqa: PLR0913 - independent keyword options
             container is not running afterwards.
     """
     runner = runner if runner is not None else AsyncioProcessRunner()
-    project = compose_project(config, assets=assets)
+    project = compose_project(config, assets=assets, protect_host_paths=protect_host_paths)
     current = await _own_container(project, runner)
     wanted = project.env["ATROX_WORKSPACE"]
     if (
@@ -335,6 +452,15 @@ async def compose_up(  # noqa: PLR0913 - independent keyword options
             f"({current.workspace}); stop it first or set a different sandbox.container_name"
         )
     args = ["up", "--detach", "--no-color"]
+    if current.running and (build or current.config != project.config_digest):
+        plain = compose_project(config, assets=assets, docker=project.docker)
+        await _compose(plain, runner, CONTROL_TIMEOUT_S, "stop")
+        # Scanned again now that nothing runs in the container.
+        project = compose_project(config, assets=assets, protect_host_paths=protect_host_paths)
+    elif current.running:
+        # Same configuration: never let compose recreate it from a scan taken while
+        # it runs (it would on its own for a new image id, for example).
+        args.append("--no-recreate")
     if build:
         args.append("--build")
     await _compose(project, runner, timeout_s, *args)
@@ -347,9 +473,20 @@ async def compose_up(  # noqa: PLR0913 - independent keyword options
 
 
 async def compose_stop(
-    config: SandboxConfig, *, runner: ProcessRunner | None = None, assets: Path | None = None
+    config: SandboxConfig,
+    *,
+    runner: ProcessRunner | None = None,
+    assets: Path | None = None,
+    services: tuple[str, ...] = (),
 ) -> None:
     """Stop the sandbox container without removing it. Kills running jobs.
+
+    Args:
+        config: The sandbox settings.
+        runner: Runs ``docker``.
+        assets: The compose files.
+        services: Only these services (``("sandbox",)`` keeps the egress proxy
+            running); all of the project's by default.
 
     Raises:
         SandboxError: If compose fails, or the container belongs to something else.
@@ -357,7 +494,7 @@ async def compose_stop(
     runner = runner if runner is not None else AsyncioProcessRunner()
     project = _teardown_project(config, assets)
     if (await _own_container(project, runner)).exists:
-        await _compose(project, runner, CONTROL_TIMEOUT_S, "stop")
+        await _compose(project, runner, CONTROL_TIMEOUT_S, "stop", *services)
 
 
 async def compose_down(
@@ -390,15 +527,7 @@ async def compose_down(
 def _teardown_project(config: SandboxConfig, assets: Path | None) -> ComposeProject:
     """Return a project that also addresses the proxy, whatever the network mode."""
     project = compose_project(config, assets=assets, require_workspace=False)
-    return ComposeProject(
-        name=project.name,
-        container_name=project.container_name,
-        directory=project.directory,
-        files=project.files,
-        profiles=(EGRESS_PROFILE,),
-        env=project.env,
-        docker=project.docker,
-    )
+    return dataclasses.replace(project, profiles=(EGRESS_PROFILE,))
 
 
 async def _own_container(project: ComposeProject, runner: ProcessRunner) -> ContainerInfo:
@@ -416,7 +545,12 @@ async def _compose(
     project: ComposeProject, runner: ProcessRunner | None, timeout_s: float, *args: str
 ) -> ProcessResult:
     runner = runner if runner is not None else AsyncioProcessRunner()
-    result = await runner.run(project.argv(*args), timeout_s=timeout_s, env=project.process_env())
+    result = await runner.run(
+        project.argv(*args),
+        timeout_s=timeout_s,
+        env=project.process_env(),
+        stdin=project.stdin(),
+    )
     if result.exit_code != 0 or result.timed_out:
         raise SandboxError(_failure(f"docker compose {args[0]}", result))
     return result

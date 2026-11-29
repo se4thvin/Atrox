@@ -23,16 +23,26 @@ These functions block (they call ``fsync``). From async code, call them through
 import contextlib
 import os
 import secrets
+import shutil
 import stat
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from types import TracebackType
-from typing import BinaryIO, Final
+from typing import BinaryIO, Final, Protocol
 
 from atrox.core.errors import FileLockedError
 
-__all__ = ["FileLock", "atomic_write_bytes", "atomic_write_text", "truncate_torn_line"]
+__all__ = [
+    "FileLock",
+    "FileWitness",
+    "atomic_write_bytes",
+    "atomic_write_text",
+    "remove_tree",
+    "truncate_torn_line",
+    "write_in_place_text",
+]
 
 _IS_WINDOWS: Final[bool] = os.name == "nt"
 # On Windows a rename fails with PermissionError while another process (an indexer,
@@ -43,7 +53,31 @@ _REPLACE_FIRST_DELAY_S: Final[float] = 0.01
 # O_BINARY exists only on Windows, where it stops newline translation.
 _OPEN_FLAGS: Final[int] = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
 _TAIL_CHUNK: Final[int] = 64 * 1024
+# Opening an existing file to rewrite it in place: never through a symbolic link.
+_IN_PLACE_FLAGS: Final[int] = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+_REPARSE_POINT: Final[int] = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT; 0 off Windows
 _NEWLINE: Final[bytes] = b"\n"
+
+
+class FileWitness(Protocol):
+    """Is told exactly what a trusted writer put into a file (``atrox.safety.integrity``).
+
+    The memory layer reports each of its writes, so that a file it wrote can later be
+    told apart from one something else changed: the witness records the bytes, never
+    "whatever is on disk now".
+    """
+
+    def wrote(self, path: Path, data: bytes) -> None:
+        """``path`` was replaced by ``data``."""
+        ...
+
+    def appended(self, path: Path, data: bytes) -> None:
+        """``data`` was appended to ``path`` (created if it did not exist)."""
+        ...
+
+    def removed(self, path: Path) -> None:
+        """``path`` was deleted."""
+        ...
 
 
 def atomic_write_bytes(path: str | os.PathLike[str], data: bytes) -> None:
@@ -93,6 +127,94 @@ def atomic_write_text(path: str | os.PathLike[str], text: str, *, encoding: str 
         UnicodeEncodeError: If ``text`` cannot be encoded; nothing is written.
     """
     atomic_write_bytes(path, text.encode(encoding))
+
+
+def write_in_place_text(
+    path: str | os.PathLike[str], text: str, *, encoding: str = "utf-8"
+) -> None:
+    """Replace the content of ``path`` with ``text``, keeping the same file (inode).
+
+    For files that may be bind-mounted on their own into a container: a bind mount of
+    a single file follows its inode, so a rename (as in :func:`atomic_write_text`)
+    would leave the container reading the old file. The new content is first written
+    to a temporary file next to the target and flushed to disk, then copied into the
+    existing file, which is truncated to the new length and flushed; the temporary
+    file is removed last. This is not atomic: a reader can see a partly rewritten
+    file, so call it under the lock that serialises the file's writers. After a crash
+    in the middle, the complete new content is still in the temporary file
+    (``.<name>.<hex>.tmp``).
+
+    The existing file is never written through a link. It is opened without
+    following one (``O_NOFOLLOW``), and only written if ``fstat`` shows the same
+    regular file that ``lstat`` saw before: a symbolic link, junction or other file
+    swapped in between makes it fall back to renaming the new content into place,
+    which replaces the link instead of following it. A missing target, or one that
+    is not a plain regular file to begin with, is renamed into place as well.
+
+    Raises:
+        OSError: If the file cannot be written.
+        UnicodeEncodeError: If ``text`` cannot be encoded; nothing is written.
+    """
+    data = text.encode(encoding)
+    target = Path(path)
+    try:
+        before = os.lstat(target)
+    except FileNotFoundError:
+        atomic_write_bytes(target, data)
+        return
+    if not _plain_regular(before):
+        atomic_write_bytes(target, data)
+        return
+    temp = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
+    try:
+        fd = os.open(temp, _OPEN_FLAGS, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        same = _open_same_file(target, before)
+        if same is None:
+            if not _IS_WINDOWS:
+                os.chmod(temp, stat.S_IMODE(before.st_mode))
+            _replace(temp, target)
+            _fsync_directory(target.parent)
+            return
+        with os.fdopen(same, "r+b") as handle:
+            handle.write(data)
+            handle.truncate()
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temp.unlink()
+        raise
+    temp.unlink()
+
+
+def _plain_regular(info: os.stat_result) -> bool:
+    """Whether ``lstat`` saw a regular file that is not a link or reparse point."""
+    attributes = getattr(info, "st_file_attributes", 0)
+    return stat.S_ISREG(info.st_mode) and not attributes & _REPARSE_POINT
+
+
+def _open_same_file(target: Path, before: os.stat_result) -> int | None:
+    """Open ``target`` for writing if it is still the file ``before`` describes.
+
+    Returns the descriptor, or ``None`` if it became a link (``O_NOFOLLOW`` refuses
+    it), was replaced by another file, or cannot be opened.
+    """
+    try:
+        fd = os.open(target, _IN_PLACE_FLAGS)
+    except OSError:
+        return None
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (
+        before.st_dev,
+        before.st_ino,
+    ):
+        os.close(fd)
+        return None
+    return fd
 
 
 def _copy_mode(target: Path, temp: Path) -> None:
@@ -267,3 +389,29 @@ else:
     def _unlock(handle: BinaryIO) -> None:
         with contextlib.suppress(OSError):
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def remove_tree(path: Path) -> bool:
+    """Remove the directory tree ``path``, read-only parts too; return whether it is gone.
+
+    git for Windows writes its pack files read-only, and on Windows a read-only
+    file cannot be deleted: each file or directory that refuses is made writable
+    by its owner and tried once more. A missing ``path`` counts as gone.
+    """
+
+    def writable_and_retry(function: Callable[[str], object], target: str, _: object) -> None:
+        for blocked in (os.path.dirname(target), target):
+            with contextlib.suppress(OSError):
+                os.chmod(blocked, stat.S_IRWXU)
+        function(target)
+
+    try:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=writable_and_retry)
+        else:  # pragma: no cover - Python 3.11
+            shutil.rmtree(path, onerror=writable_and_retry)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return not path.exists()
+    return not path.exists()

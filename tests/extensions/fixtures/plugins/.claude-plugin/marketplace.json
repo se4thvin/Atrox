@@ -1,0 +1,12 @@
+{
+  "name": "fixture-market",
+  "owner": {"name": "ATROX tests"},
+  "metadata": {"description": "Fixture marketplace", "pluginRoot": "."},
+  "plugins": [
+    {"name": "review-kit", "source": "./review-kit", "description": "Code review helpers", "version": "1.2.0"},
+    {"name": "lint-ap", "source": "lint-ap", "category": "quality"},
+    {"name": "remote-kit", "source": {"source": "github", "repo": "example/remote-kit", "sha": "0123456789abcdef0123456789abcdef01234567"}},
+    {"name": "from-npm", "source": {"source": "npm", "package": "@example/plugin"}},
+    {"name": "escape", "source": "./../outside"}
+  ]
+}

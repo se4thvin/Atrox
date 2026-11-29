@@ -182,7 +182,7 @@ def test_a_torn_last_line_is_ignored_on_load_and_removed_on_resume(tmp_path: Pat
             r":2: message index 1, expected 0",
         ),
         (lambda lines: lines[1:], r":1: the first line is not a session header"),
-        (lambda lines: [lines[0].replace(b'"format":1', b'"format":99'), *lines[1:]], "format 99"),
+        (lambda lines: [lines[0].replace(b'"format":2', b'"format":99'), *lines[1:]], "format 99"),
         (
             lambda lines: [lines[0], lines[1].replace(b'"role":"user"', b'"role":"x"')],
             r":2: .*'role'",

@@ -93,12 +93,17 @@ class Settings:
             (``--trust-project``), ``stored`` (trusted with ``atrox trust``),
             ``changed`` (trusted once, but its configuration changed since) or
             ``none``.
+        workspace_trusted: Whether the user trusts the project at all
+            (``--trust-project``, or ``atrox trust`` for its configuration as it
+            is now, also when it has no configuration file). An untrusted
+            workspace starts every session tainted (``atrox.safety.taint``).
     """
 
     loaded: LoadedConfig
     workspace: Path
     project_dir: Path
     trust: str = "none"
+    workspace_trusted: bool = False
 
 
 def load_settings(
@@ -142,13 +147,22 @@ def load_settings(
 
     loaded = load(invocation.trust_project)
     trust = "flag" if invocation.trust_project else "none"
-    if trust_store and not invocation.trust_project and loaded.project_config is not None:
+    workspace_trusted = invocation.trust_project
+    if trust_store and not invocation.trust_project:
         store = TrustStore(AppPaths.from_config(loaded.config).trust_file)
         state = store.state(project_dir, fingerprint(content))
-        if state is TrustState.TRUSTED:
-            loaded, trust = load(True), "stored"
-        elif state is TrustState.CHANGED:
-            trust = "changed"
+        workspace_trusted = state is TrustState.TRUSTED
+        if loaded.project_config is not None:
+            if state is TrustState.TRUSTED:
+                loaded, trust = load(True), "stored"
+            elif state is TrustState.CHANGED:
+                trust = "changed"
     configured = loaded.config.sandbox.workspace
     workspace = configured.resolve() if configured is not None else project_dir
-    return Settings(loaded=loaded, workspace=workspace, project_dir=project_dir, trust=trust)
+    return Settings(
+        loaded=loaded,
+        workspace=workspace,
+        project_dir=project_dir,
+        trust=trust,
+        workspace_trusted=workspace_trusted,
+    )

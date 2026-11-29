@@ -15,7 +15,7 @@ from typing import Any
 
 from textual.pilot import Pilot
 
-from atrox.app import build_session
+from atrox.app import Extension, build_session
 from atrox.app.testing import FakeWiring, fake_wiring
 from atrox.core import AtroxConfig, SessionId
 from atrox.providers.fake import RawToolCall, ScriptStep
@@ -35,6 +35,8 @@ def make_config(tmp_path: Path, **sections: Any) -> AtroxConfig:
         "provider": {"model": MODEL},
         # The handoff is written by the harness: no extra model request at close.
         "memory": {"session_end_handoff": "harness"},
+        # Tests of other things run in a trusted workspace; the taint tests say so.
+        "permissions": {"workspace": "trusted"},
     }
     for name, value in sections.items():
         merged[name] = {**merged.get(name, {}), **value}
@@ -109,6 +111,10 @@ async def running(  # noqa: PLR0913 - keyword options of one fixture
     env: Mapping[str, str] | None = None,
     resume: SessionId | None = None,
     quiet_s: float = 0.0,
+    session_env: Mapping[str, str] | None = None,
+    extensions: Sequence[Extension] | None = None,
+    project_trusted: bool = True,
+    offer_trust: bool = False,
     **sections: Any,
 ) -> AsyncIterator[Harness]:
     """Start a fake session for ``scripts`` and run the app over it."""
@@ -122,10 +128,18 @@ async def running(  # noqa: PLR0913 - keyword options of one fixture
         wiring=fakes.wiring,
         responder=responder,
         resume=resume,
+        env=session_env,
+        extensions=extensions,
+        project_trusted=project_trusted,
     )
     await session.start()
     app = AtroxApp(
-        session, responder=responder, env=env or {}, frame_s=0.0, approval_quiet_s=quiet_s
+        session,
+        responder=responder,
+        env=env or {},
+        frame_s=0.0,
+        approval_quiet_s=quiet_s,
+        offer_trust=offer_trust,
     )
     try:
         async with app.run_test(size=size) as pilot:

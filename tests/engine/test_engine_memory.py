@@ -507,6 +507,9 @@ class BrokenMemory:
     def startup_problems(self) -> Sequence[str]:
         return ()
 
+    def mark_tainted(self, reason: str | None = None) -> None:
+        raise MemoryStoreError("disk full")
+
     async def handoff(self, reason: str, ask: ModelAsker | None = None) -> str | None:
         raise MemoryStoreError("disk full")
 

@@ -7,10 +7,12 @@ tests) through their constructors.
 
 Paths given to a backend are POSIX paths inside the sandbox. The workspace root is
 ``/workspace``; a relative path is relative to it, and a path that lexically leaves
-it (``..``, another absolute path) is refused with ``SandboxError``. The check does
-not resolve symbolic links: inside the container a link in the workspace can lead a
-file transfer or a working directory elsewhere *in the container* (never to the
-host). Policy that depends on where a write really lands must not rely on it.
+it (``..``, another absolute path) is refused with ``SandboxError``. That check is
+lexical. The Docker backend also resolves links for ``put_file`` and ``get_file``
+inside the container and refuses a path that a link leads out of the workspace; a
+working directory is only checked lexically (a command can ``cd`` anywhere in the
+container anyway, never to the host). Policy that depends on where a write really
+lands resolves it itself (``atrox.safety.paths``).
 
 Failures of the *command* (non-zero exit, timeout) are values: they come back in an
 :class:`ExecResult`. Failures of the *backend* (container gone, Docker not installed,

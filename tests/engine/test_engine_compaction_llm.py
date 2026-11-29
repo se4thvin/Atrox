@@ -67,6 +67,7 @@ from atrox.events import (
 )
 from atrox.providers import ChatCompletionsProvider, select_profile
 from atrox.tools import ToolContext, default_registry
+from llm_artefacts import LlmArtefacts
 
 pytestmark = pytest.mark.llm
 
@@ -106,7 +107,7 @@ class Live:
 
 
 @pytest.fixture
-async def live() -> AsyncIterator[Live]:
+async def live(llm_artefacts: LlmArtefacts) -> AsyncIterator[Live]:
     model = await _model_id()
     clock = SystemClock()
     provider = ChatCompletionsProvider(
@@ -126,6 +127,7 @@ async def live() -> AsyncIterator[Live]:
     registry = default_registry()
     session_id = SessionId("ses_llm_compaction")
     bus = EventBus(session_id, clock)
+    llm_artefacts.trace(bus)  # printed with the failure, if the test fails
     events = bus.subscribe(name="test", maxsize=1_000_000)
     context = ContextConfig(
         window_tokens=WINDOW,
@@ -160,9 +162,12 @@ async def live() -> AsyncIterator[Live]:
     agent.close()
     manager.close()
     await provider.close()
+    await llm_artefacts.aclose()
 
 
-async def test_a_task_larger_than_the_context_is_finished_through_compaction(live: Live) -> None:
+async def test_a_task_larger_than_the_context_is_finished_through_compaction(
+    live: Live, llm_artefacts: LlmArtefacts
+) -> None:
     task = (
         "The directory data/ holds ten files, data/part01.txt to data/part10.txt. Each "
         "contains exactly one line of the form `The code word of part N is: <word>`. "
@@ -172,7 +177,8 @@ async def test_a_task_larger_than_the_context_is_finished_through_compaction(liv
         "then tell me you are done."
     )
 
-    result = await live.agent.run_turn(task)
+    async with llm_artefacts.deadline("the turn"):
+        result = await live.agent.run_turn(task)
     live.manager.poll()
 
     events = [envelope.event for envelope in live.events.drain()]

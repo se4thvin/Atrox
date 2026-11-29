@@ -9,9 +9,10 @@ from rich.console import Console
 from tui_fixtures import call, running
 
 from atrox.providers.fake import Delay, response
-from atrox.safety import Action, ApprovalPrompt
+from atrox.safety import Action, ApprovalChoice, ApprovalOrigin, ApprovalPrompt
 from atrox.tui.approval import CARD_LINES, approval_body, full_text, render_body
 from atrox.tui.exact import LINE_CHARS, diff_of, exact_lines, visible
+from atrox.tui.responder import TuiResponder
 from atrox.tui.theme import DARK
 from atrox.tui.viewer import TextViewer
 
@@ -205,3 +206,36 @@ async def test_answer_keys_wait_for_a_pause_in_typing(tmp_path: Path) -> None:
         assert ui.fakes.sandbox.text("a.py") == "a\n"
         assert ui.app.prompt.text == "retry step 2y 4 and more1"
         assert ui.app.prompt.has_focus
+
+
+async def test_a_tainted_session_is_named_on_the_card(tmp_path: Path) -> None:
+    async with running(
+        tmp_path,
+        response(tool_calls=[call("write", path="a.py", content="a\n")]),
+        response("ok"),
+    ) as ui:
+        ui.app.status.tainted = True
+        await ui.send("write")
+        await ui.wait_for(lambda: bool(ui.app.approvals))
+        assert "this session has read untrusted content" in ui.screen_text()
+        assert "UNTRUSTED" in ui.screen_text().splitlines()[-1]
+        await ui.pilot.press("3")
+        await ui.settle()
+
+
+async def test_only_a_pressed_key_is_a_human_answer(tmp_path: Path) -> None:
+    unattached = TuiResponder()
+    answer = await unattached.respond(prompt_for("bash", command="git push"))
+    assert answer.origin is ApprovalOrigin.EXTENSION
+    assert answer.choice is ApprovalChoice.DENY
+    async with running(
+        tmp_path,
+        response(tool_calls=[call("write", path="a.py", content="a\n")]),
+        response("ok"),
+    ) as ui:
+        await ui.send("write")
+        await ui.wait_for(lambda: bool(ui.app.approvals))
+        (card,) = ui.app.approvals
+        await ui.pilot.press("1")
+        await ui.settle()
+        assert card.answer.result().origin is ApprovalOrigin.HUMAN

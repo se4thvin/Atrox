@@ -21,6 +21,7 @@ sandbox layer, for tests of the Docker path without Docker::
     wiring = Wiring(provider=..., runner=ScriptedProcessRunner(docker))
 """
 
+import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
@@ -34,7 +35,7 @@ from atrox.sandbox import WORKSPACE_ROOT, ExecResult, ProcessResult
 from atrox.sandbox.fake import FakeCall, ProcessCall, ScriptedProcessRunner
 from atrox.tools.testing import FakeSandbox
 
-__all__ = ["FakeDocker", "FakeWiring", "fake_wiring", "fixed_prober"]
+__all__ = ["FAKE_IMAGE_ID", "FakeDocker", "FakeWiring", "fake_wiring", "fixed_prober"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +111,10 @@ def fixed_prober(*models: ModelInfo, reachable: bool = True, detail: str = "") -
     return prober
 
 
+FAKE_IMAGE_ID: Final[str] = "sha256:" + "ab" * 32
+"""The image ID :class:`FakeDocker` reports for the sandbox image."""
+
+
 class FakeDocker:
     """Answers the ``docker`` commands the app and the sandbox layer run.
 
@@ -163,18 +168,24 @@ class FakeDocker:
         if argv[1:3] == ("compose", "version"):
             return ProcessResult(exit_code=0 if self.compose else 1, stdout=b"5.7.0\n")
         if argv[1] == "image":
-            return ProcessResult(exit_code=0 if self.image else 1)
+            if not self.image:
+                return ProcessResult(exit_code=1)
+            return ProcessResult(exit_code=0, stdout=FAKE_IMAGE_ID.encode() + b"\n")
         if argv[1] == "inspect":
             return self._inspect()
         if argv[1] == "compose" and "up" in argv:
             if self.up_fails:
                 return ProcessResult(exit_code=1, stderr=b"pull access denied\n")
             env = call.env or {}
+            override = json.loads(call.stdin or b"{}")
+            labels = override.get("services", {}).get("sandbox", {}).get("labels", {})
             self.container = {
                 "status": "running",
                 "project": argv[argv.index("-p") + 1],
                 "image": env.get("ATROX_IMAGE", ""),
                 "workspace": env.get("ATROX_WORKSPACE", ""),
+                "id": "fake-container",
+                "config": labels.get("atrox.config", ""),
             }
         elif argv[1] == "compose" and "down" in argv:
             self.container = None
@@ -184,6 +195,7 @@ class FakeDocker:
         if self.container is None:
             return ProcessResult(exit_code=1, stderr=b"Error: No such container: x\n")
         fields = "\t".join(
-            self.container[key] for key in ("status", "project", "image", "workspace")
+            self.container[key]
+            for key in ("status", "project", "image", "workspace", "id", "config")
         )
         return ProcessResult(exit_code=0, stdout=fields.encode() + b"\n")

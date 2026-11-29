@@ -138,8 +138,10 @@ def plan_loading(entries: Sequence[ToolEntry], settings: ToolSearchSettings) -> 
 
     A tool is loaded when tool search is off, when its source is marked
     ``alwaysLoad``, when its name matches one of ``settings.always_load``, or when
-    its source offers at most ``settings.small_source_max_tools`` tools. Both
-    halves keep the catalogue order (source kind, source name, tool name).
+    its source offers at most ``settings.small_source_max_tools`` tools, unless
+    its entry asks to be deferred (``ToolEntry.defer``; tool search off still
+    loads it). Both halves keep the catalogue order (source kind, source name,
+    tool name).
     """
     ordered = _ordered(entries)
     sizes: dict[tuple[str, str], int] = {}
@@ -148,12 +150,12 @@ def plan_loading(entries: Sequence[ToolEntry], settings: ToolSearchSettings) -> 
     loaded: list[ToolEntry] = []
     deferred: list[ToolEntry] = []
     for entry in ordered:
-        keep = (
-            not settings.enabled
-            or entry.always_load
+        wanted = (
+            entry.always_load
             or sizes[entry.group] <= settings.small_source_max_tools
             or any(fnmatch.fnmatchcase(entry.name, pattern) for pattern in settings.always_load)
         )
+        keep = not settings.enabled or (wanted and not entry.defer)
         (loaded if keep else deferred).append(entry)
     return LoadPlan(tuple(loaded), tuple(deferred))
 

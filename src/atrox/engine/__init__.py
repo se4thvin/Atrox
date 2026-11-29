@@ -13,12 +13,20 @@ The agent loop, tool dispatch, loop guards and the session store.
 * ``compaction``: the ``Compactor`` and ``Masker`` hooks the context layer plugs into.
 * ``context_hooks``: :class:`ContextHooks`, which plugs ``atrox.context`` into them.
 * ``memory``: the ``SessionMemory`` hook the memory layer plugs into.
+* ``taint``: the ``SessionTaint`` hook the taint tracker of ``atrox.safety`` plugs into.
 * ``hooks``: lifecycle hooks (``atrox.extensions.hooks``) at the engine's event points.
 * ``loop``: :class:`Agent`, which ties them together.
+* ``explore``: the read-only ``explore`` subagent, a tool that runs a child :class:`Agent`.
 
 The names below are the public API of the layer; import them from ``atrox.engine``.
 """
 
+from atrox.engine.agents import (
+    RUNNABLE_AGENT_TOOLS,
+    AgentDefinition,
+    AgentRunner,
+    agent_system_prompt,
+)
 from atrox.engine.approval import (
     AllowAll,
     ApprovalGate,
@@ -43,7 +51,24 @@ from atrox.engine.dispatch import (
     CallOutcome,
     CallRouter,
     RoutedCall,
+    SlottedTool,
     ToolDispatcher,
+)
+from atrox.engine.explore import (
+    EXPLORE_MACHINE_NAME,
+    EXPLORE_SYSTEM_PROMPT,
+    EXPLORE_TOOL_NAME,
+    EXPLORE_TRANSITIONS,
+    ExploreDeps,
+    ExploreGate,
+    ExploreState,
+    ExploreTool,
+    ReadOnlyBash,
+    Subagent,
+    SubagentProfile,
+    TaintRelay,
+    cap_report,
+    new_explore_machine,
 )
 from atrox.engine.guard import (
     DEFAULT_CHECK_TOOLS,
@@ -74,7 +99,14 @@ from atrox.engine.hooks import (
     StopDecision,
     permission_mode_name,
 )
-from atrox.engine.loop import Agent, AgentDeps, QueuedMessage, TurnEndReason, TurnResult
+from atrox.engine.loop import (
+    Agent,
+    AgentDeps,
+    QueuedMessage,
+    TurnEndReason,
+    TurnLimits,
+    TurnResult,
+)
 from atrox.engine.memory import HandoffReason, ModelAsker, SessionMemory, where_note
 from atrox.engine.policy import PolicyApprovalGate
 from atrox.engine.prompt import (
@@ -91,6 +123,7 @@ from atrox.engine.sessions import (
     SessionLog,
     SessionStore,
     StoredSession,
+    TaintRecord,
     TurnRecord,
 )
 from atrox.engine.states import (
@@ -102,6 +135,7 @@ from atrox.engine.states import (
     new_loop_machine,
     new_tool_call_machine,
 )
+from atrox.engine.taint import SessionTaint
 
 __all__ = [
     "CANCELLED_TEXT",
@@ -110,16 +144,23 @@ __all__ = [
     "DEFAULT_INSPECT_TOOLS",
     "DEFAULT_SYSTEM_PROMPT",
     "DEFAULT_VERBATIM_TOOLS",
+    "EXPLORE_MACHINE_NAME",
+    "EXPLORE_SYSTEM_PROMPT",
+    "EXPLORE_TOOL_NAME",
+    "EXPLORE_TRANSITIONS",
     "LOOP_MACHINE_NAME",
     "LOOP_TRANSITIONS",
     "LOST_RESULT_TEXT",
     "MAX_STOP_CONTINUATIONS",
     "NOTE_PREFIX",
+    "RUNNABLE_AGENT_TOOLS",
     "SESSION_FORMAT_VERSION",
     "TIME_LIMIT_TEXT",
     "TOOL_CALL_TRANSITIONS",
     "Agent",
+    "AgentDefinition",
     "AgentDeps",
+    "AgentRunner",
     "AllowAll",
     "ApprovalGate",
     "ApprovalOutcome",
@@ -134,6 +175,10 @@ __all__ = [
     "Compactor",
     "ContextHooks",
     "EmptySlot",
+    "ExploreDeps",
+    "ExploreGate",
+    "ExploreState",
+    "ExploreTool",
     "GuardAction",
     "GuardFinding",
     "HandoffReason",
@@ -153,24 +198,35 @@ __all__ = [
     "PromptPrefix",
     "PromptSlot",
     "QueuedMessage",
+    "ReadOnlyBash",
     "RepetitionDetector",
     "RoutedCall",
     "SessionHeader",
     "SessionLog",
     "SessionMemory",
     "SessionStore",
+    "SessionTaint",
+    "SlottedTool",
     "StaticSlot",
     "StopDecision",
     "StoredSession",
+    "Subagent",
+    "SubagentProfile",
+    "TaintRecord",
+    "TaintRelay",
     "ToolCallState",
     "ToolDispatcher",
     "TurnEndReason",
+    "TurnLimits",
     "TurnRecord",
     "TurnResult",
     "VerifyTracker",
+    "agent_system_prompt",
     "build_prefix",
     "call_signature",
+    "cap_report",
     "missing_tool_results",
+    "new_explore_machine",
     "new_loop_machine",
     "new_tool_call_machine",
     "open_tool_calls",

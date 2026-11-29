@@ -35,8 +35,10 @@ What :meth:`Session.start` wires, in this order:
 If any step fails, everything opened so far is closed again and the error is
 raised; nothing is left half-open. :meth:`Session.close` undoes it all in reverse
 order. The sandbox container is left running on purpose: it belongs to the
-workspace, not to the session, and its background jobs outlive a session
-(``atrox sandbox down`` removes it).
+workspace, not to the session (``atrox sandbox down`` removes it). With guardrails
+on, what the agent started in it (background jobs included) is killed as the
+session ends, checked from the host, so nothing writes the workspace unwatched
+between sessions (``_end_durable_files``); with guardrails off it is left running.
 
 Sequence numbers after a crash
 ------------------------------
@@ -124,6 +126,7 @@ from typing import Any, Final, TypeVar
 
 from atrox.app.frozen import frozen_registry
 from atrox.app.hooksctl import HOOK_APPROVED_ACTION, HookRow, approve_hooks, pending_hooks
+from atrox.app.integrityctl import scan_limits
 from atrox.app.mcpctl import (
     ServerRow,
     TrustOutcome,
@@ -138,12 +141,19 @@ from atrox.app.parts import (
     HookReload,
     McpServerState,
     Notice,
+    PluginsSummary,
     SessionParts,
     SkillsSummary,
     ToolApprovals,
     ToolChange,
 )
 from atrox.app.paths import AppPaths, workspace_key
+from atrox.app.pluginsctl import (
+    active_plugins,
+    agent_definitions,
+    plugin_command_message,
+    plugin_command_source,
+)
 from atrox.app.safetyctl import (
     RewindOutcome,
     SnapshotsOverview,
@@ -177,16 +187,20 @@ from atrox.core import (
     ProviderUnavailable,
     SandboxConfig,
     SandboxError,
+    SessionError,
     SessionId,
     StateMachine,
     SystemClock,
     ToolSpec,
 )
+from atrox.core.fsutil import FileWitness
 from atrox.engine import (
     DEFAULT_SYSTEM_PROMPT,
+    EXPLORE_TOOL_NAME,
     LOOP_MACHINE_NAME,
     Agent,
     AgentDeps,
+    AgentRunner,
     AllowAll,
     ApprovalGate,
     AuditHookRecorder,
@@ -194,6 +208,8 @@ from atrox.engine import (
     CompactionResult,
     Compactor,
     ContextHooks,
+    ExploreDeps,
+    ExploreTool,
     HistorySizer,
     Hooks,
     LoopState,
@@ -210,15 +226,27 @@ from atrox.engine import (
     build_prefix,
 )
 from atrox.events import ErrorEvent, EventBus, Subscription, WarningEvent, format_ts
+from atrox.extensions.plugins import PluginCommand
 from atrox.providers import ModelProfile, Provider, build_provider
 from atrox.providers.health import ServerProbe, probe_server, start_hint
 from atrox.safety import (
     ApprovalResponder,
     AuditLog,
+    DurableFiles,
+    IntegrityManifest,
     Policy,
     PolicyGate,
+    QuarantinedFile,
+    QuarantineListing,
+    SafetyError,
     SandboxPathResolver,
+    TaintSource,
+    TaintSources,
+    TaintTracker,
     UnattendedResponder,
+    check_at_start,
+    inbox_occupied,
+    restore_quarantined,
     workspace_id_for,
 )
 from atrox.sandbox import (
@@ -226,9 +254,20 @@ from atrox.sandbox import (
     DockerBackend,
     ExecBackend,
     HostBackend,
+    JobId,
     ProcessRunner,
 )
-from atrox.tools import Tool, ToolContext, ToolLimits, ToolRegistry, default_registry
+from atrox.tools import (
+    BashTool,
+    GlobTool,
+    GrepTool,
+    ReadTool,
+    Tool,
+    ToolContext,
+    ToolLimits,
+    ToolRegistry,
+    default_registry,
+)
 from atrox.tracing import Tracer, read_trace
 
 __all__ = [
@@ -264,6 +303,7 @@ _SINGLE_SLOTS: Final[tuple[str, ...]] = (
     "memory",
     "mcp_status",
     "skills_summary",
+    "plugins_summary",
     "tool_approvals",
     "hooks",
     "reload_hooks",
@@ -271,6 +311,8 @@ _SINGLE_SLOTS: Final[tuple[str, ...]] = (
 """Contributions only one extension may make."""
 
 _HANDOFF_BY_MODEL: Final[str] = "model"
+_JOBS_AT_END_S: Final[float] = 10.0
+"""How long the session end waits for the list of background jobs."""
 _T = TypeVar("_T")
 
 StatusCallback = Callable[[str], None]
@@ -388,6 +430,8 @@ class _Live:
     skills_summary: SkillsSummary | None
     tool_approvals: ToolApprovals | None
     reload_hooks: HookReload | None = None
+    plugins_summary: PluginsSummary | None = None
+    manifest: IntegrityManifest | None = None
 
 
 @dataclass(slots=True)
@@ -405,6 +449,7 @@ class _Slots:
     memory: SessionMemory | None = None
     mcp_status: Callable[[], tuple[McpServerState, ...]] | None = None
     skills_summary: SkillsSummary | None = None
+    plugins_summary: PluginsSummary | None = None
     tool_approvals: ToolApprovals | None = None
     hooks: Hooks | None = None
     reload_hooks: HookReload | None = None
@@ -441,8 +486,10 @@ class Session:
         project_permissions: ProjectPermissions | None = None,
         responder: ApprovalResponder | None = None,
         project_trusted: bool = False,
+        taint: TaintSource | None = None,
     ) -> None:
         """Remember what to build. Use :func:`build_session` instead."""
+        self._inherited_taint: Final[TaintSource | None] = taint
         self._project_permissions: Final[ProjectPermissions | None] = project_permissions
         self._project_trusted: Final[bool] = project_trusted
         self._responder: Final[ApprovalResponder | None] = responder
@@ -574,6 +621,25 @@ class Session:
         return self._started().deps.registry.specs()
 
     @property
+    def taint_source(self) -> TaintSource | None:
+        """What tainted the session (also a stored or untrusted-workspace taint), or ``None``.
+
+        Available once started, before the first turn announces it.
+        """
+        taint = self._started().deps.taint
+        return taint.source if taint is not None else None
+
+    @property
+    def integrity_witness(self) -> FileWitness | None:
+        """The workspace's integrity manifest as this session holds it.
+
+        Harness code that writes protected files *while this session is open* (the
+        goal files of ``/goal new``) reports its writes here, so the session does
+        not take them for foreign changes.
+        """
+        return self._started().manifest
+
+    @property
     def memory(self) -> SessionMemory | None:
         """The session's memory (``.agent/``), or ``None`` without one. Once started."""
         return self._started().memory
@@ -643,6 +709,45 @@ class Session:
             )
         return RewindOutcome(result=result, restored=restored, audit_problem=problem)
 
+    def quarantined(self) -> QuarantineListing:
+        """The rejected versions of protected files kept for this workspace, oldest first.
+
+        Raises:
+            IllegalTransition: If the session is not started.
+            SafetyError: If the quarantine index is damaged.
+        """
+        manifest = self._started().manifest
+        if manifest is None:  # pragma: no cover - every started session has one
+            raise SafetyError("this session keeps no integrity manifest")
+        return manifest.quarantine.listing()
+
+    async def restore_quarantined(self, file_id: str) -> QuarantinedFile:
+        r"""Put the rejected version ``file_id`` back at its path: the user's act.
+
+        Recorded in the audit log first (``integrity.quarantine_restored``), then
+        written in place and taken into the session's manifest as approved, so the
+        integrity check keeps it. Tell the model if it should know.
+
+        Raises:
+            IllegalTransition: If the session is not started.
+            AtroxError: If a turn is running (interrupt it first).
+            SafetyError: If there is no such version or it cannot be restored.
+        """
+        live = self._started()
+        if self._turn_lock.locked():
+            raise AtroxError("a turn is running: interrupt it before restoring a file")
+        manifest = live.manifest
+        if manifest is None:  # pragma: no cover - every started session has one
+            raise SafetyError("this session keeps no integrity manifest")
+        async with self._turn_lock:
+            return await asyncio.to_thread(
+                restore_quarantined,
+                manifest,
+                file_id,
+                audit=self._audit_log(),
+                session_id=self.session_id,
+            )
+
     async def snapshots(self) -> SnapshotsOverview:
         """List the workspace's snapshots and which ones undo would restore.
 
@@ -681,6 +786,60 @@ class Session:
         """
         summary = self._started().skills_summary
         return summary if summary is not None else SkillsSummary()
+
+    def plugins_overview(self) -> PluginsSummary:
+        """The plugins of this session: loaded ones, their commands and agents.
+
+        Raises:
+            IllegalTransition: If the session is not started.
+        """
+        summary = self._started().plugins_summary
+        return summary if summary is not None else PluginsSummary()
+
+    def render_command(self, text: str) -> str | None:
+        """Return the prompt of a plugin slash command, or ``None`` if ``text`` is none.
+
+        ``text`` is what the user typed, e.g. ``/review-kit:review the parser``;
+        the front end sends the returned prompt with :meth:`run`.
+
+        Raises:
+            IllegalTransition: If the session is not started.
+        """
+        found = self._plugin_command(text)
+        return found[0].render(found[1]) if found is not None else None
+
+    def plugin_message(self, text: str) -> str | None:
+        """Return the message to send for a plugin slash command, or ``None`` if ``text`` is none.
+
+        The command's rendered prompt is third-party text, so it is never sent as
+        the user's own words: the message says which command the user ran and
+        quotes the prompt in a fence (:func:`atrox.app.pluginsctl.plugin_command_message`),
+        and it is kept like that in the history, so a resumed session shows the
+        same provenance. Running one also taints the session (source
+        ``plugin_command:<plugin>:<command>``; ``permissions.trusted_sources``
+        can lift it, e.g. ``plugin_command:kit:*``). Send the message with :meth:`run`.
+
+        Raises:
+            IllegalTransition: If the session is not started.
+        """
+        found = self._plugin_command(text)
+        if found is None:
+            return None
+        command, arguments = found
+        taint = self._started().deps.taint
+        if taint is not None:
+            taint.observe(plugin_command_source(command), {"arguments": arguments})
+        return plugin_command_message(command, arguments)
+
+    def _plugin_command(self, text: str) -> tuple[PluginCommand, str] | None:
+        """The plugin command ``text`` runs and its arguments, if it runs one."""
+        if not text.startswith("/"):
+            return None
+        name, _, arguments = text[1:].partition(" ")
+        for command in self.plugins_overview().commands:
+            if command.name == name:
+                return command, arguments.strip()
+        return None
 
     async def pending_mcp_servers(self) -> tuple[ServerRow, ...]:
         """The project MCP servers waiting for approval, with their definitions.
@@ -1006,7 +1165,7 @@ class Session:
         # 2. The sandbox backend (checked, not started yet).
         runner = wiring.runner if wiring.runner is not None else AsyncioProcessRunner(self._clock)
         sandbox = config.sandbox.model_copy(update={"workspace": workspace})
-        backend = await self._open_backend(sandbox, runner)
+        backend = await self._open_backend(sandbox, runner, guardrails=config.guardrails.enabled)
 
         # 3. The stored session, the bus and the tracer.
         store = SessionStore(self.paths.sessions)
@@ -1014,13 +1173,17 @@ class Session:
         log: SessionLog | None = None
         first_seq = 1
         if self._resume is not None:
-            stored, log = store.resume(self._resume)
+            stored, log = _resume_stored(store, self._resume)
             stack.callback(log.close)
             first_seq = resume_seq(stored.next_seq, self.paths.traces / f"{self._resume}.jsonl")
             self._note_resumed(stored, model)
         session_id = stored.header.session_id if stored is not None else self._ids.session_id()
         bus = EventBus(session_id, clock, first_seq=first_seq)
         trace_path = await self._open_tracer(stack, bus, session_id)
+
+        # The protected files are checked against their manifest before any
+        # extension reads them into the prompt (memory index, AGENTS.md, skills).
+        manifest = self._check_durable_files(stack, config, session_id)
 
         # 4. and 5. The sandbox container and, meanwhile, the extensions.
         parts = SessionParts(
@@ -1038,9 +1201,16 @@ class Session:
             project_trusted=self._project_trusted,
             resumed=stored is not None,
             warn=lambda code, message, details: self._warn(bus, code, message, details),
+            witness=manifest,
+            # Hashed once here; the plugin, skills, hooks and MCP extensions share it.
+            plugins=await asyncio.to_thread(active_plugins, self.paths.home, self._env, workspace),
         )
         registry: ToolRegistry = default_registry()
-        loading = self._load_extensions(stack, parts, registry.names)
+        loading = self._load_extensions(
+            stack,
+            parts,
+            (*registry.names, EXPLORE_TOOL_NAME) if config.explore.enabled else registry.names,
+        )
         if isinstance(backend, DockerBackend):
             backend.subscribe(bus.state_observer("sandbox"))
             slots = await _alongside(
@@ -1049,8 +1219,7 @@ class Session:
         else:
             slots = await loading
 
-        # 6. Context manager, tools, pipeline, prompt prefix, session file, agent.
-        registry = _session_registry(registry, slots.tools, stored)
+        # 6. Context manager, pipeline, gate, tools, prompt prefix, session file, agent.
         compaction = _compaction(
             stack, slots, lambda: ContextManager(provider, bus, clock, context)
         )
@@ -1061,10 +1230,52 @@ class Session:
                 workspace, shown_directory=f"{backend.workspace_root}/{DEFAULT_SPILL_DIR}"
             )
         )
+        taint = self._taint(config, bus, session_id, stored)
         gate, approval = self._approval(
-            slots.approval, config, backend, bus, session_id, tuple(slots.host_executed_paths)
+            slots.approval,
+            config,
+            backend,
+            bus,
+            session_id,
+            tuple(slots.host_executed_paths),
+            taint=taint,
         )
         approval = _wrapped(approval, slots.wrappers)
+        registry, subagents = self._with_helpers(
+            registry,
+            slots,
+            stored,
+            plugin_agents=config.plugins.agents,
+            base=ExploreDeps(
+                provider=provider,
+                bus=bus,
+                clock=clock,
+                ids=self._ids,
+                pipeline=OutputPipeline(context, sink),
+                tools=(),
+                parent_session_id=session_id,
+                model=model,
+                settings=config.explore,
+                engine=config.engine,
+                context=context,
+                profile=profile,
+                approval=approval,
+                store=store,
+                workspace=str(workspace),
+                agents_md=slots.agents_md,
+                taint=taint,
+                # Without a container the helper gets no shell at all.
+                shell=not isinstance(backend, HostBackend),
+                hooks=slots.hooks,
+                hook_recorder=(
+                    AuditHookRecorder(
+                        audit_log(config, workspace=workspace, clock=clock), session_id
+                    )
+                    if slots.hooks is not None
+                    else None
+                ),
+            ),
+        )
         deps = AgentDeps(
             provider=provider,
             registry=registry,
@@ -1073,6 +1284,7 @@ class Session:
                 clock=clock,
                 limits=ToolLimits(**config.tools.model_dump()),
                 workspace_root=backend.workspace_root,
+                subagents=subagents,
             ),
             pipeline=OutputPipeline(context, sink),
             bus=bus,
@@ -1091,6 +1303,10 @@ class Session:
                 AuditHookRecorder(audit_log(config, workspace=workspace, clock=clock), session_id)
                 if slots.hooks is not None
                 else None
+            ),
+            taint=taint,
+            durable=self._durable_files(
+                stack, manifest, backend, bus, session_id, gate, taint, slots.host_executed_paths
             ),
         )
         if stored is not None:
@@ -1147,7 +1363,33 @@ class Session:
             skills_summary=slots.skills_summary,
             tool_approvals=slots.tool_approvals,
             reload_hooks=slots.reload_hooks,
+            plugins_summary=slots.plugins_summary,
+            manifest=manifest,
         )
+
+    @staticmethod
+    def _with_helpers(
+        registry: ToolRegistry,
+        slots: _Slots,
+        stored: StoredSession | None,
+        *,
+        base: ExploreDeps,
+        plugin_agents: bool,
+    ) -> tuple[ToolRegistry, AgentRunner | None]:
+        """Return the session's registry and the runner of the plugins' agents.
+
+        The registry is the built-in tools, ``explore`` (unless it is switched
+        off) and the extensions' tools. The runner (``None`` without runnable
+        plugin agents, or with ``plugins.agents`` off) reaches the plugins'
+        ``agent`` tool through ``ToolContext.subagents``.
+        """
+        helpers, helper_slots = _helpers(base)
+        if helpers.settings.enabled:
+            registry = registry.extended((ExploreTool(helpers, slots=helper_slots),))
+        runner = (
+            _plugin_agents(helpers, helper_slots, slots.plugins_summary) if plugin_agents else None
+        )
+        return _session_registry(registry, slots.tools, stored), runner
 
     def _approval(  # noqa: PLR0913, PLR0917 - the parts of the gate
         self,
@@ -1157,25 +1399,172 @@ class Session:
         bus: EventBus,
         session_id: SessionId,
         host_executed: tuple[str, ...] = (),
+        taint: TaintTracker | None = None,
     ) -> tuple[PolicyGate | None, ApprovalGate | None]:
         """Return the session's policy gate (if it has one) and the engine's approval gate."""
         if contributed is not None:
             # An extension's own gate. Guardrails off: nothing may deny a call.
+            if taint is not None:
+                taint.set_gating(config.guardrails.enabled)
             return None, contributed if config.guardrails.enabled else None
-        gate = self._open_policy(config, backend, bus, session_id, host_executed)
+        gate = self._open_policy(config, backend, bus, session_id, host_executed, taint)
         # `session.started` must stay the first event, so the starting state is
         # published just before the gate's first decision. The session's own
         # notice says "guardrails off" (and more, such as the host backend).
         gate.announce_before_first_decision(warn=False)
         return gate, PolicyApprovalGate(gate)
 
-    def _open_policy(
+    def _taint(
+        self,
+        config: AtroxConfig,
+        bus: EventBus,
+        session_id: SessionId,
+        stored: StoredSession | None,
+    ) -> TaintTracker:
+        """Build the session's taint tracker (``atrox.safety.taint``).
+
+        A stored session that was tainted stays tainted, and so does a new one
+        given a taint to inherit (a goal's later work sessions, ``atrox.goals``). A
+        session in a workspace the user has not trusted starts tainted
+        (``permissions.workspace`` = ``auto``), or as ``permissions.workspace`` says.
+        """
+        sources = TaintSources(config.permissions.trusted_sources)
+        initial = stored.taint.source if stored is not None and stored.taint else None
+        if initial is None:
+            initial = self._inherited_taint
+        inherited = initial is not None
+        if initial is None and self._workspace_untrusted(config):
+            initial = TaintSources.workspace(str(self.workspace))
+        return TaintTracker(
+            sources,
+            bus=bus,
+            session_id=session_id,
+            audit=self._audit_log(),
+            initial=initial,
+            inherited=inherited,
+            inbox_occupied=inbox_occupied(self.workspace),
+        )
+
+    def _workspace_untrusted(self, config: AtroxConfig) -> bool:
+        setting = config.permissions.workspace
+        if setting == "auto":
+            return not self._project_trusted
+        return setting == "untrusted"
+
+    def _durable_files(  # noqa: PLR0913, PLR0917 - the collaborators of the check
+        self,
+        stack: AsyncExitStack,
+        manifest: IntegrityManifest,
+        backend: ExecBackend,
+        bus: EventBus,
+        session_id: SessionId,
+        gate: PolicyGate | None,
+        taint: TaintTracker | None,
+        scripts: Sequence[str],
+    ) -> DurableFiles:
+        """The session's check of the memory, instruction and host-executed files.
+
+        It checks once more when the session ends, then (guardrails on) ends what
+        the agent left running and records whether anything survived
+        (``_end_durable_files``).
+        """
+        enabled = self._config.guardrails.enabled
+        hook_scripts = tuple(scripts)
+        durable_guardrails: Callable[[], bool] = (
+            (lambda: gate.status.guardrails) if gate is not None else (lambda: enabled)
+        )
+        durable = DurableFiles(
+            manifest,
+            bus=bus,
+            session_id=session_id,
+            ids=self._ids,
+            guardrails=durable_guardrails,
+            audit=self._audit_log(),
+            taint=taint,
+            gate=gate,
+            # The scripts of the configured hooks, and of hooks approved meanwhile.
+            host_paths=(
+                (lambda: (*hook_scripts, *gate.host_executed_paths))
+                if gate is not None
+                else (lambda: hook_scripts)
+            ),
+        )
+        stack.push_async_callback(
+            _end_durable_files, manifest, durable, backend, durable_guardrails
+        )
+        return durable
+
+    def _check_durable_files(
+        self, stack: AsyncExitStack, config: AtroxConfig, session_id: SessionId
+    ) -> IntegrityManifest:
+        """Open the workspace's integrity manifest and verify the files against it.
+
+        What changed since the last session is reported as notices (published with
+        the first turn); see ``atrox.safety.integrity.check_at_start``.
+
+        Raises:
+            SafetyError: If the stored manifest is damaged.
+        """
+        manifest = IntegrityManifest(
+            self.paths.integrity / workspace_id_for(self.workspace),
+            self.workspace,
+            limits=scan_limits(config),
+        )
+        manifest.open_session(session_id)
+        # A start that fails later still ends the session record (no jobs then).
+        stack.callback(manifest.close_session, jobs_running=False)
+        report = check_at_start(
+            manifest,
+            guardrails=config.guardrails.enabled,
+            audit=self._audit_log(),
+            session_id=session_id,
+        )
+        if report.host_changed:
+            # One line, whatever happened to them; the notices below say what.
+            self._note(
+                "integrity.host_changed",
+                f"host-executed files changed since the last session: "
+                f"{', '.join(report.host_changed)}",
+                paths=list(report.host_changed),
+            )
+        if report.restored:
+            why = "; ".join(report.unsettled) or "a background job or another program"
+            self._note(
+                "integrity.restored",
+                f"{', '.join(report.restored)} changed outside ATROX since the last session "
+                f"({why}); the change was undone before anything was loaded",
+                paths=list(report.restored),
+                unsettled=list(report.unsettled),
+                quarantined=list(report.quarantined),
+            )
+        if report.kept:
+            self._note(
+                "integrity.changed",
+                f"{', '.join(report.kept)} changed since the last session; taken as your edit",
+                paths=list(report.kept),
+            )
+        if report.failed:
+            self._note(
+                "integrity.unrestorable",
+                f"{', '.join(report.failed)} changed since the last session and could not "
+                "be restored",
+                paths=list(report.failed),
+            )
+        return manifest
+
+    def _audit_log(self) -> AuditLog:
+        return AuditLog(
+            self.paths.audit, clock=self._clock, workspace_id=workspace_id_for(self.workspace)
+        )
+
+    def _open_policy(  # noqa: PLR0913, PLR0917 - the parts of the gate
         self,
         config: AtroxConfig,
         backend: ExecBackend,
         bus: EventBus,
         session_id: SessionId,
         host_executed: tuple[str, ...] = (),
+        taint: TaintTracker | None = None,
     ) -> PolicyGate:
         """Build the policy gate: rules, audit log, responder, path resolver.
 
@@ -1198,14 +1587,13 @@ class Session:
         )
         return PolicyGate(
             policy,
-            audit=AuditLog(
-                self.paths.audit, clock=self._clock, workspace_id=workspace_id_for(self.workspace)
-            ),
+            audit=self._audit_log(),
             bus=bus,
             session_id=session_id,
             responder=responder,
             resolver=SandboxPathResolver(backend),
             guardrails=config.guardrails.enabled,
+            taint=taint,
         )
 
     def _note_configuration(self) -> None:
@@ -1218,6 +1606,19 @@ class Session:
                 key=setting.key,
                 source=setting.source,
                 reason=setting.reason,
+            )
+        if (
+            config.guardrails.enabled
+            and config.permissions.workspace == "auto"
+            and not self._project_trusted
+        ):
+            self._note(
+                "taint.untrusted_workspace",
+                "this workspace is not trusted, so the session starts tainted: every "
+                "outward-facing or host-executed action needs your approval each time "
+                "(denied in a headless run) and memory writes go to .agent/inbox/. "
+                f"If you trust this project, run `atrox trust {self.workspace}`.",
+                workspace=str(self.workspace),
             )
         host = config.sandbox.backend == "host" and self._wiring.backend is None
         if not config.guardrails.enabled:
@@ -1327,14 +1728,25 @@ class Session:
         )
         return context.model_copy(update={"window_tokens": loaded_tokens})
 
-    async def _open_backend(self, sandbox: SandboxConfig, runner: ProcessRunner) -> ExecBackend:
-        """Build the backend the configuration asks for; Docker is checked first."""
+    async def _open_backend(
+        self, sandbox: SandboxConfig, runner: ProcessRunner, *, guardrails: bool
+    ) -> ExecBackend:
+        """Build the backend the configuration asks for; Docker is checked first.
+
+        With guardrails on, the container mounts the files the host runs read-only.
+        """
         if self._wiring.backend is not None:
             return self._wiring.backend
         if sandbox.backend == "host":
             return HostBackend.from_config(sandbox, runner=runner, clock=self._clock)
         await check_docker(runner)
-        return DockerBackend(sandbox, runner=runner, clock=self._clock, new_id=self._ids.ulid)
+        return DockerBackend(
+            sandbox,
+            runner=runner,
+            clock=self._clock,
+            new_id=self._ids.ulid,
+            protect_host_paths=guardrails,
+        )
 
     async def _start_container(
         self,
@@ -1543,6 +1955,7 @@ def build_session(  # noqa: PLR0913 - independent keyword options
     project_permissions: ProjectPermissions | None = None,
     responder: ApprovalResponder | None = None,
     project_trusted: bool = False,
+    taint: TaintSource | None = None,
 ) -> Session:
     """Describe a session for ``config``; nothing is opened until it is started.
 
@@ -1568,6 +1981,8 @@ def build_session(  # noqa: PLR0913 - independent keyword options
             denied, or approved if ``permissions.unattended`` says so.
         project_trusted: Whether the user has trusted the project (``atrox trust``
             or ``--trust-project``); project skills load only then.
+        taint: A taint the new session starts with, as if inherited (the sticky
+            taint of a goal whose earlier session was tainted).
 
     Returns:
         The session, in state ``NEW``. ``await session.start()`` wires it.
@@ -1583,6 +1998,7 @@ def build_session(  # noqa: PLR0913 - independent keyword options
         project_permissions=project_permissions,
         responder=responder,
         project_trusted=project_trusted,
+        taint=taint,
     )
 
 
@@ -1608,6 +2024,55 @@ async def _alongside(first: Coroutine[Any, Any, None], second: Coroutine[Any, An
             if error is not None:
                 raise error
     return two.result()
+
+
+def _resume_stored(store: SessionStore, session_id: SessionId) -> tuple[StoredSession, SessionLog]:
+    """Open a stored session to continue it; a subagent's session is refused.
+
+    A subagent's session only exists inside its parent's tool call.
+
+    Raises:
+        SessionError: If the session does not exist, is damaged or open elsewhere,
+            or is a subagent's.
+    """
+    header = store.header(session_id)
+    if header.parent_relation == "subagent":
+        raise SessionError(
+            f"{session_id} is the session of a subagent of {header.parent_session_id}; "
+            "it cannot be resumed on its own (resume its parent instead)"
+        )
+    return store.resume(session_id)
+
+
+def _helpers(base: ExploreDeps) -> tuple[ExploreDeps, asyncio.Semaphore]:
+    """What the session's read-only helpers (``explore``, plugin agents) are built from.
+
+    ``base`` holds the session's parts; the helpers get new instances of the
+    read-only built-ins and ``bash`` (which they restrict), and a context manager
+    of their own for each run. They share one semaphore of ``explore.concurrency``
+    slots, so on a single-slot server one helper runs at a time.
+    """
+    provider, clock, context = base.provider, base.clock, base.context
+    deps = dataclasses.replace(
+        base,
+        tools=(ReadTool(), GrepTool(), GlobTool(), BashTool()),
+        context_hooks=lambda child_bus: ContextHooks(
+            ContextManager(provider, child_bus, clock, context)
+        ),
+    )
+    return deps, asyncio.Semaphore(base.settings.concurrency)
+
+
+def _plugin_agents(
+    helpers: ExploreDeps, helper_slots: asyncio.Semaphore, summary: PluginsSummary | None
+) -> AgentRunner | None:
+    """The runner of the plugins' read-only agents, if the session has any to run."""
+    if summary is None:
+        return None
+    definitions = agent_definitions(summary.agents)
+    if not definitions:
+        return None
+    return AgentRunner(helpers, definitions, slots=helper_slots)
 
 
 def _session_registry(
@@ -1691,6 +2156,72 @@ def _last_trace_seq(path: Path) -> int | None:
         return max((envelope.seq for envelope in read_trace(path)), default=None)
     except (AtroxError, OSError):
         return None
+
+
+async def _end_durable_files(
+    manifest: IntegrityManifest,
+    durable: DurableFiles,
+    backend: ExecBackend,
+    guardrails: Callable[[], bool],
+    spared: Callable[[], frozenset[JobId]] = frozenset,
+) -> None:
+    """At session end: a last check of the protected files, then the session record.
+
+    Whether anything the agent started is still alive decides how the next session
+    start treats the changes it finds (``IntegrityManifest.unsettled``). It is
+    found out from the host, never from files the agent can write: for the Docker
+    sandbox with ``docker top``. With guardrails on, the agent's processes are
+    killed first (the container keeps running), and the session counts as ended
+    cleanly only if none survived. When it cannot be found out, they are assumed
+    to run.
+
+    Args:
+        manifest: The workspace's manifest; gets the session record.
+        durable: The session's integrity check (one last run).
+        backend: The sandbox.
+        guardrails: Whether guardrails are on now.
+        spared: The seam for goals (#30): background jobs the *harness* recorded,
+            host-side, as owned by a goal, which may outlive the session. Never
+            filled from anything the agent can write. A spared job is not killed,
+            but it counts as running: the session did not end cleanly, so every
+            change it makes to a protected file before the next session is
+            foreign unless a person approves it. Nothing records goal jobs yet;
+            the default spares none.
+    """
+    with contextlib.suppress(AtroxError, OSError):
+        durable.verify("as the session ends")
+        durable.restore_pending()  # nobody is left to ask about an instruction change
+    try:
+        running = await asyncio.wait_for(
+            _still_running(backend, guardrails(), spared()), _JOBS_AT_END_S
+        )
+    except (AtroxError, OSError, TimeoutError):
+        running = True
+    manifest.close_session(jobs_running=running)
+
+
+async def _still_running(
+    backend: ExecBackend, stop: bool, spared: frozenset[JobId] = frozenset()
+) -> bool:
+    """Whether the agent left anything running in ``backend`` (killing it first if ``stop``).
+
+    With ``spared`` jobs (owned by a goal, see :func:`_end_durable_files`) the
+    other jobs are killed one by one instead of every process of the agent's user;
+    what survives that (spared jobs, processes no job record names) is running.
+    """
+    if isinstance(backend, DockerBackend) and not spared:
+        left = await (backend.end_agent_processes() if stop else backend.agent_processes())
+        return bool(left)
+    jobs = [job for job in await backend.list_jobs() if not job.done]
+    if stop:
+        for job in jobs:
+            if job.job_id not in spared:
+                await backend.kill_job(job.job_id)
+        jobs = [job for job in await backend.list_jobs() if not job.done]
+    if isinstance(backend, DockerBackend):
+        # Job records live in the workspace; only the host's view decides.
+        return bool(jobs) or bool(await backend.agent_processes())
+    return bool(jobs)
 
 
 async def _close_bus(bus: EventBus, tracer_task: "asyncio.Task[None]") -> None:

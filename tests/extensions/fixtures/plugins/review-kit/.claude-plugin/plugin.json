@@ -1,0 +1,14 @@
+{
+  "name": "review-kit",
+  "version": "1.2.0",
+  "description": "Code review helpers (test fixture, Claude Code layout)",
+  "author": {"name": "ATROX tests"},
+  "license": "Apache-2.0",
+  "keywords": ["review"],
+  "userConfig": {
+    "TOKEN": {"type": "string", "title": "Issue tracker token", "description": "Used by the issues server", "sensitive": true, "required": true},
+    "LEVEL": {"type": "string", "title": "Log level", "description": "How chatty", "default": "warn"}
+  },
+  "network": {"hosts": ["issues.example.invalid"]},
+  "outputStyles": "./styles/"
+}

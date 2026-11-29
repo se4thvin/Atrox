@@ -68,6 +68,7 @@ __all__ = [
     "PROJECT_SKILL_DIRS",
     "USER_SKILL_DIRS",
     "default_skill_roots",
+    "discover_plugin_skills",
     "discover_skills",
     "is_inside",
 ]
@@ -151,6 +152,21 @@ def discover_skills(
         atrox_home=atrox_home,
         plugin_roots=plugin_roots,
     )
+    return _discover(roots, project_dir, project_trusted=project_trusted)
+
+
+def discover_plugin_skills(plugin_roots: Sequence[SkillRoot]) -> SkillCatalog:
+    """Find the skills of plugin roots alone (what a plugin would add, for a summary).
+
+    Same rules as :func:`discover_skills`, without the project and user roots.
+    """
+    return _discover(tuple(plugin_roots), None, project_trusted=False)
+
+
+def _discover(
+    roots: Sequence[SkillRoot], project_dir: Path | None, *, project_trusted: bool
+) -> SkillCatalog:
+    """Search ``roots`` in order (see the module docstring)."""
     project = _resolved(project_dir) if project_dir is not None else None
     user_owned = {_resolved(root.path) for root in roots if root.scope is not SkillScope.PROJECT}
     seen_roots: set[Path] = set()

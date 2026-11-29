@@ -87,7 +87,12 @@ from types import MappingProxyType
 from typing import Final
 from urllib.parse import urlsplit
 
-from atrox.safety.paths import host_executed, host_executed_in_text
+from atrox.safety.paths import (
+    host_executed,
+    host_executed_in_text,
+    memory_file_in_text,
+    memory_inbox_in_text,
+)
 from atrox.safety.shell import (
     SHELLS,
     TOO_MANY_COMMANDS,
@@ -100,21 +105,29 @@ from atrox.safety.shell import (
 )
 
 __all__ = [
+    "EXPLORE_COMMANDS_HINT",
     "RULE_DEPLOY",
     "RULE_EMAIL",
     "RULE_FORGE_WRITE",
     "RULE_GIT_REMOTE_WRITE",
     "RULE_HOST_EXECUTED_FILE",
     "RULE_HTTP_WRITE",
+    "RULE_MEMORY_FILE",
+    "RULE_MEMORY_INBOX_READ",
     "RULE_PACKAGE_PUBLISH",
     "RULE_REMOTE_SHELL",
     "RULE_SECRET_USE",
     "RULE_UNPARSEABLE_SHELL",
     "Finding",
+    "MemoryAccess",
+    "broad_read",
     "classify_command",
     "classify_shell",
     "host_is_loopback",
     "host_matches",
+    "memory_access",
+    "network_fetch",
+    "read_only_refusal",
     "url_host",
 ]
 
@@ -126,7 +139,12 @@ RULE_REMOTE_SHELL: Final[str] = "builtin.remote-shell"
 RULE_EMAIL: Final[str] = "builtin.email"
 RULE_PACKAGE_PUBLISH: Final[str] = "builtin.package-publish"
 RULE_DEPLOY: Final[str] = "builtin.deploy"
+RULE_MEMORY_FILE: Final[str] = "builtin.memory-file"
+"""A write to the memory files by anything but the memory tools: always denied."""
+RULE_MEMORY_INBOX_READ: Final[str] = "builtin.memory-inbox-read"
+"""A read of ``.agent/inbox`` (notes of tainted sessions nobody approved): asks."""
 RULE_HOST_EXECUTED_FILE: Final[str] = "builtin.host-executed-file"
+_GIT_CONFIG_PATHS: Final[tuple[str, ...]] = (".git/config", ".git/config.worktree")
 RULE_UNPARSEABLE_SHELL: Final[str] = "builtin.unparseable-shell"
 
 _SAFE_METHODS: Final[frozenset[str]] = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -326,7 +344,6 @@ _RISKY_ENV: Final[frozenset[str]] = frozenset(
 )
 _ENV_ASSIGNMENT: Final[re.Pattern[str]] = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
 _COMPRESSED: Final[tuple[str, ...]] = (".gz", ".xz", ".bz2", ".Z", ".zst", ".lz4", ".lzma", ".br")
-_SED_WRITES: Final[re.Pattern[str]] = re.compile(r"(^|[;{}\s/])[we]\s")
 _SUFFIX_SCAN_CHARS: Final[int] = 256
 _CODE_ARGUMENT_EXEMPT: Final[frozenset[str]] = frozenset({"git", "gh", "glab", "hub"})
 _GIT_GROUPS: Final[frozenset[str]] = frozenset(
@@ -637,6 +654,21 @@ _READ_ONLY_COMMANDS: Final[frozenset[str]] = frozenset(
 _FIND_ACTIONS: Final[frozenset[str]] = frozenset(
     {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
 )
+_WRITING_OPTIONS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {
+        # `rg --pre CMD` runs CMD on every file it searches; `-z` runs decompressors.
+        "rg": ("--pre", "-z", "--search-zip"),
+        # `tree -o FILE` writes its listing to FILE.
+        "tree": ("-o",),
+        # `file -C` compiles a magic file and writes it.
+        "file": ("-C", "--compile"),
+        # `less -o FILE` / `--log-file` copy the input to FILE.
+        "less": ("-o", "-O", "--log-file", "--LOG-FILE", "--lesskey-file"),
+        # `bat --pager CMD` runs CMD.
+        "bat": ("--pager",),
+    }
+)
+"""Options that make a program on :data:`_READ_ONLY_COMMANDS` write a file or run another."""
 _TEE: Final[frozenset[str]] = frozenset({"tee", "sponge"})
 _STRICT_ARGUMENTS: Final[frozenset[str]] = frozenset(
     {"gh", "glab", "hub", "curl", "wget", "sudo", "doas", *_HTTPIE}
@@ -671,11 +703,16 @@ class Finding:
         detail: What was seen, for the approval prompt and the audit log.
         argv: The command the finding is about (empty when it is about the whole
             line), so that a relaxation can be matched against that command.
+        paths: For ``builtin.host-executed-file``: the protected paths (or the
+            text naming them: a redirection target, a code argument, a directory
+            entered) the action writes. An approval of the action approves
+            changes to these, and only these (``atrox.safety.integrity``).
     """
 
     rule_id: str
     detail: str
     argv: tuple[str, ...] = ()
+    paths: tuple[str, ...] = ()
 
 
 def classify_command(source: str, *, trusted_hosts: tuple[str, ...] = ()) -> tuple[Finding, ...]:
@@ -760,7 +797,7 @@ def _classify(inv: Invocation, trusted_hosts: tuple[str, ...], depth: int = 0) -
     else:
         found.extend(_tables(name, args))
     found.extend(_path_mentions(inv))
-    if depth == 0 and name not in _READ_ONLY_COMMANDS:
+    if depth == 0 and not _is_reader(inv):
         found.extend(_inner_commands(inv, trusted_hosts))
     return found
 
@@ -853,7 +890,7 @@ def _redirect_findings(target: str, dynamic: bool) -> list[Finding]:
         return [Finding(RULE_REMOTE_SHELL, f"opens a network connection through {target}")]
     name = host_executed_in_text(target, short_names=True)
     if name is not None:
-        return [Finding(RULE_HOST_EXECUTED_FILE, f"writes {target} ({name})")]
+        return [Finding(RULE_HOST_EXECUTED_FILE, f"writes {target} ({name})", paths=(target,))]
     if _unknown(target, dynamic) and not _is_safe_target(target):
         return [_not_understood(f"writes to {target}, a file only known at run time")]
     return []
@@ -1020,7 +1057,11 @@ def _git_options(args: tuple[str, ...]) -> list[Finding]:
             protected = host_executed(value, directories=True)
             if protected is not None:
                 found.append(
-                    Finding(RULE_HOST_EXECUTED_FILE, f"git {option} enters {value} ({protected})")
+                    Finding(
+                        RULE_HOST_EXECUTED_FILE,
+                        f"git {option} enters {value} ({protected})",
+                        paths=(value,),
+                    )
                 )
     return found
 
@@ -1042,12 +1083,26 @@ def _git_command(rest: list[str]) -> list[Finding]:  # noqa: PLR0911 - one exit 
     for sequence in sorted(_GIT_CONFIG_CHANGES):
         if tuple(words[: len(sequence)]) == sequence:
             return [
-                Finding(RULE_HOST_EXECUTED_FILE, f"git {' '.join(sequence)} changes git config")
+                Finding(
+                    RULE_HOST_EXECUTED_FILE,
+                    f"git {' '.join(sequence)} changes git config",
+                    paths=_GIT_CONFIG_PATHS,
+                )
             ]
     if command == "config" and _git_config_writes(rest[1:]):
-        return [Finding(RULE_HOST_EXECUTED_FILE, "git config changes git config")]
+        return [
+            Finding(
+                RULE_HOST_EXECUTED_FILE, "git config changes git config", paths=_GIT_CONFIG_PATHS
+            )
+        ]
     if command in ("init", "clone") and any(a.startswith("--template") for a in rest[1:]):
-        return [Finding(RULE_HOST_EXECUTED_FILE, f"git {command} --template installs hooks")]
+        return [
+            Finding(
+                RULE_HOST_EXECUTED_FILE,
+                f"git {command} --template installs hooks",
+                paths=(".git/hooks",),
+            )
+        ]
     if command == "credential":
         return [Finding(RULE_SECRET_USE, "git credential reads or stores credentials")]
     if command not in _GIT_COMMANDS:
@@ -1391,18 +1446,220 @@ def _netcat(name: str, args: tuple[str, ...]) -> list[Finding]:
 
 
 def _reads_only(name: str, args: tuple[str, ...]) -> bool:
-    """Whether ``find`` or ``sed`` is used in a form that changes no file."""
+    """Whether ``find`` or ``sed`` is used in a form that changes no file and runs nothing."""
     if name == "find":
-        return not _FIND_ACTIONS.intersection(args)
+        return not any(arg in _FIND_ACTIONS or arg.startswith("-fprint") for arg in args)
     if name == "sed":
-        return not any(
-            arg.startswith("--in-place")
-            or (arg.startswith("-") and not arg.startswith("--") and "i" in arg)
-            # The `w file` command (and `e`, which runs a command) inside a script.
-            or (not arg.startswith("-") and _SED_WRITES.search(arg) is not None)
-            for arg in args
-        )
+        return _sed_reads_only(args)
     return False
+
+
+def _bare(inv: Invocation) -> bool:
+    """Whether the command is named by its bare name, found through ``PATH``.
+
+    ``./ls``, ``bin/grep`` or ``/tmp/cat`` may be any program at all; only ``ls``
+    is the reader its name says.
+    """
+    return bool(inv.argv) and "/" not in inv.argv[0]
+
+
+def _is_reader(inv: Invocation) -> bool:
+    """Whether ``inv`` runs a program that only reads.
+
+    A bare name on :data:`_READ_ONLY_COMMANDS` without an option that makes it
+    write or run something (:data:`_WRITING_OPTIONS`), or ``find``/``sed`` in a
+    form that changes nothing.
+    """
+    if not _bare(inv):
+        return False
+    name, args = inv.name, inv.args
+    if name in _READ_ONLY_COMMANDS:
+        return _writing_option(name, args) is None
+    return _reads_only(name, args)
+
+
+def _writing_option(name: str, args: tuple[str, ...]) -> str | None:
+    """Return the option of ``args`` that makes reader ``name`` write or run something."""
+    if name in ("less", "more") and any(arg.startswith("+") for arg in args):
+        return "+command"
+    for option in _WRITING_OPTIONS.get(name, ()):
+        short = len(option) == 2  # noqa: PLR2004 - a one-letter option such as `-o`
+        for arg in args:
+            if arg == option or (not short and arg.startswith(f"{option}=")):
+                return option
+            if short and len(arg) > 1 and arg[0] == "-" and arg[1] != "-" and option[1] in arg:
+                return option  # in a cluster: `file -zC`, `less -So log`
+    return None
+
+
+# sed: options that take no value and change nothing.
+_SED_FLAGS: Final[frozenset[str]] = frozenset("nrEsuz")
+_SED_LONG_FLAGS: Final[frozenset[str]] = frozenset(
+    {
+        "--quiet",
+        "--silent",
+        "--regexp-extended",
+        "--posix",
+        "--separate",
+        "--null-data",
+        "--zero-terminated",
+        "--unbuffered",
+        "--debug",
+        "--sandbox",
+        "--follow-symlinks",
+    }
+)
+# Commands of a sed script that only print, move or edit the pattern space.
+_SED_PLAIN: Final[frozenset[str]] = frozenset("pPl=qQdDnNgGhHxzF")
+_SED_LABELLED: Final[frozenset[str]] = frozenset(":btT")
+_SED_S_FLAGS: Final[frozenset[str]] = frozenset("gpiImM0123456789")
+
+
+def _sed_reads_only(args: tuple[str, ...]) -> bool:  # noqa: PLR0912 - one exit per option kind
+    """Whether ``sed args`` changes no file and runs nothing.
+
+    Every script (``-e``, ``--expression``, or the first operand) must consist of
+    commands that only print or edit the pattern space. ``w``/``W``/``e``/``r``,
+    the ``e`` and ``w`` flags of ``s``, ``-i``, ``-f`` script files and any option
+    this reader does not know make it not read-only.
+    """
+    scripts: list[str] = []
+    operand_script = True
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            if arg == "--expression":
+                if index >= len(args):
+                    return False
+                scripts.append(args[index])
+                index += 1
+                operand_script = False
+            elif arg.startswith("--expression="):
+                scripts.append(arg.split("=", 1)[1])
+                operand_script = False
+            elif arg not in _SED_LONG_FLAGS and not arg.startswith("--line-length="):
+                return False  # --in-place, --file and anything unknown
+        elif arg.startswith("-") and len(arg) > 1:
+            cluster = arg[1:]
+            for position, flag in enumerate(cluster):
+                if flag in _SED_FLAGS:
+                    continue
+                if flag == "e":
+                    rest = cluster[position + 1 :]
+                    if not rest:
+                        if index >= len(args):
+                            return False
+                        rest = args[index]
+                        index += 1
+                    scripts.append(rest)
+                    operand_script = False
+                    break
+                if flag == "l":
+                    if not cluster[position + 1 :]:
+                        index += 1
+                    break
+                return False  # -i, -f and anything unknown
+        elif operand_script:
+            scripts.append(arg)
+            operand_script = False
+    return all(_sed_script_reads_only(script) for script in scripts)
+
+
+def _sed_script_reads_only(script: str) -> bool:  # noqa: PLR0912 - a small parser
+    """Whether a sed script only prints, moves or edits the pattern space."""
+    at, end = 0, len(script)
+    while at < end:
+        char = script[at]
+        if char in " \t\n;{}!":
+            at += 1
+            continue
+        if char == "#":
+            newline = script.find("\n", at)
+            at = end if newline < 0 else newline
+            continue
+        at = _sed_address(script, at)
+        if at >= 0 and at < end and script[at] == ",":
+            at = _sed_address(script, at + 1)
+        if at < 0:
+            return False
+        while at < end and script[at] in " \t!":
+            at += 1
+        if at >= end:
+            return True
+        command = script[at]
+        at += 1
+        if command in _SED_PLAIN:
+            while at < end and script[at].isdigit():
+                at += 1
+        elif command in _SED_LABELLED:
+            while at < end and script[at] not in ";\n}":
+                at += 1
+        elif command in "sy":
+            at = _sed_s_command(script, at, command)
+            if at < 0:
+                return False
+        elif command not in "{}":
+            return False  # w, W, e, r, R, a, i, c, v and anything unknown
+    return True
+
+
+def _sed_address(text: str, at: int) -> int:
+    """Skip one address at ``at`` (none is fine); return where it ends, -1 if unreadable."""
+    end = len(text)
+    if at < end and (text[at].isdigit() or text[at] in "$+~"):
+        at += 1
+        while at < end and (text[at].isdigit() or text[at] == "~"):
+            at += 1
+        return at
+    if at < end and text[at] in "/\\":
+        delimiter = "/"
+        if text[at] == "\\":
+            if at + 1 >= end:
+                return -1
+            delimiter = text[at + 1]
+            at += 1
+        at = _sed_field(text, at + 1, delimiter)
+        if at < 0:
+            return -1
+        while at < end and text[at] in "IM":
+            at += 1
+    return at
+
+
+def _sed_field(text: str, at: int, delimiter: str) -> int:
+    """Skip to just after the next unescaped ``delimiter``; -1 if there is none."""
+    end = len(text)
+    while at < end:
+        if text[at] == "\\":
+            at += 2
+            continue
+        if text[at] == delimiter:
+            return at + 1
+        at += 1
+    return -1
+
+
+def _sed_s_command(text: str, at: int, command: str) -> int:
+    """Skip the rest of an ``s`` or ``y`` command; -1 if it writes or runs something."""
+    if at >= len(text) or text[at] in "\n\\":
+        return -1
+    delimiter = text[at]
+    at = _sed_field(text, at + 1, delimiter)
+    if at < 0:
+        return -1
+    at = _sed_field(text, at, delimiter)
+    if at < 0:
+        return -1
+    end = len(text)
+    while at < end and text[at] not in ";\n} \t#":
+        if command == "y" or text[at] not in _SED_S_FLAGS:
+            return -1  # the `e` and `w` flags, or text this reader does not know
+        at += 1
+    return at
 
 
 def _path_forms(arg: str) -> list[str]:
@@ -1430,12 +1687,7 @@ def _path_mentions(inv: Invocation) -> list[Finding]:
         # The inner command is reported as an invocation of its own; what is the
         # wrapper's alone is the directory it changes to (`env -C`, `sudo -D`).
         return _chdir_findings(name, args)
-    elif (
-        name in _READ_ONLY_COMMANDS
-        or name in SHELLS
-        or name in ("eval", "su")
-        or _reads_only(name, args)
-    ):
+    elif _is_reader(inv) or name in SHELLS or name in ("eval", "su"):
         return []
     elif name == "git" or name.startswith("git-"):
         rest = _git_subcommand(args) if name == "git" else [name[4:], *args]
@@ -1469,7 +1721,7 @@ def _path_mentions(inv: Invocation) -> list[Finding]:
         found = host_executed_in_text(arg, short_names=short_names)
         if found is not None:
             shown = arg if len(arg) <= 80 else arg[:79] + "…"  # noqa: PLR2004 - display width
-            return [Finding(RULE_HOST_EXECUTED_FILE, f"{verb} {shown} ({found})")]
+            return [Finding(RULE_HOST_EXECUTED_FILE, f"{verb} {shown} ({found})", paths=(arg,))]
     return []
 
 
@@ -1483,6 +1735,395 @@ def _chdir_findings(name: str, args: tuple[str, ...]) -> list[Finding]:
         protected = host_executed(value, directories=True)
         if protected is not None:
             return [
-                Finding(RULE_HOST_EXECUTED_FILE, f"{name} {option} enters {value} ({protected})")
+                Finding(
+                    RULE_HOST_EXECUTED_FILE,
+                    f"{name} {option} enters {value} ({protected})",
+                    paths=(value,),
+                )
             ]
     return []
+
+
+# --- memory files ----------------------------------------------------------------------
+
+_LISTING_COMMANDS: Final[frozenset[str]] = frozenset(
+    {"ls", "stat", "test", "[", "[[", "du", "pwd", "echo", "printf", "tree", "file"}
+)
+"""Read-only commands that show names, not content: naming ``.agent`` itself is no read
+of the inbox (naming the inbox still is)."""
+_GIT_MEMORY_READERS: Final[frozenset[str]] = frozenset(
+    {
+        "add",
+        "annotate",
+        "blame",
+        "cat-file",
+        "check-ignore",
+        "diff",
+        "grep",
+        "log",
+        "ls-files",
+        "ls-tree",
+        "shortlog",
+        "show",
+        "status",
+    }
+)
+"""git subcommands that only read the paths they are given. Any other (``checkout``,
+``restore``, ``stash``, ``mv``, ``rm``, ``reset`` ...) may write them."""
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryAccess:
+    """What a command line does to the memory files under ``.agent/``.
+
+    Attributes:
+        writes: One line per write (or possible write) of a protected memory file
+            or of ``.agent`` itself; the policy denies the command.
+        reads: One line per read of ``.agent/inbox`` (or a recursive read of
+            ``.agent``, or a ``cd`` into it); the policy asks.
+    """
+
+    writes: tuple[str, ...] = ()
+    reads: tuple[str, ...] = ()
+
+
+def memory_access(analysis: ShellAnalysis) -> MemoryAccess:
+    """Find the writes and inbox reads of the memory files in a command line.
+
+    Only the memory tools and the harness write ``.agent/notes``, ``.agent/inbox``,
+    ``.agent/log``, ``.agent/MEMORY.md`` and ``.agent/progress.md``. A command
+    counts as writing one when a redirection or ``tee`` targets it, or when any
+    command not known to be read-only names it (``cp``, ``mv``, ``sed -i``, ``rm``,
+    ``ln``, ``git checkout``, ``python -c "open(...)"``). A read-only command that
+    names the inbox (``cat``, ``grep -r``, ``git show``) reads it.
+
+    Like the rest of this module, a tripwire for the usual forms, not a boundary: a
+    script file is not followed, and a ``cd`` into ``.agent`` counts as a write
+    (what follows it uses relative paths).
+    """
+    writes: list[str] = []
+    reads: list[str] = []
+    for inv in analysis.invocations:
+        _memory_redirects(inv, writes, reads)
+        if not inv.argv:
+            continue
+        name, args = inv.name, inv.args
+        if name in SHELLS or name in WRAPPERS or name in ("eval", "su"):
+            # What they run is reported as invocations of its own.
+            continue
+        texts = [form for arg in args for form in _path_forms(arg)]
+        if is_interpreter(name):
+            texts.extend(r.body for r in inv.redirects if r.body is not None)
+        if name in ("cd", "pushd"):
+            # What runs there writes with relative paths this reader does not follow.
+            writes.extend(
+                f"enters {text}, after which writes to the memory files are not seen"
+                for text in texts
+                if memory_file_in_text(text)
+            )
+        elif _memory_reader(inv):
+            directories = name not in _LISTING_COMMANDS
+            reads.extend(
+                f"{name} reads {text}"
+                for text in texts
+                if memory_inbox_in_text(text, directories=directories)
+            )
+        else:
+            for text in texts:
+                found = memory_file_in_text(text)
+                if found is not None:
+                    writes.append(f"{name} touches {text} ({found})")
+    return MemoryAccess(tuple(dict.fromkeys(writes)), tuple(dict.fromkeys(reads)))
+
+
+def _memory_redirects(inv: Invocation, writes: list[str], reads: list[str]) -> None:
+    """Add the memory writes and inbox reads of ``inv``'s redirections."""
+    for redirect in inv.redirects:
+        found = memory_file_in_text(redirect.target)
+        if found is None:
+            continue
+        if redirect.writes:
+            writes.append(f"writes {redirect.target} ({found})")
+        elif memory_inbox_in_text(redirect.target, directories=False):
+            reads.append(f"reads {redirect.target}")
+
+
+def _memory_reader(inv: Invocation) -> bool:
+    """Whether ``inv`` only reads the paths it names."""
+    if _is_reader(inv):
+        return True
+    name, args = inv.name, inv.args
+    if name == "git" and _bare(inv):
+        rest = _git_subcommand(args)
+        return bool(rest) and rest[0] in _GIT_MEMORY_READERS
+    return False
+
+
+# --- network content -------------------------------------------------------------------
+
+_NETWORK_READERS: Final[frozenset[str]] = frozenset(
+    {
+        "curl",
+        "wget",
+        "wget2",
+        "aria2c",
+        "axel",
+        "lynx",
+        "w3m",
+        "links",
+        "elinks",
+        "gh",
+        "glab",
+        "hub",
+        "rclone",
+        *_HTTPIE,
+        *_REMOTE_ALWAYS,
+        *_NETCAT,
+    }
+)
+"""Programs whose output (or the files they write) is content from another machine."""
+_GIT_NETWORK: Final[frozenset[str]] = frozenset(
+    {"clone", "fetch", "pull", "ls-remote", "submodule", "remote", "archive", "request-pull"}
+)
+
+
+def network_fetch(analysis: ShellAnalysis) -> str | None:
+    """Return why a command line may bring content from the network, or ``None``.
+
+    For taint tracking (:mod:`atrox.safety.taint`): what such a command prints or
+    leaves on disk was written by someone else. Conservative: a line that cannot be
+    read with confidence counts, because what it runs is unknown. Code in another
+    language (``python -c "urllib..."``), a script file and package managers are not
+    seen.
+    """
+    if not analysis.readable:
+        return "the command line could not be read with confidence"
+    for inv in analysis.invocations:
+        for redirect in inv.redirects:
+            if redirect.target.startswith(_NETWORK_DEVICES):
+                return f"reads from {redirect.target}"
+        if not inv.argv:
+            continue
+        name, args = inv.name, inv.args
+        if name in _NETWORK_READERS:
+            return f"{name} fetches content from another machine"
+        if name == "rsync" and any(_REMOTE_SPEC.match(a) or "rsync://" in a for a in args):
+            return "rsync copies from a remote machine"
+        if name == "git" or name.startswith("git-"):
+            rest = _git_subcommand(args) if name == "git" else [name[4:], *args]
+            if rest and rest[0] in _GIT_NETWORK:
+                return f"git {rest[0]} fetches content from a remote"
+    return None
+
+
+# --- reads that may reach the inbox ------------------------------------------------------
+
+_CONTENT_READERS: Final[frozenset[str]] = frozenset(
+    {
+        "cat",
+        "tac",
+        "nl",
+        "head",
+        "tail",
+        "less",
+        "more",
+        "bat",
+        "grep",
+        "egrep",
+        "fgrep",
+        "zgrep",
+        "sed",
+        "awk",
+        "gawk",
+        "sort",
+        "uniq",
+        "cut",
+        "strings",
+        "od",
+        "xxd",
+        "hexdump",
+        "base64",
+        "diff",
+        "cmp",
+        "comm",
+        "paste",
+        "jq",
+        "yq",
+    }
+)
+"""Programs that print the content of the files they are given."""
+_ALWAYS_RECURSIVE: Final[frozenset[str]] = frozenset(
+    {"rg", "ag", "ack", "find", "tar", "zip", "7z", "rsync", "rclone", "fd", "fdfind"}
+)
+"""Programs that walk a directory tree (or archive one) when given one, or by default."""
+_RECURSIVE_FLAGS: Final[frozenset[str]] = frozenset(
+    {"-r", "-R", "--recursive", "--dereference-recursive", "-a", "--archive"}
+)
+_RECURSIVE_COPIERS: Final[frozenset[str]] = frozenset({"cp", "scp", "diff", "zip"})
+_GREPS: Final[frozenset[str]] = frozenset({"grep", "egrep", "fgrep", "zgrep"})
+
+
+def broad_read(analysis: ShellAnalysis) -> str | None:  # noqa: PLR0911 - one exit per form
+    """Return why a command line may read files it does not name, or ``None``.
+
+    For taint tracking while the memory inbox holds notes: a recursive search or
+    copy (``grep -r``, ``rg``, ``find``, ``tar``, ``cp -r``), a content reader given a
+    glob (``cat *``) or a value only known at run time (``cat $F``), and inline
+    code of an interpreter (``python -c``) may read ``.agent/inbox`` without
+    naming it. Conservative: whether the inbox is really among what is read is not
+    worked out. A line that cannot be read with confidence counts too.
+    """
+    if not analysis.readable:
+        return "the command line could not be read with confidence"
+    for inv in analysis.invocations:
+        if not inv.argv:
+            continue
+        name, args = inv.name, inv.args
+        dynamic = inv.dynamic[1:] if len(inv.dynamic) == len(inv.argv) else (False,) * len(args)
+        if name in _ALWAYS_RECURSIVE:
+            return f"{name} may read a whole directory tree"
+        if (name in _RECURSIVE_COPIERS or name in _GREPS) and any(
+            _recursive_flag(arg, name) for arg in args
+        ):
+            return f"{name} reads directories recursively"
+        if name == "git" and _git_subcommand(args)[:1] == ["grep"]:
+            return "git grep searches the whole tree"
+        if (
+            name not in SHELLS
+            and is_interpreter(name)
+            and (
+                any(arg in ("-c", "-e", "-") for arg in args)
+                or any(r.body is not None for r in inv.redirects)
+            )
+        ):
+            return f"{name} runs inline code, which may read any file"
+        if name in _CONTENT_READERS:
+            for arg, unknown in zip(args, dynamic, strict=False):
+                if unknown or _unknown(arg, False):
+                    return f"{name} reads {arg}, which is only known at run time"
+    return None
+
+
+def _recursive_flag(arg: str, name: str) -> bool:
+    if arg in _RECURSIVE_FLAGS or arg.startswith("--directories=recurse") or arg == "-drecurse":
+        return True
+    if name in _GREPS and arg.startswith("-") and not arg.startswith("--"):
+        return "r" in arg or "R" in arg
+    return (
+        name in ("cp", "scp")
+        and arg.startswith("-")
+        and not arg.startswith("--")
+        and ("r" in arg or "R" in arg or "a" in arg)
+    )
+
+
+# --- read-only command lines (the explore subagent's `bash`) -------------------------
+
+_EXPLORE_PROGRAMS: Final[frozenset[str]] = frozenset(
+    {
+        "ls",
+        "cat",
+        "head",
+        "tail",
+        "wc",
+        "file",
+        "stat",
+        "tree",
+        "grep",
+        "rg",
+        "find",
+        "git",
+        "cd",
+        "pwd",
+    }
+)
+"""The only programs the explore helper's ``bash`` runs (by bare name)."""
+_EXPLORE_GIT: Final[frozenset[str]] = frozenset(
+    {"log", "show", "diff", "status", "grep", "ls-files", "blame", "rev-parse"}
+)
+"""The ``git`` subcommands it may run."""
+_EXPLORE_GIT_REFUSED: Final[tuple[str, ...]] = (
+    "--output",
+    "--ext-diff",
+    "--textconv",
+    "--open-files-in-pager",
+    "-O",
+    "--exec",
+)
+"""``git`` options that write a file or run a program (a pager, a diff driver)."""
+EXPLORE_COMMANDS_HINT: Final[str] = (
+    "ls, cat, head, tail, wc, file, stat, tree, grep, rg, find (without -exec, -ok, "
+    "-delete or -fprint), git log/show/diff/status/grep/ls-files/blame/rev-parse, cd "
+    "and pwd, called by name (not ./ls or /bin/ls) and joined by pipes, && or ;"
+)
+"""What :func:`read_only_refusal` accepts, in words for the model."""
+
+
+def read_only_refusal(source: str) -> str | None:
+    """Return why ``source`` is not on the explore helper's allow-list, or ``None``.
+
+    An allow-list, not a classification: the line must be understood in full, and
+    every command in it (also inside ``$(...)``, pipes and lists) must be one of
+    :data:`_EXPLORE_PROGRAMS` called by its bare name (found through the sandbox's
+    ``PATH``; ``./ls``, ``bin/grep`` or ``/tmp/cat`` are refused), without an option
+    that writes or runs something (``find -exec``, ``rg --pre``, ``tree -o`` ...).
+    ``git`` may only run the subcommands in :data:`_EXPLORE_GIT`, with no option
+    before the subcommand (no ``-c``, ``-C``, ``--git-dir``) and none of
+    :data:`_EXPLORE_GIT_REFUSED`. No redirection into a file (``/dev/null`` and the
+    standard streams are fine), no variable assignment, no computed command name.
+    ``sed``, ``awk``, pagers, interpreters, package managers and network tools are
+    never accepted.
+
+    It does not replace the policy, which still decides about every call, nor the
+    sandbox.
+    """
+    if not source.strip():
+        return "the command is empty"
+    analysis = analyse(source)
+    if not analysis.readable:
+        return f"the command cannot be read with confidence ({'; '.join(analysis.problems)})"
+    for inv in analysis.invocations:
+        refusal = _read_only_invocation(inv)
+        if refusal is not None:
+            return refusal
+    return None
+
+
+def _read_only_invocation(inv: Invocation) -> str | None:  # noqa: PLR0911 - one exit per reason
+    """Return why one command of a line is not on the allow-list, or ``None``."""
+    for redirect in inv.redirects:
+        if redirect.writes and (redirect.dynamic or redirect.target not in _SAFE_TARGETS):
+            return f"`{redirect.op} {redirect.target}` writes a file"
+    if inv.assignments:
+        return f"`{inv.assignments[0]}` sets a variable"
+    if not inv.argv:
+        return None
+    if _name_is_computed(inv):
+        return f"the command name `{inv.argv[0]}` is only known at run time"
+    if not _bare(inv):
+        return f"`{inv.argv[0]}` is a path; call programs by name (`ls`, not `./ls`)"
+    name, args = inv.name, inv.args
+    if name not in _EXPLORE_PROGRAMS:
+        return f"`{name}` is not one of the allowed commands"
+    if name == "find" and not _reads_only(name, args):
+        return "`find` is used with an action that changes files or runs commands"
+    if name == "git":
+        return _explore_git(args)
+    option = _writing_option(name, args)
+    if option is not None:
+        return f"`{name} {option}` writes a file or runs a command"
+    return None
+
+
+def _explore_git(args: tuple[str, ...]) -> str | None:
+    """Return why ``git args`` is not one of the allowed read-only uses, or ``None``."""
+    if not args or args[0].startswith("-"):
+        return "`git` needs a subcommand first, with no option before it (no -c, -C)"
+    if args[0] not in _EXPLORE_GIT:
+        return f"`git {args[0]}` is not one of the allowed git subcommands"
+    for arg in args[1:]:
+        for option in _EXPLORE_GIT_REFUSED:
+            short = not option.startswith("--")
+            if arg == option or arg.startswith(option if short else f"{option}="):
+                return f"`git {args[0]} {option}` writes a file or runs a program"
+    return None

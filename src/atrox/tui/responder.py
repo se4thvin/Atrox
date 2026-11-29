@@ -13,7 +13,7 @@ the engine.
 
 from collections.abc import Awaitable, Callable
 
-from atrox.safety import ApprovalChoice, ApprovalPrompt, ApprovalResponse
+from atrox.safety import ApprovalChoice, ApprovalOrigin, ApprovalPrompt, ApprovalResponse
 
 __all__ = ["ApprovalHandler", "TuiResponder"]
 
@@ -45,5 +45,8 @@ class TuiResponder:
         """Return the person's answer to ``prompt``, or a denial if nobody can be asked."""
         handler = self._handler
         if handler is None:
-            return ApprovalResponse(ApprovalChoice.DENY, feedback=_NOT_READY, approver="tui")
+            # Nobody saw the request: not a person's answer, whatever it says.
+            return ApprovalResponse(
+                ApprovalChoice.DENY, ApprovalOrigin.EXTENSION, feedback=_NOT_READY, approver="tui"
+            )
         return await handler(prompt)

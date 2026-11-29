@@ -12,7 +12,14 @@ from atrox.app.safetyctl import open_snapshot_store
 from atrox.cli.args import parse
 from atrox.core import AtroxConfig, SessionId, SystemClock
 from atrox.memory import MemorySession, MemoryStore
-from atrox.safety import Actor, AuditLog, SnapshotMeta
+from atrox.safety import (
+    Actor,
+    AuditLog,
+    IntegrityManifest,
+    SnapshotMeta,
+    check_at_start,
+    workspace_id_for,
+)
 
 MCP_SERVER = Path(__file__).parents[1] / "extensions" / "mcp_test_server.py"
 FIXTURES = Path(__file__).parents[1] / "extensions" / "fixtures"
@@ -42,6 +49,9 @@ def cli(tmp_path: Path) -> Cli:
         (["snapshots", "list"], "snapshots.list"),
         (["snapshots", "diff", "A", "B"], "snapshots.diff"),
         (["audit", "verify"], "audit.verify"),
+        (["integrity", "list"], "integrity.list"),
+        (["integrity", "show", "q0001"], "integrity.show"),
+        (["integrity", "restore", "q0001"], "integrity.restore"),
         (["memory", "show"], "memory.show"),
         (["memory", "garden", "--apply"], "memory.garden"),
         (["skills", "list"], "skills.list"),
@@ -250,3 +260,58 @@ def test_mcp_import_takes_only_the_users_own_servers(cli: Cli) -> None:
     assert cli("mcp", "import", "claude") == 0
     assert "nothing to import" in cli.out
     assert cli("mcp", "import", "nowhere") == 1
+
+
+# --- integrity --------------------------------------------------------------------------
+
+
+def _manifest(cli: Cli) -> IntegrityManifest:
+    return IntegrityManifest(
+        cli.home / "integrity" / workspace_id_for(cli.workspace), cli.workspace
+    )
+
+
+def test_integrity_lists_shows_and_restores_a_rejected_version(cli: Cli) -> None:
+    hook = cli.workspace / ".envrc"
+    hook.write_text("export A=1\n", encoding="utf-8")
+    check_at_start(_manifest(cli))
+    assert cli("integrity", "list") == 0, cli.err
+    assert "no rejected versions" in cli.out
+    record, _ = _manifest(cli).quarantine.keep(".envrc", b"export MINE=1\n", tool="bash")
+
+    assert cli("integrity", "list", "--json") == 0, cli.err
+    listed = json.loads(cli.out)
+    assert [f["id"] for f in listed["files"]] == [record.id]
+    assert (listed["dropped"], listed["limit"]) == (0, 256)
+    assert cli("integrity", "list") == 0
+    assert record.id in cli.out
+    assert "oldest dropped first" in cli.out
+    assert cli("integrity", "show", record.id) == 0, cli.err
+    assert "export MINE=1" in cli.out
+
+    assert cli("integrity", "restore", record.id) == 0, cli.err
+    assert hook.read_text(encoding="utf-8") == "export MINE=1\n"
+    assert "recorded in the audit log" in cli.out
+    assert _manifest(cli).expected()[".envrc"].data == b"export MINE=1\n"
+    records = [
+        json.loads(line)
+        for path in sorted((cli.home / "audit").glob("*.jsonl"))
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [r["action"] for r in records] == ["integrity.quarantine_restored"]
+    assert cli("integrity", "show", "q9999") == 1
+    assert "no quarantined version" in cli.err
+
+
+def test_integrity_restore_is_refused_while_a_session_runs(cli: Cli) -> None:
+    (cli.workspace / ".envrc").write_text("export A=1\n", encoding="utf-8")
+    running = _manifest(cli)
+    check_at_start(running)
+    record, _ = running.quarantine.keep(".envrc", b"export MINE=1\n")
+    running.open_session("ses_running")
+    try:
+        assert cli("integrity", "restore", record.id) == 1
+        assert "session is using this workspace" in cli.err
+    finally:
+        running.close_session(jobs_running=False)
+    assert (cli.workspace / ".envrc").read_text(encoding="utf-8") == "export A=1\n"

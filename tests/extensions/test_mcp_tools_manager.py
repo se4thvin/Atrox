@@ -2,7 +2,9 @@
 
 import asyncio
 import hashlib
+import sys
 from collections.abc import Mapping
+from types import FrameType
 from typing import Any
 
 import pytest
@@ -32,6 +34,7 @@ from atrox.extensions.mcp import (
     tool_result,
 )
 from atrox.extensions.mcp._sdk import call_result_from_sdk
+from atrox.extensions.mcp.model import MAX_DEFINITION_DEPTH, screen_tool
 from atrox.extensions.mcp.tools import MAX_DESCRIPTION_CHARS
 from atrox.sandbox.fake import FakeBackend
 from atrox.tools import Tool, ToolContext, ToolRegistry
@@ -567,6 +570,38 @@ BAD_DEFINITIONS = {
         name="not-json", description="", input_schema={"type": "object", "default": {1, 2}}
     ),
 }
+
+
+def test_an_over_deep_definition_is_stubbed_once_at_intake() -> None:
+    # Issue #67: comparing, hashing or printing a 5000-level definition recursed
+    # to the interpreter's limit. Screened where the list comes in, it never does:
+    # the rest runs with only a little stack to spare.
+    bottomless = BAD_DEFINITIONS["bottomless"]
+    sound = RemoteTool(name="ok", description="", input_schema=deep_schema(20))
+    saved = sys.getrecursionlimit()
+    sys.setrecursionlimit(_stack_depth() + 120)
+    try:
+        stub = screen_tool(bottomless)
+        listed = (stub, screen_tool(sound))
+        assert listed == (screen_tool(bottomless), sound)
+        assert "nested deeper than" in repr(stub)
+    finally:
+        sys.setrecursionlimit(saved)
+    assert stub.name == "bottomless"
+    assert stub.rejected == f"the definition is nested deeper than {MAX_DEFINITION_DEPTH} levels"
+    assert screen_tool(sound) is sound
+    hostile_annotations = RemoteTool(
+        name="a", description="", input_schema={}, annotations={"x": deep_schema(100)}
+    )
+    assert screen_tool(hostile_annotations).rejected is not None
+
+
+def _stack_depth() -> int:
+    frame: FrameType | None = sys._getframe()
+    depth = 0
+    while frame is not None:
+        frame, depth = frame.f_back, depth + 1
+    return depth
 
 
 async def test_a_hostile_definition_disables_that_tool_only() -> None:

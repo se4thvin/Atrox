@@ -21,7 +21,7 @@ from typing import Any
 from textual.pilot import Pilot
 
 from atrox.app import InteractiveRequest, build_session
-from atrox.core import SessionId
+from atrox.core import AtroxError, SessionId
 from atrox.tui.app import AtroxApp
 from atrox.tui.responder import TuiResponder
 
@@ -31,6 +31,7 @@ AutoPilot = Callable[[Pilot[object]], Coroutine[Any, Any, None]]
 """Drives the application in a test (Textual's ``auto_pilot``)."""
 
 _EXIT_OK = 0
+_EXIT_RELOAD_FAILED = 2
 
 
 def launch(request: InteractiveRequest) -> int:
@@ -67,14 +68,41 @@ async def run_tui(
             wiring=request.wiring,
             project_permissions=request.loaded.project_permissions,
             responder=responder,
+            project_trusted=request.project_trusted,
         )
         await session.start(request.status)
+        config = request.loaded.config
+        offer = (
+            not request.project_trusted
+            and request.reload is not None
+            and config.permissions.workspace == "auto"
+            and config.guardrails.enabled
+        )
         try:
-            app = AtroxApp(session, responder=responder, env=request.env)
+            app = AtroxApp(
+                session,
+                responder=responder,
+                env=request.env,
+                offer_trust=offer,
+            )
             returned = await app.run_async(headless=headless, auto_pilot=auto_pilot)
             code = returned if returned is not None else _EXIT_OK
         finally:
             await session.close()
+        if app.trusted_now and request.reload is not None:
+            # Trusted before any turn ran: start a new session with the project's
+            # settings and skills. The empty session is left behind (it shows in
+            # `atrox sessions list` with no turns).
+            request.status("project trusted; reopening the session with its settings")
+            try:
+                request = request.reload()
+            except (AtroxError, OSError) as exc:
+                request.status(f"could not reopen the session: {exc}")
+                request.status(
+                    f"session saved; continue it with: atrox --resume {session.session_id}"
+                )
+                return _EXIT_RELOAD_FAILED
+            continue
         request.status(f"session saved; continue it with: atrox --resume {session.session_id}")
         if app.switch_to is None:
             return code

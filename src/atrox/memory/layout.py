@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
+from atrox.core.fsutil import FileWitness
 from atrox.memory.errors import MemoryPathError
 
 __all__ = [
@@ -142,10 +143,35 @@ class AgentDir:
         root: ``<workspace>/.agent``.
     """
 
-    def __init__(self, workspace: str | os.PathLike[str]) -> None:
-        """Create the object; nothing is touched on disk."""
+    def __init__(
+        self, workspace: str | os.PathLike[str], *, witness: FileWitness | None = None
+    ) -> None:
+        """Create the object; nothing is touched on disk.
+
+        Args:
+            workspace: The workspace root on the host.
+            witness: Told the exact bytes of every write made through
+                :meth:`wrote`, :meth:`appended` and :meth:`removed`
+                (``atrox.safety.integrity``); ``None`` tells nobody.
+        """
         self.workspace: Final[Path] = Path(workspace)
         self.root: Final[Path] = self.workspace / AGENT_DIR
+        self._witness: Final[FileWitness | None] = witness
+
+    def wrote(self, path: Path, data: bytes) -> None:
+        """Report that the memory layer replaced ``path`` with ``data``."""
+        if self._witness is not None:
+            self._witness.wrote(path, data)
+
+    def appended(self, path: Path, data: bytes) -> None:
+        """Report that the memory layer appended ``data`` to ``path``."""
+        if self._witness is not None:
+            self._witness.appended(path, data)
+
+    def removed(self, path: Path) -> None:
+        """Report that the memory layer deleted ``path``."""
+        if self._witness is not None:
+            self._witness.removed(path)
 
     def ensure(self) -> None:
         """Create ``.agent/`` and its sub-directories if they are missing.

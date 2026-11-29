@@ -103,9 +103,11 @@ def _definition_problem(remote: RemoteTool, caller: McpConnection) -> str | None
     The definition comes from a server and may be malformed or hostile, so
     building the adapter is tried here, once, for each tool on its own.
     """
+    if remote.rejected is not None:
+        return remote.rejected
     try:
         McpTool(name="mcp__check__check", server=caller.name, remote=remote, caller=caller)
-    except (AtroxError, ValueError, TypeError, RecursionError) as exc:
+    except (AtroxError, ValueError, TypeError) as exc:
         text = f"{type(exc).__name__}: {exc}"
         return text[:_MAX_REASON_CHARS]
     return None

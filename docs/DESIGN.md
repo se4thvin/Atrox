@@ -63,7 +63,7 @@ Non-goals for v1: IDE plugins, a web UI, multi-user/server deployment, hardware 
 - **Loop guard:** 3 identical calls or identical errors → inject "try a different approach"; 5 → stop and report. Detect repeated text while streaming. Separate caps on steps, tokens and wall-clock time.
 - **Verify nudge:** if the model stops after editing without running a check, remind it once.
 - **Steering:** Enter = inject a message mid-run, Tab = queue for after, Esc = interrupt.
-- **Subagents (v1.1):** one read-only `explore` subagent with a fresh context returning ≤1K tokens; no nesting. Main way to protect a small context.
+- **Subagents (v1.1):** one read-only `explore` subagent with a fresh context returning ≤1K tokens; no nesting. Main way to protect a small context. It shares the model client and the sandbox, runs one at a time on a single-slot server (the parent waits), and its tool calls pass the parent's gate with read-only tools only (`atrox.engine.explore`). Cache cost: its requests evict the parent's prompt from a single llama.cpp slot, so the parent's next request may re-read its context (~0.9 s per 1K tokens on a 27B model; LM Studio's prompt cache restored it in 4 of 6 trials). Worth it for questions that need three or more reads or searches, not for one file or one grep.
 - **Thinking:** keep reasoning in history within a task (Qwen default), strip it at compaction; default effort low/medium for the loop.
 
 ## 5. Tools

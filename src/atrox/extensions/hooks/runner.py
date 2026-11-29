@@ -19,7 +19,8 @@ Every run gets:
   read at the same time; only standard output over the cap spoils a JSON answer).
 
 A hook whose project files (``HookCommand.files``: the scripts it runs) changed
-since the hooks were loaded is not run: the run counts as exit 2 ("blocking")
+since the hooks were loaded, or that the ``verify`` check refuses (a plugin hook
+whose plugin changed since it was approved), is not run: the run counts as exit 2 ("blocking")
 with a message saying so, so a guard script that was tampered with fails closed.
 Secrets are kept out of the events (``redact.Redactor``).
 
@@ -40,7 +41,7 @@ import asyncio
 import hashlib
 import json
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path, PureWindowsPath
 from typing import Any, Final
@@ -108,6 +109,8 @@ class HookRunner:
         env: Mapping[str, str],
         max_output_bytes: int = DEFAULT_HOOK_OUTPUT_BYTES,
         argv: ArgvBuilder = default_argv,
+        verify: Callable[[HookCommand], str | None] | None = None,
+        secrets: Iterable[str] = (),
     ) -> None:
         """Create the runner.
 
@@ -121,6 +124,11 @@ class HookRunner:
             env: The environment the hooks inherit.
             max_output_bytes: Bytes kept per output stream of one run.
             argv: Builds the argument vector of a hook (tests replace it).
+            verify: Asked right before each run (in a worker thread); a reason
+                it returns stops that run as if its script had changed. The
+                plugins' guard (``atrox.extensions.plugins.PluginGuard``).
+            secrets: Values to keep out of the events besides those the
+                environment names (a plugin's sensitive options).
         """
         # Replaced by `replace_hooks` when the user approves a hook mid-session.
         self._hooks: tuple[HookCommand, ...] = tuple(hooks)
@@ -136,16 +144,27 @@ class HookRunner:
         self._max_output: Final[int] = max_output_bytes
         self._argv: Final[ArgvBuilder] = argv
         self._programs: Final[ProgramFinder] = ProgramFinder(env, excluded=(project_dir,))
-        self._redact: Final[Redactor] = Redactor(env)
+        self._redact: Final[Redactor] = Redactor(env, extra=secrets)
+        # Replaced with the hooks by `replace_hooks`.
+        self._verify: Callable[[HookCommand], str | None] | None = verify
 
     @property
     def hooks(self) -> tuple[HookCommand, ...]:
         """Every hook this runner may run, in configuration order."""
         return self._hooks
 
-    def replace_hooks(self, hooks: Sequence[HookCommand]) -> None:
-        """Run ``hooks`` from the next event on (after an approval, say)."""
+    def replace_hooks(
+        self,
+        hooks: Sequence[HookCommand],
+        verify: Callable[[HookCommand], str | None] | None = None,
+    ) -> None:
+        """Run ``hooks`` from the next event on (after an approval, say).
+
+        ``verify`` replaces the check made before each run, if given.
+        """
         self._hooks = tuple(hooks)
+        if verify is not None:
+            self._verify = verify
 
     def handles(self, event: HookEvent) -> bool:
         """Return whether any hook is configured for ``event``."""
@@ -160,13 +179,15 @@ class HookRunner:
                 ignored for events without matcher support.
         """
         honours_matcher = event in MATCHER_EVENTS
-        chosen: dict[tuple[str, tuple[str, ...] | None, str], HookCommand] = {}
+        chosen: dict[
+            tuple[str, tuple[str, ...] | None, str, tuple[tuple[str, str], ...]], HookCommand
+        ] = {}
         for hook in self._hooks:
             if hook.event is not event:
                 continue
             if honours_matcher and not matches(hook.matcher, match):
                 continue
-            chosen.setdefault((hook.command, hook.args, hook.shell), hook)
+            chosen.setdefault((hook.command, hook.args, hook.shell, hook.env), hook)
         return tuple(chosen.values())
 
     async def run(
@@ -238,7 +259,7 @@ class HookRunner:
                     argv,
                     timeout_s=hook.timeout_s,
                     stdin=data,
-                    env=self._env,
+                    env={**self._env, **dict(hook.env)} if hook.env else self._env,
                     cwd=self._project,
                     max_output_bytes=self._max_output,
                     on_chunk=count,
@@ -295,6 +316,8 @@ class HookRunner:
                 return path
             if current != digest:
                 return path
+        if self._verify is not None:
+            return self._verify(hook)
         return None
 
 

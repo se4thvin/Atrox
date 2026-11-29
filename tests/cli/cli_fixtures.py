@@ -55,6 +55,8 @@ class Cli:
         env = {
             "ATROX_PATHS__HOME": str(self.home),
             "ATROX_PROVIDER__MODEL": "qwen3-test",
+            # Tests of other things run in a trusted workspace; the taint tests say so.
+            "ATROX_PERMISSIONS__WORKSPACE": "trusted",
             # Off unless a test turns them on: both change the prompt and the tool
             # list, and skills are also read from the user's home directory.
             "ATROX_MEMORY__ENABLED": "false",

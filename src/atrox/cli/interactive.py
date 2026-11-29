@@ -59,21 +59,31 @@ def run_interactive(invocation: Invocation, runtime: Runtime, console: Console) 
         console.error(NO_FRONTEND_MESSAGE)
         return EXIT_USAGE
     try:
-        settings = load_settings(invocation, runtime)
-        request = InteractiveRequest(
-            loaded=settings.loaded,
-            workspace=settings.workspace,
-            env=runtime.env,
-            status=lambda message: console.err(f"atrox: {message}"),
-            resume=session_to_resume(invocation, settings),
-            wiring=runtime.wiring,
-        )
-        return launcher(request)
+        return launcher(_request(invocation, runtime, console))
     except (AtroxError, OSError) as exc:
         # Nothing ran: bad configuration, model server not there, Docker missing,
         # unknown session, a home directory that cannot be written.
         console.error(str(exc))
         return EXIT_USAGE
+
+
+def _request(invocation: Invocation, runtime: Runtime, console: Console) -> InteractiveRequest:
+    """Load the configuration and build the request; again on ``reload``.
+
+    Raises:
+        AtroxError: If the configuration or the session cannot be loaded.
+    """
+    settings = load_settings(invocation, runtime)
+    return InteractiveRequest(
+        loaded=settings.loaded,
+        workspace=settings.workspace,
+        env=runtime.env,
+        status=lambda message: console.err(f"atrox: {message}"),
+        resume=session_to_resume(invocation, settings),
+        wiring=runtime.wiring,
+        project_trusted=settings.workspace_trusted,
+        reload=lambda: _request(invocation, runtime, console),
+    )
 
 
 def _is_terminal(runtime: Runtime) -> bool:

@@ -56,6 +56,7 @@ from atrox.app import Session, SessionSummary, find_session, fork_session, list_
 from atrox.core import AtroxError, SessionId, SubscriberOverflowError
 from atrox.events import (
     Envelope,
+    SessionTainted,
     SteeringDelivered,
     SteeringQueued,
     Subscription,
@@ -63,17 +64,20 @@ from atrox.events import (
 from atrox.safety import ApprovalPrompt, ApprovalResponse, PermissionMode
 from atrox.tui.approval import QUIET_S, ApprovalCard, approval_body, describe_answer, full_text
 from atrox.tui.blocks import Banner, BannerFacts, Block, Notice, NoticeKind, UserBlock
-from atrox.tui.commands import COMMANDS, find_command, parse_command
+from atrox.tui.commands import COMMANDS, SlashCommand, find_command, parse_command
+from atrox.tui.controls import Controls, Reply
 from atrox.tui.conversation import Conversation, EventView
+from atrox.tui.goals import GoalCommands
 from atrox.tui.history import InputHistory
 from atrox.tui.mentions import WorkspaceIndex
-from atrox.tui.model import StatusModel
+from atrox.tui.model import StatusModel, taint_label
 from atrox.tui.prompt import Composer, PromptArea
 from atrox.tui.responder import TuiResponder
 from atrox.tui.state import BUSY_STATES, UiState, new_ui_machine
 from atrox.tui.statusbar import StatusBar
-from atrox.tui.text import display_path, format_tokens
+from atrox.tui.text import clean, display_path, format_tokens
 from atrox.tui.theme import DARK, LIGHT, choose_palette, palette_named, textual_theme
+from atrox.tui.trust import TrustCard, TrustFacts
 from atrox.tui.viewer import TextViewer
 
 __all__ = ["FRAME_S", "TICK_S", "TUI_QUEUE_SIZE", "AtroxApp"]
@@ -126,7 +130,7 @@ class AtroxApp(App[int]):
         Binding("escape", "escape", "interrupt", show=False),
     ]
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - keyword options of one application
         self,
         session: Session,
         *,
@@ -134,6 +138,7 @@ class AtroxApp(App[int]):
         env: Mapping[str, str],
         frame_s: float = FRAME_S,
         approval_quiet_s: float = QUIET_S,
+        offer_trust: bool = False,
     ) -> None:
         """Create the application.
 
@@ -143,10 +148,13 @@ class AtroxApp(App[int]):
             env: The environment (theme choice).
             frame_s: Shortest time between two draws.
             approval_quiet_s: Seconds without input before an approval key counts.
+            offer_trust: Show the trust prompt (``atrox.tui.trust``).
         """
         super().__init__()
         self.session: Final[Session] = session
         self.switch_to: SessionId | None = None
+        self.trusted_now: bool = False
+        self._offer_trust: Final[bool] = offer_trust
         self._responder: Final[TuiResponder] = responder
         self._frame_s: Final[float] = frame_s
         self._approval_quiet_s: Final[float] = approval_quiet_s
@@ -167,11 +175,18 @@ class AtroxApp(App[int]):
             compact_threshold=session.context.compact_threshold,
             window_tokens=session.context.window_tokens,
         )
+        source = session.taint_source
+        if source is not None:
+            # An untrusted workspace or a resumed tainted session: the engine announces
+            # it with the first turn, the user should see it now.
+            self.status.tainted = True
+            self.status.taint_source = taint_label(source.kind.value, source.name)
+            self.status.taint_detail = source.detail
         self.conversation: Final[Conversation] = Conversation()
         self.view: Final[EventView] = EventView(self.conversation)
         self.composer: Final[Composer] = Composer(InputHistory())
         self.statusbar: Final[StatusBar] = StatusBar(self.status)
-        self.queued: Final[list[str]] = []
+        self.controls: Final[Controls] = Controls(session)
         self.index: Final[WorkspaceIndex] = WorkspaceIndex(session.workspace)
         self._subscription: Subscription | None = None
         self._tasks: Final[set[asyncio.Task[None]]] = set()
@@ -179,6 +194,8 @@ class AtroxApp(App[int]):
         self._turn_started: float = 0.0
         self._approvals: Final[list[ApprovalCard]] = []
         self.render_errors: Final[list[str]] = []
+        # Ids of the messages the latest /queue listing showed, in its order.
+        self._shown_queue: list[str] = []
 
     # --- life -------------------------------------------------------------------------
 
@@ -198,6 +215,19 @@ class AtroxApp(App[int]):
         return tuple(self._approvals)
 
     @property
+    def plugin_commands(self) -> tuple[SlashCommand, ...]:
+        """The slash commands of the session's plugins (fixed for the session)."""
+        return tuple(
+            SlashCommand(
+                command.name,
+                _one_line(command.description) or "a plugin command",
+                _one_line(command.argument_hint),
+                plugin=command.plugin,
+            )
+            for command in self.session.plugins_overview().commands
+        )
+
+    @property
     def busy(self) -> bool:
         """Whether a turn is running (or being stopped)."""
         return self.machine.state in BUSY_STATES
@@ -213,6 +243,7 @@ class AtroxApp(App[int]):
         self._subscription = self.session.subscribe(name="tui", maxsize=TUI_QUEUE_SIZE)
         self._responder.attach(self._ask)
         self.prompt.index = self.index
+        self.prompt.plugin_commands = self.plugin_commands
         await self.conversation.add(Banner(self._banner_facts()))
         if self.session.resumed:
             await self.view.replay(self.session.history)
@@ -221,6 +252,49 @@ class AtroxApp(App[int]):
         self._spawn(self._index_workspace())
         self.set_interval(TICK_S, self._tick)
         self.prompt.focus()
+        if self._offer_trust:
+            card = TrustCard(self._trust_facts(), quiet_s=self._approval_quiet_s)
+            await self.composer.mount(card, before=self.composer.queue_strip)
+            card.focus()
+
+    def _trust_facts(self) -> TrustFacts:
+        session = self.session
+        return TrustFacts(
+            workspace=display_path(session.workspace),
+            has_config=(session.workspace / ".atrox" / "config.toml").is_file(),
+            skills=len(session.skills_overview().pending_trust),
+            stays_tainted=self._stays_tainted(),
+        )
+
+    def _stays_tainted(self) -> bool:
+        """Whether trusting now would leave this session tainted (it read untrusted content)."""
+        return self.session.resumed and self.session.taint_source is not None
+
+    def on_trust_card_typed_past(self, message: TrustCard.TypedPast) -> None:
+        """Typing reached the trust card: it belongs in the prompt, which takes the focus."""
+        prompt = self.prompt
+        prompt.focus()
+        for key, character in message.keys:
+            prompt.press(key, character)
+
+    async def on_trust_card_decided(self, message: TrustCard.Decided) -> None:
+        """Trust the project (and reopen the session with it), or carry on untrusted."""
+        for card in self.query(TrustCard):
+            await card.remove()
+        self.prompt.focus()
+        if not message.trust:
+            await self.say("carrying on untrusted; /trust trusts the project later")
+            return
+        reply = await self.controls.trust("")
+        if reply.kind is NoticeKind.ERROR:
+            await self.reply(reply)
+            return
+        if self.busy or self.session.last_result is not None or self._stays_tainted():
+            # Work has begun under taint, which stays with this session.
+            await self.reply(reply)
+            return
+        self.trusted_now = True
+        await self.leave()
 
     async def on_unmount(self) -> None:
         """Detach from the session and stop the tasks (the caller closes the session)."""
@@ -289,8 +363,15 @@ class AtroxApp(App[int]):
         status_changed = False
         strip = self.composer.queue_strip
         for envelope in batch:
+            was_tainted = self.status.tainted is True
             status_changed |= self.status.apply(envelope)
             event = envelope.event
+            if isinstance(event, SessionTainted) and not was_tainted:
+                await self.say(
+                    f"this session read untrusted content ({self.status.taint_source}: "
+                    f"{event.detail}). Outward-facing actions ask every time from now on.",
+                    NoticeKind.WARNING,
+                )
             if isinstance(event, SteeringQueued) and event.mode == "inject":
                 strip.steering.append(event.text)
                 strip.paint()
@@ -298,6 +379,11 @@ class AtroxApp(App[int]):
                 if event.text in strip.steering:
                     strip.steering.remove(event.text)
                 strip.paint()
+            elif isinstance(event, SteeringQueued | SteeringDelivered):
+                # The engine owns the queue; the screen only shows it.
+                self.show_queue()
+                if isinstance(event, SteeringDelivered):
+                    await self.conversation.add(UserBlock(event.text, tag="queued"))
             await self.view.apply(envelope)
         await self.view.flush(datetime.now(UTC))
         if status_changed:
@@ -350,19 +436,22 @@ class AtroxApp(App[int]):
             self.statusbar.busy = False
             self.statusbar.paint()
             self.composer.set_hint(busy=False)
-        if self.machine.state is UiState.IDLE and self.queued:
-            if completed:
-                await self._send_queued()
-            else:
-                await self.say(
-                    "the queued messages are kept; Enter on an empty prompt sends the next",
-                    NoticeKind.INFO,
-                )
+        waiting = self.session.queued()
+        self.show_queue()
+        if self.machine.state is UiState.IDLE and waiting and not completed:
+            await self.say(
+                f"{len(waiting)} queued message{'' if len(waiting) == 1 else 's'} kept: Enter "
+                "on an empty prompt sends the next, /queue drop all drops them",
+                NoticeKind.INFO,
+            )
 
     async def _send_queued(self) -> None:
-        text = self.queued.pop(0)
-        self._show_queue()
-        await self.send(text, tag="queued")
+        """Take the next queued message off the engine's queue and send it."""
+        waiting = self.session.queued()
+        if not waiting or not self.session.withdraw(waiting[0].id):
+            return
+        self.show_queue()
+        await self.send(waiting[0].text, tag="queued")
 
     def interrupt(self) -> None:
         """Esc while working: ask the engine to stop; a second time: cancel at once."""
@@ -383,11 +472,18 @@ class AtroxApp(App[int]):
         turn.cancel()
         await asyncio.gather(turn, return_exceptions=True)
 
-    def _show_queue(self) -> None:
+    @property
+    def queued(self) -> list[str]:
+        """The texts waiting in the session's queue, in the order they will run."""
+        return [message.text for message in self.session.queued()]
+
+    def show_queue(self) -> None:
+        """Show the session's queue above the prompt and in the status line."""
+        queued = self.queued
         strip = self.composer.queue_strip
-        strip.queued = list(self.queued)
+        strip.queued = queued
         strip.paint()
-        self.statusbar.queued = len(self.queued)
+        self.statusbar.queued = len(queued)
         self.statusbar.paint()
 
     # --- approvals ----------------------------------------------------------------------
@@ -396,7 +492,13 @@ class AtroxApp(App[int]):
         """Show ``prompt`` as a card above the prompt and wait for the answer."""
         # Bounded, but not free for a large action: prepared off the event loop.
         body = await asyncio.to_thread(approval_body, prompt)
-        card = ApprovalCard(prompt, body, quiet_s=self._approval_quiet_s)
+        card = ApprovalCard(
+            prompt,
+            body,
+            quiet_s=self._approval_quiet_s,
+            tainted=self.status.tainted is True,
+            taint_source=self.status.taint_source,
+        )
         await self.composer.mount(card, before=self.composer.queue_strip)
         self._approvals.append(card)
         card.focus()
@@ -444,8 +546,8 @@ class AtroxApp(App[int]):
             if how == "send":
                 self.session.inject(text)
             else:
-                self.queued.append(text)
-                self._show_queue()
+                self.session.queue(text)
+                self.show_queue()
             return
         await self.send(text)
 
@@ -494,10 +596,7 @@ class AtroxApp(App[int]):
         """Run the slash command ``name`` with ``argument``."""
         command = find_command(name)
         if command is None:
-            await self.say(
-                f"no command /{name}: /help lists them (start with // to send it as text)",
-                NoticeKind.WARNING,
-            )
+            await self._plugin_command(name, argument)
             return
         name = command.name
         if name == "help":
@@ -520,13 +619,106 @@ class AtroxApp(App[int]):
         elif name == "continue":
             await self._continue()
         elif name == "goal":
-            await self.say(
-                "/goal arrives with milestone M7: long-horizon goals with a supervisor, "
-                "sleep and wake, and verified completion",
-                NoticeKind.INFO,
+            await self.reply(
+                await GoalCommands(self.session).run(argument, palette_named(self.theme))
             )
         else:
-            await self.say(_NOT_WIRED[name], NoticeKind.INFO)
+            await self._subsystem(name, argument)
+
+    async def _plugin_command(self, name: str, argument: str) -> None:
+        """Send the plugin command ``name`` (``Session.plugin_message``: fenced, tainting).
+
+        Not a plugin's command either: say that there is no such command.
+        """
+        if ":" not in name or self.session.render_command(f"/{name}") is None:
+            await self.say(
+                f"no command /{name}: /help lists them (start with // to send it as text)",
+                NoticeKind.WARNING,
+            )
+            return
+        if self.busy:
+            await self.say(
+                f"/{name} starts a turn of its own: wait for this one, or Esc to stop it",
+                NoticeKind.WARNING,
+            )
+            return
+        message = self.session.plugin_message(f"/{name} {argument}".rstrip())
+        if message is None:
+            return
+        plugin = name.split(":", 1)[0]
+        await self.send(message, tag=f"/{name} from plugin {plugin}")
+
+    async def _subsystem(self, name: str, argument: str) -> None:
+        """The commands that act on the session's subsystems (``atrox.tui.controls``)."""
+        controls, palette = self.controls, palette_named(self.theme)
+        if name == "compact":
+            await self.reply(controls.compact(busy=self.busy))
+        elif name == "undo":
+            if argument.strip() not in ("", "force"):
+                await self.say(
+                    "/undo takes back one write step (or /undo force); /rewind N takes back N",
+                    NoticeKind.WARNING,
+                )
+                return
+            await self.reply(await controls.rewind(argument, busy=self.busy))
+        elif name == "rewind":
+            await self.reply(await controls.rewind(argument, busy=self.busy))
+        elif name == "snapshots":
+            await self.reply(await controls.snapshots(palette))
+        elif name == "mcp":
+            await self.reply(await controls.mcp(argument, palette))
+        elif name == "hooks":
+            await self.reply(await controls.hooks(argument, palette))
+        elif name == "memory":
+            await self.reply(await controls.memory(palette))
+        elif name == "skills":
+            await self.reply(controls.skills(palette))
+        elif name == "trust":
+            await self.reply(await controls.trust(argument))
+        elif name == "queue":
+            await self._queue(argument)
+
+    async def reply(self, reply: Reply) -> None:
+        """Add a command's reply to the conversation."""
+        if isinstance(reply.body, str):
+            await self.say(reply.body, reply.kind)
+        else:
+            await self.show(reply.body)
+
+    async def _queue(self, argument: str) -> None:
+        words = argument.split()
+        waiting = self.session.queued()
+        if not words:
+            if not waiting:
+                await self.say("nothing is queued (Tab queues a message while the agent works)")
+                return
+            # /queue drop N refers to this listing, whatever runs meanwhile.
+            self._shown_queue = [message.id for message in waiting]
+            lines = [f"{n}. {message.text}" for n, message in enumerate(waiting, 1)]
+            await self.say("queued:\n" + "\n".join(lines))
+            return
+        if words[0] != "drop" or len(words) != 2:  # noqa: PLR2004 - drop and what
+            await self.say("/queue drop N, or /queue drop all", NoticeKind.WARNING)
+            return
+        if words[1] == "all":
+            chosen = [message.id for message in waiting]
+        else:
+            try:
+                number = int(words[1])
+                if number < 1:
+                    raise IndexError(number)
+                chosen = [self._shown_queue[number - 1]]
+            except (ValueError, IndexError):
+                await self.say(
+                    f"no queued message {words[1]} in the latest /queue listing: run /queue",
+                    NoticeKind.WARNING,
+                )
+                return
+        dropped = [message_id for message_id in chosen if self.session.withdraw(message_id)]
+        if len(dropped) < len(chosen):
+            await self.say("its turn has already started", NoticeKind.WARNING)
+        self.show_queue()
+        await self.say(f"dropped {len(dropped)} queued message{'' if len(dropped) == 1 else 's'}")
 
     async def _mode(self, argument: str) -> None:
         policy = self.session.policy
@@ -646,17 +838,10 @@ class _Output(Block):
         return self.renderable
 
 
-_NOT_WIRED: Final[Mapping[str, str]] = {
-    "compact": (
-        "compaction runs by itself when the context gauge reaches its mark; compacting "
-        "on demand arrives once compaction is wired into interactive sessions"
-    ),
-    "undo": "/undo arrives once workspace snapshots are wired into interactive sessions",
-    "rewind": "/rewind arrives once workspace snapshots are wired into interactive sessions",
-    "mcp": "/mcp arrives once MCP servers are wired into interactive sessions",
-    "memory": "/memory arrives once project memory is wired into interactive sessions",
-    "skills": "/skills arrives once skills are wired into interactive sessions",
-}
+def _one_line(text: str, limit: int = 100) -> str:
+    """A plugin's words as one short line, without terminal control characters."""
+    line = " ".join(clean(text).split())
+    return line if len(line) <= limit else line[: limit - 1] + "…"
 
 
 def _help(app: AtroxApp) -> RenderableType:
@@ -667,6 +852,11 @@ def _help(app: AtroxApp) -> RenderableType:
     for command in COMMANDS:
         usage = f" {command.usage}" if command.usage else ""
         commands.add_row(f"/{command.name}{usage}", command.summary)
+    for command in app.plugin_commands:
+        usage = f" {command.usage}" if command.usage else ""
+        commands.add_row(
+            Text(f"/{command.name}{usage}"), Text(f"{command.summary} (plugin {command.plugin})")
+        )
     keys = Table.grid(padding=(0, 2))
     keys.add_column(style=f"bold {palette.secondary}", no_wrap=True)
     keys.add_column(style=palette.foreground)

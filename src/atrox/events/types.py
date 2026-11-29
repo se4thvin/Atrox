@@ -85,6 +85,7 @@ __all__ = [
     "GoalEnded",
     "GoalProgress",
     "GoalStarted",
+    "GoalVerified",
     "InterruptRequested",
     "KnownEvent",
     "LoopGuardTriggered",
@@ -99,9 +100,13 @@ __all__ = [
     "PolicyModeChanged",
     "SessionEnded",
     "SessionStarted",
+    "SessionTainted",
     "StateChanged",
     "SteeringDelivered",
     "SteeringQueued",
+    "SubagentEnded",
+    "SubagentEvent",
+    "SubagentStarted",
     "ToolCallApproved",
     "ToolCallAwaitingApproval",
     "ToolCallCompleted",
@@ -871,6 +876,37 @@ class PolicyModeChanged(Event):
     by: str
 
 
+class SessionTainted(Event):
+    """The session read content that someone else wrote (``atrox.safety.taint``).
+
+    Published once per session, when it becomes tainted, or at the start of a
+    session that is tainted already (``inherited`` for a resumed or forked
+    session; a workspace marked untrusted is a source of its own). Taint is never
+    cleared within a session. While it is ``gated``, every always-ask action needs
+    a person's answer (no session approval, ``relax`` entry or allow rule stands in
+    for it, and a run where nobody can be asked denies it) and memory writes go to
+    the approval inbox. With guardrails off it is tracked but not ``gated``.
+
+    Attributes:
+        type: ``"session.tainted"``.
+        source_kind: ``"tool"``, ``"mcp"``, ``"shell_network"``, ``"workspace"``,
+            ``"memory_inbox"`` or ``"tampering"``.
+        source: The tool (``mcp__github__get_issue``, ``bash``) or the workspace.
+        detail: Why, in words.
+        tool_call_id: The tool call whose result brought the content, if any.
+        inherited: Whether the taint was carried over from the stored session.
+        gated: Whether the guardrails act on it (``false`` with guardrails off).
+    """
+
+    type: Literal["session.tainted"] = "session.tainted"
+    source_kind: str
+    source: str
+    detail: str
+    tool_call_id: str | None = None
+    inherited: bool = False
+    gated: bool = True
+
+
 class MemoryWritten(Event):
     """The harness wrote a memory file under ``.agent/``.
 
@@ -891,42 +927,85 @@ class MemoryWritten(Event):
 
 
 class GoalStarted(Event):
-    """Work on a long-horizon goal began in this session. Placeholder until M7.
+    """A goal supervisor began (or resumed) running a goal.
+
+    Published on the goal's own stream (``atrox goal watch``), whose envelope
+    ``session_id`` is the goal id.
 
     Attributes:
         type: ``"goal.started"``.
         goal_id: Id of the goal.
         objective: The goal's objective.
+        status: The state the goal was in when the supervisor took it up.
     """
 
     type: Literal["goal.started"] = "goal.started"
     goal_id: GoalId
     objective: str
+    status: str | None = None
 
 
 class GoalProgress(Event):
-    """A goal reported progress or changed status. Placeholder until M7.
+    """A goal changed status (one event per transition of its state machine).
 
     Attributes:
         type: ``"goal.progress"``.
         goal_id: Id of the goal.
-        status: Status of the goal, e.g. ``"working"``, ``"sleeping"``, ``"verifying"``.
-        detail: Optional human-readable detail.
+        status: The new status: ``"draft"``, ``"active"``, ``"working"``,
+            ``"sleeping"``, ``"waiting_on_job"``, ``"verifying"``, ``"paused"``,
+            ``"blocked"``, ``"completed"``, ``"failed"`` or ``"cancelled"``.
+        detail: Why, in a line.
+        previous: The status before, if there was one.
+        work_session_id: The work session concerned, if any.
+        sessions: Work sessions started so far.
+        tokens: Tokens spent so far.
     """
 
     type: Literal["goal.progress"] = "goal.progress"
     goal_id: GoalId
     status: str
     detail: str | None = None
+    previous: str | None = None
+    work_session_id: str | None = None
+    sessions: StrictInt = Field(default=0, ge=0)
+    tokens: StrictInt = Field(default=0, ge=0)
+
+
+class GoalVerified(Event):
+    """The supervisor ran the goal's pristine ``verify.sh``.
+
+    Attributes:
+        type: ``"goal.verified"``.
+        goal_id: Id of the goal.
+        passed: Exit status 0 within the time limit.
+        exit_code: The exit status; ``null`` if it did not run to an exit.
+        duration_ms: How long it ran.
+        timed_out: Whether it was stopped at its time limit.
+        output: The end of its output (at most 4000 characters).
+        error: Why it could not run at all, if so.
+        sha256: Hash of the script that ran (the approved one).
+    """
+
+    type: Literal["goal.verified"] = "goal.verified"
+    goal_id: GoalId
+    passed: StrictBool
+    exit_code: StrictInt | None = None
+    duration_ms: StrictInt = Field(default=0, ge=0)
+    timed_out: StrictBool = False
+    output: str = ""
+    error: str | None = None
+    sha256: str = ""
 
 
 class GoalEnded(Event):
-    """Work on a goal ended in this session. Placeholder until M7.
+    """A goal supervisor stopped running a goal.
 
     Attributes:
         type: ``"goal.ended"``.
         goal_id: Id of the goal.
-        outcome: ``"completed"``, ``"blocked"``, ``"failed"`` or ``"cancelled"``.
+        outcome: The goal's status then: ``"completed"``, ``"blocked"``,
+            ``"failed"``, ``"cancelled"`` or ``"paused"``; ``"stopped"`` if the
+            supervisor was stopped while the goal could still run (resume it).
         detail: Optional human-readable detail.
     """
 
@@ -1087,6 +1166,87 @@ class HookBlocked(Event):
     tool_call_id: ToolCallId | None = None
 
 
+# --- subagents ----------------------------------------------------------------------
+
+
+class SubagentStarted(Event):
+    """A subagent began work for a tool call of this session (``explore``).
+
+    The subagent is a session of its own (``child_session_id``) with a fresh
+    context. Its events reach this session's stream as ``subagent.event``; its
+    ``session.started`` names this session as ``parent_session_id``.
+
+    Attributes:
+        type: ``"subagent.started"``.
+        tool_call_id: The call of this session the subagent works for.
+        child_session_id: The subagent's session.
+        agent: Which subagent: ``"explore"`` (open vocabulary).
+        task: What it was asked to do; bounded.
+    """
+
+    type: Literal["subagent.started"] = "subagent.started"
+    tool_call_id: ToolCallId | None = None
+    child_session_id: SessionId
+    agent: str
+    task: str
+
+
+class SubagentEvent(Event):
+    """An event of a running subagent, passed on so front ends can show it nested.
+
+    Stream deltas and ``state.changed`` events of the subagent are not passed on:
+    its ``model.response_complete`` and ``tool.completed`` events carry the same
+    content.
+
+    Attributes:
+        type: ``"subagent.event"``.
+        tool_call_id: The call of this session the subagent works for.
+        child_session_id: The subagent's session.
+        envelope: The subagent's event as one wire object: its own ``type``,
+            ``session_id`` (the subagent's), ``seq`` (the subagent's own
+            numbering), ``ts`` and fields. Decode it with ``atrox.events.decode``.
+    """
+
+    type: Literal["subagent.event"] = "subagent.event"
+    tool_call_id: ToolCallId | None = None
+    child_session_id: SessionId
+    envelope: dict[str, Any]
+
+
+class SubagentEnded(Event):
+    """A subagent finished; its report is about to become the tool call's result.
+
+    Attributes:
+        type: ``"subagent.ended"``.
+        tool_call_id: The call of this session the subagent worked for.
+        child_session_id: The subagent's session.
+        agent: As in ``subagent.started``.
+        reason: How its work ended: a ``turn.ended`` reason of the subagent
+            (``completed``, ``step_limit``, ``token_limit``, ``time_limit`` ...) or
+            ``interrupted`` when the call was cancelled.
+        steps: Model requests it made.
+        tool_calls: Tool calls it ran.
+        input_tokens: Prompt tokens it used, summed over its requests.
+        output_tokens: Output tokens it used, summed over its requests.
+        report_tokens: Estimated size of the report handed back; 0 if none.
+        truncated: Whether the harness cut the report to its size limit.
+        duration_ms: How long it worked.
+    """
+
+    type: Literal["subagent.ended"] = "subagent.ended"
+    tool_call_id: ToolCallId | None = None
+    child_session_id: SessionId
+    agent: str
+    reason: str
+    steps: StrictInt = Field(default=0, ge=0)
+    tool_calls: StrictInt = Field(default=0, ge=0)
+    input_tokens: StrictInt = Field(default=0, ge=0)
+    output_tokens: StrictInt = Field(default=0, ge=0)
+    report_tokens: StrictInt = Field(default=0, ge=0)
+    truncated: StrictBool = False
+    duration_ms: StrictInt = Field(default=0, ge=0)
+
+
 class WarningEvent(Event):
     """Something unexpected happened that the harness handled.
 
@@ -1181,9 +1341,11 @@ KnownEvent: TypeAlias = Annotated[
     | ApprovalRequested
     | ApprovalResolved
     | PolicyModeChanged
+    | SessionTainted
     | MemoryWritten
     | GoalStarted
     | GoalProgress
+    | GoalVerified
     | GoalEnded
     | InterruptRequested
     | SteeringQueued
@@ -1192,6 +1354,9 @@ KnownEvent: TypeAlias = Annotated[
     | HookStarted
     | HookCompleted
     | HookBlocked
+    | SubagentStarted
+    | SubagentEvent
+    | SubagentEnded
     | WarningEvent
     | ErrorEvent
     | TraceTruncated,

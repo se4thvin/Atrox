@@ -21,6 +21,7 @@ from typing import Any, Final, Protocol, runtime_checkable
 
 from atrox.core.clock import Clock
 from atrox.core.errors import AtroxError, SandboxError
+from atrox.core.ids import ToolCallId
 from atrox.core.messages import ToolResult, ToolSpec
 from atrox.providers.schema import validate_arguments
 from atrox.sandbox.backend import WORKSPACE_ROOT, ExecBackend
@@ -38,6 +39,7 @@ __all__ = [
     "BaseTool",
     "EditFailures",
     "PathLocks",
+    "SubagentLauncher",
     "Tool",
     "ToolContext",
     "ToolFailure",
@@ -152,6 +154,26 @@ class PathLocks:
         return self._locks.setdefault(path, asyncio.Lock())
 
 
+class SubagentLauncher(Protocol):
+    """Runs a named read-only helper agent for a tool (``atrox.engine.agents``).
+
+    The engine's implementation is handed to the session's tools through
+    :attr:`ToolContext.subagents`, so a tool that stands for helper agents (a
+    plugin's agents, offered through the tool catalogue) needs no reference to
+    the engine.
+    """
+
+    def names(self) -> tuple[str, ...]:
+        """Return the names of the agents that can run."""
+        ...
+
+    async def launch(
+        self, name: str, task: str, paths: tuple[str, ...], ctx: "ToolContext"
+    ) -> ToolResult:
+        """Run the agent ``name`` on ``task`` and return its report as the result."""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class ToolContext:
     """Everything a tool may use while it runs. Built once per session by the engine.
@@ -164,6 +186,11 @@ class ToolContext:
             are relative to it, or absolute under it.
         edit_failures: Per-file count of consecutive failed edits.
         path_locks: Per-file locks that serialise ``edit``/``write``/``todo``.
+        tool_call_id: Id of the call being run. The session's context has
+            ``None``; the engine hands each call a copy with its id, so a tool
+            that reports about its own work (``explore``) can name the call.
+        subagents: Runs the session's named helper agents; ``None`` when it has
+            none (and always inside a helper: helpers do not nest).
     """
 
     backend: ExecBackend
@@ -172,6 +199,8 @@ class ToolContext:
     workspace_root: PurePosixPath = WORKSPACE_ROOT
     edit_failures: EditFailures = field(default_factory=EditFailures)
     path_locks: PathLocks = field(default_factory=PathLocks)
+    tool_call_id: ToolCallId | None = None
+    subagents: SubagentLauncher | None = None
 
 
 @runtime_checkable

@@ -9,6 +9,9 @@ next *script*, a sequence of steps written by the test. A step is
   repaired and validated against the tools of the call by the same code the real
   client uses, so tests exercise repair and invalid-call feedback for real;
 * :class:`Delay`: sleep on the injected ``Clock`` (drive it with ``FakeClock``);
+* :class:`Hold`: wait until the test sets an event. A test that has to act while
+  a response streams (steer, queue, interrupt) holds the response open instead of
+  racing a ``Delay`` on the system clock, whose window a slow machine can miss;
 * :class:`Fail`: raise an error at that point, e.g. ``ProviderUnavailable``.
 
 A script that does not end with a ``Finish`` gets one appended (``TOOL_CALLS`` if it
@@ -24,6 +27,7 @@ produced a tool call, else ``STOP``). :func:`response` builds the common scripts
 Every call is recorded in :attr:`ScriptedProvider.calls` for assertions.
 """
 
+import asyncio
 from collections.abc import AsyncGenerator, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Final, TypeAlias
@@ -48,6 +52,7 @@ from atrox.providers.toolcalls import parse_native_call
 __all__ = [
     "Delay",
     "Fail",
+    "Hold",
     "RawToolCall",
     "RecordedCall",
     "ScriptStep",
@@ -85,7 +90,14 @@ class Fail:
     error: Exception
 
 
-ScriptStep: TypeAlias = StreamItem | RawToolCall | Delay | Fail
+@dataclass(frozen=True, slots=True, eq=False)
+class Hold:
+    """Script step: wait until ``release`` is set (by the test)."""
+
+    release: asyncio.Event
+
+
+ScriptStep: TypeAlias = StreamItem | RawToolCall | Delay | Hold | Fail
 """One step of a scripted response."""
 
 
@@ -183,6 +195,8 @@ class ScriptedProvider:
                 if self._clock is None:
                     raise AssertionError("ScriptedProvider: a Delay step needs a clock")
                 await self._clock.sleep(step.seconds)
+            elif isinstance(step, Hold):
+                await step.release.wait()
             elif isinstance(step, Fail):
                 raise step.error
             elif isinstance(step, RawToolCall):

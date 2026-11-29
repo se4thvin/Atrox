@@ -29,6 +29,7 @@ from atrox.providers import (
 from atrox.providers.fake import (
     Delay,
     Fail,
+    Hold,
     RawToolCall,
     ScriptedProvider,
     ScriptStep,
@@ -132,6 +133,21 @@ async def test_delays_use_the_clock() -> None:
 
     with pytest.raises(AssertionError, match="needs a clock"):
         await play(ScriptedProvider([[Delay(1)]]))
+
+
+async def test_a_hold_keeps_the_response_open_until_released() -> None:
+    release = asyncio.Event()
+    seen: list[StreamItem] = []
+    task = asyncio.create_task(
+        drain(ScriptedProvider([[TextDelta("a"), Hold(release), TextDelta("b")]]), seen)
+    )
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert seen == [TextDelta("a")]
+    assert not task.done()
+    release.set()
+    await task
+    assert seen[1] == TextDelta("b")
 
 
 async def test_cancel_during_a_delay_and_early_close() -> None:
