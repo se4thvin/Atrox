@@ -81,6 +81,11 @@ def test_defaults() -> None:
     assert config.context.output_reserve == 6_000
     assert config.context.tool_output_cap_tokens == 2_000
     assert (config.context.mask_threshold, config.context.compact_threshold) == (0.6, 0.8)
+    assert config.context.slack_tokens == 3_000
+    assert (config.context.mask_keep_recent, config.context.mask_min_freed_tokens) == (6, 8_000)
+    assert config.context.compact_keep_recent_tokens == 6_000
+    assert config.context.user_messages_max_tokens == 4_000
+    assert config.context.summary_max_tokens == 1_500
     assert config.guardrails.mode == "on"
     assert config.guardrails.enabled
     assert config.paths.home == Path.home() / ".atrox"
@@ -113,6 +118,10 @@ def test_paths_are_expanded() -> None:
         {"mask_threshold": 0.0},
         {"compact_threshold": 1.5},
         {"window_tokens": 0},
+        {"window_tokens": 8000, "output_reserve": 6000, "slack_tokens": 2000},
+        {"slack_tokens": -1},
+        {"mask_keep_recent": 0},
+        {"summary_max_tokens": 0},
     ],
 )
 def test_context_budget_is_validated(values: dict[str, Any]) -> None:

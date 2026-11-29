@@ -25,6 +25,7 @@ from atrox.core.config import (
 from atrox.core.errors import (
     AtroxError,
     BusClosedError,
+    CompactionError,
     ConfigError,
     ContextLengthExceeded,
     FileLockedError,
@@ -80,6 +81,7 @@ __all__ = [
     "AtroxError",
     "BusClosedError",
     "Clock",
+    "CompactionError",
     "ConfigError",
     "ContextConfig",
     "ContextLengthExceeded",

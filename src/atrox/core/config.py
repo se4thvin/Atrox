@@ -260,26 +260,51 @@ class SandboxConfig(_Section):
 class ContextConfig(_Section):
     """The context budget and the thresholds of the context tiers.
 
+    The window is split into the frozen prompt prefix (measured per session), the
+    output reserve, the slack and the history budget, which is what is left
+    (``docs/DESIGN.md`` section 6). The four sizes at the end of the list are given
+    for the reference budget (a 49K window, about 33K of history) and are scaled
+    down in proportion when the history budget is smaller.
+
     Attributes:
         window_tokens: Size of the model's context window.
         output_reserve: Tokens kept free for the model's answer.
+        slack_tokens: Tokens kept free for estimation error (the harness has no
+            tokenizer) and for what a chat template adds.
         tool_output_cap_tokens: Largest tool result that enters history (tier 0).
         mask_threshold: Fraction of the history budget at which old tool results are
             masked (tier 1).
         compact_threshold: Fraction of the history budget at which the history is
             compacted (tier 2). Must be greater than ``mask_threshold``.
+        mask_keep_recent: Number of most recent tool results masking never touches.
+        mask_min_freed_tokens: Masking only happens if it frees at least this many
+            tokens; it invalidates the server's prompt cache, so a small gain is
+            not worth it.
+        compact_keep_recent_tokens: Size of the most recent turns that compaction
+            keeps word for word.
+        user_messages_max_tokens: Most tokens of later user messages that compaction
+            keeps word for word (the original task is always kept).
+        summary_max_tokens: Largest handoff summary compaction asks for.
     """
 
     window_tokens: int = Field(default=49_152, gt=0)
     output_reserve: int = Field(default=6_000, gt=0)
+    slack_tokens: int = Field(default=3_000, ge=0)
     tool_output_cap_tokens: int = Field(default=2_000, gt=0)
     mask_threshold: float = Field(default=0.6, gt=0, le=1, allow_inf_nan=False)
     compact_threshold: float = Field(default=0.8, gt=0, le=1, allow_inf_nan=False)
+    mask_keep_recent: int = Field(default=6, ge=1)
+    mask_min_freed_tokens: int = Field(default=8_000, ge=0)
+    compact_keep_recent_tokens: int = Field(default=6_000, gt=0)
+    user_messages_max_tokens: int = Field(default=4_000, gt=0)
+    summary_max_tokens: int = Field(default=1_500, gt=0)
 
     @model_validator(mode="after")
     def _check_budget(self) -> "ContextConfig":
         if self.output_reserve >= self.window_tokens:
             raise ValueError("output_reserve must be smaller than window_tokens")
+        if self.output_reserve + self.slack_tokens >= self.window_tokens:
+            raise ValueError("output_reserve plus slack_tokens must be smaller than window_tokens")
         if self.mask_threshold >= self.compact_threshold:
             raise ValueError("mask_threshold must be smaller than compact_threshold")
         return self

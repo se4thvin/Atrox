@@ -9,7 +9,8 @@ The agent loop, tool dispatch, loop guards and the session store.
 * ``dispatch``: tool calls through approval, execution and the output pipeline.
 * ``guard``: loop guard, repeated-text detection, verify tracking, model notes.
 * ``sessions``: the append-only JSONL session store (create, resume, fork).
-* ``compaction``: the ``Compactor`` hook the context layer plugs into.
+* ``compaction``: the ``Compactor`` and ``Masker`` hooks the context layer plugs into.
+* ``context_hooks``: :class:`ContextHooks`, which plugs ``atrox.context`` into them.
 * ``loop``: :class:`Agent`, which ties them together.
 
 The names below are the public API of the layer; import them from ``atrox.engine``.
@@ -27,7 +28,10 @@ from atrox.engine.compaction import (
     CompactionResult,
     CompactionTrigger,
     Compactor,
+    Masker,
+    MaskResult,
 )
+from atrox.engine.context_hooks import ContextHooks
 from atrox.engine.dispatch import (
     CANCELLED_TEXT,
     DEFAULT_VERBATIM_TOOLS,
@@ -106,12 +110,15 @@ __all__ = [
     "CompactionResult",
     "CompactionTrigger",
     "Compactor",
+    "ContextHooks",
     "EmptySlot",
     "GuardAction",
     "GuardFinding",
     "History",
     "LoopGuard",
     "LoopState",
+    "MaskResult",
+    "Masker",
     "PromptPrefix",
     "PromptSlot",
     "RepetitionDetector",

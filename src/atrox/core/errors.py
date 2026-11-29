@@ -18,6 +18,7 @@ failures the *harness* has to handle.
     ├── SubscriberOverflowError
     ├── FileLockedError
     ├── SessionError
+    ├── CompactionError
     ├── ProviderError
     │   ├── ContextLengthExceeded
     │   ├── RateLimited
@@ -33,6 +34,7 @@ from enum import Enum
 __all__ = [
     "AtroxError",
     "BusClosedError",
+    "CompactionError",
     "ConfigError",
     "ContextLengthExceeded",
     "FileLockedError",
@@ -144,6 +146,10 @@ class FileLockedError(AtroxError):
 
 class SessionError(AtroxError):
     """A stored session is missing, unreadable or cannot be used as requested."""
+
+
+class CompactionError(AtroxError):
+    """The history could not be compacted; it is unchanged."""
 
 
 class ProviderError(AtroxError):

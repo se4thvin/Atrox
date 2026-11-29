@@ -25,6 +25,22 @@ The loop publishes ``context.compaction_started`` / ``_completed`` / ``_failed``
 Without a compactor (``AgentDeps.compactor`` is ``None``) none of this happens and
 an overflow ends the turn.
 
+**Masking** (tier 1) has a hook of its own, :class:`Masker`, asked at the same safe
+point just before the compactor. It is synchronous and makes no model call: it
+returns the history with old tool results replaced by stubs, or ``None`` for
+"leave it". The loop replaces the history as for a compaction (same session
+record) and publishes ``context.mask_applied``. A masker that raises is reported
+with an ``error`` event and the turn goes on.
+
+**No request over the limit.** After both hooks, a history that is still larger
+than the window allows (window minus output reserve minus prefix) is not sent:
+some servers truncate such a prompt silently instead of refusing it. The loop
+treats it like a refused request: compaction with trigger ``"context_exceeded"``,
+and if that does not help the turn ends with ``"context_overflow"``.
+
+The implementation of both hooks is ``atrox.context.ContextManager``, adapted to
+these protocols by :class:`atrox.engine.ContextHooks`.
+
 Contract for implementations:
 
 * Return the **whole** new history (without the system message). It must be valid:
@@ -41,7 +57,14 @@ from typing import Literal, Protocol
 from atrox.core import Message, TurnId
 from atrox.engine.prompt import PromptPrefix
 
-__all__ = ["CompactionRequest", "CompactionResult", "CompactionTrigger", "Compactor"]
+__all__ = [
+    "CompactionRequest",
+    "CompactionResult",
+    "CompactionTrigger",
+    "Compactor",
+    "MaskResult",
+    "Masker",
+]
 
 CompactionTrigger = Literal["threshold", "context_exceeded"]
 """Why the loop asks for a compaction (the ``trigger`` of ``context.compaction_started``)."""
@@ -94,5 +117,35 @@ class Compactor(Protocol):
         """Build the compacted history; ``None`` (or an exception) means it failed.
 
         Cancelled by the loop on interrupt and at the turn's time cap.
+        """
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class MaskResult:
+    """What a masker returns when it masked something.
+
+    Attributes:
+        messages: The complete history, masked results replaced by stubs. Same
+            messages in the same order otherwise.
+        masked_results: Number of tool results replaced.
+    """
+
+    messages: Sequence[Message]
+    masked_results: int
+
+
+class Masker(Protocol):
+    """Replaces old tool results by stubs when that is worth a cache break."""
+
+    def mask(
+        self, history: tuple[Message, ...], history_tokens: int, history_budget_tokens: int
+    ) -> MaskResult | None:
+        """Return the masked history, or ``None`` to leave the history as it is.
+
+        Args:
+            history: The history, oldest first, without the system message.
+            history_tokens: Estimated tokens of ``history``.
+            history_budget_tokens: Tokens the history may use.
         """
         ...
