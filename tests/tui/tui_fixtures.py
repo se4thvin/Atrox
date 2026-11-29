@@ -106,6 +106,7 @@ async def running(  # noqa: PLR0913 - keyword options of one fixture
     size: tuple[int, int] = SIZE,
     env: Mapping[str, str] | None = None,
     resume: SessionId | None = None,
+    grace_s: float = 0.0,
     **sections: Any,
 ) -> AsyncIterator[Harness]:
     """Start a fake session for ``scripts`` and run the app over it."""
@@ -121,7 +122,9 @@ async def running(  # noqa: PLR0913 - keyword options of one fixture
         resume=resume,
     )
     await session.start()
-    app = AtroxApp(session, responder=responder, env=env or {}, frame_s=0.0)
+    app = AtroxApp(
+        session, responder=responder, env=env or {}, frame_s=0.0, approval_grace_s=grace_s
+    )
     try:
         async with app.run_test(size=size) as pilot:
             yield Harness(app, pilot, fakes)

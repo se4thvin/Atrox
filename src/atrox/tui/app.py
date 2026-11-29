@@ -61,7 +61,7 @@ from atrox.events import (
     Subscription,
 )
 from atrox.safety import ApprovalPrompt, ApprovalResponse, PermissionMode
-from atrox.tui.approval import ApprovalCard, describe_answer
+from atrox.tui.approval import GRACE_S, ApprovalCard, describe_answer
 from atrox.tui.blocks import Banner, BannerFacts, Block, Notice, NoticeKind, UserBlock
 from atrox.tui.commands import COMMANDS, find_command, parse_command
 from atrox.tui.conversation import Conversation, EventView
@@ -132,6 +132,7 @@ class AtroxApp(App[int]):
         responder: TuiResponder,
         env: Mapping[str, str],
         frame_s: float = FRAME_S,
+        approval_grace_s: float = GRACE_S,
     ) -> None:
         """Create the application.
 
@@ -140,12 +141,14 @@ class AtroxApp(App[int]):
             responder: The session's approval responder; the app attaches to it.
             env: The environment (theme choice).
             frame_s: Shortest time between two draws.
+            approval_grace_s: How long a new approval card ignores keys.
         """
         super().__init__()
         self.session: Final[Session] = session
         self.switch_to: SessionId | None = None
         self._responder: Final[TuiResponder] = responder
         self._frame_s: Final[float] = frame_s
+        self._approval_grace_s: Final[float] = approval_grace_s
         self.register_theme(textual_theme(DARK))
         self.register_theme(textual_theme(LIGHT))
         self.theme = choose_palette(env).name
@@ -390,7 +393,7 @@ class AtroxApp(App[int]):
 
     async def _ask(self, prompt: ApprovalPrompt) -> ApprovalResponse:
         """Show ``prompt`` as a card above the prompt and wait for the answer."""
-        card = ApprovalCard(prompt)
+        card = ApprovalCard(prompt, grace_s=self._approval_grace_s)
         had_focus = self.prompt.has_focus
         await self.composer.mount(card, before=self.composer.queue_strip)
         self._approvals.append(card)

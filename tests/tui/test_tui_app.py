@@ -159,7 +159,7 @@ async def test_allow_for_the_session_asks_only_once(tmp_path: Path) -> None:
     ) as ui:
         await ui.send("write two files")
         await ui.wait_for(lambda: bool(ui.app.approvals))
-        await ui.pilot.press("down", "enter")
+        await ui.pilot.press("2")
         await ui.settle()
         assert ui.fakes.sandbox.text("b.py") == "b\n"
         assert len([n for n in ui.app.query(Notice) if "allowed" in str(n.text)]) == 1
@@ -293,3 +293,45 @@ async def test_no_color_still_shows_the_badge(
     monkeypatch.setenv("NO_COLOR", "1")
     async with running(tmp_path, guardrails={"mode": "off"}) as ui:
         assert "GUARDRAILS OFF" in ui.screen_text().splitlines()[-1]
+
+
+async def test_an_approval_card_has_no_default_answer(tmp_path: Path) -> None:
+    async with running(
+        tmp_path,
+        response(tool_calls=[call("write", path="a.py", content="a\n")]),
+        response("ok"),
+    ) as ui:
+        await ui.send("write")
+        await ui.wait_for(lambda: bool(ui.app.approvals))
+        (card,) = ui.app.approvals
+        assert card.has_focus
+        await ui.pilot.press("enter", "a", "s", "d", "f", "y", "up", "down", "enter", "tab")
+        await ui.pilot.pause()
+        assert not card.answer.done()
+        assert ui.app.approvals == (card,)
+        await ui.pilot.press("1")
+        await ui.settle()
+        assert ui.fakes.sandbox.text("a.py") == "a\n"
+
+
+async def test_typing_is_kept_and_cannot_answer_by_accident(tmp_path: Path) -> None:
+    async with running(
+        tmp_path,
+        (Delay(0.2), *response(tool_calls=[call("write", path="a.py", content="a\n")])),
+        response("ok"),
+        grace_s=30.0,
+    ) as ui:
+        await ui.send("write")
+        await ui.type("fix issue 1")
+        await ui.wait_for(lambda: bool(ui.app.approvals))
+        (card,) = ui.app.approvals
+        assert card.has_focus
+        # Still typing when the card appeared: digits inside the grace period do nothing.
+        await ui.pilot.press("2", "1", "enter")
+        await ui.pilot.pause()
+        assert not card.answer.done()
+        assert ui.app.prompt.text == "fix issue 1"
+        card.deny_with("")
+        await ui.settle()
+        assert ui.app.prompt.has_focus
+        assert ui.app.prompt.text == "fix issue 1"

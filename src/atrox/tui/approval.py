@@ -6,14 +6,18 @@ content of a write, the address of a request, and for anything else the call's
 arguments as JSON. Long views scroll inside the card (it has a height limit), so a
 large write cannot push the answers off screen.
 
-Keys: ``1``..``4`` (or ``a``/``s``/``d``/``f``) pick an answer at once; Up and Down
-move the selection and Enter confirms it. "Deny and say why" opens a line for the
-feedback, which becomes the denial's reason the model reads; Enter sends it and Esc
-goes back to the answers. Esc on the answers is left to the application (it
-interrupts the turn, which withdraws the question).
+Keys: ``1``..``4`` pick an answer, one explicit key per answer. There is no
+selection and no default: Enter, letters and every other key do nothing, so a person
+who was typing in the prompt when the card took focus cannot answer by accident.
+For the same reason, keys pressed within :data:`GRACE_S` of the card appearing are
+ignored (a digit typed mid-sentence must not allow anything). "Deny and say why"
+opens a line for the feedback, which becomes the denial's reason the model reads;
+Enter sends it and Esc goes back to the answers. Esc on the answers is left to the
+application (it interrupts the turn, which withdraws the question).
 """
 
 import asyncio
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, ClassVar, Final
@@ -30,10 +34,13 @@ from atrox.tui.diff import call_view, code_block, payload_view
 from atrox.tui.text import clean
 from atrox.tui.theme import GLYPH, Palette, palette_named
 
-__all__ = ["ANSWERS", "Answer", "ApprovalCard", "action_view", "describe_answer"]
+__all__ = ["ANSWERS", "GRACE_S", "Answer", "ApprovalCard", "action_view", "describe_answer"]
 
 _SHELL_TOOLS: Final[frozenset[str]] = frozenset({"bash", "shell", "bash_background"})
 _URL_KEYS: Final[tuple[str, ...]] = ("url", "uri", "href", "endpoint")
+
+GRACE_S: Final[float] = 0.5
+"""Seconds after a card appears during which its keys are ignored."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,24 +49,22 @@ class Answer:
 
     Attributes:
         key: The digit that picks it.
-        letter: The letter that picks it.
         label: What the card says.
         choice: The answer given to the policy.
         feedback: Whether the person is asked to say why.
     """
 
     key: str
-    letter: str
     label: str
     choice: ApprovalChoice
     feedback: bool = False
 
 
 ANSWERS: Final[tuple[Answer, ...]] = (
-    Answer("1", "a", "allow once", ApprovalChoice.ALLOW_ONCE),
-    Answer("2", "s", "allow for this session", ApprovalChoice.ALLOW_SESSION),
-    Answer("3", "d", "deny", ApprovalChoice.DENY),
-    Answer("4", "f", "deny and say why", ApprovalChoice.DENY, feedback=True),
+    Answer("1", "allow once", ApprovalChoice.ALLOW_ONCE),
+    Answer("2", "allow for this session", ApprovalChoice.ALLOW_SESSION),
+    Answer("3", "deny", ApprovalChoice.DENY),
+    Answer("4", "deny and say why", ApprovalChoice.DENY, feedback=True),
 )
 """The answers, in the order the card lists them."""
 
@@ -116,14 +121,21 @@ class ApprovalCard(Vertical, can_focus=True):
     ApprovalCard Input.-hidden { display: none; }
     """
 
-    def __init__(self, prompt: ApprovalPrompt) -> None:
-        """Create the card for ``prompt``; :attr:`answer` resolves with the choice."""
+    def __init__(self, prompt: ApprovalPrompt, *, grace_s: float = GRACE_S) -> None:
+        """Create the card for ``prompt``; :attr:`answer` resolves with the choice.
+
+        Args:
+            prompt: The request.
+            grace_s: Seconds after mounting during which keys are ignored.
+        """
         super().__init__(classes="approval")
         self.prompt: Final[ApprovalPrompt] = prompt
         self.answer: Final[asyncio.Future[ApprovalResponse]] = (
             asyncio.get_running_loop().create_future()
         )
-        self.selected: int = 0
+        self.chosen: int | None = None
+        self._grace_s: Final[float] = grace_s
+        self._shown_at: float = time.monotonic()
         self._head: Final[Static] = Static("", classes="approval-head")
         self._view: Final[Static] = Static("", classes="approval-body")
         self._answers: Final[Static] = Static("", classes="approval-answers")
@@ -146,7 +158,8 @@ class ApprovalCard(Vertical, can_focus=True):
         yield self._feedback
 
     def on_mount(self) -> None:
-        """Draw the card."""
+        """Draw the card and start its grace period."""
+        self._shown_at = time.monotonic()
         self.paint()
 
     def paint(self) -> None:
@@ -166,7 +179,7 @@ class ApprovalCard(Vertical, can_focus=True):
         self._view.update(action_view(prompt, palette))
         answers = Text()
         for index, answer in enumerate(ANSWERS):
-            chosen = index == self.selected
+            chosen = index == self.chosen
             answers.append(f"{GLYPH.prompt if chosen else ' '} ", style=palette.accent)
             answers.append(
                 f"{answer.key} {answer.label}",
@@ -176,7 +189,7 @@ class ApprovalCard(Vertical, can_focus=True):
                 answers.append(f"  ({_session_scope(prompt)})", style=palette.muted)
             answers.append("\n")
         answers.append(
-            "  ↑↓ choose  ·  Enter confirms  ·  1-4 or a/s/d/f  ·  Esc interrupts the turn",
+            "  press 1-4 to answer  ·  Esc interrupts the turn",
             style=palette.muted,
         )
         self._answers.update(answers)
@@ -187,7 +200,7 @@ class ApprovalCard(Vertical, can_focus=True):
         """Give answer ``index`` of :data:`ANSWERS` (or open the feedback line for it)."""
         if self.answer.done():
             return
-        self.selected = index
+        self.chosen = index
         answer = ANSWERS[index]
         if answer.feedback:
             self.paint()
@@ -206,30 +219,26 @@ class ApprovalCard(Vertical, can_focus=True):
         )
 
     def on_key(self, event: events.Key) -> None:
-        """Pick, move or confirm with the keyboard (the feedback line has its own keys)."""
+        """Answer with a digit; swallow every other key but Esc (see the module docstring)."""
         if self._feedback.has_focus:
             if event.key == "escape":
                 event.stop()
                 self._feedback.add_class("-hidden")
+                self.chosen = None
+                self.paint()
                 self.focus()
             return
         key = event.key
+        if key == "escape":
+            return  # the application interrupts the turn
+        event.stop()
+        event.prevent_default()
+        if time.monotonic() - self._shown_at < self._grace_s:
+            return
         for index, answer in enumerate(ANSWERS):
-            if key in (answer.key, answer.letter):
-                event.stop()
+            if key == answer.key:
                 self.choose(index)
                 return
-        if key in ("up", "k"):
-            event.stop()
-            self.selected = (self.selected - 1) % len(ANSWERS)
-            self.paint()
-        elif key in ("down", "j"):
-            event.stop()
-            self.selected = (self.selected + 1) % len(ANSWERS)
-            self.paint()
-        elif key == "enter":
-            event.stop()
-            self.choose(self.selected)
 
     @on(Input.Submitted)
     def _feedback_sent(self, event: Input.Submitted) -> None:
