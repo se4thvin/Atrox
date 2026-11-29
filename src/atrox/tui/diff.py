@@ -9,7 +9,6 @@ numbers, so the diff is between those two snippets: the lines that go, the lines
 that come, and the unchanged lines between them.
 """
 
-import difflib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -21,6 +20,7 @@ from rich.console import RenderableType
 from rich.syntax import Syntax
 from rich.text import Text
 
+from atrox.tui.exact import ExactText, diff_of, exact_lines, has_special, visible_parts
 from atrox.tui.text import clean
 from atrox.tui.theme import Palette
 
@@ -33,12 +33,13 @@ __all__ = [
     "diff_lines",
     "lexer_for",
     "payload_view",
+    "render_exact",
 ]
 
 EDIT_TOOLS: Final[frozenset[str]] = frozenset({"edit"})
 WRITE_TOOLS: Final[frozenset[str]] = frozenset({"write"})
 
-_MAX_LINE_CHARS: Final[int] = 2000
+_HIGHLIGHT_CHARS: Final[int] = 64_000
 _LEXERS: Final[Mapping[str, str]] = MappingProxyType(
     {
         ".py": "python",
@@ -94,17 +95,8 @@ def lexer_for(path: str) -> str:
 
 def diff_lines(old: str, new: str) -> list[str]:
     """Return the line diff of two snippets: each line prefixed ``-``, ``+`` or a space."""
-    old_lines, new_lines = clean(old).splitlines(), clean(new).splitlines()
-    lines: list[str] = []
-    for tag, a0, a1, b0, b1 in difflib.SequenceMatcher(
-        a=old_lines, b=new_lines, autojunk=False
-    ).get_opcodes():
-        if tag == "equal":
-            lines.extend(f" {line}" for line in old_lines[a0:a1])
-            continue
-        lines.extend(f"-{line}" for line in old_lines[a0:a1])
-        lines.extend(f"+{line}" for line in new_lines[b0:b1])
-    return lines
+    exact, _, _ = diff_of(clean(old), clean(new), max_lines=None, line_chars=None)
+    return [line.mark + line.text for line in exact.lines]
 
 
 def code_block(code: str, lexer: str, palette: Palette, *, line_numbers: bool = False) -> Syntax:
@@ -119,16 +111,49 @@ def code_block(code: str, lexer: str, palette: Palette, *, line_numbers: bool = 
     )
 
 
+def render_exact(exact: ExactText, lexer: str, palette: Palette) -> RenderableType:
+    """Draw a bounded text: highlighted when it is plain, marked up when it is not.
+
+    Lines with escapes (control or invisible characters) or cut short are drawn as
+    plain text, with the escapes in reverse video and a note on each cut line, so
+    nothing that differs from what will run can hide in the highlighting.
+    """
+    lines = exact.lines
+    special = any(line.cut or has_special(line.text) for line in lines)
+    size = sum(len(line.text) for line in lines)
+    numbered = bool(lines) and lines[0].number > 0
+    if not special and size <= _HIGHLIGHT_CHARS:
+        code = "\n".join(line.mark + line.text for line in lines)
+        return code_block(code, lexer, palette, line_numbers=numbered)
+    width = len(str(lines[-1].number)) if numbered else 0
+    colours = {"+": palette.success, "-": palette.error}
+    text = Text()
+    for index, line in enumerate(lines):
+        if index:
+            text.append("\n")
+        style = colours.get(line.mark, palette.foreground)
+        if numbered:
+            text.append(f"{line.number:>{width}} ", style=palette.muted)
+        text.append(line.mark, style=style)
+        for piece, escaped in visible_parts(line.text):
+            text.append(piece, style=f"bold reverse {palette.warning}" if escaped else style)
+        if line.cut:
+            text.append(f" … line cut: +{line.cut} chars", style=f"bold {palette.warning}")
+    return text
+
+
 def call_view(  # noqa: PLR0911 - one exit per kind of call and missing argument
     name: str, arguments: Mapping[str, Any] | None, palette: Palette, *, max_lines: int | None
 ) -> CallView | None:
     """Return the view of a file-changing call, or ``None`` if ``name`` is not one.
 
+    Bounded work whatever the size of the call: only the lines shown are prepared.
+
     Args:
         name: The tool name.
         arguments: The call's parsed arguments.
         palette: The theme's colours.
-        max_lines: Most lines to show; ``None`` shows everything (approvals).
+        max_lines: Most lines to show; ``None`` shows everything.
     """
     if not arguments:
         return None
@@ -140,23 +165,18 @@ def call_view(  # noqa: PLR0911 - one exit per kind of call and missing argument
         old, new = arguments.get("old_text"), arguments.get("new_text")
         if not isinstance(old, str) or not isinstance(new, str):
             return None
-        lines = diff_lines(old, new)
-        added = sum(1 for line in lines if line.startswith("+"))
-        removed = sum(1 for line in lines if line.startswith("-"))
-        shown, hidden = _limit(lines, max_lines)
+        exact, added, removed = diff_of(old, new, max_lines=max_lines)
         title = f"{shown_path}  +{added} -{removed}"
         if arguments.get("replace_all") is True:
             title += "  (every occurrence)"
-        return CallView(title, code_block("\n".join(shown), "diff", palette), hidden)
+        return CallView(title, render_exact(exact, "diff", palette), exact.hidden)
     if name in WRITE_TOOLS:
         content = arguments.get("content")
         if not isinstance(content, str):
             return None
-        lines = clean(content).splitlines()
-        shown, hidden = _limit(lines, max_lines)
-        title = f"{shown_path}  {len(lines)} line{'' if len(lines) == 1 else 's'}"
-        body = code_block("\n".join(shown), lexer_for(path), palette, line_numbers=True)
-        return CallView(title, body, hidden)
+        exact = exact_lines(content, max_lines=max_lines, numbered=True)
+        title = f"{shown_path}  {exact.total} line{'' if exact.total == 1 else 's'}"
+        return CallView(title, render_exact(exact, lexer_for(path), palette), exact.hidden)
     return None
 
 
@@ -167,10 +187,3 @@ def payload_view(arguments: Mapping[str, Any], palette: Palette) -> RenderableTy
     except (TypeError, ValueError):
         return Text(clean(str(dict(arguments))))
     return code_block(clean(text), "json", palette)
-
-
-def _limit(lines: list[str], max_lines: int | None) -> tuple[list[str], int]:
-    cut = [line[:_MAX_LINE_CHARS] for line in lines]
-    if max_lines is None or len(cut) <= max_lines:
-        return cut, 0
-    return cut[:max_lines], len(cut) - max_lines

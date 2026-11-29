@@ -26,17 +26,19 @@ from enum import Enum
 from typing import Any, Final
 
 from rich.console import Group, RenderableType
+from rich.markdown import Markdown as RichMarkdown
 from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
 from textual.containers import Vertical
 from textual.widgets import Markdown, Static
 
-from atrox.tui.diff import call_view
+from atrox.tui.diff import CallView, call_view
 from atrox.tui.text import clean, format_duration, format_tokens, summarize_arguments
 from atrox.tui.theme import GLYPH, Palette, palette_named
 
 __all__ = [
+    "ANSWER_CHARS",
     "EXPANDED_LINES",
     "LIVE_TAIL_LINES",
     "PREVIEW_LINES",
@@ -61,6 +63,9 @@ EXPANDED_LINES: Final[int] = 200
 
 LIVE_TAIL_LINES: Final[int] = 4
 """Lines of live output a running card shows."""
+
+ANSWER_CHARS: Final[int] = 200_000
+"""Characters of an answer a frozen block shows at most (the start of it)."""
 
 REASONING_CHARS: Final[int] = 20_000
 """Characters of reasoning an opened block shows at most (the end of it)."""
@@ -211,20 +216,56 @@ class AssistantBlock(Vertical):
     widget parses only from the last block on, and an unfinished construct (an open
     code fence, half a table) is drawn as far as it goes and corrected by the next
     update.
+
+    Once the answer is final, :meth:`freeze` swaps the Markdown widget (one child
+    widget per paragraph, list item and code block) for a single ``Static`` drawing
+    the same Markdown, so a long session does not keep thousands of widgets that
+    every layout pass has to visit. A frozen answer shows at most
+    :data:`ANSWER_CHARS` characters.
     """
 
-    def __init__(self) -> None:
-        """Create an empty answer."""
+    def __init__(self, frozen_text: str | None = None) -> None:
+        """Create an empty answer, or a frozen one showing ``frozen_text``."""
         super().__init__(classes="assistant")
         self._pending: list[str] = []
-        self._shown = ""
+        self._shown = clean(frozen_text).strip() if frozen_text is not None else ""
         # Links in model output are shown, not opened: a click must not start a
         # browser on an address the model chose.
-        self._markdown: Final[Markdown] = Markdown("", open_links=False)
+        self._markdown: Markdown | None = (
+            Markdown("", open_links=False) if frozen_text is None else None
+        )
+
+    @property
+    def frozen(self) -> bool:
+        """Whether the answer is final and drawn as one widget."""
+        return self._markdown is None
 
     def compose(self) -> ComposeResult:
-        """Yield the Markdown widget."""
-        yield self._markdown
+        """Yield the Markdown widget, or the frozen drawing."""
+        if self._markdown is not None:
+            yield self._markdown
+        else:
+            yield Static(self._frozen_view(), classes="answer")
+
+    def _frozen_view(self) -> RenderableType:
+        text = self._shown
+        if len(text) <= ANSWER_CHARS:
+            return RichMarkdown(text, hyperlinks=False)
+        more = len(text) - ANSWER_CHARS
+        return Group(
+            RichMarkdown(text[:ANSWER_CHARS], hyperlinks=False),
+            Text(f"… {more} more characters not shown (the session file has them)"),
+        )
+
+    async def freeze(self) -> None:
+        """Draw the final answer as one widget instead of a tree of Markdown widgets."""
+        markdown = self._markdown
+        if markdown is None or not self.is_mounted:
+            return
+        await self.flush()
+        self._markdown = None
+        await self.mount(Static(self._frozen_view(), classes="answer"))
+        await markdown.remove()
 
     @property
     def text(self) -> str:
@@ -252,13 +293,15 @@ class AssistantBlock(Vertical):
         chunk = "".join(self._pending)
         self._pending.clear()
         self._shown += chunk
-        await self._markdown.append(chunk)
+        if self._markdown is not None and self.is_mounted:
+            await self._markdown.append(chunk)
 
     async def replace(self, text: str) -> None:
         """Show ``text`` instead of what was streamed (the final response differs)."""
         self._pending.clear()
         self._shown = clean(text).strip()
-        await self._markdown.update(self._shown)
+        if self._markdown is not None and self.is_mounted:
+            await self._markdown.update(self._shown)
 
 
 # --- reasoning -------------------------------------------------------------------------
@@ -383,6 +426,7 @@ class ToolCard(Block):
         self.elapsed_s: int = 0
         self.dirty: bool = False
         self._tail: deque[str] = deque(maxlen=LIVE_TAIL_LINES)
+        self._views: dict[tuple[str, int], CallView | None] = {}
         self._partial = ""
 
     # --- state changes ------------------------------------------------------------------
@@ -456,7 +500,7 @@ class ToolCard(Block):
         parts: list[RenderableType] = [self._header(palette)]
         limit = EXPANDED_LINES if self.expanded else PREVIEW_LINES
         hidden = 0
-        view = call_view(self.tool_name, self.arguments, palette, max_lines=limit)
+        view = self._view(palette, limit)
         if view is not None and self.status is not ToolStatus.DENIED:
             parts.append(Text(f"  {view.title}", style=palette.muted))
             parts.append(view.body)
@@ -473,6 +517,12 @@ class ToolCard(Block):
         if footer:
             parts.append(Text(f"  {footer}", style=f"italic {palette.muted}"))
         return Group(*parts) if len(parts) > 1 else parts[0]
+
+    def _view(self, palette: Palette, limit: int) -> "CallView | None":
+        key = (palette.name, limit)
+        if key not in self._views:
+            self._views[key] = call_view(self.tool_name, self.arguments, palette, max_lines=limit)
+        return self._views[key]
 
     def _header(self, palette: Palette) -> Text:
         glyph, colour = {

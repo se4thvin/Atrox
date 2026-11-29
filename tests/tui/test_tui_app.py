@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from rich.console import Console
+from textual.widgets import Markdown
 from tui_fixtures import call, running
 
 from atrox.providers import TextDelta
@@ -159,7 +160,7 @@ async def test_allow_for_the_session_asks_only_once(tmp_path: Path) -> None:
     ) as ui:
         await ui.send("write two files")
         await ui.wait_for(lambda: bool(ui.app.approvals))
-        await ui.pilot.press("2")
+        await ui.pilot.press("2", "y")
         await ui.settle()
         assert ui.fakes.sandbox.text("b.py") == "b\n"
         assert len([n for n in ui.app.query(Notice) if "allowed" in str(n.text)]) == 1
@@ -314,24 +315,23 @@ async def test_an_approval_card_has_no_default_answer(tmp_path: Path) -> None:
         assert ui.fakes.sandbox.text("a.py") == "a\n"
 
 
-async def test_typing_is_kept_and_cannot_answer_by_accident(tmp_path: Path) -> None:
-    async with running(
-        tmp_path,
-        (Delay(0.2), *response(tool_calls=[call("write", path="a.py", content="a\n")])),
-        response("ok"),
-        grace_s=30.0,
-    ) as ui:
-        await ui.send("write")
-        await ui.type("fix issue 1")
-        await ui.wait_for(lambda: bool(ui.app.approvals))
-        (card,) = ui.app.approvals
-        assert card.has_focus
-        # Still typing when the card appeared: digits inside the grace period do nothing.
-        await ui.pilot.press("2", "1", "enter")
-        await ui.pilot.pause()
-        assert not card.answer.done()
-        assert ui.app.prompt.text == "fix issue 1"
-        card.deny_with("")
+async def test_finished_answers_are_frozen_into_one_widget(tmp_path: Path) -> None:
+    answer = "# Title\n\n- one\n- two\n\n```py\nx = 1\n```\n\nThe end."
+    async with running(tmp_path, response(answer), response(answer)) as ui:
+        for task in ("first", "second"):
+            await ui.send(task)
+            await ui.settle()
+        blocks = list(ui.app.query(AssistantBlock))
+        assert [block.frozen for block in blocks] == [True, True]
+        assert not list(ui.app.query(Markdown))
+        assert "The end." in ui.screen_text()
+
+
+async def test_clear_while_streaming_keeps_drawing(tmp_path: Path) -> None:
+    script = (TextDelta("one "), Delay(0.3), TextDelta("two"))
+    async with running(tmp_path, script) as ui:
+        await ui.send("talk")
+        await ui.wait_for(lambda: bool(list(ui.app.query(AssistantBlock))))
+        await ui.send("/clear")
         await ui.settle()
-        assert ui.app.prompt.has_focus
-        assert ui.app.prompt.text == "fix issue 1"
+        assert ui.app.render_errors == []

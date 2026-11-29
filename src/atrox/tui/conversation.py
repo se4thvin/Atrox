@@ -159,6 +159,8 @@ class EventView:
         self._compaction: Notice | None = None
         self._turn_started: datetime | None = None
         self._running: dict[str, datetime] = {}
+        # The answers of the running turn, frozen when it ends.
+        self._answers: list[AssistantBlock] = []
 
     # --- applying events ----------------------------------------------------------------
 
@@ -195,6 +197,7 @@ class EventView:
         elif isinstance(event, TurnEnded):
             self._end_step(ts)
             await self._turn_ended(event, ts)
+            await self._freeze_answers()
         elif isinstance(event, SteeringDelivered):
             if event.mode == "inject":
                 await self.conversation.add(UserBlock(event.text, tag="steered"))
@@ -262,6 +265,7 @@ class EventView:
         if isinstance(event, ModelTextDelta) and event.text:
             if self._assistant is None:
                 self._assistant = AssistantBlock()
+                self._answers.append(self._assistant)
                 await self.conversation.add(self._assistant)
             self._assistant.feed(event.text)
 
@@ -292,6 +296,7 @@ class EventView:
         if assistant is None:
             if text.strip():
                 self._assistant = AssistantBlock()
+                self._answers.append(self._assistant)
                 await self.conversation.add(self._assistant)
                 await self._assistant.replace(text)
         elif assistant.text.strip() != text.strip():
@@ -347,6 +352,11 @@ class EventView:
         else:
             await self._notice(f"turn ended: {reason}{detail} ({facts})", NoticeKind.ERROR)
 
+    async def _freeze_answers(self) -> None:
+        answers, self._answers = self._answers, []
+        for block in answers:
+            await block.freeze()
+
     async def _notice(self, text: str, kind: NoticeKind) -> None:
         await self.conversation.add(Notice(text, kind))
 
@@ -377,6 +387,15 @@ class EventView:
                 card.paint()
         self.conversation.follow()
 
+    def reset(self) -> None:
+        """Forget the blocks of the current step (after the conversation was cleared)."""
+        self._assistant = None
+        self._reasoning = None
+        self._compaction = None
+        self._answers = []
+        self.cards.clear()
+        self._running.clear()
+
     def set_expanded(self, expanded: bool) -> None:
         """Open or close every tool card and reasoning block on screen."""
         self.expand_tools = expanded
@@ -405,9 +424,6 @@ class EventView:
             elif isinstance(message, AssistantMessage):
                 blocks.extend(_replayed_assistant(message, results))
         await self.conversation.add(*blocks)
-        for block in blocks:
-            if isinstance(block, AssistantBlock):
-                await block.flush()
         self.conversation.scroll_end(animate=False, immediate=False)
 
 
@@ -416,9 +432,7 @@ def _replayed_assistant(
 ) -> list[Widget]:
     blocks: list[Widget] = []
     if message.text.strip():
-        block = AssistantBlock()
-        block.feed(message.text)
-        blocks.append(block)
+        blocks.append(AssistantBlock(frozen_text=message.text))
     for call in message.tool_calls:
         card = ToolCard(call.name, call.parsed)
         result = results.get(call.id)

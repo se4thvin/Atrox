@@ -65,7 +65,7 @@ Settings live in `~/.atrox/config.toml` and `<project>/.atrox/config.toml`, can 
 | Ctrl+O | open or close tool output and reasoning | same |
 | Ctrl+D | exit (the session is saved) | |
 
-Approvals appear as a card above the prompt showing exactly what will run (the command, the diff, the address or the payload): `1` allow once, `2` allow for the session, `3` deny, `4` deny and tell the agent why (there is no default answer: Enter does nothing on the card, and keys are ignored for half a second after it appears). `/help` lists the slash commands; `@path` completes files of the workspace. The status line shows the model, the context used (with the compaction mark), cache and speed figures, the sandbox and the permission mode, and a **GUARDRAILS OFF** badge whenever the master switch is off. `ATROX_TUI_THEME=light` (or `/theme`) picks the light theme; `NO_COLOR` is honoured.
+Approvals appear as a card above the prompt showing exactly what will run: the command with all its arguments, the diff, the address or the payload. Control and invisible characters are written out (`\x1b`, `<U+202E>`), and nothing is cut without saying so; `v` opens the whole action. Answer with `1` allow once, `2` then `y` allow for the session, `3` deny, `4` deny and tell the agent why. An answer key counts only after a short pause in typing; anything typed while the card is up goes to the prompt. `/help` lists the slash commands; `@path` completes files of the workspace. The status line shows the model, the context used (with the compaction mark), cache and speed figures, the sandbox and the permission mode, and a **GUARDRAILS OFF** badge whenever the master switch is off. `ATROX_TUI_THEME=light` (or `/theme`) picks the light theme; `NO_COLOR` is honoured.
 
 ## Docs
 

@@ -61,7 +61,7 @@ from atrox.events import (
     Subscription,
 )
 from atrox.safety import ApprovalPrompt, ApprovalResponse, PermissionMode
-from atrox.tui.approval import GRACE_S, ApprovalCard, describe_answer
+from atrox.tui.approval import QUIET_S, ApprovalCard, approval_body, describe_answer, full_text
 from atrox.tui.blocks import Banner, BannerFacts, Block, Notice, NoticeKind, UserBlock
 from atrox.tui.commands import COMMANDS, find_command, parse_command
 from atrox.tui.conversation import Conversation, EventView
@@ -74,6 +74,7 @@ from atrox.tui.state import BUSY_STATES, UiState, new_ui_machine
 from atrox.tui.statusbar import StatusBar
 from atrox.tui.text import display_path, format_tokens
 from atrox.tui.theme import DARK, LIGHT, choose_palette, palette_named, textual_theme
+from atrox.tui.viewer import TextViewer
 
 __all__ = ["FRAME_S", "TICK_S", "TUI_QUEUE_SIZE", "AtroxApp"]
 
@@ -132,7 +133,7 @@ class AtroxApp(App[int]):
         responder: TuiResponder,
         env: Mapping[str, str],
         frame_s: float = FRAME_S,
-        approval_grace_s: float = GRACE_S,
+        approval_quiet_s: float = QUIET_S,
     ) -> None:
         """Create the application.
 
@@ -141,14 +142,14 @@ class AtroxApp(App[int]):
             responder: The session's approval responder; the app attaches to it.
             env: The environment (theme choice).
             frame_s: Shortest time between two draws.
-            approval_grace_s: How long a new approval card ignores keys.
+            approval_quiet_s: Seconds without input before an approval key counts.
         """
         super().__init__()
         self.session: Final[Session] = session
         self.switch_to: SessionId | None = None
         self._responder: Final[TuiResponder] = responder
         self._frame_s: Final[float] = frame_s
-        self._approval_grace_s: Final[float] = approval_grace_s
+        self._approval_quiet_s: Final[float] = approval_quiet_s
         self.register_theme(textual_theme(DARK))
         self.register_theme(textual_theme(LIGHT))
         self.theme = choose_palette(env).name
@@ -393,8 +394,9 @@ class AtroxApp(App[int]):
 
     async def _ask(self, prompt: ApprovalPrompt) -> ApprovalResponse:
         """Show ``prompt`` as a card above the prompt and wait for the answer."""
-        card = ApprovalCard(prompt, grace_s=self._approval_grace_s)
-        had_focus = self.prompt.has_focus
+        # Bounded, but not free for a large action: prepared off the event loop.
+        body = await asyncio.to_thread(approval_body, prompt)
+        card = ApprovalCard(prompt, body, quiet_s=self._approval_quiet_s)
         await self.composer.mount(card, before=self.composer.queue_strip)
         self._approvals.append(card)
         card.focus()
@@ -403,10 +405,24 @@ class AtroxApp(App[int]):
         finally:
             self._approvals.remove(card)
             await card.remove()
-            if had_focus or self.focused is None:
-                self.prompt.focus()
+            self.prompt.focus()
         await self.say(f"{prompt.action.tool}: {describe_answer(response)}", NoticeKind.INFO)
         return response
+
+    def on_approval_card_typed(self, message: ApprovalCard.Typed) -> None:
+        """Typing that reached an approval card goes into the prompt, not lost."""
+        prompt = self.prompt
+        if message.key == "backspace":
+            prompt.action_delete_left()
+        elif message.key == "delete":
+            prompt.action_delete_right()
+        elif message.text:
+            prompt.insert(message.text)
+
+    async def on_approval_card_view_all(self, message: ApprovalCard.ViewAll) -> None:
+        """Open the whole action in a viewer (prepared off the event loop)."""
+        lines = await asyncio.to_thread(full_text, message.prompt)
+        await self.push_screen(TextViewer(f"{message.prompt.action.tool}: the whole action", lines))
 
     # --- input --------------------------------------------------------------------------
 
@@ -490,6 +506,7 @@ class AtroxApp(App[int]):
             await self.leave()
         elif name == "clear":
             await self.conversation.clear()
+            self.view.reset()
         elif name == "mode":
             await self._mode(argument)
         elif name == "guardrails":
