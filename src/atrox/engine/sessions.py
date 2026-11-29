@@ -12,7 +12,10 @@ process: the frozen prompt prefix, every message, and a few facts per turn.
   ``AGENTS.md`` or the memory index changed on disk in the meantime.
 * ``message``: one message of the history with its index (0, 1, 2, ...).
 * ``turn``: written when a turn ends: its id, why it ended, the loop state, steps,
-  token counts and the event sequence number the next event will get.
+  token counts and the event sequence number the next event will get; and, if
+  the session has one, its ``goal`` (what the session is working on, as the
+  memory layer keeps it), so a resumed session knows it without being told.
+  A fork carries the goal in its ``session`` line. Both fields are optional.
 * ``compaction``: the history was compacted (``atrox.engine.compaction``): the
   complete new history. It replaces every message before it, and the messages
   after it are numbered on from its length.
@@ -125,6 +128,8 @@ class SessionHeader:
             it as a subagent.
         parent_relation: ``"fork"`` or ``"subagent"``; ``None`` without a parent.
         forked_at_message: For a fork: how many messages were copied.
+        goal: The goal the session starts with (a fork inherits its parent's);
+            ``None`` if it has none yet.
     """
 
     session_id: SessionId
@@ -136,6 +141,7 @@ class SessionHeader:
     parent_session_id: SessionId | None = None
     parent_relation: str | None = None
     forked_at_message: int | None = None
+    goal: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +157,7 @@ class TurnRecord:
         input_tokens: Prompt tokens used, summed over the requests.
         output_tokens: Output tokens used, summed over the requests.
         next_seq: Sequence number of the next event of the session.
+        goal: The session's goal when the turn ended; ``None`` if it has none.
     """
 
     turn_id: TurnId
@@ -161,6 +168,7 @@ class TurnRecord:
     input_tokens: int
     output_tokens: int
     next_seq: int
+    goal: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,6 +189,14 @@ class StoredSession:
     turns: tuple[TurnRecord, ...] = ()
     torn: bool = False
     next_seq: int = 1
+
+    @property
+    def goal(self) -> str | None:
+        """The session's goal: the one of its last turn that recorded one, else the header's."""
+        for turn in reversed(self.turns):
+            if turn.goal is not None:
+                return turn.goal
+        return self.header.goal
 
 
 class SessionLog:
@@ -228,8 +244,10 @@ class SessionLog:
             SessionError: If the log is closed.
             OSError: If the file cannot be written.
         """
+        record: dict[str, Any] = {} if turn.goal is None else {"goal": turn.goal}
         self._write(
             {
+                **record,
                 "record": "turn",
                 "turn_id": turn.turn_id,
                 "reason": turn.reason,
@@ -381,6 +399,22 @@ class SessionStore:
             raise SessionError(f"session {session_id} does not exist") from None
         return _parse(data, path.name)
 
+    def header(self, session_id: SessionId) -> SessionHeader:
+        """Read only the header of a session (its first line).
+
+        Cheap whatever the length of the session; for listings.
+
+        Raises:
+            SessionError: If the session does not exist or its header is damaged.
+        """
+        path = self.path(session_id)
+        try:
+            with path.open("rb") as handle:
+                first = handle.readline()
+        except FileNotFoundError:
+            raise SessionError(f"session {session_id} does not exist") from None
+        return _parse(first, path.name).header
+
     def resume(self, session_id: SessionId) -> tuple[StoredSession, SessionLog]:
         """Read a session and open it for appending.
 
@@ -446,6 +480,7 @@ class SessionStore:
             parent_session_id=source,
             parent_relation="fork",
             forked_at_message=count,
+            goal=original.goal,
         )
         messages = original.messages[:count]
         lines = [_header_line(header)]
@@ -489,6 +524,7 @@ def _header_line(header: SessionHeader) -> bytes:
             "parent_session_id": header.parent_session_id,
             "parent_relation": header.parent_relation,
             "forked_at_message": header.forked_at_message,
+            **({} if header.goal is None else {"goal": header.goal}),
             "system": header.prefix.system.model_dump(mode="json"),
             "tools": [spec.model_dump(mode="json") for spec in header.prefix.tools],
         }
@@ -569,6 +605,7 @@ def _read_header(record: dict[str, Any]) -> SessionHeader:
         ),
         parent_relation=_optional_text(record, "parent_relation"),
         forked_at_message=_optional_int(record, "forked_at_message"),
+        goal=_optional_text(record, "goal"),
     )
 
 
@@ -582,6 +619,7 @@ def _read_turn(record: dict[str, Any]) -> TurnRecord:
         input_tokens=_int(record, "input_tokens"),
         output_tokens=_int(record, "output_tokens"),
         next_seq=_int(record, "next_seq"),
+        goal=_optional_text(record, "goal"),
     )
 
 

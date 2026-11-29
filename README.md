@@ -13,6 +13,35 @@ A local-first agent harness for the terminal. ATROX drives a model on your own G
 - **Safety in code, not in the model.** Deterministic permission engine, sandboxed execution, snapshots and undo, audit log — and a single switch to turn guardrails off when you want full autonomy.
 - **Goals.** Hand ATROX a long-horizon objective; it works across sessions, sleeps while jobs run, and finishes only when a verifier passes.
 
+## Try it
+
+Needs [uv](https://docs.astral.sh/uv/), Docker, and a model server that speaks the OpenAI Chat Completions API. The default is LM Studio on `http://localhost:1234/v1`.
+
+```bash
+uv sync
+uv run atrox doctor          # checks Docker, the sandbox image, the model server, the GPU, disk space
+uv run atrox -p "create hello.py that prints hello, run it, and tell me the output"
+```
+
+The first run builds the sandbox image (a few minutes, once). `-p` runs one task to completion without a UI:
+
+```bash
+atrox -p "fix the failing test" --format text     # a transcript for people (the default on a terminal)
+atrox -p "fix the failing test" > run.jsonl       # the event stream as JSONL (the default when piped)
+atrox --continue -p "now add a test for it"       # carry on with this directory's last session
+atrox --resume <session> [-p "..."]               # continue any stored session
+atrox sessions list | show <id> | fork <id>       # stored sessions (~/.atrox/sessions)
+atrox config show --sources                       # the effective configuration and where each value comes from
+atrox sandbox up | down | status | shell          # the per-project sandbox container
+atrox trust [DIR] | --list | --revoke [DIR]       # trust a project's .atrox/config.toml
+```
+
+Useful options: `--model`, `--base-url`, `--provider chat_completions|anthropic`, `--sandbox docker|host`, `--workspace DIR`, `--max-steps N`, and `--no-guardrails`. Exit codes of `-p`: `0` done, `1` failed, `2` usage or startup error, `3` stopped at a limit (resumable), `130` interrupted. Ctrl+C once stops the turn cleanly; twice quits. Either way the session can be resumed.
+
+Settings live in `~/.atrox/config.toml` and `<project>/.atrox/config.toml`, can be overridden with `ATROX_<SECTION>__<KEY>` environment variables, and then by flags. A project file is not trusted by default: settings that could weaken safety or redirect traffic are ignored (and reported) until you run `atrox trust` in the project (remembered under `~/.atrox/trust`, and asked for again when the file changes) or pass `--trust-project` for a single run. ATROX never trusts a project on its own. The events of `--format jsonl` are documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+The interactive terminal UI is not there yet.
+
 ## Docs
 
 - [Design](docs/DESIGN.md) · [Architecture](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md)

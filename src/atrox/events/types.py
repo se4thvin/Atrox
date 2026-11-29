@@ -255,6 +255,10 @@ class ModelRequestStarted(Event):
         model: Name of the model called.
         message_count: Number of messages sent.
         tool_count: Number of tool definitions sent.
+        purpose: What the request is for: ``"turn"`` (a step of the agent loop) or
+            ``"handoff"`` (the harness asks the model for the ``progress.md``
+            update before a compaction or at session end; the answer is not part
+            of the history, and ``step`` is the step the request follows).
     """
 
     type: Literal["model.request_started"] = "model.request_started"
@@ -264,6 +268,7 @@ class ModelRequestStarted(Event):
     model: str
     message_count: StrictInt = Field(ge=0)
     tool_count: StrictInt = Field(ge=0)
+    purpose: str = "turn"
 
 
 class ModelTextDelta(Event):
@@ -470,6 +475,7 @@ class ModelResponseComplete(Event):
             the order the model produced them.
         usage: Token counts, including tokens served from the prompt cache.
         timings: Durations of the request.
+        purpose: What the request was for, as in ``model.request_started``.
     """
 
     type: Literal["model.response_complete"] = "model.response_complete"
@@ -479,6 +485,7 @@ class ModelResponseComplete(Event):
     content: tuple[ContentPart, ...] = ()
     usage: Usage
     timings: ModelTimings
+    purpose: str = "turn"
 
     @property
     def message(self) -> AssistantMessage:

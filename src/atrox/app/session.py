@@ -1,0 +1,1098 @@
+"""The composition root: builds one fully wired session from configuration.
+
+This is the only place where concrete implementations of cross-layer dependencies
+are constructed (``docs/ARCHITECTURE.md`` section 2, rule 5). Everything below
+receives them through constructors typed as protocols.
+
+Usage::
+
+    loaded = load_config(project_dir=workspace)
+    session = build_session(loaded.config, workspace=workspace, ignored=loaded.ignored)
+    async with session:                       # start(); close() on the way out
+        events = session.subscribe(name="front end")
+        result = await session.run("fix the failing test")
+
+What :meth:`Session.start` wires, in this order:
+
+1. the **model server**: it is asked for its models first (no generation request),
+   so a server that is not running is reported with advice instead of a stack
+   trace, the model id is known even when the configuration names none (which is
+   what selects the model profile), and a context window larger than the one the
+   model is loaded with is lowered to it;
+2. the **sandbox backend**: Docker is checked before anything is created;
+3. the **stored session** (when resuming), the **event bus** continuing its ``seq``,
+   and the **tracer** under ``<home>/traces``;
+4. the sandbox container (``compose up`` from the packaged ``sandbox/`` files; its
+   state changes are published as ``state.changed`` events of the machine
+   ``sandbox``);
+5. the **extensions** (see below);
+6. the tool registry with ``ToolLimits`` from ``[tools]``, the output pipeline with
+   its spill sink in the workspace, the frozen prompt prefix, the session file
+   under ``<home>/sessions`` and the :class:`~atrox.engine.Agent`.
+
+If any step fails, everything opened so far is closed again and the error is
+raised; nothing is left half-open. :meth:`Session.close` undoes it all in reverse
+order. The sandbox container is left running on purpose: it belongs to the
+workspace, not to the session, and its background jobs outlive a session
+(``atrox sandbox down`` removes it).
+
+Sequence numbers after a crash
+------------------------------
+
+A resumed session's bus continues the session's ``seq``. The session file records
+the next number at every turn end and on a clean close; after a crash the events of
+the unfinished turn may already be in the trace with higher numbers. So the bus
+starts at the higher of the stored number and the trace's last ``seq`` plus one.
+
+Startup notices
+---------------
+
+Things the user should know that are found while wiring (a setting ignored because
+the project is not trusted, guardrails off, the host backend, a context window that
+had to be lowered) are :class:`Notice` values. No subscriber can exist before
+``start`` returns, so they are published as ``warning`` events at the beginning of
+the first turn, where every subscriber (and the trace) sees them. They are also
+available at once as :attr:`Session.notices`.
+
+The few events that are published while the session starts (the sandbox
+container's ``state.changed``) reach the trace only: they take their ``seq``
+numbers before a front end can subscribe, so the first event a front end sees may
+have a ``seq`` above the one a new session starts with.
+
+Extensions
+----------
+
+Later layers plug in without this module importing them: an :data:`Extension` is an
+async function that receives the :class:`SessionParts` built so far (provider,
+backend, bus, configuration ...) and returns a :class:`Contribution`: tools to
+append to the registry, a compactor, an approval gate, the ``AGENTS.md`` and memory
+slots of the prompt prefix, and a function to call on close. That is the hook for
+MCP servers and skills (tools), compaction (it needs the provider), the policy
+engine (approval gate) and memory (prompt slots).
+
+The session's own lifecycle is a state machine (:class:`SessionState`).
+"""
+
+import asyncio
+import contextlib
+import json
+import os
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from types import MappingProxyType, TracebackType
+from typing import Any, Final
+
+from atrox.app.paths import AppPaths, workspace_key
+from atrox.app.sandboxctl import check_docker, image_exists
+from atrox.context import DEFAULT_SPILL_DIR, FileOutputSink, OutputPipeline, OutputSink
+from atrox.core import (
+    AtroxConfig,
+    AtroxError,
+    Clock,
+    ConfigError,
+    ContextConfig,
+    IdGenerator,
+    IgnoredSetting,
+    IllegalTransition,
+    Message,
+    ProviderConfig,
+    ProviderError,
+    ProviderUnavailable,
+    SandboxConfig,
+    SandboxError,
+    SessionId,
+    StateMachine,
+    SystemClock,
+)
+from atrox.engine import (
+    DEFAULT_SYSTEM_PROMPT,
+    LOOP_MACHINE_NAME,
+    Agent,
+    AgentDeps,
+    ApprovalGate,
+    Compactor,
+    LoopState,
+    PromptSlot,
+    SessionHeader,
+    SessionLog,
+    SessionStore,
+    StoredSession,
+    TurnResult,
+    build_prefix,
+)
+from atrox.events import ErrorEvent, EventBus, Subscription, WarningEvent, format_ts
+from atrox.providers import ModelProfile, Provider, build_provider
+from atrox.providers.health import ServerProbe, probe_server, start_hint
+from atrox.sandbox import (
+    AsyncioProcessRunner,
+    DockerBackend,
+    ExecBackend,
+    HostBackend,
+    ProcessRunner,
+)
+from atrox.tools import Tool, ToolContext, ToolLimits, ToolRegistry, default_registry
+from atrox.tracing import Tracer, read_trace
+
+__all__ = [
+    "SESSION_MACHINE_NAME",
+    "SESSION_TRANSITIONS",
+    "TRACER_QUEUE_SIZE",
+    "Contribution",
+    "Extension",
+    "Notice",
+    "Session",
+    "SessionParts",
+    "SessionState",
+    "Wiring",
+    "build_session",
+    "resume_seq",
+]
+
+SESSION_MACHINE_NAME: Final[str] = "session"
+TRACER_QUEUE_SIZE: Final[int] = 8192
+"""Queue of the tracer's subscription: large, so stream deltas are never merged."""
+
+_TAIL_BYTES: Final[int] = 256 * 1024
+_NEWLINE: Final[bytes] = b"\n"
+_LIMIT_REASONS: Final[frozenset[str]] = frozenset({"step_limit", "token_limit", "time_limit"})
+
+StatusCallback = Callable[[str], None]
+"""Receives one-line progress messages while a session starts."""
+
+
+class SessionState(Enum):
+    """Where a :class:`Session` is in its life."""
+
+    NEW = "new"
+    STARTING = "starting"
+    READY = "ready"
+    CLOSING = "closing"
+    CLOSED = "closed"
+    FAILED = "failed"
+
+
+SESSION_TRANSITIONS: Final[Mapping[SessionState, frozenset[SessionState]]] = MappingProxyType(
+    {
+        SessionState.NEW: frozenset({SessionState.STARTING, SessionState.CLOSED}),
+        SessionState.STARTING: frozenset({SessionState.READY, SessionState.FAILED}),
+        SessionState.READY: frozenset({SessionState.CLOSING}),
+        SessionState.CLOSING: frozenset({SessionState.CLOSED}),
+        SessionState.FAILED: frozenset({SessionState.CLOSED}),
+        SessionState.CLOSED: frozenset(),
+    }
+)
+"""Legal moves: ``start`` goes NEW -> STARTING -> READY (or FAILED, after which
+everything has been closed again); ``close`` goes READY -> CLOSING -> CLOSED, and
+straight to CLOSED from NEW or FAILED."""
+
+
+@dataclass(frozen=True, slots=True)
+class Notice:
+    """Something found while wiring that the user should be told.
+
+    Published as a ``warning`` event with the same fields.
+
+    Attributes:
+        code: Stable machine-readable code, e.g. ``guardrails.off``.
+        message: The text to show.
+        details: Extra JSON data.
+    """
+
+    code: str
+    message: str
+    details: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class SessionParts:
+    """What is already built when the extensions are asked for their contribution.
+
+    Attributes:
+        config: The configuration, with the model id and context window resolved.
+        workspace: The project directory on this machine.
+        paths: Where ATROX keeps its own files.
+        session_id: Id of the session being started.
+        provider: The model client.
+        profile: The model profile, if the provider has one.
+        backend: The execution backend; its container is running.
+        bus: The session's event bus.
+        clock: The time source.
+        ids: The id generator.
+    """
+
+    config: AtroxConfig
+    workspace: Path
+    paths: AppPaths
+    session_id: SessionId
+    provider: Provider
+    profile: ModelProfile | None
+    backend: ExecBackend
+    bus: EventBus
+    clock: Clock
+    ids: IdGenerator
+
+
+@dataclass(frozen=True, slots=True)
+class Contribution:
+    """What an extension adds to a session.
+
+    Attributes:
+        tools: Tools appended to the registry after the built-in ones, in order.
+        compactor: Shrinks a history that no longer fits.
+        approval: Decides whether tool calls may run. Not used while guardrails are
+            off.
+        agents_md: Provider of the project instructions in the prompt prefix.
+        memory_index: Provider of the memory index in the prompt prefix.
+        close: Awaited when the session closes (extensions close in reverse order).
+    """
+
+    tools: tuple[Tool, ...] = ()
+    compactor: Compactor | None = None
+    approval: ApprovalGate | None = None
+    agents_md: PromptSlot | None = None
+    memory_index: PromptSlot | None = None
+    close: Callable[[], Awaitable[None]] | None = None
+
+
+Extension = Callable[[SessionParts], Awaitable[Contribution]]
+"""An async function that builds one extension's :class:`Contribution`."""
+
+ServerProber = Callable[[ProviderConfig], Awaitable[ServerProbe]]
+"""Asks a model server for its models (``atrox.providers.health.probe_server``)."""
+
+
+@dataclass(frozen=True, slots=True)
+class Wiring:
+    """Replacements for what :func:`build_session` would construct itself.
+
+    For tests (``ScriptedProvider``, ``FakeBackend``, a fake clock) and for programs
+    that embed ATROX. Everything left ``None`` is built from the configuration.
+
+    Attributes:
+        provider: The model client to use. With one given, the model server is not
+            probed and the session owns the client (it is closed with the session).
+        backend: The execution backend to use. With one given, Docker is neither
+            checked nor started.
+        clock: The time source.
+        ids: The id generator.
+        runner: Runs the ``docker`` commands of the checks and of the backend.
+        prober: Asks the model server for its models.
+        sink: Where raw tool output is spilled.
+        system_prompt: The base system prompt of a new session.
+    """
+
+    provider: Provider | None = None
+    backend: ExecBackend | None = None
+    clock: Clock | None = None
+    ids: IdGenerator | None = None
+    runner: ProcessRunner | None = None
+    prober: ServerProber | None = None
+    sink: OutputSink | None = None
+    system_prompt: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Live:
+    """Everything a started session holds."""
+
+    agent: Agent
+    bus: EventBus
+    stack: AsyncExitStack
+    model: str
+    profile: ModelProfile | None
+    context: ContextConfig
+    backend: ExecBackend
+    trace_path: Path | None
+    session_path: Path
+    resumed: bool
+
+
+@dataclass(slots=True)
+class _Slots:
+    """The single-valued contributions, merged over all extensions."""
+
+    tools: list[Tool] = field(default_factory=list)
+    compactor: Compactor | None = None
+    approval: ApprovalGate | None = None
+    agents_md: PromptSlot | None = None
+    memory_index: PromptSlot | None = None
+
+
+class Session:
+    """One wired session: provider, sandbox, tools, bus, tracer, store and agent.
+
+    Create it with :func:`build_session`, then ``await start()`` (or use it as an
+    async context manager), subscribe a front end, and call :meth:`run`.
+
+    One task drives the session (``start``, ``run``, ``close``); :meth:`interrupt`,
+    :meth:`inject` and :meth:`queue` may be called from other tasks of the same
+    event loop.
+
+    Attributes:
+        workspace: The project directory on this machine.
+        paths: Where ATROX keeps its own files.
+    """
+
+    def __init__(  # noqa: PLR0913 - the composition root takes everything once
+        self,
+        config: AtroxConfig,
+        *,
+        workspace: Path,
+        resume: SessionId | None,
+        ignored: Sequence[IgnoredSetting],
+        env: Mapping[str, str],
+        extensions: Sequence[Extension],
+        wiring: Wiring,
+    ) -> None:
+        """Remember what to build. Use :func:`build_session` instead."""
+        self.workspace: Final[Path] = workspace
+        self.paths: Final[AppPaths] = AppPaths.from_config(config)
+        self._config: Final[AtroxConfig] = config
+        self._resume: Final[SessionId | None] = resume
+        self._ignored: Final[tuple[IgnoredSetting, ...]] = tuple(ignored)
+        self._env: Final[Mapping[str, str]] = env
+        self._extensions: Final[tuple[Extension, ...]] = tuple(extensions)
+        self._wiring: Final[Wiring] = wiring
+        self._clock: Final[Clock] = wiring.clock if wiring.clock is not None else SystemClock()
+        self._ids: Final[IdGenerator] = wiring.ids if wiring.ids is not None else IdGenerator()
+        self._machine: Final[StateMachine[SessionState]] = StateMachine(
+            SessionState.NEW, SESSION_TRANSITIONS, name=SESSION_MACHINE_NAME
+        )
+        self._turn_lock: Final[asyncio.Lock] = asyncio.Lock()
+        self._notices: list[Notice] = []
+        self._unpublished: list[Notice] = []
+        self._live: _Live | None = None
+        self._last: TurnResult | None = None
+        # How the latest turn ended if it did not return a result: cancelled
+        # ("interrupted") or raised ("error"). None after a turn that returned.
+        self._abandoned: str | None = None
+        self._trace_error: str | None = None
+
+    # --- inspection -------------------------------------------------------------------
+
+    @property
+    def state(self) -> SessionState:
+        """The current lifecycle state."""
+        return self._machine.state
+
+    @property
+    def machine(self) -> StateMachine[SessionState]:
+        """The lifecycle state machine (for observers and transition tests)."""
+        return self._machine
+
+    @property
+    def config(self) -> AtroxConfig:
+        """The configuration the session was built from."""
+        return self._config
+
+    @property
+    def notices(self) -> tuple[Notice, ...]:
+        """Everything found while wiring that the user should be told, in order."""
+        return tuple(self._notices)
+
+    @property
+    def session_id(self) -> SessionId:
+        """Id of the session. Available once started."""
+        return self._started().agent.session_id
+
+    @property
+    def model(self) -> str:
+        """The model id requests are made with. Available once started."""
+        return self._started().model
+
+    @property
+    def profile(self) -> ModelProfile | None:
+        """The model profile in use, if the provider has one. Available once started."""
+        return self._started().profile
+
+    @property
+    def context(self) -> ContextConfig:
+        """The context budget in effect (the window may have been lowered)."""
+        return self._started().context
+
+    @property
+    def backend(self) -> ExecBackend:
+        """The execution backend. Available once started."""
+        return self._started().backend
+
+    @property
+    def agent(self) -> Agent:
+        """The agent loop, for front ends that need more than this class offers."""
+        return self._started().agent
+
+    @property
+    def history(self) -> tuple[Message, ...]:
+        """The conversation so far, without the system message."""
+        return self._started().agent.history
+
+    @property
+    def resumed(self) -> bool:
+        """Whether this run continues a stored session."""
+        return self._started().resumed
+
+    @property
+    def session_path(self) -> Path:
+        """The session file. Available once started."""
+        return self._started().session_path
+
+    @property
+    def trace_path(self) -> Path | None:
+        """The event trace of this session, or ``None`` if tracing is off."""
+        return self._started().trace_path
+
+    @property
+    def trace_error(self) -> str | None:
+        """Why the tracer stopped early, if it did."""
+        return self._trace_error
+
+    @property
+    def last_result(self) -> TurnResult | None:
+        """How the most recent turn ended, if one has run."""
+        return self._last
+
+    # --- lifecycle --------------------------------------------------------------------
+
+    async def start(self, on_status: StatusCallback | None = None) -> None:
+        """Wire everything; see the module docstring for the order.
+
+        Args:
+            on_status: Called with a one-line message before each slow step (asking
+                the model server, starting the sandbox), for front ends that show
+                progress. No event can be subscribed to before this returns.
+
+        Raises:
+            IllegalTransition: If the session was started or closed before.
+            ConfigError: If the workspace does not exist or the configuration cannot
+                be used (unknown profile, missing API key ...).
+            ProviderError: If the model server cannot be reached or has no model;
+                the message says how to start it.
+            SandboxError: If Docker is missing or the sandbox cannot be started;
+                the message says what to do.
+            SessionError: If the session to resume does not exist or is damaged.
+            FileLockedError: If another process has the session open.
+        """
+        self._machine.transition(SessionState.STARTING, reason="start")
+        stack = AsyncExitStack()
+        try:
+            live = await self._wire(stack, on_status if on_status is not None else _silent)
+        except BaseException as exc:
+            # Includes cancellation: an interrupted start is a failed start.
+            self._machine.transition(SessionState.FAILED, reason=type(exc).__name__)
+            await stack.aclose()
+            raise
+        self._live = live
+        self._machine.transition(SessionState.READY, reason="started")
+
+    async def close(self, reason: str | None = None, detail: str | None = None) -> None:
+        """End the session and release everything it holds. Idempotent.
+
+        A running turn is interrupted first and allowed to finish its clean-up, so
+        the stored session stays valid and can be resumed.
+
+        Args:
+            reason: The ``session.ended`` reason. By default it follows the last
+                turn: ``completed``, ``interrupted``, ``limit`` or ``error``; a
+                turn that was cancelled counts as ``interrupted`` and one that
+                raised as ``error``.
+            detail: Optional human-readable detail for ``session.ended``.
+
+        Raises:
+            IllegalTransition: If the session is still starting (cancel the task
+                that awaits ``start`` instead).
+        """
+        state = self._machine.state
+        if state in (SessionState.CLOSED, SessionState.CLOSING):
+            return
+        live = self._live
+        if live is None:
+            self._machine.transition(SessionState.CLOSED, reason="never started")
+            return
+        self._machine.transition(SessionState.CLOSING, reason="close")
+        try:
+            live.agent.interrupt("the session is closing")
+            async with self._turn_lock:
+                live.agent.close(reason if reason is not None else self._end_reason(), detail)
+        finally:
+            try:
+                await live.stack.aclose()
+            finally:
+                self._machine.transition(SessionState.CLOSED, reason="closed")
+
+    async def __aenter__(self) -> "Session":
+        """Start the session and return it."""
+        await self.start()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Close the session; an exception leaving the block ends it with ``error``."""
+        failed = exc is not None and not isinstance(exc, asyncio.CancelledError)
+        await self.close("error" if failed else None, str(exc) if failed else None)
+
+    # --- running ----------------------------------------------------------------------
+
+    def subscribe(self, *, name: str = "subscriber", maxsize: int | None = None) -> Subscription:
+        """Add a subscriber to the session's events; see ``EventBus.subscribe``.
+
+        Subscribe before the first turn to receive the startup notices and
+        ``session.started``.
+        """
+        return self._started().bus.subscribe(name=name, maxsize=maxsize)
+
+    async def run(self, text: str) -> TurnResult:
+        """Run one turn for the user message ``text`` and return how it ended.
+
+        Raises:
+            IllegalTransition: If the session is not started, or a turn is running.
+            asyncio.CancelledError: If the calling task is cancelled; the turn has
+                then ended as ``interrupted`` and the session can be resumed.
+        """
+        live = self._ready()
+        async with self._turn(live):
+            self._last = await live.agent.run_turn(text)
+        return self._last
+
+    async def resume_turn(self) -> TurnResult:
+        """Carry on without a new user message, after an interrupted turn.
+
+        Raises:
+            IllegalTransition: If the session is not started, or a turn is running.
+            asyncio.CancelledError: As for :meth:`run`.
+        """
+        live = self._ready()
+        async with self._turn(live):
+            self._last = await live.agent.resume_turn()
+        return self._last
+
+    def interrupt(self, reason: str | None = None) -> bool:
+        """Stop the running turn cleanly; it ends as ``interrupted``.
+
+        Returns:
+            ``True`` if a turn was running, ``False`` if there was nothing to stop.
+        """
+        live = self._live
+        if live is None or self._machine.state is not SessionState.READY:
+            return False
+        return live.agent.interrupt(reason)
+
+    def inject(self, text: str) -> None:
+        """Hand the agent a message to read at its next safe point."""
+        self._ready().agent.inject(text)
+
+    def queue(self, text: str) -> None:
+        """Hold a message until the current turn is over."""
+        self._ready().agent.queue(text)
+
+    # --- wiring -----------------------------------------------------------------------
+
+    async def _wire(self, stack: AsyncExitStack, status: StatusCallback) -> _Live:
+        config, wiring, clock = self._config, self._wiring, self._clock
+        workspace = self.workspace
+        if not workspace.is_dir():
+            raise ConfigError(f"workspace directory does not exist: {workspace}")
+        self._note_configuration()
+
+        # 1. The model server.
+        provider, provider_config, context = await self._open_provider(status)
+        stack.push_async_callback(provider.close)
+        profile = _profile_of(provider)
+        model = provider_config.model or "unknown"
+        config = config.model_copy(update={"provider": provider_config, "context": context})
+
+        # 2. The sandbox backend (checked, not started yet).
+        runner = wiring.runner if wiring.runner is not None else AsyncioProcessRunner(self._clock)
+        sandbox = config.sandbox.model_copy(update={"workspace": workspace})
+        backend = await self._open_backend(sandbox, runner)
+
+        # 3. The stored session, the bus and the tracer.
+        store = SessionStore(self.paths.sessions)
+        stored: StoredSession | None = None
+        log: SessionLog | None = None
+        first_seq = 1
+        if self._resume is not None:
+            stored, log = store.resume(self._resume)
+            stack.callback(log.close)
+            first_seq = resume_seq(stored.next_seq, self.paths.traces / f"{self._resume}.jsonl")
+            self._note_resumed(stored, model)
+        session_id = stored.header.session_id if stored is not None else self._ids.session_id()
+        bus = EventBus(session_id, clock, first_seq=first_seq)
+        trace_path = await self._open_tracer(stack, bus, session_id)
+
+        # 4. The sandbox container.
+        if isinstance(backend, DockerBackend):
+            backend.subscribe(bus.state_observer("sandbox"))
+            await self._start_container(backend, sandbox, runner, status)
+
+        # 5. Extensions.
+        parts = SessionParts(
+            config=config,
+            workspace=workspace,
+            paths=self.paths,
+            session_id=session_id,
+            provider=provider,
+            profile=profile,
+            backend=backend,
+            bus=bus,
+            clock=clock,
+            ids=self._ids,
+        )
+        slots = await self._load_extensions(stack, parts)
+
+        # 6. Tools, pipeline, prompt prefix, session file, agent.
+        registry: ToolRegistry = default_registry()
+        if slots.tools:
+            registry = registry.extended(slots.tools)
+        sink = (
+            wiring.sink
+            if wiring.sink is not None
+            else FileOutputSink(
+                workspace, shown_directory=f"{backend.workspace_root}/{DEFAULT_SPILL_DIR}"
+            )
+        )
+        deps = AgentDeps(
+            provider=provider,
+            registry=registry,
+            tool_context=ToolContext(
+                backend=backend,
+                clock=clock,
+                limits=ToolLimits(**config.tools.model_dump()),
+                workspace_root=backend.workspace_root,
+            ),
+            pipeline=OutputPipeline(context, sink),
+            bus=bus,
+            clock=clock,
+            ids=self._ids,
+            config=config.engine,
+            context=context,
+            profile=profile,
+            # Guardrails off: nothing may deny a call. (Recovery features stay on.)
+            approval=slots.approval if config.guardrails.enabled else None,
+            compactor=slots.compactor,
+        )
+        if stored is not None:
+            # A fork that never ran is a new session with a history, not a resumed one.
+            resumed = bool(stored.turns) or stored.header.parent_relation != "fork"
+            agent = Agent(deps, stored.header, history=stored.messages, log=log, resumed=resumed)
+        else:
+            header = SessionHeader(
+                session_id=session_id,
+                created_at=format_ts(clock.now()),
+                model=model,
+                prefix=build_prefix(
+                    registry.specs(),
+                    system_prompt=(
+                        wiring.system_prompt
+                        if wiring.system_prompt is not None
+                        else DEFAULT_SYSTEM_PROMPT
+                    ),
+                    agents_md=slots.agents_md,
+                    memory_index=slots.memory_index,
+                ),
+                profile=profile.name if profile is not None else None,
+                workspace=str(workspace),
+            )
+            log = store.create(header)
+            stack.callback(log.close)
+            resumed = False
+            agent = Agent(deps, header, log=log)
+        return _Live(
+            agent=agent,
+            bus=bus,
+            stack=stack,
+            model=model,
+            profile=profile,
+            context=context,
+            backend=backend,
+            trace_path=trace_path,
+            session_path=store.path(session_id),
+            resumed=resumed,
+        )
+
+    def _note_configuration(self) -> None:
+        """Record the notices that follow from the configuration alone."""
+        config = self._config
+        for setting in self._ignored:
+            self._note(
+                "config.ignored_setting",
+                f"ignored {setting.key} from {setting.source}: {setting.reason}",
+                key=setting.key,
+                source=setting.source,
+                reason=setting.reason,
+            )
+        host = config.sandbox.backend == "host" and self._wiring.backend is None
+        if not config.guardrails.enabled:
+            self._note(
+                "guardrails.off",
+                "GUARDRAILS OFF: approval prompts, taint gating and the policy engine are "
+                "bypassed; every tool call runs without asking. "
+                + (
+                    "The sandbox is off too (host backend): the agent has your user's "
+                    "full access to this machine."
+                    if host
+                    else "The sandbox, loop guards and resource caps stay active."
+                ),
+                sandbox=config.sandbox.backend,
+            )
+        if host:
+            self._note(
+                "sandbox.host",
+                "host backend: commands run directly on this machine as your user, with "
+                "no isolation"
+                + (
+                    "; on native Windows only `bash` works (the file and search tools "
+                    "need a POSIX shell)"
+                    if os.name == "nt"
+                    else ""
+                ),
+                workspace=str(self.workspace),
+            )
+
+    async def _open_provider(
+        self, status: StatusCallback
+    ) -> tuple[Provider, ProviderConfig, ContextConfig]:
+        """Probe the model server, resolve the model id and build the client."""
+        config = self._config.provider
+        context = self._config.context
+        if self._wiring.provider is not None:
+            return self._wiring.provider, config, context
+        status(f"checking the model server at {config.base_url}")
+        prober = self._wiring.prober
+        probe = (
+            await prober(config)
+            if prober is not None
+            else await probe_server(config, env=self._env)
+        )
+        if config.kind == "anthropic":
+            # The API key check and the default model are the factory's business; an
+            # unreachable API is reported when the first request fails, with retries.
+            if probe.unauthorized:
+                raise ProviderError(
+                    f"the Claude API refused the key in {config.api_key_env} ({probe.detail})"
+                )
+            return build_provider(config, self._clock, env=self._env), config, context
+        if probe.unauthorized:
+            raise ProviderError(
+                f"the model server at {config.base_url} refused the request ({probe.detail}); "
+                "set provider.api_key_env to the environment variable holding its API key"
+            )
+        if not probe.reachable:
+            detail = f" ({probe.detail})" if probe.detail else ""
+            raise ProviderUnavailable(f"{start_hint(config.base_url)}{detail}")
+        chosen = probe.find(config.model) if config.model else probe.pick_model()
+        if config.model is None:
+            if chosen is None:
+                raise ProviderUnavailable(
+                    f"the model server at {config.base_url} lists no chat model; load one "
+                    "(LM Studio: `lms load <model>`) or name it with --model"
+                )
+            config = config.model_copy(update={"model": chosen.id})
+        elif chosen is None and probe.models:
+            listed = ", ".join(model.id for model in probe.models)
+            self._note(
+                "provider.model_not_listed",
+                f"the model server does not list {config.model!r} (it has: {listed}); "
+                "some servers answer with whatever model is loaded",
+                model=config.model,
+                listed=[model.id for model in probe.models],
+            )
+        if chosen is not None:
+            if chosen.loaded is False:
+                self._note(
+                    "provider.model_not_loaded",
+                    f"{chosen.id} is not loaded; the server loads it on the first request, "
+                    "which can take a while",
+                    model=chosen.id,
+                )
+            context = self._fit_context(context, chosen.id, chosen.context_length)
+        return build_provider(config, self._clock, env=self._env), config, context
+
+    def _fit_context(
+        self, context: ContextConfig, model: str, loaded_tokens: int | None
+    ) -> ContextConfig:
+        """Lower the context window to what the model is loaded with, if it is less."""
+        if loaded_tokens is None or loaded_tokens >= context.window_tokens:
+            return context
+        if loaded_tokens <= context.output_reserve:
+            raise ConfigError(
+                f"{model} is loaded with a context of {loaded_tokens} tokens, which is not "
+                f"more than context.output_reserve ({context.output_reserve}); load it with "
+                "a larger context or lower the reserve"
+            )
+        self._note(
+            "context.window_lowered",
+            f"context.window_tokens is {context.window_tokens} but {model} is loaded with "
+            f"{loaded_tokens}; using {loaded_tokens}",
+            configured=context.window_tokens,
+            loaded=loaded_tokens,
+        )
+        return context.model_copy(update={"window_tokens": loaded_tokens})
+
+    async def _open_backend(self, sandbox: SandboxConfig, runner: ProcessRunner) -> ExecBackend:
+        """Build the backend the configuration asks for; Docker is checked first."""
+        if self._wiring.backend is not None:
+            return self._wiring.backend
+        if sandbox.backend == "host":
+            return HostBackend.from_config(sandbox, runner=runner, clock=self._clock)
+        await check_docker(runner)
+        return DockerBackend(sandbox, runner=runner, clock=self._clock, new_id=self._ids.ulid)
+
+    async def _start_container(
+        self,
+        backend: DockerBackend,
+        sandbox: SandboxConfig,
+        runner: ProcessRunner,
+        status: StatusCallback,
+    ) -> None:
+        if not await image_exists(sandbox, runner):
+            status(
+                f"building the sandbox image {sandbox.image} (first start only; this can "
+                "take several minutes)"
+            )
+        else:
+            status(f"starting the sandbox container {backend.container_name}")
+        try:
+            await backend.ensure_running()
+        except SandboxError as exc:
+            raise SandboxError(
+                f"the sandbox could not be started: {exc}\n"
+                "Try `atrox sandbox up --build`, see `atrox doctor`, or run with "
+                "`--sandbox host` (no isolation)."
+            ) from exc
+
+    async def _open_tracer(
+        self, stack: AsyncExitStack, bus: EventBus, session_id: SessionId
+    ) -> Path | None:
+        """Start tracing ``bus``; register closing the bus and waiting for the tracer."""
+        if not self._config.tracing.enabled:
+            stack.callback(bus.close)
+            return None
+        tracer = Tracer(self.paths.traces, session_id, max_bytes=self._config.tracing.max_bytes)
+        subscription = bus.subscribe(name="tracer", maxsize=TRACER_QUEUE_SIZE)
+        task = asyncio.create_task(tracer.run(subscription), name=f"tracer:{session_id}")
+        task.add_done_callback(lambda done: self._tracer_done(done, bus))
+        stack.push_async_callback(_close_bus, bus, task)
+        # Let the tracer open its files, so a locked or unwritable trace fails the
+        # start instead of going unnoticed.
+        await asyncio.sleep(0)
+        if task.done():
+            task.result()
+        return tracer.events_path
+
+    def _tracer_done(self, task: "asyncio.Task[None]", bus: EventBus) -> None:
+        """Say on the bus that the tracer died; nothing else would."""
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is None:
+            return
+        self._trace_error = f"{type(error).__name__}: {error}"
+        with contextlib.suppress(AtroxError):
+            bus.publish(
+                ErrorEvent(
+                    code="trace.failed",
+                    message=f"the tracer stopped: {error}",
+                    error_type=type(error).__name__,
+                )
+            )
+
+    async def _load_extensions(self, stack: AsyncExitStack, parts: SessionParts) -> _Slots:
+        slots = _Slots()
+        for extension in self._extensions:
+            contribution = await extension(parts)
+            if contribution.close is not None:
+                stack.push_async_callback(contribution.close)
+            slots.tools.extend(contribution.tools)
+            for name in ("compactor", "approval", "agents_md", "memory_index"):
+                value = getattr(contribution, name)
+                if value is None:
+                    continue
+                if getattr(slots, name) is not None:
+                    raise ConfigError(f"two extensions provide a {name.replace('_', ' ')}")
+                setattr(slots, name, value)
+        return slots
+
+    def _note_resumed(self, stored: StoredSession, model: str) -> None:
+        header = stored.header
+        if stored.torn:
+            self._note(
+                "session.torn_line",
+                "the session file ended in a half-written line (a crash); it was removed",
+                session_id=header.session_id,
+            )
+        if header.workspace is not None and workspace_key(header.workspace) != workspace_key(
+            self.workspace
+        ):
+            self._note(
+                "session.workspace_changed",
+                f"this session was started in {header.workspace}; continuing it in "
+                f"{self.workspace}",
+                stored=header.workspace,
+                current=str(self.workspace),
+            )
+        if header.model != model:
+            self._note(
+                "session.model_changed",
+                f"this session was started with {header.model}; continuing with {model}",
+                stored=header.model,
+                current=model,
+            )
+
+    # --- helpers ----------------------------------------------------------------------
+
+    def _note(self, code: str, message: str, **details: Any) -> None:
+        notice = Notice(code=code, message=message, details=MappingProxyType(details))
+        self._notices.append(notice)
+        self._unpublished.append(notice)
+
+    def _publish_notices(self, bus: EventBus) -> None:
+        pending, self._unpublished = self._unpublished, []
+        for notice in pending:
+            bus.publish(
+                WarningEvent(code=notice.code, message=notice.message, details=dict(notice.details))
+            )
+
+    @contextlib.asynccontextmanager
+    async def _turn(self, live: _Live) -> AsyncIterator[None]:
+        """Hold the turn lock for one turn, publishing pending notices first."""
+        if self._turn_lock.locked():
+            # A second turn must fail at once, as the engine's own check does, not
+            # queue up behind the running one.
+            raise IllegalTransition(LOOP_MACHINE_NAME, live.agent.state, LoopState.AWAITING_MODEL)
+        async with self._turn_lock:
+            self._publish_notices(live.bus)
+            try:
+                yield
+            except asyncio.CancelledError:
+                # The engine has ended the turn as interrupted; no TurnResult
+                # reached us, so remember it for `session.ended`.
+                self._abandoned = "interrupted"
+                raise
+            except BaseException:
+                self._abandoned = "error"
+                raise
+            else:
+                self._abandoned = None
+
+    def _end_reason(self) -> str:
+        if self._abandoned is not None:
+            return self._abandoned
+        last = self._last
+        if last is None or last.completed:
+            return "completed"
+        if last.reason == "interrupted":
+            return "interrupted"
+        return "limit" if last.reason in _LIMIT_REASONS else "error"
+
+    def _started(self) -> _Live:
+        if self._live is None:
+            raise IllegalTransition(SESSION_MACHINE_NAME, self._machine.state, SessionState.READY)
+        return self._live
+
+    def _ready(self) -> _Live:
+        live = self._live
+        if live is None or self._machine.state is not SessionState.READY:
+            raise IllegalTransition(SESSION_MACHINE_NAME, self._machine.state, SessionState.READY)
+        return live
+
+
+def build_session(  # noqa: PLR0913 - independent keyword options
+    config: AtroxConfig,
+    *,
+    workspace: Path,
+    resume: SessionId | None = None,
+    ignored: Sequence[IgnoredSetting] = (),
+    env: Mapping[str, str] | None = None,
+    extensions: Sequence[Extension] = (),
+    wiring: Wiring | None = None,
+) -> Session:
+    """Describe a session for ``config``; nothing is opened until it is started.
+
+    Args:
+        config: The loaded configuration.
+        workspace: The project directory the agent works on. It is what the sandbox
+            mounts at ``/workspace`` (``sandbox.workspace`` in the configuration is
+            replaced by it).
+        resume: Id of a stored session to continue; ``None`` starts a new one.
+        ignored: Settings the configuration loader skipped
+            (``LoadedConfig.ignored``); each becomes a warning.
+        env: The environment API keys are read from. Defaults to ``os.environ``.
+        extensions: Functions that add tools, a compactor, an approval gate or
+            prompt slots; see the module docstring.
+        wiring: Replacements for what would be constructed (tests).
+
+    Returns:
+        The session, in state ``NEW``. ``await session.start()`` wires it.
+    """
+    return Session(
+        config,
+        workspace=workspace.resolve(),
+        resume=resume,
+        ignored=ignored,
+        env=os.environ if env is None else env,
+        extensions=extensions,
+        wiring=wiring if wiring is not None else Wiring(),
+    )
+
+
+def resume_seq(stored_next_seq: int, trace_path: str | os.PathLike[str]) -> int:
+    """Return the ``seq`` a resumed session's first new event must get.
+
+    The higher of the number the session file recorded and the last ``seq`` in the
+    session's trace plus one (see the module docstring). A missing, empty or
+    unreadable trace leaves the stored number.
+    """
+    last = _last_trace_seq(Path(trace_path))
+    return max(stored_next_seq, last + 1) if last is not None else stored_next_seq
+
+
+def _last_trace_seq(path: Path) -> int | None:
+    """Return the ``seq`` of the last complete line of a trace, reading only its end."""
+    try:
+        with path.open("rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, size - _TAIL_BYTES))
+            tail = handle.read()
+    except OSError:
+        return None
+    lines = tail.split(_NEWLINE)[:-1]  # what follows the last newline is a torn line
+    for line in reversed(lines):
+        if not line.strip():
+            continue
+        try:
+            seq = json.loads(line).get("seq")
+        except (ValueError, AttributeError):
+            break
+        if isinstance(seq, int) and not isinstance(seq, bool):
+            return seq
+        break
+    # The end did not hold one whole line (a very long event): read it all.
+    try:
+        return max((envelope.seq for envelope in read_trace(path)), default=None)
+    except (AtroxError, OSError):
+        return None
+
+
+async def _close_bus(bus: EventBus, tracer_task: "asyncio.Task[None]") -> None:
+    """Close the bus and wait until the tracer has written everything."""
+    bus.close()
+    # The tracer's own failure was reported by its done-callback; a cancellation of
+    # this task must still get through.
+    with contextlib.suppress(AtroxError, OSError):
+        await tracer_task
+
+
+def _profile_of(provider: Provider) -> ModelProfile | None:
+    """Return the model profile of a provider that has one."""
+    profile = getattr(provider, "profile", None)
+    return profile if isinstance(profile, ModelProfile) else None
+
+
+def _silent(message: str) -> None:
+    del message
