@@ -20,8 +20,11 @@ configuration, the way an interactive session is built:
   container (every agent process ends) and runs the approved script in a fresh
   one-off container from the same image, without the agent's ``~/.local``, with a
   clean environment, no network by default and a timeout.
-* :class:`InfrastructureCheck` asks the model server and Docker whether they are
-  back after an outage.
+* :class:`InfrastructureCheck` (``atrox.app.watchdogctl``) asks the model server and
+  Docker whether they are back after an outage; the restart command of
+  ``[watchdog]``, if the user set one, restarts a server that stays away.
+* the supervisor's housekeeper (``atrox.app.hygiene``) cleans up old traces, logs and
+  snapshots between sessions when ``[hygiene] auto`` says so.
 * :class:`SandboxJobs` looks at the goal's background jobs while it waits for one:
   in the workspace's container if it runs (the job's files, checked against the
   processes themselves), from the job's files on the host if the container is gone
@@ -49,11 +52,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
+from atrox.app.hygiene import AutoHousekeeper
 from atrox.app.parts import Contribution, Extension, SessionParts
 from atrox.app.paths import AppPaths, goals_root
-from atrox.app.sandboxctl import check_docker
 from atrox.app.session import Session, SessionOptions, Wiring, build_session
 from atrox.app.standard import standard_extensions
+from atrox.app.watchdogctl import InfrastructureCheck, restarter_for
 from atrox.core import (
     AtroxConfig,
     AtroxError,
@@ -88,7 +92,6 @@ from atrox.goals import (
 from atrox.goals.store import WitnessFactory
 from atrox.goals.verify import BackendVerifier, from_exec, infrastructure_failure
 from atrox.memory import AgentDir, MemoryStoreError
-from atrox.providers.health import probe_server
 from atrox.safety import (
     Actor,
     ApprovalResponder,
@@ -123,6 +126,7 @@ __all__ = [
     "WorkspaceProbe",
     "goal_extension",
     "goals_root",
+    "supervisor_settings",
 ]
 
 GOAL_RULE_ID: Final[str] = "goal.supervisor"
@@ -414,44 +418,6 @@ class IsolatedVerifier:
         return from_exec(
             result, timeout_s=request.timeout_s, clock=self.clock, sha256=request.sha256
         )
-
-
-@dataclass(frozen=True, slots=True)
-class InfrastructureCheck:
-    """Asks the model server and Docker whether they answer (``HealthCheck``).
-
-    Attributes:
-        config: The configuration (provider, sandbox).
-        env: The environment (API keys).
-        wiring: Replacements: a provider or a backend handed in counts as there.
-    """
-
-    config: AtroxConfig
-    env: Mapping[str, str]
-    wiring: Wiring | None = None
-
-    async def check(self, *, model: bool = True) -> str | None:
-        """Return ``None`` when everything answers, else what does not."""
-        wiring = self.wiring
-        if model and (wiring is None or wiring.provider is None):
-            prober = wiring.prober if wiring is not None and wiring.prober is not None else None
-            try:
-                probe = (
-                    await prober(self.config.provider)
-                    if prober is not None
-                    else await probe_server(self.config.provider, env=self.env)
-                )
-            except (AtroxError, OSError) as exc:
-                return f"the model server does not answer: {exc}"
-            if not probe.reachable:
-                return f"the model server does not answer: {probe.detail}"
-        if self.config.sandbox.backend == "docker" and (wiring is None or wiring.backend is None):
-            runner = wiring.runner if wiring is not None else None
-            try:
-                await check_docker(runner)
-            except SandboxError as exc:
-                return str(exc)
-        return None
 
 
 _EXIT_CODE_DIGITS: Final[int] = 4
@@ -787,7 +753,12 @@ class Goals:
                 if live is not None
                 else _ManifestWitness(self.paths.integrity / workspace_id_for(workspace), workspace)
             )
-            self._store = GoalStore(goals_root(self.paths, workspace), workspace, witness=witness)
+            self._store = GoalStore(
+                goals_root(self.paths, workspace),
+                workspace,
+                witness=witness,
+                max_event_bytes=self.config.hygiene.goal_events_max_bytes,
+            )
         return self._store
 
     @property
@@ -823,7 +794,9 @@ class Goals:
             extensions=self.extensions,
             responder=self.responder,
         )
-        settings = self.settings or SupervisorSettings(memory=self.config.memory.enabled)
+        settings = self.settings or supervisor_settings(self.config)
+        env = self.env if self.env is not None else os.environ
+        audit = self.audit
         return GoalSupervisor(
             goal_id,
             store=self.store,
@@ -832,9 +805,35 @@ class Goals:
             clock=self.clock,
             audit=self.audit,
             probe=WorkspaceProbe(workspace),
-            health=InfrastructureCheck(
-                self.config, self.env if self.env is not None else os.environ, self.wiring
-            ),
+            health=InfrastructureCheck(self.config, env, self.wiring),
             settings=settings,
             jobs=SandboxJobs(self.config, workspace, self.clock, self.wiring),
+            restarter=restarter_for(
+                self.config,
+                self.clock,
+                runner=self.wiring.runner if self.wiring is not None else None,
+                audit=audit.log,
+            ),
+            housekeeper=AutoHousekeeper(
+                self.config,
+                self.clock,
+                workspaces=(workspace,),
+                env=env,
+                runner=self.wiring.runner if self.wiring is not None else None,
+            )
+            if self.config.hygiene.auto
+            else None,
         )
+
+
+def supervisor_settings(config: AtroxConfig) -> SupervisorSettings:
+    """The supervisor's pacing from the configuration (``[watchdog]``, ``[memory]``)."""
+    watchdog = config.watchdog
+    return SupervisorSettings(
+        memory=config.memory.enabled,
+        error_backoff_s=watchdog.first_wait_s,
+        max_backoff_s=watchdog.max_wait_s,
+        restart_after=watchdog.restart_after,
+        max_restarts=watchdog.max_restarts,
+        restart_grace_s=watchdog.restart_grace_s,
+    )

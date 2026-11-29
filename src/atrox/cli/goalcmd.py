@@ -24,7 +24,9 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
 
+from atrox.app.fleet import FleetNotice, GoalFleet
 from atrox.app.goalctl import Goals
+from atrox.app.paths import workspace_key
 from atrox.cli.args import Invocation
 from atrox.cli.console import Console
 from atrox.cli.goalargs import GoalOptions
@@ -34,6 +36,7 @@ from atrox.core import AtroxError, ConfigError, GoalId, IdGenerator
 from atrox.goals import (
     DEFAULT_BUDGETS,
     GOAL_FILE,
+    GOALS_DIR,
     Budgets,
     GoalError,
     GoalRecord,
@@ -41,13 +44,14 @@ from atrox.goals import (
     GoalState,
     OwnedJob,
     criteria_from_lines,
+    known_workspaces,
     parse_duration,
     parse_tokens,
     sparing_lines,
     wait_lines,
 )
 from atrox.goals.pins import pin_files
-from atrox.goals.store import MAX_SCRIPT_BYTES
+from atrox.goals.store import MAX_SCRIPT_BYTES, EventCursor
 
 __all__ = ["run_goal"]
 
@@ -294,6 +298,8 @@ async def _status(ctx: "_Context") -> int:
     owned = goals.store.job_registry(goal_id).running()
     row["sparing"] = [job.to_json() for job in owned]
     row["job"] = job.to_json() if job is not None else None
+    row["owner"] = goals.store.owner(goal_id) if row["running"] else None
+    row["outage"] = record.outage
     if invocation.as_json:
         console.line(json.dumps(row, ensure_ascii=False))
         return _OK
@@ -305,6 +311,7 @@ async def _status(ctx: "_Context") -> int:
         f"  tokens    {row['tokens']} of {row['token_budget']}",
         f"  deadline  {row['deadline'] or '- (starts when the goal starts)'}",
     ]
+    lines += _run_lines(row.get("owner"), record)
     if record.taint is not None:
         lines.append("  tainted   yes: later sessions start tainted (read untrusted content)")
     if record.blocked_reason:
@@ -334,6 +341,19 @@ async def _status(ctx: "_Context") -> int:
     for line in lines:
         console.line(clean_text(line))
     return _OK
+
+
+def _run_lines(owner: object, record: GoalRecord) -> list[str]:
+    """Who runs the goal, and the outage it waits out (``atrox goal status``)."""
+    lines: list[str] = []
+    if isinstance(owner, dict) and owner.get("pid"):
+        lines.append(
+            f"  run by    process {owner.get('pid')} on {owner.get('host', '?')} "
+            f"since {owner.get('since', '?')}"
+        )
+    if record.outage:
+        lines.append(f"  outage    {record.outage} (waiting for it to end)")
+    return lines
 
 
 def _waited_job(goals: Goals, record: GoalRecord) -> OwnedJob | None:
@@ -370,6 +390,10 @@ async def _resume(ctx: "_Context") -> int:
     options = ctx.options
     runtime = ctx.runtime
     console = ctx.console
+    if options.all_goals:
+        return await _resume_all(ctx)
+    if options.all_workspaces or options.rescan:
+        raise GoalError("--all-workspaces and --rescan go with --all")
     goal_id = goals.store.find(_need(options))
     if goals.store.running(goal_id):
         console.error(f"{goal_id} is already running (`atrox goal watch {goal_id}`)")
@@ -377,6 +401,75 @@ async def _resume(ctx: "_Context") -> int:
     outcome = await goals.control().unhold(goal_id, options.message)
     console.line(clean_text(f"{goal_id}: {outcome.message}"))
     return await _supervise(goals, goal_id, runtime, console)
+
+
+async def _resume_all(ctx: "_Context") -> int:
+    """Run every runnable goal (of this workspace, or of all) until all have stopped.
+
+    Ctrl+C stops every supervisor at once: the goals keep their states and the next
+    ``resume --all`` takes them up again (the login service relies on that).
+    """
+    options = ctx.options
+    console = ctx.console
+    if options.goal is not None or options.message is not None:
+        raise GoalError("--all takes no goal id and no --message")
+    rescan = float(parse_duration(options.rescan)) if options.rescan else None
+    if rescan is not None and rescan < 1:
+        raise GoalError("--rescan must be at least 1s")
+    fleet_goals = [ctx.goals]
+    if options.all_workspaces:
+        fleet_goals = _all_workspaces(ctx)
+    loop = asyncio.get_running_loop()
+
+    def tell(notice: FleetNotice) -> None:
+        console.line(clean_text(f"{notice.goal_id}: {notice.event.value} ({notice.detail})"))
+
+    fleet = GoalFleet(fleet_goals, notify=tell)
+    task = asyncio.ensure_future(fleet.run(rescan_s=rescan))
+    restore = ctx.runtime.on_interrupt(lambda: _soon(loop, task.cancel))
+    try:
+        try:
+            results = await task
+        except asyncio.CancelledError:
+            console.err("atrox: stopped; the goals carry on with `atrox goal resume --all`")
+            return _WAITING
+    finally:
+        restore()
+    if not results:
+        console.line("no goal to take up (paused, blocked and finished goals stay as they are)")
+        return _OK
+    failed = [goal for goal, state in results.items() if state is None]
+    return _PROBLEM if failed else _OK
+
+
+def _all_workspaces(ctx: "_Context") -> list[Goals]:
+    """A :class:`Goals` for every workspace that has goals (its own configuration)."""
+    found: list[Goals] = [ctx.goals]
+    seen = {workspace_key(ctx.goals.workspace)}
+    for _, workspace in known_workspaces(ctx.goals.paths.home / GOALS_DIR):
+        key = workspace_key(workspace)
+        if key in seen or not workspace.is_dir():
+            continue
+        seen.add(key)
+        invocation = replace(ctx.invocation, workspace=workspace)
+        try:
+            settings = load_settings(invocation, ctx.runtime)
+        except ConfigError as exc:
+            ctx.console.error(f"{workspace}: {exc}")
+            continue
+        loaded = settings.loaded
+        found.append(
+            Goals(
+                loaded.config,
+                settings.workspace,
+                ignored=loaded.ignored,
+                env=ctx.runtime.env,
+                project_permissions=loaded.project_permissions,
+                project_trusted=settings.workspace_trusted,
+                wiring=ctx.runtime.wiring,
+            )
+        )
+    return found
 
 
 async def _supervise(goals: Goals, goal_id: GoalId, runtime: Runtime, console: Console) -> int:
@@ -535,7 +628,9 @@ async def _watch(ctx: "_Context") -> int:
     console = ctx.console
     goal_id = goals.store.find(_need(options))
     loop = asyncio.get_running_loop()
-    task = asyncio.ensure_future(_follow(goals, goal_id, 0, console, as_json=invocation.as_json))
+    task = asyncio.ensure_future(
+        _follow(goals, goal_id, EventCursor(), console, as_json=invocation.as_json)
+    )
     restore = runtime.on_interrupt(lambda: _soon(loop, task.cancel))
     try:
         await task
@@ -546,15 +641,12 @@ async def _watch(ctx: "_Context") -> int:
     return _OK
 
 
-def _events_end(goals: Goals, goal_id: GoalId) -> int:
-    try:
-        return goals.store.events_path(goal_id).stat().st_size
-    except OSError:
-        return 0
+def _events_end(goals: Goals, goal_id: GoalId) -> EventCursor:
+    return goals.store.events_cursor(goal_id)
 
 
 async def _follow(
-    goals: Goals, goal_id: GoalId, offset: int, console: Console, *, as_json: bool
+    goals: Goals, goal_id: GoalId, offset: EventCursor, console: Console, *, as_json: bool
 ) -> None:
     """Print the goal's events from ``offset`` on, until it is final and nothing runs it."""
     clock = goals.clock
@@ -572,12 +664,12 @@ async def _follow(
 def _print_new(
     goals: Goals,
     goal_id: GoalId,
-    offset: int,
+    offset: EventCursor,
     console: Console,
     *,
     as_json: bool,
-) -> int:
-    lines, position = goals.store.read_events(goal_id, offset)
+) -> EventCursor:
+    lines, position = goals.store.follow_events(goal_id, offset)
     for line in lines:
         if as_json:
             console.line(line)

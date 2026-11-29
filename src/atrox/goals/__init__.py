@@ -14,6 +14,7 @@ The goal supervisor: long-horizon objectives that outlive any single session
 * ``verify``: running the pristine ``verify.sh`` in the sandbox.
 * ``wake``: wake conditions of sleeping and waiting goals (timers, jobs).
 * ``ports``: what the supervisor needs from ``app`` (sessions, sandbox, audit).
+* ``watchdog``: waiting for the model server with back-off, the optional restart.
 * ``supervisor``: :class:`GoalSupervisor`, which runs a goal to its end.
 * ``control``: the user's operations (create, approve, start, pause, resume, cancel).
 * ``testing``: fakes for tests.
@@ -44,6 +45,7 @@ from atrox.goals.keeper import GoalKeeper
 from atrox.goals.ports import (
     GoalAudit,
     HealthCheck,
+    Housekeeper,
     JobHost,
     ProgressProbe,
     SandboxOpener,
@@ -85,7 +87,7 @@ from atrox.goals.states import (
     GoalState,
     new_goal_machine,
 )
-from atrox.goals.store import GOALS_DIR, GoalStore
+from atrox.goals.store import GOALS_DIR, GoalStore, known_workspaces
 from atrox.goals.supervisor import GoalSupervisor, SupervisorSettings, claims_completion
 from atrox.goals.tools import GOAL_TOOL_NAMES, GoalReport, WakeLimits, goal_tools
 from atrox.goals.verify import BackendVerifier, run_verifier
@@ -98,6 +100,17 @@ from atrox.goals.wake import (
     sparing_lines,
     wait_lines,
 )
+from atrox.goals.watchdog import (
+    MODEL_DOWN,
+    NoticeKind,
+    Restarter,
+    RestartOutcome,
+    RestartResult,
+    Watchdog,
+    WatchdogNotice,
+    WatchdogSettings,
+    is_model_problem,
+)
 
 __all__ = [
     "BUDGET_FAILURE",
@@ -108,6 +121,7 @@ __all__ = [
     "GOAL_MACHINE_NAME",
     "GOAL_TOOL_NAMES",
     "GOAL_TRANSITIONS",
+    "MODEL_DOWN",
     "RUNNABLE_STATES",
     "VERIFY_FILE",
     "BackendJobHost",
@@ -131,15 +145,20 @@ __all__ = [
     "GoalStore",
     "GoalSupervisor",
     "HealthCheck",
+    "Housekeeper",
     "JobCheck",
     "JobHost",
     "JobLiveness",
     "JobRegistry",
     "JobSeen",
     "JobsEnded",
+    "NoticeKind",
     "Outcome",
     "OwnedJob",
     "ProgressProbe",
+    "RestartOutcome",
+    "RestartResult",
+    "Restarter",
     "SandboxOpener",
     "SessionControls",
     "SessionEntry",
@@ -154,6 +173,9 @@ __all__ = [
     "WakeRecord",
     "WakeSettings",
     "WakeSource",
+    "Watchdog",
+    "WatchdogNotice",
+    "WatchdogSettings",
     "WorkOutcome",
     "WorkRequest",
     "WorkRunner",
@@ -165,6 +187,8 @@ __all__ = [
     "definition_digest",
     "format_duration",
     "goal_tools",
+    "is_model_problem",
+    "known_workspaces",
     "new_goal_machine",
     "parse_duration",
     "parse_goal",

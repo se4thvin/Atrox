@@ -16,7 +16,11 @@ It receives them through these protocols:
 * :class:`ProgressProbe` fingerprints the workspace, to tell sessions that changed
   something from those that did not;
 * :class:`JobHost` looks at the goal's background jobs in the sandbox while the
-  goal waits for one (``atrox.goals.jobs``, ``atrox.goals.wake``).
+  goal waits for one (``atrox.goals.jobs``, ``atrox.goals.wake``);
+* :class:`Housekeeper` cleans up old traces, logs and snapshots between sessions
+  when that is due (``atrox.app.hygiene``).
+
+The model-server restart command is a :class:`~atrox.goals.watchdog.Restarter`.
 
 Tests pass fakes (``atrox.goals.testing``).
 """
@@ -37,6 +41,7 @@ from atrox.sandbox import ExecBackend, JobId
 __all__ = [
     "GoalAudit",
     "HealthCheck",
+    "Housekeeper",
     "JobHost",
     "ProgressProbe",
     "SandboxOpener",
@@ -306,5 +311,18 @@ class JobHost(Protocol):
 
         Raises:
             SandboxError: If the sandbox does not answer.
+        """
+        ...
+
+
+class Housekeeper(Protocol):
+    """Cleans up what grows without bound (traces, logs, snapshots) when it is due."""
+
+    async def tidy(self) -> str | None:
+        """Clean up if the last clean-up is long enough ago (else do nothing).
+
+        Returns:
+            One line saying what was removed, or ``None`` when nothing was due or
+            nothing had to go.
         """
         ...

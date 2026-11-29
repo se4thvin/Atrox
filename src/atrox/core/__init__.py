@@ -16,6 +16,7 @@ from atrox.core.config import (
     EngineConfig,
     ExploreConfig,
     GuardrailsConfig,
+    HygieneConfig,
     IgnoredSetting,
     IntegrityConfig,
     LoadedConfig,
@@ -34,6 +35,7 @@ from atrox.core.config import (
     ToolsConfig,
     ToolSearchConfig,
     TracingConfig,
+    WatchdogConfig,
     load_config,
 )
 from atrox.core.errors import (
@@ -119,6 +121,7 @@ __all__ = [
     "FileWitness",
     "GoalId",
     "GuardrailsConfig",
+    "HygieneConfig",
     "IdGenerator",
     "IgnoredSetting",
     "IllegalTransition",
@@ -176,6 +179,7 @@ __all__ = [
     "Usage",
     "UserContentPart",
     "UserMessage",
+    "WatchdogConfig",
     "atomic_write_bytes",
     "atomic_write_text",
     "canonical_json",

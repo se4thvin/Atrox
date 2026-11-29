@@ -91,6 +91,7 @@ async def stream_with_retries(
             yielded output.
     """
     tries = 0
+    sent = False  # whether any try may have reached the server
     while True:
         started = False
         try:
@@ -103,6 +104,10 @@ async def stream_with_retries(
             return
         except (RateLimited, ProviderUnavailable) as exc:
             out_of_time = isinstance(exc, TotalTimeoutError)
+            if isinstance(exc, ProviderUnavailable):
+                # The call cost nothing only if no try ever reached the server.
+                sent = sent or exc.sent
+                exc.sent = sent
             if started or out_of_time or tries >= max_retries:
                 raise
             delay = backoff_delay(tries, exc, jitter())

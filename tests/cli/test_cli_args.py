@@ -183,6 +183,7 @@ def test_every_command_is_reachable() -> None:
             ["memory", "show"],
             ["memory", "garden"],
             ["skills", "list"],
+            ["gc"],
             ["goal", "new"],
             ["goal", "list"],
             ["goal", "status"],

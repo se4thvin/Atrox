@@ -247,6 +247,44 @@ The run tracer, which writes every session's events under `<home>/traces`.
 | `tracing.enabled` | bool | `true` | trusted project | Whether sessions are traced at all. Environment: `ATROX_TRACING__ENABLED`. |
 | `tracing.max_bytes` | int (> 0, ≤ 1099511627776) | `268435456` | trusted project | Size cap of one session's event file; past it the trace is marked truncated and only metrics are written. Environment: `ATROX_TRACING__MAX_BYTES`. |
 
+## `[watchdog]`
+
+The model-server watchdog (`[watchdog]`; `atrox.goals.watchdog`).
+
+| Key | Type | Default | Who may set it | Description |
+|---|---|---|---|---|
+| `watchdog.first_wait_s` | float (> 0, ≤ 86400) | `30.0` | user only | The first wait before checking again (then doubled). Environment: `ATROX_WATCHDOG__FIRST_WAIT_S`. |
+| `watchdog.max_wait_s` | float (> 0, ≤ 86400) | `600.0` | user only | The longest wait between two checks. Environment: `ATROX_WATCHDOG__MAX_WAIT_S`. |
+| `watchdog.restart_command` | list of string | `[]` | user only | The program and its arguments; empty runs nothing. |
+| `watchdog.restart_after` | int (≥ 1, ≤ 1000) | `2` | user only | Failed health checks in a row before the command runs. Environment: `ATROX_WATCHDOG__RESTART_AFTER`. |
+| `watchdog.restart_timeout_s` | float (> 0, ≤ 86400) | `180.0` | user only | How long the command may run. Environment: `ATROX_WATCHDOG__RESTART_TIMEOUT_S`. |
+| `watchdog.restart_cooldown_s` | float (≥ 0, ≤ 86400) | `900.0` | user only | The shortest time between two runs of the command. Environment: `ATROX_WATCHDOG__RESTART_COOLDOWN_S`. |
+| `watchdog.max_restarts` | int (≥ 0, ≤ 1000) | `3` | user only | Runs of the command per outage; past them the watchdog only waits. Environment: `ATROX_WATCHDOG__MAX_RESTARTS`. |
+| `watchdog.restart_grace_s` | float (≥ 0, ≤ 86400) | `30.0` | user only | How long to give the server after the command before the next check. Environment: `ATROX_WATCHDOG__RESTART_GRACE_S`. |
+| `watchdog.interactive_wait_s` | float (≥ 0, ≤ 86400) | `0.0` | user only | How long a headless run (`-p`) waits for the model server to come back after a turn ended because it was not there, before it gives up; 0 (default) gives up at once, as before. Environment: `ATROX_WATCHDOG__INTERACTIVE_WAIT_S`. |
+
+## `[hygiene]`
+
+Disk and log hygiene: what `atrox gc` (and the automatic clean-up) removes.
+
+| Key | Type | Default | Who may set it | Description |
+|---|---|---|---|---|
+| `hygiene.auto` | bool | `true` | user only | Whether goal supervisors run the clean-up on their own, at most once per `auto_interval_s` (whichever process gets the lock). Environment: `ATROX_HYGIENE__AUTO`. |
+| `hygiene.auto_interval_s` | float (> 0, ≤ 2.592e+06) | `21600.0` | user only | The shortest time between two automatic clean-ups. Environment: `ATROX_HYGIENE__AUTO_INTERVAL_S`. |
+| `hygiene.traces_max_bytes` | int (> 0, ≤ 1099511627776) | `2147483648` | user only | Most bytes all traces together may hold; the oldest go first. Environment: `ATROX_HYGIENE__TRACES_MAX_BYTES`. |
+| `hygiene.traces_max_age_days` | int (≥ 0, ≤ 36500) | `30` | user only | Traces older than this are removed (0 keeps all). Environment: `ATROX_HYGIENE__TRACES_MAX_AGE_DAYS`. |
+| `hygiene.sessions_max_age_days` | int (≥ 0, ≤ 36500) | `90` | user only | Session files not written for this long are removed (0 keeps all). Environment: `ATROX_HYGIENE__SESSIONS_MAX_AGE_DAYS`. |
+| `hygiene.sessions_max_bytes` | int (> 0, ≤ 1099511627776) | `2147483648` | user only | Most bytes all session files together may hold; the least recently written go first. Environment: `ATROX_HYGIENE__SESSIONS_MAX_BYTES`. |
+| `hygiene.spill_max_bytes` | int (> 0, ≤ 1099511627776) | `536870912` | user only | Most bytes of spilled tool output (`.agent/logs/out`) per workspace; the oldest go first. Environment: `ATROX_HYGIENE__SPILL_MAX_BYTES`. |
+| `hygiene.spill_max_age_days` | int (≥ 0, ≤ 36500) | `14` | user only | Spilled output older than this is removed (0 keeps all). Environment: `ATROX_HYGIENE__SPILL_MAX_AGE_DAYS`. |
+| `hygiene.goal_events_max_bytes` | int (≥ 1024, ≤ 1099511627776) | `67108864` | user only | An event stream of a goal larger than this is rotated (it moves to `events.1.jsonl`, replacing the previous one, and a fresh stream starts). Environment: `ATROX_HYGIENE__GOAL_EVENTS_MAX_BYTES`. |
+| `hygiene.verify_logs_kept` | int (≥ 1, ≤ 1000000) | `50` | user only | Verifier logs kept per goal (the newest). Environment: `ATROX_HYGIENE__VERIFY_LOGS_KEPT`. |
+| `hygiene.snapshots_max_age_days` | int (≥ 1, ≤ 36500) | `30` | user only | Snapshots older than this are dropped (`atrox undo` cannot go back further); the newest one always stays. Environment: `ATROX_HYGIENE__SNAPSHOTS_MAX_AGE_DAYS`. |
+| `hygiene.snapshots_per_session` | int (≥ 1, ≤ 1000000) | `200` | user only | Snapshots kept per session. Environment: `ATROX_HYGIENE__SNAPSHOTS_PER_SESSION`. |
+| `hygiene.audit_archive_bytes` | int (≥ 1024, ≤ 1099511627776) | `268435456` | user only | Archive the live audit log once it is larger than this. Environment: `ATROX_HYGIENE__AUDIT_ARCHIVE_BYTES`. |
+| `hygiene.quarantine_max_age_days` | int (≥ 0, ≤ 36500) | `90` | user only | Quarantined file versions older than this are removed (0 keeps all). Environment: `ATROX_HYGIENE__QUARANTINE_MAX_AGE_DAYS`. |
+| `hygiene.temp_max_age_s` | float (≥ 1, ≤ 2.592e+06) | `3600.0` | user only | Leftover temporary files of interrupted atomic writes older than this are removed. Environment: `ATROX_HYGIENE__TEMP_MAX_AGE_S`. |
+
 ## `[cli]`
 
 Defaults of the `atrox` command line; flags override them.

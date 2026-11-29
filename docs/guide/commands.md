@@ -41,6 +41,7 @@ Options of a run: `--format jsonl|text`, `--show-reasoning`.
 | `atrox sandbox up [--build] [--replace] \| down \| status \| shell` | this project's sandbox container ([Sandbox](sandbox.md)) |
 | `atrox audit verify` | check every record and the hash chain of the audit log |
 | `atrox integrity list \| show ID \| restore ID` | versions of protected files the integrity check rejected |
+| `atrox gc [--dry-run] [--json]` | remove old traces, sessions, spilled output, goal logs and snapshots by the `[hygiene]` limits; the audit log is archived, never deleted ([Running for days](../RELIABILITY.md#disk-and-log-hygiene)) |
 
 ## Extensions
 
@@ -68,6 +69,7 @@ Options of a run: `--format jsonl|text`, `--show-reasoning`.
 | `atrox goal status [ID] [--json]` | where a goal stands |
 | `atrox goal start ID` | start a draft and supervise it here until it stops |
 | `atrox goal resume ID [--message TEXT]` | carry on after a pause, a block, a crash or a reboot |
+| `atrox goal resume --all [--all-workspaces] [--rescan DUR]` | take up every goal that can run and nobody runs (one per workspace at a time); for a login service ([Running for days](../RELIABILITY.md#resume-at-login)) |
 | `atrox goal watch ID [--json]` | follow a goal's events |
 | `atrox goal pause ID`, `cancel ID` | pause, or cancel for good (background jobs are stopped) |
 | `atrox goal wake ID` | wake a sleeping or waiting goal at once |

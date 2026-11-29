@@ -220,6 +220,29 @@ class Quarantine:
             raise SafetyError(f"the bytes of {file_id} are damaged")
         return record, data
 
+    def expire(self, kept_before_ms: int) -> tuple[QuarantinedFile, ...]:
+        """Drop the versions kept before ``kept_before_ms`` (``atrox gc``); return them.
+
+        Counted in :attr:`QuarantineListing.dropped`, like versions the caps drop.
+
+        Raises:
+            SafetyError: If the quarantine cannot be written or is damaged.
+        """
+        if not (self._dir / "index.json").exists():
+            return ()
+        try:
+            with locked(self._dir / "index.lock", _LOCK_TIMEOUT_S):
+                files, dropped, last = self._read()
+                gone = tuple(f for f in files if f.kept_at_ms < kept_before_ms)
+                if not gone:
+                    return ()
+                kept = [f for f in files if f.kept_at_ms >= kept_before_ms]
+                self._write(kept, dropped + len(gone), last)
+                self._prune({f.sha256 for f in kept})
+        except OSError as exc:
+            raise SafetyError(f"the quarantine {self._dir} cannot be written: {exc}") from exc
+        return gone
+
     # --- storage ----------------------------------------------------------------------
 
     def _read(self) -> tuple[list[QuarantinedFile], int, int]:

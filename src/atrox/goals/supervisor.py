@@ -51,10 +51,26 @@ server or the sandbox is not there (``WorkOutcome.infrastructure``), or a verifi
 that cannot start, does not use up a session and does not count as a session
 without progress. The goal records the outage (``outage`` in the state file, so a
 restart keeps waiting) and the supervisor waits, with exponential back-off
-between health checks (:class:`~atrox.goals.ports.HealthCheck`), publishing a
+between health checks (:class:`~atrox.goals.ports.HealthCheck`, paced by the
+:class:`~atrox.goals.watchdog.Watchdog`), publishing a
 ``goal.waiting_for_infrastructure`` warning before each wait and
 ``goal.infrastructure_back`` at the end, until everything answers again or the
 wall-clock budget runs out (``FAILED``, which ``atrox goal extend`` can reopen).
+With a :class:`~atrox.goals.watchdog.Restarter` (the user's own restart command,
+``[watchdog] restart_command``; never by default) a model server that stays away
+is restarted after a few failed checks (``goal.model_restart``,
+``goal.model_restarted`` / ``goal.model_restart_failed`` / ``goal.model_restart_skipped``).
+
+**The run lock cannot go stale.** It is an operating-system lock
+(:class:`~atrox.core.FileLock`), released by the system when the holder dies,
+however it dies; a second supervisor fails to take it while the first lives. Next
+to it, ``run.owner`` names the holder (process id, host, since when) for ``atrox
+goal status``; a ``run.owner`` whose lock nobody holds is left over from a crash and
+is replaced (or removed by ``atrox gc``).
+
+**Housekeeping.** With a :class:`~atrox.goals.ports.Housekeeper` the supervisor
+asks for the clean-up of old traces, logs and snapshots at every checkpoint (the
+housekeeper itself decides whether one is due; ``atrox.app.hygiene``).
 Tokens are charged to the goal as each model response completes (the turn's, the
 explore helper's, compaction and handoff requests alike) and persisted at once,
 so a crash or a hard stop loses none of the spend.
@@ -82,9 +98,10 @@ import asyncio
 import contextlib
 import hashlib
 import re
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
+from types import MappingProxyType
 from typing import Any, Final, TypeVar
 
 from atrox.core import AtroxError, Clock, GoalId
@@ -96,6 +113,7 @@ from atrox.goals.keeper import GoalKeeper, parse_ts
 from atrox.goals.ports import (
     GoalAudit,
     HealthCheck,
+    Housekeeper,
     JobHost,
     ProgressProbe,
     SessionControls,
@@ -112,6 +130,7 @@ from atrox.goals.states import ENDED_STATES, RUNNABLE_STATES, GoalState
 from atrox.goals.store import GoalStore, take_lock
 from atrox.goals.tools import JOB_WAKE, TIMER_WAKE, GoalReport, WakeLimits
 from atrox.goals.wake import ClockWakes, Wake, WakeSettings, WakeSource
+from atrox.goals.watchdog import NoticeKind, Restarter, Watchdog, WatchdogNotice, WatchdogSettings
 from atrox.memory import AgentDir
 
 __all__ = [
@@ -174,6 +193,10 @@ class SupervisorSettings:
         max_job_wait_s: The longest single ``wait_for_job``.
         job_wait_s: The timeout of a ``wait_for_job`` that names none.
         job_poll_s: Seconds between two looks at a job the goal waits for.
+        restart_after: Failed health checks in a row before the model server is
+            restarted (only with a restarter).
+        max_restarts: Restarts per outage.
+        restart_grace_s: The wait after a restart before the next health check.
     """
 
     control_poll_s: float = 2.0
@@ -185,6 +208,20 @@ class SupervisorSettings:
     max_job_wait_s: float = 24 * 3600.0
     job_wait_s: float = 2 * 3600.0
     job_poll_s: float = 15.0
+    restart_after: int = 2
+    max_restarts: int = 3
+    restart_grace_s: float = 30.0
+
+    @property
+    def watchdog(self) -> WatchdogSettings:
+        """The watchdog's pacing during an outage."""
+        return WatchdogSettings(
+            first_wait_s=self.error_backoff_s,
+            max_wait_s=self.max_backoff_s,
+            restart_after=self.restart_after,
+            max_restarts=self.max_restarts,
+            restart_grace_s=self.restart_grace_s,
+        )
 
 
 class GoalSupervisor:
@@ -204,6 +241,8 @@ class GoalSupervisor:
         wakes: WakeSource | None = None,
         settings: SupervisorSettings | None = None,
         jobs: JobHost | None = None,
+        restarter: Restarter | None = None,
+        housekeeper: Housekeeper | None = None,
     ) -> None:
         """Prepare to run ``goal_id``; nothing is read until :meth:`run`.
 
@@ -223,6 +262,10 @@ class GoalSupervisor:
             settings: Pacing.
             jobs: Looks at the goal's background jobs in the sandbox; ``None``
                 ends a job wait at once (nothing to watch it with).
+            restarter: Restarts the model server during an outage; ``None`` (the
+                default) only waits.
+            housekeeper: Cleans up old traces and logs between sessions; ``None``
+                does none.
         """
         self.goal_id: Final[GoalId] = goal_id
         self._store: Final[GoalStore] = store
@@ -249,6 +292,8 @@ class GoalSupervisor:
         self._woken: Final[asyncio.Event] = asyncio.Event()
         self._wake_reason: str | None = None
         self._jobs: Final[JobHost | None] = jobs
+        self._restarter: Final[Restarter | None] = restarter
+        self._housekeeper: Final[Housekeeper | None] = housekeeper
         self._keep_jobs = False
         self._keeper: GoalKeeper | None = None
         self._request: tuple[str, str] | None = None
@@ -337,6 +382,9 @@ class GoalSupervisor:
             )
         try:
             self._store.mark_active(self.goal_id)
+            with contextlib.suppress(OSError):
+                self._store.write_owner(self.goal_id, format_ts(self._clock.now()))
+                self._store.remember_workspace()
             record = self._store.load_record(self.goal_id)
             spec, _ = self._store.pristine(self.goal_id)
             keeper = GoalKeeper(self._store, record, spec, clock=self._clock, audit=self._audit)
@@ -374,6 +422,7 @@ class GoalSupervisor:
                 keeper.close()
             return keeper.state
         finally:
+            self._store.clear_owner(self.goal_id)
             workspace.release()
             lock.release()
 
@@ -466,7 +515,21 @@ class GoalSupervisor:
         await self._backoff(keeper)
         if self._request is not None:
             return
+        await self._tidy(keeper)
         await self._work(keeper, wake=None)
+
+    async def _tidy(self, keeper: GoalKeeper) -> None:
+        """Let the housekeeper clean up if it is due (never fails the goal)."""
+        housekeeper = self._housekeeper
+        if housekeeper is None:
+            return
+        try:
+            done = await housekeeper.tidy()
+        except (AtroxError, OSError) as exc:
+            keeper.warn("goal.housekeeping_failed", f"the clean-up failed: {exc}")
+            return
+        if done:
+            keeper.warn("goal.housekeeping", done)
 
     async def _wait_for_infrastructure(self, keeper: GoalKeeper, *, model: bool) -> None:
         """Wait with back-off and health checks until the outage is over.
@@ -476,30 +539,30 @@ class GoalSupervisor:
         the session budget or as a lack of progress while it waits.
         """
         record = keeper.record
-        attempt = 0
-        while record.outage is not None:
-            left = self._seconds_left(keeper)
-            if left <= 0:
-                return
-            delay = min(
-                self._settings.error_backoff_s * 2**attempt, self._settings.max_backoff_s, left
-            )
-            keeper.warn(
-                "goal.waiting_for_infrastructure",
-                f"{record.outage}; checking again in {delay:g}s",
-                attempt=attempt + 1,
-                problem=record.outage,
-            )
-            if await self._until_request(self._pause_for(delay)) is None:
-                return
-            attempt += 1
-            problem = await self._health.check(model=model) if self._health is not None else None
-            if problem is None:
-                keeper.warn("goal.infrastructure_back", f"back after {attempt} check(s)")
-                record.outage = None
-            else:
-                record.outage = problem
+        if record.outage is None:
+            return
+
+        def checked(answer: str | None) -> None:
+            record.outage = answer
             keeper.save()
+
+        async def wait(seconds: float) -> bool:
+            return await self._until_request(self._pause_for(seconds)) is not None
+
+        watchdog = Watchdog(
+            self._health,
+            self._clock,
+            restarter=self._restarter,
+            settings=self._settings.watchdog,
+            notify=lambda notice: _tell(keeper, notice),
+        )
+        await watchdog.recover(
+            record.outage,
+            model=model,
+            remaining=lambda: float(self._seconds_left(keeper)),
+            wait=wait,
+            checked=checked,
+        )
 
     async def _pause_for(self, seconds: float) -> bool:
         await self._clock.sleep(seconds)
@@ -991,6 +1054,26 @@ class GoalSupervisor:
                     self.request_pause(reason or "pause requested", keep_jobs=keep)
                 else:
                     self._ask(kind, reason or f"{kind} requested")
+
+
+_NOTICE_CODES: Final[Mapping[NoticeKind, str]] = MappingProxyType(
+    {
+        NoticeKind.WAITING: "goal.waiting_for_infrastructure",
+        NoticeKind.BACK: "goal.infrastructure_back",
+        NoticeKind.RESTARTING: "goal.model_restart",
+        NoticeKind.RESTARTED: "goal.model_restarted",
+        NoticeKind.RESTART_FAILED: "goal.model_restart_failed",
+        NoticeKind.RESTART_SKIPPED: "goal.model_restart_skipped",
+        NoticeKind.GAVE_UP: "goal.infrastructure_gave_up",
+    }
+)
+
+
+def _tell(keeper: GoalKeeper, notice: WatchdogNotice) -> None:
+    """Publish a watchdog step as a ``warning`` of the goal's stream."""
+    keeper.warn(
+        _NOTICE_CODES[notice.kind], notice.message, attempt=notice.attempt, problem=notice.problem
+    )
 
 
 def _waited_for(wake: WakeRecord) -> str:
