@@ -202,6 +202,52 @@ async def test_read_cuts_a_line_that_is_larger_than_a_page(sandbox: FakeSandbox)
     assert all(estimate_output_tokens(page.content) <= 300 for page in pages)
 
 
+async def test_read_reports_a_single_cut_line_as_size_limited(sandbox: FakeSandbox) -> None:
+    # #58: the page ends where it was asked to, but its only line was cut to fit.
+    ctx = _ctx(sandbox, read_page_tokens=300)
+    sandbox.write("min.js", "7" * 5000 + "\nnext\n")
+
+    one = await ReadTool().run({"path": "min.js", "limit": 1}, ctx)
+    assert one.metadata["end_line"] == 1
+    assert one.metadata["size_limited"] is True
+    assert one.content.endswith("[lines 1-1 of 2; continue with offset=2]")
+
+    # The last line of the file, cut to fit: no closing line, still size-limited.
+    sandbox.write("tail.js", "short\n" + "8" * 5000 + "\n")
+    last = await ReadTool().run({"path": "tail.js", "offset": 2}, ctx)
+    assert last.metadata["complete"] is True
+    assert last.metadata["size_limited"] is True
+    assert last.content.endswith("... [line cut, 5000 chars in total]")
+
+    # A line cut only by read_max_line_chars is not a size limit of the page.
+    narrow = _ctx(sandbox, read_max_line_chars=10)
+    plain = await ReadTool().run({"path": "min.js", "limit": 1}, narrow)
+    assert plain.content.startswith("1\t7777777777... [line cut, 5000 chars in total]")
+    assert plain.metadata["size_limited"] is False
+
+
+async def test_read_explains_a_background_job_that_exited_with_141(
+    sandbox: FakeSandbox, ctx: ToolContext
+) -> None:
+    # #58: the same line a foreground `bash` result with exit 141 gets.
+    sandbox.write(".agent/jobs/job-1/exit_code", "141\n")
+    result = await ReadTool().run({"path": ".agent/jobs/job-1/exit_code"}, ctx)
+    assert result.content == (
+        "1\t141\n"
+        "[141 = a command in a pipeline was stopped because the next one (e.g. `head`) "
+        "stopped reading; usually not a failure]"
+    )
+
+    sandbox.write(".agent/jobs/job-2/exit_code", "1\n")
+    failed = await ReadTool().run({"path": ".agent/jobs/job-2/exit_code"}, ctx)
+    assert failed.content == "1\t1"
+
+    # Only a job's exit_code file gets the note.
+    sandbox.write("notes/exit_code", "141\n")
+    other = await ReadTool().run({"path": "notes/exit_code"}, ctx)
+    assert other.content == "1\t141"
+
+
 async def test_read_shows_its_line_when_the_budget_is_absurdly_small(sandbox: FakeSandbox) -> None:
     ctx = _ctx(sandbox, read_page_tokens=1)
     sandbox.write("a.txt", "alpha beta\ngamma\n")

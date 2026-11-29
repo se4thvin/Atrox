@@ -8,6 +8,7 @@ from atrox.core.messages import ToolResult, ToolSpec
 from atrox.providers import estimate_output_tokens
 from atrox.sandbox.backend import WORKSPACE_ROOT
 from atrox.tools._files import load_text_file
+from atrox.tools._jobs import job_exit_note
 from atrox.tools._paths import relative_or_none, resolve_path
 from atrox.tools._text import split_lines
 from atrox.tools.base import BaseTool, ToolContext, ToolFailure
@@ -54,7 +55,9 @@ class ReadTool(BaseTool):
     does not reach the end of the file ends with a line that gives the next
     ``offset``, so the model pages on instead of receiving a page with its middle
     cut out. Lines longer than ``limits.read_max_line_chars`` are cut with a marker;
-    a line that alone is larger than a page is cut further.
+    a line that alone is larger than a page is cut further, and the page is then
+    ``size_limited`` too. A background job's ``exit_code`` file that holds 141
+    gets the same explanation line as a ``bash`` result with that code.
     """
 
     def __init__(self) -> None:
@@ -77,7 +80,8 @@ class ReadTool(BaseTool):
             raise ToolFailure("limit must be at least 1")
 
         target = await resolve_path(ctx, args["path"])
-        lines = split_lines((await load_text_file(ctx, target)).text)
+        content = (await load_text_file(ctx, target)).text
+        lines = split_lines(content)
         total = len(lines)
         metadata: dict[str, Any] = {"path": target.display, "total_lines": total}
         if total == 0:
@@ -94,6 +98,7 @@ class ReadTool(BaseTool):
         page: list[str] = []
         used = 0
         end = offset - 1
+        cut = False
         for number in range(offset, last + 1):
             room = budget - used - (closing if number < total else 0)
             line = lines[number - 1]
@@ -105,20 +110,26 @@ class ReadTool(BaseTool):
             if cost > room:
                 if page:
                     break
-                text, cost = _fitted(number, line, keep, room)
+                fitted, cost = _fitted(number, line, keep, room)
+                cut, text = fitted != text, fitted
             page.append(text)
             used += cost
             end = number
         by_size = end < last
         if end < total:
             page.append(_closing(offset, end, total, by_size=by_size))
+        note = job_exit_note(target.display, content)
+        if note is not None:
+            page.append(note)
         return ToolResult.ok(
             "\n".join(page),
             **metadata,
             start_line=offset,
             end_line=end,
             complete=end >= total,
-            size_limited=by_size,
+            # Also when the page ends where it should but a line on it was cut
+            # to fit (a single long line, or the last one requested).
+            size_limited=by_size or cut,
         )
 
 

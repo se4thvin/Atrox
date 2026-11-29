@@ -150,6 +150,12 @@ MAX_PIDS_LIMIT: Final[int] = 65_536
 MAX_CPUS: Final[float] = 1024.0
 # Tool limits: the same idea for the built-in tools.
 MAX_TOOL_LINES: Final[int] = 1_000_000
+MAX_TOOL_TOKENS: Final[int] = 1_000_000
+# A result a tool sizes itself (a ``read`` page, a ``tool_search`` result) must leave
+# this share of the tier-0 output cap free, as room for estimation error, so the
+# output pipeline never cuts it in the middle.
+TOOL_RESULT_CAP_SHARE: Final[float] = 0.9
+_DEFAULT_TOOL_SEARCH_RESULT_TOKENS: Final[int] = 1500
 MAX_TEXT_FILE_BYTES: Final[int] = 1024 * 1024 * 1024
 MAX_TRACE_BYTES: Final[int] = 1024 * 1024 * 1024 * 1024
 SOURCE_DEFAULT: Final[str] = "default"
@@ -560,9 +566,11 @@ class ToolsConfig(_Section):
         read_default_lines: Lines ``read`` returns when no ``limit`` is given.
         read_max_line_chars: Longest line ``read`` shows before cutting it.
         read_page_tokens: Largest ``read`` result, in estimated tokens; ``read``
-            returns fewer lines to stay within it. Keep it below
-            ``context.tool_output_cap_tokens``, or the output pipeline cuts pages
-            in the middle.
+            returns fewer lines to stay within it. Must not exceed 90% of
+            ``context.tool_output_cap_tokens`` (``TOOL_RESULT_CAP_SHARE``), or
+            the output pipeline would cut pages in the middle; checked by
+            :class:`AtroxConfig`. When not set, it is derived from the cap
+            (1,800 for the default cap of 2,000).
         max_text_file_bytes: Largest file ``read`` and ``edit`` load.
         grep_default_limit: Result lines ``grep`` returns when no ``limit`` is given.
         grep_max_limit: Largest ``limit`` ``grep`` accepts. Must not be below
@@ -583,7 +591,7 @@ class ToolsConfig(_Section):
     helper_timeout_s: float = Field(default=30.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
     read_default_lines: int = Field(default=2000, gt=0, le=MAX_TOOL_LINES)
     read_max_line_chars: int = Field(default=2000, gt=0, le=MAX_TOOL_LINES)
-    read_page_tokens: int = Field(default=1800, gt=0, le=MAX_TOOL_LINES)
+    read_page_tokens: int = Field(default=1800, gt=0, le=MAX_TOOL_TOKENS)
     max_text_file_bytes: int = Field(default=16 * 1024 * 1024, gt=0, le=MAX_TEXT_FILE_BYTES)
     grep_default_limit: int = Field(default=100, gt=0, le=MAX_TOOL_LINES)
     grep_max_limit: int = Field(default=1000, gt=0, le=MAX_TOOL_LINES)
@@ -652,9 +660,10 @@ class ToolSearchConfig(_Section):
         max_results: Definitions ``tool_search`` returns when the model does not
             say. Must not exceed ``max_results_limit``.
         max_results_limit: Largest ``max_results`` the model may ask for.
-        result_max_tokens: Largest ``tool_search`` result. Keep it below
-            ``context.tool_output_cap_tokens``, or the output pipeline cuts
-            results in the middle.
+        result_max_tokens: Largest ``tool_search`` result. Must not exceed 90%
+            of ``context.tool_output_cap_tokens``, or the output pipeline would
+            cut results in the middle; checked by :class:`AtroxConfig`. When not
+            set, it is 1,500, or 90% of the cap if that is smaller.
         pinned_max_tokens: Total size of the ``tool_search`` results of a session
             that are pinned, that is, kept out of tier-1 masking so the
             definitions stay readable. Results beyond the total are ordinary
@@ -664,12 +673,14 @@ class ToolSearchConfig(_Section):
     enabled: bool = True
     always_load: tuple[str, ...] = ()
     small_source_max_tools: int = Field(default=3, ge=0, le=MAX_TOOL_LINES)
-    catalogue_max_tokens: int = Field(default=1000, gt=0, le=MAX_TOOL_LINES)
+    catalogue_max_tokens: int = Field(default=1000, gt=0, le=MAX_TOOL_TOKENS)
     summary_chars: int = Field(default=80, ge=20, le=MAX_TOOL_LINES)
     max_results: int = Field(default=5, gt=0, le=MAX_TOOL_LINES)
     max_results_limit: int = Field(default=10, gt=0, le=MAX_TOOL_LINES)
-    result_max_tokens: int = Field(default=1500, gt=0, le=MAX_TOOL_LINES)
-    pinned_max_tokens: int = Field(default=3000, ge=0, le=MAX_TOOL_LINES)
+    result_max_tokens: int = Field(
+        default=_DEFAULT_TOOL_SEARCH_RESULT_TOKENS, gt=0, le=MAX_TOOL_TOKENS
+    )
+    pinned_max_tokens: int = Field(default=3000, ge=0, le=MAX_TOOL_TOKENS)
 
     @model_validator(mode="after")
     def _check_order(self) -> "ToolSearchConfig":
@@ -922,6 +933,41 @@ class AtroxConfig(_Section):
     guardrails: GuardrailsConfig = GuardrailsConfig()
     permissions: PermissionsConfig = PermissionsConfig()
     paths: PathsConfig = Field(default_factory=PathsConfig)
+
+    @model_validator(mode="after")
+    def _fit_tool_results(self) -> "AtroxConfig":
+        """Fit the self-sized tool results to the tier-0 output cap.
+
+        A size that is not set is derived from the cap; one that is set must
+        leave the margin free, or the pipeline would cut those results in the
+        middle (#56).
+        """
+        cap = self.context.tool_output_cap_tokens
+        room = max(1, int(cap * TOOL_RESULT_CAP_SHARE))
+        tools, search = self.tools, self.tool_search
+        if "read_page_tokens" not in tools.model_fields_set:
+            tools = tools.model_copy(update={"read_page_tokens": room})
+        elif tools.read_page_tokens > room:
+            raise ValueError(
+                f"tools.read_page_tokens ({tools.read_page_tokens}) must be at most 90% "
+                f"of context.tool_output_cap_tokens ({cap}), that is at most {room}; "
+                "lower it, raise the cap, or leave it unset to derive it from the cap"
+            )
+        if "result_max_tokens" not in search.model_fields_set:
+            search = search.model_copy(
+                update={"result_max_tokens": min(_DEFAULT_TOOL_SEARCH_RESULT_TOKENS, room)}
+            )
+        elif search.result_max_tokens > room:
+            raise ValueError(
+                f"tool_search.result_max_tokens ({search.result_max_tokens}) must be at "
+                f"most 90% of context.tool_output_cap_tokens ({cap}), that is at most "
+                f"{room}; lower it, raise the cap, or leave it unset"
+            )
+        # The models are frozen; replacing a validated section before the object is
+        # handed out keeps both of them immutable to every caller.
+        self.__dict__["tools"] = tools
+        self.__dict__["tool_search"] = search
+        return self
 
 
 @dataclass(frozen=True, slots=True)

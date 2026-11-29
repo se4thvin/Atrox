@@ -600,3 +600,58 @@ def test_anthropic_kind_brings_its_address_and_key_variable(tmp_path: Path) -> N
         "GW_KEY",
         False,
     )
+
+
+# --- self-sized tool results against the output cap (#58) -------------------------
+
+
+def test_read_page_tokens_defaults_relative_to_the_output_cap(tmp_path: Path) -> None:
+    default = load(tmp_path)
+    assert default.tools.read_page_tokens == 1800
+    assert default.tool_search.result_max_tokens == 1500
+
+    small = load(tmp_path, user="[context]\ntool_output_cap_tokens = 1000\n")
+    assert small.tools.read_page_tokens == 900
+    assert small.tool_search.result_max_tokens == 900
+
+    large = load(tmp_path, env={"ATROX_CONTEXT__TOOL_OUTPUT_CAP_TOKENS": "4000"})
+    assert large.tools.read_page_tokens == 3600
+    # The tool_search default only ever shrinks to fit.
+    assert large.tool_search.result_max_tokens == 1500
+
+
+def test_read_page_tokens_must_leave_a_margin_under_the_cap(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match=r"tools\.read_page_tokens \(1800\) .* at most 900"):
+        load(
+            tmp_path,
+            overrides={
+                "context": {"tool_output_cap_tokens": 1000},
+                "tools": {"read_page_tokens": 1800},
+            },
+        )
+    # Equal to the cap is not enough: the margin is part of the rule.
+    with pytest.raises(ConfigError, match=r"tools\.read_page_tokens \(2000\)"):
+        load(tmp_path, overrides={"tools": {"read_page_tokens": 2000}})
+    # The bound itself is accepted.
+    assert (
+        load(tmp_path, overrides={"tools": {"read_page_tokens": 1800}}).tools.read_page_tokens
+        == 1800
+    )
+
+
+def test_tool_search_result_must_leave_a_margin_under_the_cap(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match=r"tool_search\.result_max_tokens \(1500\)"):
+        load(
+            tmp_path,
+            overrides={
+                "context": {"tool_output_cap_tokens": 1000},
+                "tool_search": {"result_max_tokens": 1500},
+            },
+        )
+
+
+def test_derived_sizes_stay_frozen() -> None:
+    config = AtroxConfig.model_validate({"context": {"tool_output_cap_tokens": 500}})
+    assert config.tools.read_page_tokens == 450
+    with pytest.raises(ValidationError):
+        config.tools.read_page_tokens = 1  # type: ignore[misc]
