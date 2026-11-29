@@ -19,7 +19,7 @@ from atrox.goals.watchdog import MODEL_DOWN, Notify, Watchdog, WatchdogSettings
 from atrox.providers.fake import Fail, response
 from atrox.providers.health import ModelInfo, ServerProbe
 from atrox.tui.app import AtroxApp
-from atrox.tui.blocks import UserBlock
+from atrox.tui.blocks import AssistantBlock, UserBlock
 from atrox.tui.launch import run_tui
 from atrox.tui.model import StatusModel
 from atrox.tui.state import UiState
@@ -71,7 +71,9 @@ async def counting_down(ui: Harness) -> None:
 
 
 async def idle_with(ui: Harness, text: str) -> None:
-    await ui.wait_for(lambda: ui.app.machine.state is UiState.IDLE and text in ui.screen_text())
+    await ui.wait_for(
+        lambda: ui.app.machine.state is UiState.IDLE and text in ui.screen_text(), limit_s=30
+    )
 
 
 def user_texts(ui: Harness) -> list[str]:
@@ -173,10 +175,18 @@ async def test_commands_work_while_waiting_and_messages_are_queued(tmp_path: Pat
 
         server.up = True
         await ui.pilot.press("ctrl+r")
-        await idle_with(ui, "second answer")
-        assert "first answer" in ui.screen_text()
+        # Both answers came (the screen may have scrolled past the first; /help is long).
+        await ui.wait_for(
+            lambda: ui.app.machine.state is UiState.IDLE and ui.fakes.provider.remaining == 0,
+            limit_s=30,
+        )
+        await ui.settle()
         assert user_texts(ui) == ["first task", "second task"]
-        assert ui.fakes.provider.remaining == 0
+        result = ui.app.session.last_result
+        assert result is not None
+        assert result.reason == "completed"
+        answers = [block.text.strip() for block in ui.app.query(AssistantBlock)]
+        assert answers == ["first answer", "second answer"]
 
 
 async def test_the_server_coming_back_by_itself_resumes_the_turn(tmp_path: Path) -> None:
