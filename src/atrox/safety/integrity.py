@@ -141,15 +141,18 @@ __all__ = [
     "MAX_QUARANTINED",
     "MAX_TREE_ENTRIES",
     "MEMORY_PATHS",
+    "SESSION_LEASE_TRANSITIONS",
     "WITNESSED_WRITE_TRANSITIONS",
     "DurableFiles",
     "GrantState",
     "IntegrityManifest",
     "ScanLimits",
+    "SessionLeaseState",
     "StartReport",
     "WitnessedWriteState",
     "check_at_start",
     "new_grant",
+    "new_session_lease",
     "new_witnessed_write",
     "restore_quarantined",
 ]
@@ -768,6 +771,39 @@ def new_grant() -> StateMachine[GrantState]:
     return StateMachine(GrantState.OPEN, GRANT_TRANSITIONS, name="host_write_grant")
 
 
+class SessionLeaseState(Enum):
+    """The lifecycle of one holder's session lease (:meth:`IntegrityManifest.open_session`).
+
+    The lease is ``<directory>/session.lock``: whoever holds it owns the session
+    record in ``manifest.json`` (``{"id", "state": "running" | "ended", "jobs"}``),
+    which mirrors ``HELD`` and ``RELEASED`` on disk for the next session's start.
+    """
+
+    IDLE = "idle"
+    """:meth:`~IntegrityManifest.open_session` has not run yet; only the taint counts."""
+    HELD = "held"
+    """This object holds ``session.lock`` and owns the session record."""
+    REFUSED = "refused"
+    """Another session held the lock at the last ``open_session``; nothing was recorded."""
+    RELEASED = "released"
+    """:meth:`~IntegrityManifest.close_session` recorded the end and gave the lock back."""
+
+
+SESSION_LEASE_TRANSITIONS: Final[Mapping[SessionLeaseState, frozenset[SessionLeaseState]]] = {
+    SessionLeaseState.IDLE: frozenset({SessionLeaseState.HELD, SessionLeaseState.REFUSED}),
+    SessionLeaseState.HELD: frozenset({SessionLeaseState.RELEASED}),
+    SessionLeaseState.REFUSED: frozenset({SessionLeaseState.HELD}),
+    SessionLeaseState.RELEASED: frozenset({SessionLeaseState.HELD, SessionLeaseState.REFUSED}),
+}
+"""Legal moves of :class:`SessionLeaseState`: a refused or released holder may open
+again; a holder refused again stays ``REFUSED``."""
+
+
+def new_session_lease() -> StateMachine[SessionLeaseState]:
+    """A fresh machine for one holder's session lease, in ``IDLE``."""
+    return StateMachine(SessionLeaseState.IDLE, SESSION_LEASE_TRANSITIONS, name="session_lease")
+
+
 @dataclass(frozen=True, slots=True)
 class _Intent:
     """What a witnessed write is about to put at a path (kept in ``manifest.json``).
@@ -828,7 +864,7 @@ class IntegrityManifest:
     ``<directory>/manifest.lock``, so one holder never writes back an older
     manifest over another's change (or removes the blob of its new entry). Only
     the session record is kept by the holder of the session lease
-    (:meth:`open_session`) while it holds it.
+    (:meth:`open_session`, :class:`SessionLeaseState`) while it holds it.
     """
 
     def __init__(
@@ -865,7 +901,10 @@ class IntegrityManifest:
         # Why changes found at the start cannot be taken as the user's (set by
         # `open_session` from the record the previous session left).
         self._unsettled: list[str] = []
-        self._lease: FileLock | None = None
+        # Whether this object holds the session lease (the phase), and the lock that
+        # is the lease while it is HELD (data; None in every other state).
+        self._lease: Final[StateMachine[SessionLeaseState]] = new_session_lease()
+        self._lease_lock: FileLock | None = None
         # The writers' lock, and the bytes of manifest.json this object last read
         # or wrote (a different file on disk is another holder's change).
         self._write_lock: Final[FileLock] = FileLock(directory / _WRITE_LOCK)
@@ -999,7 +1038,7 @@ class IntegrityManifest:
         runs. When another session holds it, nothing is recorded, and the changes
         found now cannot be taken as the user's.
         """
-        if self._lease is not None:
+        if self._lease.state is SessionLeaseState.HELD:
             return
         self._dir.mkdir(parents=True, exist_ok=True)
         lock = FileLock(self._dir / "session.lock")
@@ -1014,13 +1053,16 @@ class IntegrityManifest:
                 self._unsettled.append("the previous session was tainted")
             if not taken:
                 self._unsettled.append("another ATROX session is using this workspace")
+                if self._lease.can(SessionLeaseState.REFUSED):
+                    self._lease.transition(SessionLeaseState.REFUSED, reason="session.lock is held")
                 return
             before = self._session
             if before is not None and before.get("state") == "running":
                 self._unsettled.append("the previous session did not end cleanly")
             elif before is not None and before.get("jobs") is True:
                 self._unsettled.append("the previous session left background jobs running")
-            self._lease = lock
+            self._lease_lock = lock
+            self._lease.transition(SessionLeaseState.HELD, reason=session_id)
             self._session = {"id": session_id, "state": "running", "jobs": False}
             self._write()
 
@@ -1030,8 +1072,7 @@ class IntegrityManifest:
         Closes this holder's grant first, with or without a lease.
         """
         self.grant(())
-        lease = self._lease
-        if lease is None:
+        if self._lease.state is not SessionLeaseState.HELD:
             return
         try:
             with self._locked():
@@ -1040,13 +1081,15 @@ class IntegrityManifest:
                     self._session = {**self._session, "state": "ended", "jobs": jobs_running}
                 self._write()
         finally:
-            self._lease = None
-            lease.release()
+            lock, self._lease_lock = self._lease_lock, None
+            self._lease.transition(SessionLeaseState.RELEASED, reason="session closed")
+            if lock is not None:
+                lock.release()
 
     @property
     def holds_session(self) -> bool:
         """Whether this object holds the session lease (:meth:`open_session`)."""
-        return self._lease is not None
+        return self._lease.state is SessionLeaseState.HELD
 
     @property
     def unsettled(self) -> tuple[str, ...]:
@@ -1058,7 +1101,7 @@ class IntegrityManifest:
         running: then an agent may have made it. Complete after :meth:`open_session`;
         before it, only the taint counts.
         """
-        if self._lease is None and not self._unsettled:
+        if self._lease.state is not SessionLeaseState.HELD and not self._unsettled:
             return ("the previous session was tainted",) if self._tainted else ()
         return tuple(self._unsettled)
 
@@ -1071,7 +1114,7 @@ class IntegrityManifest:
 
     def session_running(self) -> bool:
         """Whether a session (this object's or another) holds the workspace right now."""
-        if self._lease is not None:
+        if self._lease.state is SessionLeaseState.HELD:
             return True
         lock = FileLock(self._dir / "session.lock")
         try:
@@ -1489,7 +1532,7 @@ class IntegrityManifest:
             if isinstance(grants, dict)
             else {}
         )
-        if self._lease is None:
+        if self._lease.state is not SessionLeaseState.HELD:
             # The holder of the lease owns the record; everyone else follows the disk.
             session = document.get("session")
             self._session = dict(session) if isinstance(session, dict) else None

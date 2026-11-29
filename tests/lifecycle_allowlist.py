@@ -7,9 +7,10 @@ value is the one-line justification, starting with the decision:
   resource handle or a one-way latch, not a phase of a multi-step lifecycle;
 * ``converted:`` the lifecycle is a ``StateMachine`` now and the attribute is
   data carried alongside it;
-* ``deferred:`` the package is under active change in another branch; the
-  second pass of issue #91 reviews (and converts, where needed) these after it
-  lands. The text after the colon is the provisional verdict.
+* ``deferred:`` the package is under active change in another branch (after the
+  second pass of issue #91: ``atrox.context`` and the engine's prompt-size guard);
+  these are reviewed, and converted where needed, once it lands. The text after
+  the colon is the provisional verdict.
 
 Adding an entry is a review decision: say why the pattern is not a lifecycle, or
 convert it to ``atrox.core.StateMachine`` instead (``docs/ARCHITECTURE.md`` section 3).
@@ -25,96 +26,86 @@ DECISIONS: Final[tuple[str, ...]] = ("not a lifecycle:", "converted:", "deferred
 """The prefixes a justification may start with."""
 
 _NOT: Final[str] = "not a lifecycle:"
-_DEFERRED: Final[str] = "deferred:"
 
 ALLOWLIST: Final[Mapping[tuple[str, str, str, str], str]] = MappingProxyType(
     {
-        # --- app (under change in the reliability branch) --------------------------------
+        # --- app -----------------------------------------------------------------------
         ("atrox.app.checks", "<module>", "status", "status-string"): (
-            f"{_DEFERRED} filters overview rows by their configured enabled/disabled label"
+            f"{_NOT} filters overview rows by their configured enabled/disabled label (data)"
         ),
         ("atrox.app.hooksctl", "<module>", "status", "status-string"): (
-            f"{_DEFERRED} filters overview rows by their trust label (pending/changed)"
+            f"{_NOT} filters overview rows by their trust label pending/changed (data)"
         ),
         ("atrox.app.mcpctl", "<module>", "status", "status-string"): (
-            f"{_DEFERRED} filters overview rows by their trust label (pending/changed)"
+            f"{_NOT} filters overview rows by their trust label pending/changed (data)"
         ),
         ("atrox.app.memoryctl", "<module>", "status", "status-string"): (
-            f"{_DEFERRED} counts notes by the status in their front matter"
+            f"{_NOT} counts notes by the status in their front matter (data)"
         ),
         ("atrox.app.sessions", "<module>", "state", "status-string"): (
-            f"{_DEFERRED} reads the recorded state of a stored turn from the session file"
+            f"{_NOT} reads the recorded state of a stored turn from the session file"
         ),
-        # --- cli (under change in the reliability branch) --------------------------------
+        # --- cli -----------------------------------------------------------------------
         ("atrox.cli.commands", "<module>", "state", "status-string"): (
-            f"{_DEFERRED} reads the recorded state of a stored turn from the session file"
+            f"{_NOT} reads the recorded state of a stored turn from the session file"
         ),
         ("atrox.cli.evalcmd", "<module>", "status", "status-string"): (
-            f"{_DEFERRED} counts eval records by their result label"
+            f"{_NOT} counts eval records by their result label (data)"
         ),
         ("atrox.cli.ops", "<module>", "status", "status-string"): (
-            f"{_DEFERRED} filters overview rows by their trust label (pending/changed)"
+            f"{_NOT} filters overview rows by their trust label pending/changed (data)"
         ),
         ("atrox.cli.tbenchcmd", "<module>", "status", "status-string"): (
-            f"{_DEFERRED} counts Terminal-Bench trial rows by their result label"
+            f"{_NOT} counts Terminal-Bench trial rows by their result label (data)"
         ),
         ("atrox.cli.render", "TextRenderer", "_at_line_start", "bool-flag"): (
-            f"{_DEFERRED} output cursor (is the column 0); candidate for a small stream machine"
-        ),
-        ("atrox.cli.render", "TextRenderer", "_stream", "none-sentinel"): (
-            f"{_DEFERRED} which stream (text/reasoning) is being printed; candidate for a "
-            "small stream machine together with _at_line_start"
+            "converted: the output cursor (did the block's text end a line) carried "
+            "alongside the text_stream StateMachine; always True while IDLE"
         ),
         ("atrox.cli.render", "TextRenderer", "_last_started", "lifecycle-name"): (
-            f"{_DEFERRED} id of the last tool call printed, compared to group output"
+            f"{_NOT} id of the last tool call printed, compared to group a result with it"
         ),
         ("atrox.cli.render", "TextRenderer", "_turn_started", "lifecycle-name"): (
-            f"{_DEFERRED} timestamp of the turn start, used for the duration"
+            f"{_NOT} timestamp of the turn start, used for the duration"
         ),
-        # --- engine.loop (under change in the context and reliability branches) ---------
+        # --- engine.loop (attributes outside the prompt-size guard) --------------------
         ("atrox.engine.loop", "Agent", "_active", "lifecycle-name"): (
-            f"{_DEFERRED} handle of the running turn task; the loop's phase is the "
+            f"{_NOT} handle of the running turn task; the loop's phase is the "
             "agent_loop StateMachine"
         ),
         ("atrox.engine.loop", "Agent", "_active", "none-sentinel"): (
-            f"{_DEFERRED} handle of the running turn task; the loop's phase is the "
+            f"{_NOT} handle of the running turn task; the loop's phase is the "
             "agent_loop StateMachine"
         ),
         ("atrox.engine.loop", "Agent", "_constrained_retry", "literal-state"): (
-            f"{_DEFERRED} constrained-decoding retry mode, downgraded once to off when the "
+            f"{_NOT} constrained-decoding retry mode, downgraded once to off when the "
             "server rejects response_format (a one-way setting)"
         ),
         ("atrox.engine.loop", "_Parts", "_open_reasoning", "none-sentinel"): (
-            f"{_DEFERRED} buffer of the reasoning part being accumulated"
+            f"{_NOT} buffer of the reasoning part being accumulated (None: no part open)"
         ),
-        # --- goals (under change in the reliability branch) ------------------------------
-        ("atrox.goals.supervisor", "GoalSupervisor", "_request", "none-sentinel"): (
-            f"{_DEFERRED} pending pause/cancel request with cancel-wins precedence: a "
-            "candidate for an explicit control-request machine"
-        ),
+        # --- goals -----------------------------------------------------------------------
         ("atrox.goals.supervisor", "GoalSupervisor", "_keep_jobs", "bool-flag"): (
-            f"{_DEFERRED} option of the pending pause request; goes with _request"
+            f"{_NOT} the option of a pause (keep the jobs), read and reset at the next "
+            "job-stopping goal state; the request is the goal_control StateMachine"
         ),
         ("atrox.goals.supervisor", "GoalSupervisor", "_woken", "event-gate"): (
-            f"{_DEFERRED} wake-up signal that ends a sleep early; cleared after each wait"
+            f"{_NOT} wake-up that ends a sleep early, cleared after each wait; the "
+            "phase is the goal StateMachine (SLEEPING, WAITING_ON_JOB)"
         ),
         ("atrox.goals.supervisor", "GoalSupervisor", "_signal", "event-gate"): (
-            f"{_DEFERRED} wake-up signal for a new control request; goes with _request"
+            "converted: wakes _until_request when a request arrives; what is asked for "
+            "is the goal_control StateMachine's state"
         ),
         ("atrox.goals.ports", "SessionControls", "_asked", "event-gate"): (
-            f"{_DEFERRED} one-way latch: an interrupt was asked for (the reason is _pending)"
+            f"{_NOT} one-way latch: an interrupt was asked for (the reason is _pending)"
         ),
         ("atrox.goals.testing", "FakeVerifier", "opened", "lifecycle-name"): (
-            f"{_DEFERRED} test fake: a counter of opened sandboxes"
+            f"{_NOT} test fake: a counter of opened sandboxes"
         ),
-        # --- safety.integrity (under change in the integrity-race fix) -------------------
-        ("atrox.safety.integrity", "IntegrityManifest", "_lease", "none-sentinel"): (
-            f"{_DEFERRED} the held file lock, together with _unsettled/_tainted: a candidate "
-            "for an explicit lease machine"
-        ),
-        # --- tracing (under change in the reliability branch) ----------------------------
+        # --- tracing ---------------------------------------------------------------------
         ("atrox.tracing.metrics", "MetricsCollector", "_turns_started", "lifecycle-name"): (
-            f"{_DEFERRED} a counter of turns, not a flag"
+            f"{_NOT} a counter of turns, not a flag"
         ),
         # --- events --------------------------------------------------------------------
         ("atrox.events.bus", "Subscription", "_wakeup", "event-gate"): (
