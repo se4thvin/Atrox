@@ -13,6 +13,7 @@ nothing from ATROX's lower layers. The grammar::
     atrox goal status [ID] [--json]
     atrox goal start ID
     atrox goal resume ID [--message TEXT]
+    atrox goal resume --all [--all-workspaces] [--rescan DUR]
     atrox goal pause ID [--keep-jobs]
     atrox goal cancel ID
     atrox goal wake ID
@@ -76,6 +77,9 @@ class GoalOptions:
         message: ``resume --message``: a note for the next session.
         yes: ``approve --yes``: approve without asking.
         keep_jobs: ``pause --keep-jobs``: leave the goal's background jobs running.
+        all_goals: ``resume --all``: every runnable goal of the workspace.
+        all_workspaces: ``resume --all --all-workspaces``: of every workspace with goals.
+        rescan: ``resume --all --rescan``: keep running, looking again this often.
     """
 
     goal: str | None = None
@@ -98,6 +102,9 @@ class GoalOptions:
     message: str | None = None
     yes: bool = False
     keep_jobs: bool = False
+    all_goals: bool = False
+    all_workspaces: bool = False
+    rescan: str | None = None
 
 
 def _positive(text: str) -> int:
@@ -224,9 +231,26 @@ def add_goal_commands(commands: Any, add_config_options: AddOptions) -> None:  #
         "resume",
         help="carry on with a goal: after a pause, a block, a crash or a reboot",
     )
-    _goal_id(resume)
+    _goal_id(resume, optional=True)
     resume.add_argument(
         "--message", metavar="TEXT", help="a note for the next session (an answer, a hint)"
+    )
+    resume.add_argument(
+        "--all",
+        dest="all_goals",
+        action="store_true",
+        help="every goal that can run and nobody runs (paused and blocked ones stay); "
+        "for running at login",
+    )
+    resume.add_argument(
+        "--all-workspaces",
+        action="store_true",
+        help="with --all: the goals of every workspace that has goals, not only this one",
+    )
+    resume.add_argument(
+        "--rescan",
+        metavar="DUR",
+        help="with --all: never stop; look for goals to take up again this often (5m)",
     )
     add_config_options(resume)
 
@@ -279,4 +303,7 @@ def goal_options(values: Mapping[str, Any]) -> GoalOptions | None:
         message=values.get("message"),
         yes=bool(values.get("yes")),
         keep_jobs=bool(values.get("keep_jobs")),
+        all_goals=bool(values.get("all_goals")),
+        all_workspaces=bool(values.get("all_workspaces")),
+        rescan=values.get("rescan"),
     )

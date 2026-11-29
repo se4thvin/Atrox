@@ -16,6 +16,7 @@ from types import MappingProxyType
 from typing import Any, Final
 
 from atrox.app.hooksctl import HookRow, approve_hooks, hooks_overview, pending_hooks
+from atrox.app.hygiene import Hygiene
 from atrox.app.integrityctl import (
     quarantine_listing,
     quarantined_version,
@@ -55,7 +56,7 @@ from atrox.cli.plugincmd import (
 )
 from atrox.cli.render import clean_text
 from atrox.cli.runtime import Runtime, Settings, load_settings
-from atrox.core import AtroxError, ConfigError, NothingToUndo
+from atrox.core import AtroxError, ConfigError, NothingToUndo, SystemClock
 from atrox.events import format_ts
 
 __all__ = ["OPS_HANDLERS", "run_ops"]
@@ -827,6 +828,39 @@ async def _skills_list(
     return _OK
 
 
+async def _gc(
+    invocation: Invocation, runtime: Runtime, console: Console, settings: Settings
+) -> int:
+    """``atrox gc``: the clean-up of ``[hygiene]`` (``atrox.app.hygiene``)."""
+    clock = runtime.wiring.clock if runtime.wiring is not None and runtime.wiring.clock else None
+    hygiene = Hygiene(
+        settings.loaded.config,
+        clock=clock if clock is not None else SystemClock(),
+        workspaces=(settings.workspace,),
+        env=runtime.env,
+        runner=runtime.wiring.runner if runtime.wiring is not None else None,
+        dry_run=invocation.dry_run,
+    )
+    report = await hygiene.collect()
+    if invocation.as_json:
+        _dump(console, report.to_json())
+        return _PROBLEM if report.errors else _OK
+    for item in report.removed:
+        console.line(clean_text(f"{item.kind:<10} {item.why:<5} {item.size:>12}  {item.path}"))
+    for path in report.rotated:
+        console.line(clean_text(f"{'rotated':<10} {'size':<5} {'':>12}  {path}"))
+    for name in report.archived:
+        console.line(clean_text(f"{'archived':<10} {'size':<5} {'':>12}  audit/{name}"))
+    for workspace, count, freed in report.snapshots:
+        console.line(clean_text(f"{'snapshots':<10} {count:>5} {freed:>12}  {workspace}"))
+    if report.live:
+        console.line(f"kept {len(report.live)} file(s) a running session or supervisor holds")
+    for error in report.errors:
+        console.err(clean_text(f"atrox: warning: {error}"))
+    console.line(clean_text(report.summary()))
+    return _PROBLEM if report.errors else _OK
+
+
 def _one_line(text: str, width: int = 80) -> str:
     flat = " ".join(text.split())
     return flat if len(flat) <= width else flat[: width - 3] + "..."
@@ -860,6 +894,7 @@ OPS_HANDLERS: Final[Mapping[str, Handler]] = MappingProxyType(
         "memory.show": _memory_show,
         "memory.garden": _memory_garden,
         "skills.list": _skills_list,
+        "gc": _gc,
     }
 )
 """The function behind each command name."""

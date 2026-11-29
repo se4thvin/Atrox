@@ -1,0 +1,63 @@
+<!--
+  Windows Task Scheduler: take up every ATROX goal that can run at logon, and keep it
+  running. Easiest is register-atrox-goals.ps1 next to this file, which fills in your
+  account and the path of atrox.exe. To import this file instead, replace both
+  MACHINE\user with your account (`whoami`) and C:\path\to\atrox.exe with
+  `(Get-Command atrox).Source`, then run, as that user (no administrator rights):
+
+    schtasks /Create /TN "ATROX goals" /XML docs\service\atrox-goals.xml
+
+  Paused and blocked goals stay as they are: they wait for you.
+-->
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>ATROX goals: resume every goal that can run, after a crash or a reboot.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>MACHINE\user</UserId>
+      <!-- Give Docker Desktop and the model server a moment to start. -->
+      <Delay>PT1M</Delay>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>MACHINE\user</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <!-- A second copy would find every goal locked and do nothing; do not start one. -->
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <!-- No time limit: the fleet runs for days. -->
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+    <!-- Restart on failure: every minute, practically for ever. -->
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>C:\path\to\atrox.exe</Command>
+      <Arguments>goal resume --all --all-workspaces --rescan 5m</Arguments>
+    </Exec>
+  </Actions>
+</Task>

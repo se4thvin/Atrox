@@ -1005,6 +1005,17 @@ async def test_unreported_usage_is_estimated() -> None:
     assert second.input_tokens > first.input_tokens
 
 
+async def test_a_request_the_server_never_answered_costs_nothing() -> None:
+    # Regression (soak test of #31): an outage charged an estimated prompt to the
+    # turn, and so to a goal's token budget, for every request that was refused.
+    rig = make_rig([[Fail(ProviderUnavailable("connection refused"))]])
+
+    result = await rig.agent.run_turn("go")
+
+    assert result.reason == "provider_unavailable"
+    assert (result.input_tokens, result.output_tokens) == (0, 0)
+
+
 async def test_the_time_cap_is_checked_between_steps() -> None:
     clock_rig = make_rig([])  # only to borrow a clock
     wait = ClockTool(clock_rig.clock, seconds=40)

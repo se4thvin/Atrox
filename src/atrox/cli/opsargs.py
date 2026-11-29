@@ -1,9 +1,9 @@
 """The parser of the subcommands that look after a workspace's extensions and safety net.
 
 ``atrox mcp``, ``hooks``, ``plugin``, ``undo``, ``rewind``, ``snapshots``, ``audit``,
-``integrity``,
-``memory`` and ``skills``. Kept apart from :mod:`atrox.cli.args` so that module stays the grammar
-of running a task; like it, this module imports nothing from ATROX's lower layers.
+``integrity``, ``memory``, ``skills`` and ``gc``. Kept apart from :mod:`atrox.cli.args`
+so that module stays the grammar of running a task; like it, this module imports
+nothing from ATROX's lower layers.
 
 The grammar::
 
@@ -32,6 +32,7 @@ The grammar::
     atrox memory show
     atrox memory garden [--apply]
     atrox skills list [--json]
+    atrox gc [--dry-run] [--json]
 """
 
 import argparse
@@ -68,11 +69,12 @@ OPS_COMMANDS: Final[frozenset[str]] = frozenset(
         "memory.show",
         "memory.garden",
         "skills.list",
+        "gc",
     }
 )
 """The :attr:`~atrox.cli.args.Invocation.command` values of these subcommands."""
 
-_GROUPS_WITHOUT_ACTION: Final[frozenset[str]] = frozenset({"undo", "rewind"})
+_GROUPS_WITHOUT_ACTION: Final[frozenset[str]] = frozenset({"undo", "rewind", "gc"})
 
 AddOptions = Callable[[argparse.ArgumentParser], None]
 """Adds the configuration options (``--workspace``, ``--model`` ...) to a parser."""
@@ -125,6 +127,20 @@ def add_ops_commands(commands: Any, add_config_options: AddOptions) -> None:
     rewind.add_argument("steps", metavar="N", type=_steps, help="how many write steps")
     _force_flag(rewind)
     add_config_options(rewind)
+
+    gc = commands.add_parser(
+        "gc",
+        help="remove old traces, sessions, spilled output and snapshots ([hygiene] limits)",
+        description="Clean up what grows without bound over days of work: traces, session "
+        "files, spilled tool output (.agent/logs/out), goal logs, snapshots, old "
+        "quarantined versions and leftover temporary files, by the limits of [hygiene]. "
+        "The audit log is archived, never deleted. Nothing a running session or "
+        "supervisor holds is touched.",
+        allow_abbrev=False,
+    )
+    gc.add_argument("--dry-run", action="store_true", help="only say what would be removed")
+    gc.add_argument("--json", dest="as_json", action="store_true", help="one JSON object")
+    add_config_options(gc)
 
     snapshots = commands.add_parser(
         "snapshots", help="list and compare the workspace's snapshots", allow_abbrev=False

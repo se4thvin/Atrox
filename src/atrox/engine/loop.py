@@ -1866,11 +1866,15 @@ class Agent:
             finish_text = _BUDGET_FINISH
         finally:
             content = parts.all()
-            charged = self._account(turn, messages, content, usage)
-            if usage is None and (repetition or overrun is not None):
-                # Stopped by the harness: the server never reported usage, but the
-                # tokens were spent. Charge the estimate (goal budgets, totals).
-                usage = charged
+            if usage is not None or content or finish_text != "error":
+                # A request that failed before anything came back (the server was not
+                # there) used nothing; estimating its prompt would charge an outage
+                # to the budgets (a goal's token budget over days of outages).
+                charged = self._account(turn, messages, content, usage)
+                if usage is None and (repetition or overrun is not None):
+                    # Stopped by the harness: the server never reported usage, but the
+                    # tokens were spent. Charge the estimate (goal budgets, totals).
+                    usage = charged
             self._publish(
                 ModelResponseComplete(
                     turn_id=turn.turn_id,
@@ -2194,7 +2198,7 @@ class Agent:
             finally:
                 text = "".join(pieces)
                 content = (TextPart(text=text),) if text else ()
-                if turn is not None:
+                if turn is not None and (usage is not None or content or finish_text != "error"):
                     self._account(turn, messages, content, usage)
                 self._publish(
                     ModelResponseComplete(

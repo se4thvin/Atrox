@@ -154,6 +154,7 @@ time; every write step is snapshotted and every decision audited. Read
   MCP, hooks, plugins, goals, evals, local models, troubleshooting, FAQ.
 - [Design](docs/DESIGN.md) · [Architecture](docs/ARCHITECTURE.md) ·
   [Event protocol](docs/PROTOCOL.md) · [Permissions](docs/PERMISSIONS.md) ·
+  [Running for days](docs/RELIABILITY.md) ·
   [Security](docs/SECURITY.md) · [Changelog](CHANGELOG.md) ·
   [Contributing](CONTRIBUTING.md)
 
@@ -162,8 +163,7 @@ time; every write step is snapshotted and every decision audited. Read
 Alpha: **v0.1.0** is the first release. All milestones of the
 [design](docs/DESIGN.md#12-milestones) through M6 are merged, and M7 (goals) is
 merged in its core form, including supervising goals inside the TUI. Still in
-progress: multi-day reliability (model-server watchdog, crash resume, log rotation)
-and fixes from the long-horizon evals (compaction). Configuration keys and the event
+progress: fixes from the long-horizon evals (compaction). Configuration keys and the event
 protocol are versioned but may still change before 1.0; see the
 [changelog](CHANGELOG.md). Developed and tested on Linux and Windows (Python 3.11
 and 3.12). Progress is tracked on the [board](https://github.com/users/se4thvin/projects/2).

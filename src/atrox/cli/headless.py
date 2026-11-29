@@ -54,6 +54,7 @@ from atrox.app import (
     why_not_resumable,
 )
 from atrox.app.paths import AppPaths
+from atrox.app.watchdogctl import model_watchdog
 from atrox.cli.args import Invocation
 from atrox.cli.console import Console
 from atrox.cli.render import JsonlRenderer, TextRenderer
@@ -100,6 +101,7 @@ CLI_QUEUE_SIZE: Final[int] = 8192
 """Queue of the renderer's subscription: large, so a slow terminal loses no delta."""
 
 _INTERRUPT_REASON: Final[str] = "interrupted by the user (Ctrl+C)"
+_UNAVAILABLE: Final[str] = "provider_unavailable"
 
 Renderer = JsonlRenderer | TextRenderer
 
@@ -261,6 +263,7 @@ async def _run_job(
             result = await (
                 session.run(job.prompt) if job.prompt is not None else session.resume_turn()
             )
+            result = await _outlast_outages(session, result, settings, runtime)
         finally:
             # Also on cancellation: close the session (which ends the event stream)
             # and let the renderer write what is left.
@@ -285,6 +288,37 @@ async def _run_job(
     if started and code not in (EXIT_OK, EXIT_FAILED):
         console.err(f"atrox: session saved; continue it with: atrox --resume {session.session_id}")
     return code
+
+
+async def _outlast_outages(
+    session: Session, result: TurnResult, settings: Settings, runtime: Runtime
+) -> TurnResult:
+    """Wait for a model server that went away, then carry the turn on (``[watchdog]``).
+
+    Only with ``watchdog.interactive_wait_s`` above 0: the watchdog checks the server
+    with back-off (and runs the user's restart command if one is set), publishing
+    each step as a ``model.*`` warning, and the turn is resumed once it answers, for
+    as long as the configured time allows.
+    """
+    config = settings.loaded.config
+    limit = config.watchdog.interactive_wait_s
+    if limit <= 0:
+        return result
+    wiring = runtime.wiring
+    clock = wiring.clock if wiring is not None and wiring.clock is not None else SystemClock()
+    deadline = clock.monotonic() + limit
+    watchdog = model_watchdog(
+        config, clock, env=runtime.env, wiring=wiring, notify=session.tell_model_status
+    )
+    while result.reason == _UNAVAILABLE and clock.monotonic() < deadline:
+        problem = await watchdog.recover(
+            result.detail or "the model server is not there",
+            remaining=lambda: deadline - clock.monotonic(),
+        )
+        if problem is not None:
+            return result
+        result = await session.resume_turn()
+    return result
 
 
 def startup_error_code(exc: BaseException) -> str:

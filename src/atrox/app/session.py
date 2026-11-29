@@ -230,6 +230,7 @@ from atrox.engine import (
 from atrox.events import ErrorEvent, EventBus, Subscription, WarningEvent, format_ts
 from atrox.extensions.plugins import PluginCommand
 from atrox.goals.store import GoalStore
+from atrox.goals.watchdog import NoticeKind, WatchdogNotice
 from atrox.providers import ModelProfile, Provider, build_provider
 from atrox.providers.health import ServerProbe, probe_server, start_hint
 from atrox.safety import (
@@ -318,6 +319,18 @@ _SINGLE_SLOTS: Final[tuple[str, ...]] = (
 """Contributions only one extension may make."""
 
 _HANDOFF_BY_MODEL: Final[str] = "model"
+_MODEL_STATUS_CODES: Final[Mapping[NoticeKind, str]] = MappingProxyType(
+    {
+        NoticeKind.WAITING: "model.waiting",
+        NoticeKind.BACK: "model.back",
+        NoticeKind.RESTARTING: "model.restart",
+        NoticeKind.RESTARTED: "model.restarted",
+        NoticeKind.RESTART_FAILED: "model.restart_failed",
+        NoticeKind.RESTART_SKIPPED: "model.restart_skipped",
+        NoticeKind.GAVE_UP: "model.gave_up",
+    }
+)
+"""The ``warning`` codes of the watchdog's steps in a session (``tell_model_status``)."""
 _JOBS_AT_END_S: Final[float] = 10.0
 """How long the session end waits for the list of background jobs."""
 _T = TypeVar("_T")
@@ -1246,6 +1259,21 @@ class Session:
         if live is None or self._machine.state is not SessionState.READY:
             return False
         return live.agent.interrupt(reason)
+
+    def tell_model_status(self, notice: WatchdogNotice) -> None:
+        """Publish a step of the model-server watchdog as a ``warning`` of this session.
+
+        The front end that waits for the server (``atrox -p`` with
+        ``[watchdog] interactive_wait_s``) passes this as the watchdog's ``notify``,
+        so the renderer and the trace show ``model.waiting``, ``model.restart`` ...
+        """
+        live = self._started()
+        self._warn(
+            live.bus,
+            _MODEL_STATUS_CODES[notice.kind],
+            notice.message,
+            {"attempt": notice.attempt, "problem": notice.problem, "wait_s": notice.wait_s},
+        )
 
     def inject(self, text: str) -> None:
         """Hand the agent a message to read at its next safe point."""

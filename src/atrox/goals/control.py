@@ -115,6 +115,7 @@ class GoalControl:
         record = GoalRecord(goal_id=spec.goal_id, approved_digest=digest)
         record.updated_at = format_ts(self._clock.now())
         self._store.save_record(record)
+        self._store.remember_workspace()
         keeper = GoalKeeper(self._store, record, spec, clock=self._clock, audit=self._audit)
         await keeper.audit(
             "goal.created",

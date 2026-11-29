@@ -109,6 +109,7 @@ __all__ = [
     "EngineConfig",
     "ExploreConfig",
     "GuardrailsConfig",
+    "HygieneConfig",
     "IgnoredSetting",
     "IntegrityConfig",
     "LoadedConfig",
@@ -127,6 +128,7 @@ __all__ = [
     "ToolSearchConfig",
     "ToolsConfig",
     "TracingConfig",
+    "WatchdogConfig",
     "load_config",
 ]
 
@@ -196,6 +198,8 @@ PROJECT_RESTRICTED_KEYS: Final[frozenset[str]] = frozenset(
         "tracing",
         "paths",
         "permissions",
+        "watchdog",
+        "hygiene",
     }
 )
 """Dotted keys an untrusted project file may not set. A key covers everything below
@@ -210,12 +214,15 @@ USER_ONLY_KEYS: Final[frozenset[str]] = frozenset(
         "sandbox.container_name",
         "snapshots",
         "integrity",
+        "watchdog",
+        "hygiene",
     }
 )
 """Dotted keys no project file may set, trusted or not: the guardrails master switch,
 the choice of sandbox (backend, network, the directory it mounts and the
 container it uses), what undo covers (snapshots) and the caps of the integrity
-check (integrity). They decide whether anything
+check (integrity), the model-server watchdog, whose restart command runs on the
+host (watchdog), and what the clean-up deletes (hygiene). They decide whether anything
 stands between the model and the machine, so only the user's own file, the
 environment and the command line set them. (Trusting a project means running its
 tools and settings *inside* that choice.)
@@ -793,6 +800,109 @@ class TracingConfig(_Section):
     max_bytes: int = Field(default=256 * 1024 * 1024, gt=0, le=MAX_TRACE_BYTES)
 
 
+MAX_RESTART_ARGS: Final[int] = 64
+_DAY_S: Final[float] = 86_400.0
+
+
+class WatchdogConfig(_Section):
+    """The model-server watchdog (``[watchdog]``; ``atrox.goals.watchdog``).
+
+    When the model server stops answering, goals (and headless runs that ask for it)
+    wait with exponential back-off between health checks instead of failing. If
+    ``restart_command`` is set, it is run after ``restart_after`` failed checks in a
+    row: a command of the user's own, such as an ``lms`` invocation that loads the
+    model again. It is **never run by default**, runs without a shell, with a
+    timeout, at most once per ``restart_cooldown_s`` across every ATROX process of
+    the home (a lock and a time stamp under ``<home>/watchdog``), and every run is
+    written to the audit log. Only the user's own configuration, the environment and
+    the command line set this section.
+
+    Attributes:
+        first_wait_s: The first wait before checking again (then doubled).
+        max_wait_s: The longest wait between two checks.
+        restart_command: The program and its arguments; empty runs nothing.
+        restart_after: Failed health checks in a row before the command runs.
+        restart_timeout_s: How long the command may run.
+        restart_cooldown_s: The shortest time between two runs of the command.
+        max_restarts: Runs of the command per outage; past them the watchdog
+            only waits.
+        restart_grace_s: How long to give the server after the command before the
+            next check.
+        interactive_wait_s: How long a headless run (``-p``) waits for the model
+            server to come back after a turn ended because it was not there, before
+            it gives up; 0 (default) gives up at once, as before.
+    """
+
+    first_wait_s: float = Field(default=30.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    max_wait_s: float = Field(default=600.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    restart_command: tuple[str, ...] = Field(default=(), max_length=MAX_RESTART_ARGS)
+    restart_after: int = Field(default=2, ge=1, le=1000)
+    restart_timeout_s: float = Field(default=180.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    restart_cooldown_s: float = Field(default=900.0, ge=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    max_restarts: int = Field(default=3, ge=0, le=1000)
+    restart_grace_s: float = Field(default=30.0, ge=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    interactive_wait_s: float = Field(default=0.0, ge=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+
+    @field_validator("restart_command")
+    @classmethod
+    def _plain_arguments(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if any(not part or "\x00" in part for part in value):
+            raise ValueError("restart_command must not have empty arguments or NUL bytes")
+        return value
+
+
+class HygieneConfig(_Section):
+    """Disk and log hygiene: what ``atrox gc`` (and the automatic clean-up) removes.
+
+    Nothing a running session needs is ever removed: files whose lock a live
+    process holds (sessions, traces, goals) are skipped, and spilled tool output
+    newer than the oldest live session is kept. The audit log is never deleted, only
+    archived (moved to ``archive/``), and quarantined file versions are only removed
+    once they are older than ``quarantine_max_age_days``. Only the user's own
+    configuration, the environment and the command line set this section.
+
+    Attributes:
+        auto: Whether goal supervisors run the clean-up on their own, at most
+            once per ``auto_interval_s`` (whichever process gets the lock).
+        auto_interval_s: The shortest time between two automatic clean-ups.
+        traces_max_bytes: Most bytes all traces together may hold; the oldest
+            go first.
+        traces_max_age_days: Traces older than this are removed (0 keeps all).
+        sessions_max_age_days: Session files not written for this long are
+            removed (0 keeps all).
+        spill_max_bytes: Most bytes of spilled tool output (``.agent/logs/out``)
+            per workspace; the oldest go first.
+        spill_max_age_days: Spilled output older than this is removed (0 keeps all).
+        goal_events_max_bytes: An event stream of a goal larger than this is
+            rotated (it moves to ``events.1.jsonl``, replacing the previous one,
+            and a fresh stream starts).
+        verify_logs_kept: Verifier logs kept per goal (the newest).
+        snapshots_max_age_days: Snapshots older than this are dropped (``atrox
+            undo`` cannot go back further); the newest one always stays.
+        snapshots_per_session: Snapshots kept per session.
+        audit_archive_bytes: Archive the live audit log once it is larger than this.
+        quarantine_max_age_days: Quarantined file versions older than this are
+            removed (0 keeps all).
+        temp_max_age_s: Leftover temporary files of interrupted atomic writes
+            older than this are removed.
+    """
+
+    auto: bool = True
+    auto_interval_s: float = Field(default=6 * 3600.0, gt=0, le=30 * _DAY_S, allow_inf_nan=False)
+    traces_max_bytes: int = Field(default=2 * 1024**3, gt=0, le=MAX_TRACE_BYTES)
+    traces_max_age_days: int = Field(default=30, ge=0, le=36_500)
+    sessions_max_age_days: int = Field(default=90, ge=0, le=36_500)
+    spill_max_bytes: int = Field(default=512 * 1024**2, gt=0, le=MAX_TRACE_BYTES)
+    spill_max_age_days: int = Field(default=14, ge=0, le=36_500)
+    goal_events_max_bytes: int = Field(default=64 * 1024**2, ge=1024, le=MAX_TRACE_BYTES)
+    verify_logs_kept: int = Field(default=50, ge=1, le=1_000_000)
+    snapshots_max_age_days: int = Field(default=30, ge=1, le=36_500)
+    snapshots_per_session: int = Field(default=200, ge=1, le=1_000_000)
+    audit_archive_bytes: int = Field(default=256 * 1024**2, ge=1024, le=MAX_TRACE_BYTES)
+    quarantine_max_age_days: int = Field(default=90, ge=0, le=36_500)
+    temp_max_age_s: float = Field(default=3600.0, ge=1, le=30 * _DAY_S, allow_inf_nan=False)
+
+
 class CliConfig(_Section):
     """Defaults of the ``atrox`` command line; flags override them.
 
@@ -925,6 +1035,8 @@ class AtroxConfig(_Section):
         skills: Agent Skills.
         snapshots: Workspace snapshots (undo).
         tracing: The run tracer.
+        watchdog: The model-server watchdog (waiting, an optional restart command).
+        hygiene: What ``atrox gc`` and the automatic clean-up remove.
         cli: Defaults of the command line.
         guardrails: The guardrails master switch.
         permissions: The user's permission rules and mode.
@@ -945,6 +1057,8 @@ class AtroxConfig(_Section):
     snapshots: SnapshotsConfig = SnapshotsConfig()
     integrity: IntegrityConfig = IntegrityConfig()
     tracing: TracingConfig = TracingConfig()
+    watchdog: WatchdogConfig = WatchdogConfig()
+    hygiene: HygieneConfig = HygieneConfig()
     cli: CliConfig = CliConfig()
     guardrails: GuardrailsConfig = GuardrailsConfig()
     permissions: PermissionsConfig = PermissionsConfig()
