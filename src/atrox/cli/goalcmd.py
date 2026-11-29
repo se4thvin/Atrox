@@ -43,6 +43,7 @@ from atrox.goals import (
     criteria_from_lines,
     parse_duration,
     parse_tokens,
+    sparing_lines,
     wait_lines,
 )
 from atrox.goals.pins import pin_files
@@ -290,6 +291,8 @@ async def _status(ctx: "_Context") -> int:
     job = _waited_job(goals, record)
     row["wake"] = record.wake.to_json() if record.wake else None
     row["jobs_note"] = record.jobs_note
+    owned = goals.store.job_registry(goal_id).running()
+    row["sparing"] = [job.to_json() for job in owned]
     row["job"] = job.to_json() if job is not None else None
     if invocation.as_json:
         console.line(json.dumps(row, ensure_ascii=False))
@@ -311,6 +314,8 @@ async def _status(ctx: "_Context") -> int:
         if waiting:
             lines.append(f"  idle      {waiting[0]}")
             lines += [f"  {line}" for line in waiting[1:]]
+    for index, line in enumerate(sparing_lines(owned)):
+        lines.append(f"  {'sparing' if index == 0 else '':<9} {line}")
     if record.jobs_note:
         lines.append(f"  jobs      {record.jobs_note}")
     result = record.last_verify

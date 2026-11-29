@@ -260,6 +260,8 @@ def test_status_shows_what_a_waiting_goal_waits_for_and_wake_wakes_it(tmp_path: 
             JobId("job-1"),
             "make test",
             "2026-01-01T00:00:00Z",
+            group=15,
+            group_started=6488139,
             tail=("tests/test_a.py ....", "12 passed"),
             checked_at="2026-01-01T01:00:00Z",
         )
@@ -268,10 +270,13 @@ def test_status_shows_what_a_waiting_goal_waits_for_and_wake_wakes_it(tmp_path: 
     assert "waiting for job-1 (at most until 2026-01-01T04:00:00Z)" in cli.out
     assert "make test" in cli.out
     assert "| 12 passed" in cli.out
+    # Every process group the goal spares at a session's end is listed.
+    assert "sparing   job-1: process session 15 (leader started at tick 6488139)" in cli.out
     assert cli("goal", "status", goal, "--json") == 0
     data = json.loads(cli.out)
     assert data["wake"]["job_id"] == "job-1"
     assert data["job"]["tail"][-1] == "12 passed"
+    assert [job["group"] for job in data["sparing"]] == [15]
     assert cli("goal", "wake", goal) == 0, cli.err
     assert "atrox goal resume" in cli.out
     woken = store.load_record(goal).wake

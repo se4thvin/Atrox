@@ -31,6 +31,7 @@ from atrox.goals.jobs import (
     JobLiveness,
     JobRegistry,
     JobSeen,
+    JobsEnded,
     OwnedJob,
 )
 from atrox.goals.keeper import GoalKeeper
@@ -88,6 +89,7 @@ from atrox.goals.wake import (
     WakeCondition,
     WakeSettings,
     WakeSource,
+    sparing_lines,
     wait_lines,
 )
 
@@ -128,6 +130,7 @@ __all__ = [
     "JobLiveness",
     "JobRegistry",
     "JobSeen",
+    "JobsEnded",
     "Outcome",
     "OwnedJob",
     "ProgressProbe",
@@ -162,5 +165,6 @@ __all__ = [
     "read_context",
     "render_goal",
     "run_verifier",
+    "sparing_lines",
     "wait_lines",
 ]

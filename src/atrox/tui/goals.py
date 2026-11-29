@@ -39,6 +39,7 @@ from atrox.goals import (
     GoalError,
     GoalSpec,
     GoalState,
+    sparing_lines,
     wait_lines,
 )
 from atrox.goals.store import MAX_SCRIPT_BYTES
@@ -164,6 +165,8 @@ class GoalCommands:
                     job = None
             for line in wait_lines(record, job):
                 parts.append(Text(visible(line), style=palette.muted))
+        for line in sparing_lines(goals.store.job_registry(goal_id).running()):
+            parts.append(Text(f"sparing: {visible(line)}", style=palette.muted))
         if record.jobs_note:
             parts.append(Text(f"jobs: {visible(record.jobs_note)}", style=palette.muted))
         result = record.last_verify

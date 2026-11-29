@@ -25,11 +25,12 @@ from dataclasses import dataclass, field
 from typing import Any, Final
 
 from atrox.core import Clock, GoalId, SandboxError, SystemClock, ToolResult
+from atrox.goals.jobs import OwnedJob
 from atrox.goals.ports import SessionControls, VerifyRequest, WorkOutcome, WorkRequest
 from atrox.goals.record import VerifierRun, WakeRecord
 from atrox.goals.tools import goal_tools
 from atrox.goals.verify import BackendVerifier
-from atrox.sandbox import ExecBackend, ExecResult, JobId
+from atrox.sandbox import DockerBackend, ExecBackend, ExecResult
 from atrox.sandbox.fake import FakeBackend, FakeCall
 from atrox.tools import BashTool, Tool, ToolContext
 
@@ -159,10 +160,13 @@ class ScriptedWorkRunner:
         if self.backend is None:
             self.backend = FakeBackend(clock=self.clock)
         backend = self.backend
+        keeper = request.jobs
+        if keeper is not None and isinstance(backend, DockerBackend):
+            keeper = keeper.with_identity(backend.job_identity)
         ctx = ToolContext(
             backend=backend,
             clock=self.clock if self.clock is not None else SystemClock(),
-            jobs=request.jobs,
+            jobs=keeper,
         )
         tools: dict[str, Tool] = {"bash": BashTool()}
         for tool in goal_tools(request.report, limits=request.limits, jobs=request.registry):
@@ -179,7 +183,11 @@ class ScriptedWorkRunner:
             if isinstance(job, str):
                 latest = job
         # The end of a real session kills what the goal does not own.
-        spared = request.jobs.spared() if request.jobs is not None else frozenset()
+        spared = (
+            {identity.job_id for identity in request.jobs.spared()}
+            if request.jobs is not None
+            else set()
+        )
         for status in await backend.list_jobs():
             if not status.done and status.job_id not in spared:
                 await backend.kill_job(status.job_id)
@@ -318,7 +326,7 @@ class FakeLiveness:
     alive_ids: set[str] = field(default_factory=set)
     checks: int = 0
 
-    async def alive(self, job_id: JobId) -> bool:
-        """Whether ``job_id`` is in :attr:`alive_ids`."""
+    async def alive(self, job: OwnedJob) -> bool | None:
+        """Whether the job is in :attr:`alive_ids`."""
         self.checks += 1
-        return job_id in self.alive_ids
+        return job.job_id in self.alive_ids

@@ -11,12 +11,13 @@ from atrox.app.goalctl import Goals, SandboxJobs
 from atrox.app.session import Wiring
 from atrox.app.testing import fake_wiring
 from atrox.core import IdGenerator, SystemClock
-from atrox.goals import GoalSpec, GoalState, JobSeen, SupervisorSettings
+from atrox.goals import GoalSpec, GoalState, JobSeen, OwnedJob, SupervisorSettings
 from atrox.providers.fake import RawToolCall, response
-from atrox.sandbox import ExecResult, JobId, ProcessResult
+from atrox.sandbox import ExecResult, JobId, JobIdentity, ProcessResult
 from atrox.sandbox.fake import FakeBackend, ProcessCall, ScriptedProcessRunner
 
 SCRIPT = b"#!/bin/bash\ntrue\n"
+JOB = OwnedJob(JobId("job-1"), "make test", "2026-01-01T00:00:00Z")
 
 
 def call(name: str, **arguments: object) -> RawToolCall:
@@ -86,7 +87,11 @@ async def test_no_model_request_while_the_goal_waits_for_its_job(tmp_path: Path)
     assert len(first) == 2
     woken = str(first[1].messages[1].content)
     assert "background job job-1 exited with code 0" in woken
-    assert "40 passed" in woken
+    # `make` may read files bash cannot name (the memory inbox): the goal is tainted,
+    # so the job's output is not inlined; the session is pointed at the file.
+    assert goals.store.load_record(goal.goal_id).taint is not None
+    assert "40 passed" not in woken
+    assert "not repeated here. Read .agent/jobs/job-1/output yourself" in woken
     # Each session had the sleep tools.
     assert {"sleep", "wait_for_job"} <= {t.name for t in fakes.provider.calls[0].tools}
 
@@ -97,7 +102,7 @@ async def test_the_session_end_stops_jobs_the_goal_does_not_own(tmp_path: Path) 
     backend = FakeBackend()
     owned = await backend.start_job("make test")
     other = await backend.start_job("sleep 600")
-    assert await _still_running(backend, stop=True, spared=frozenset({owned}))
+    assert await _still_running(backend, stop=True, spared=frozenset({JobIdentity(owned)}))
     assert not (await backend.job_status(owned)).done
     assert (await backend.job_status(other)).done
 
@@ -119,7 +124,7 @@ async def test_a_stopped_container_means_a_running_job_is_lost(tmp_path: Path) -
     jobs_dir.mkdir(parents=True)
     (jobs_dir / "output").write_bytes(b"half way\n")
     host = SandboxJobs(config, workspace, SystemClock(), Wiring(runner=_docker_runner("exited")))
-    check = await host.check(JobId("job-1"))
+    check = await host.check(JOB)
     assert check.seen is JobSeen.LOST
     assert "container is exited" in check.detail
     assert await host.output_tail(JobId("job-1"), 100) == b"half way\n"
@@ -133,7 +138,7 @@ async def test_a_job_that_ended_before_its_container_stopped_is_done(tmp_path: P
     (jobs_dir / "output").write_bytes(b"ok\n")
     (jobs_dir / "exit_code").write_text("3\n")
     host = SandboxJobs(config, workspace, SystemClock(), Wiring(runner=_docker_runner("absent")))
-    check = await host.check(JobId("job-1"))
+    check = await host.check(JOB)
     assert check.seen is JobSeen.DONE
     assert check.exit_code == 3
 
@@ -146,5 +151,5 @@ async def test_docker_not_answering_is_not_a_lost_job(tmp_path: Path) -> None:
         return ProcessResult(exit_code=1, stderr=b"error during connect: daemon not running")
 
     host = SandboxJobs(config, workspace, SystemClock(), Wiring(runner=ScriptedProcessRunner(down)))
-    check = await host.check(JobId("job-1"))
+    check = await host.check(JOB)
     assert check.seen is JobSeen.UNREACHABLE

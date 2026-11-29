@@ -1,85 +1,100 @@
-"""Stopping a goal's background jobs when the goal stops.
+"""Ending a goal's background jobs when the goal stops watching them.
 
-When a goal reaches a final state (``COMPLETED``, ``FAILED``, ``CANCELLED``), or is
-paused (unless the user asks to keep them: ``atrox goal pause --keep-jobs``), the
-jobs it still owns are killed in the sandbox and removed from its registry, so no
-later session spares them. Whoever makes the transition does it: the supervisor,
-or :class:`~atrox.goals.control.GoalControl` when no supervisor runs.
+When a goal reaches ``COMPLETED``, ``FAILED``, ``CANCELLED`` or ``BLOCKED``, is
+paused (unless the user asks to keep them: ``atrox goal pause --keep-jobs``), or a
+wait for a job times out, nobody watches its jobs any more: ``BLOCKED`` and
+``PAUSED`` even stop the deadline clock. So **every agent process in the sandbox is
+killed, nothing spared** (``DockerBackend.end_agent_processes()``; not job by job,
+which would miss a process that only claims to belong to a job), and the goal's job
+registry is cleared, so no later session spares anything for it. Whoever makes the
+transition does it: the supervisor, or :class:`~atrox.goals.control.GoalControl`
+when no supervisor runs.
 
-What was done goes into the audit log (``goal.jobs_stopped``), onto the goal's
-event stream (a ``goal.jobs_stopped`` warning) and into the state file
-(``GoalRecord.jobs_note``, shown by ``atrox goal status``). A job the sandbox could
-not be reached for is still removed from the registry: it is no longer spared, so
-the end of the next session in the workspace kills it; the note says so.
+What was done goes into the audit log (``goal.jobs_stopped``: the processes killed
+as the host saw them, and any that survived), onto the goal's event stream (a
+``goal.jobs_stopped`` warning) and into the state file (``GoalRecord.jobs_note``,
+shown by ``atrox goal status``). When the sandbox cannot be reached, the registry is
+cleared anyway: the jobs are no longer spared, so the end of the next session in
+the workspace kills them; the note says so.
 """
 
 import asyncio
 from typing import Final
 
-from atrox.core import AtroxError
 from atrox.goals.errors import GoalFileError
-from atrox.goals.jobs import JobRegistry, JobSeen, JobStopper
+from atrox.goals.jobs import JobRegistry, JobStopper
 from atrox.goals.keeper import GoalKeeper
 from atrox.goals.states import GoalState
 
 __all__ = ["JOB_STOPPING_STATES", "stop_goal_jobs"]
 
 JOB_STOPPING_STATES: Final[frozenset[GoalState]] = frozenset(
-    {GoalState.COMPLETED, GoalState.FAILED, GoalState.CANCELLED, GoalState.PAUSED}
+    {
+        GoalState.COMPLETED,
+        GoalState.FAILED,
+        GoalState.CANCELLED,
+        GoalState.BLOCKED,
+        GoalState.PAUSED,
+    }
 )
-"""States whose arrival stops the goal's jobs (``PAUSED`` unless they are kept)."""
+"""States whose arrival ends the goal's jobs (``PAUSED`` unless they are kept)."""
 
 
 async def stop_goal_jobs(
-    keeper: GoalKeeper, registry: JobRegistry, host: JobStopper | None
-) -> tuple[str, ...]:
-    """Kill the goal's running jobs, drop them from ``registry``, record it.
+    keeper: GoalKeeper, registry: JobRegistry, host: JobStopper | None, *, why: str | None = None
+) -> bool:
+    """Kill every agent process in the sandbox, clear ``registry``, record it.
+
+    Nothing is done (and nothing recorded) when the goal owns no running job.
 
     Args:
-        keeper: The goal (its state names why in the note).
+        keeper: The goal.
         registry: The goal's job registry.
-        host: Kills jobs in the sandbox; ``None`` when there is none to reach
-            (the jobs are then only dropped, and end with the next session).
+        host: Ends the sandbox's processes; ``None`` when there is no sandbox to
+            reach (the registry is then only cleared).
+        why: What happened, for the note; default: the state the goal entered.
 
     Returns:
-        The ids of the jobs dealt with (empty if there were none).
+        Whether anything was done.
     """
     try:
-        running = [job for job in await asyncio.to_thread(registry.jobs) if job.running]
-    except GoalFileError as exc:
-        keeper.warn("goal.job_registry", f"the goal's job registry cannot be read: {exc}")
-        return ()
-    if not running:
-        return ()
-    stopped: list[str] = []
-    unreached: list[str] = []
-    for job in running:
-        reached = False
-        if host is not None:
-            try:
-                check = await host.kill(job.job_id)
-                reached = check.seen is not JobSeen.UNREACHABLE
-            except (AtroxError, OSError):
-                reached = False
-        (stopped if reached else unreached).append(job.job_id)
-        try:
-            await asyncio.to_thread(registry.remove, job.job_id)
-        except (GoalFileError, OSError) as exc:
-            keeper.warn("goal.job_registry", f"could not drop {job.job_id}: {exc}")
-    why = keeper.state.value
-    parts = []
-    if stopped:
-        parts.append(f"stopped {len(stopped)} background job(s) ({', '.join(stopped)})")
-    if unreached:
-        parts.append(
-            f"could not reach the sandbox to stop {', '.join(unreached)}; no longer the "
-            "goal's, they end with the next session in this workspace"
+        owned = await asyncio.to_thread(registry.running)
+    except GoalFileError:
+        owned = ()
+    if not owned:
+        return False
+    ids = [job.job_id for job in owned]
+    ended = await host.end_all() if host is not None else None
+    try:
+        await asyncio.to_thread(registry.clear)
+    except OSError as exc:
+        keeper.warn("goal.job_registry", f"could not clear the goal's job registry: {exc}")
+    cause = why or f"the goal became {keeper.state.value}"
+    if ended is not None and ended.reached:
+        note = (
+            f"stopped the goal's job(s) {', '.join(ids)} and every other agent process "
+            f"({len(ended.killed)} killed) as {cause}"
         )
-    note = f"{'; '.join(parts)} as the goal became {why}"
+        if ended.survivors:
+            note += f"; {len(ended.survivors)} survived"
+    else:
+        detail = f" ({ended.detail})" if ended is not None and ended.detail else ""
+        note = (
+            f"could not reach the sandbox{detail} to stop {', '.join(ids)} as {cause}; no "
+            "longer the goal's, they end with the next session in this workspace"
+        )
     keeper.record.jobs_note = note
     keeper.save()
-    keeper.warn("goal.jobs_stopped", note, stopped=stopped, unreached=unreached)
+    keeper.warn("goal.jobs_stopped", note, jobs=ids)
     await keeper.audit(
-        "goal.jobs_stopped", {"state": why, "stopped": stopped, "unreached": unreached}
+        "goal.jobs_stopped",
+        {
+            "state": keeper.state.value,
+            "why": cause,
+            "jobs": ids,
+            "reached": ended.reached if ended is not None else False,
+            "killed": list(ended.killed) if ended is not None else [],
+            "survivors": list(ended.survivors) if ended is not None else [],
+        },
     )
-    return (*stopped, *unreached)
+    return True

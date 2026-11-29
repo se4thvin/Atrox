@@ -91,7 +91,7 @@ from atrox.core import AtroxError, Clock, FileLockedError, GoalId
 from atrox.events import GoalEnded, GoalStarted, GoalVerified, Subscription, format_ts
 from atrox.goals.ending import JOB_STOPPING_STATES, stop_goal_jobs
 from atrox.goals.errors import GoalBusyError, GoalError, GoalFileError
-from atrox.goals.jobs import GoalJobs, JobRegistry
+from atrox.goals.jobs import GoalJobs, JobRegistry, JobSeen
 from atrox.goals.keeper import GoalKeeper, parse_ts
 from atrox.goals.ports import (
     GoalAudit,
@@ -391,6 +391,23 @@ class GoalSupervisor:
             else:
                 await self._sleep(keeper)
 
+    async def _age_out(self, keeper: GoalKeeper, *, keep: str | None) -> None:
+        """Drop the jobs whose leader is gone from the registry (``keep``: being waited for)."""
+        host = self._jobs
+        if host is None:
+            return
+        try:
+            owned = await asyncio.to_thread(self._registry.running)
+        except GoalFileError:
+            return
+        for job in owned:
+            if job.job_id == keep:
+                continue
+            check = await host.check(job)
+            if check.seen in (JobSeen.DONE, JobSeen.LOST):
+                with contextlib.suppress(GoalFileError, OSError):
+                    await asyncio.to_thread(self._registry.remove, job.job_id)
+
     async def _jobs_stop(self, keeper: GoalKeeper) -> None:
         """The goal just stopped: end its background jobs (a pause may keep them)."""
         state = keeper.state
@@ -648,6 +665,8 @@ class GoalSupervisor:
         session = outcome.session_id or None
         if outcome.error:
             keeper.warn("goal.session_failed", outcome.error, session=outcome.session_id)
+        waited = report.wake.job_id if report.wake is not None else None
+        await self._age_out(keeper, keep=waited)
         if self._request is not None and await self._apply_request(keeper, self._request):
             return
         if report.blocked is not None:
@@ -848,6 +867,11 @@ class GoalSupervisor:
             "goal.woken",
             {"kind": wake.kind, "job_id": wake.job_id, "reason": woke.reason, "ended": woke.ended},
         )
+        if woke.ended == "running":
+            # The wait timed out: nobody watches the job any more.
+            await stop_goal_jobs(
+                keeper, self._registry, self._jobs, why=f"the wait for {wake.job_id} timed out"
+            )
         exhausted = self._exhausted(keeper)
         if exhausted is not None:
             keeper.record.failure = "budget"

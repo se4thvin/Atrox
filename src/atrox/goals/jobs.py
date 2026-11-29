@@ -3,27 +3,36 @@
 A work session of a goal may start long commands as background jobs
 (``bash(..., run_in_background=true)``) and end with ``wait_for_job``: the goal then
 waits, without a model request, until the job is done. Such a job belongs to the
-goal. Three things follow from that, and each rests on a record **the harness keeps
-on the host**, never on the job files under ``/workspace/.agent/jobs/<id>/``, which
-the agent (and the job itself) can write:
+goal. What follows from that rests on a record **the harness keeps on the host**,
+never on the job files under ``/workspace/.agent/jobs/<id>/``, which the agent (and
+the job itself) can write, nor on anything a process can set for itself:
 
 * :class:`JobRegistry` (``<home>/goals/<workspace>/<goal>/jobs.json``, written
-  atomically) lists the goal's jobs. A job gets in only through
-  :class:`GoalJobs`, which the work session's ``bash`` tool tells about every job
-  it started (the id comes from the backend's ``start_job``). ``wait_for_job``
+  atomically) lists the goal's jobs with their **identity**
+  (:class:`~atrox.sandbox.JobIdentity`: the job's session id and its leader's
+  start time, read by the backend's start script from ``/proc`` of the process it
+  started). A job gets in only through :class:`GoalJobs`, which the work
+  session's ``bash`` tool tells about every job it started. ``wait_for_job``
   refuses an id that is not in it.
-* At the end of the work session, the jobs in the registry are **spared** by the
-  kill of everything the agent left running (``atrox.app.session``); every other
-  process of the agent is killed. A spared job counts as still running, so its
-  writes to protected files stay foreign unless a person approves them
-  (``atrox.safety.integrity``).
+* At the end of the work session the processes in the session of such a job are
+  **spared** by the kill of everything the agent left running, and only while
+  the job's leader still runs with the recorded start time
+  (``DockerBackend.end_agent_processes``); every other process of the agent is
+  killed. A spared job counts as still running, so its writes to protected files
+  stay foreign unless a person approves them (``atrox.safety.integrity``).
+* **Jobs age out.** After every work session the supervisor looks at each job in
+  the registry and drops those whose leader is gone; a job the goal waited for is
+  dropped when the wait ends. When the goal stops (``atrox.goals.ending``) every
+  agent process in the sandbox is killed, nothing spared, and the registry is
+  cleared.
 * While the goal waits, the supervisor asks a :class:`~atrox.goals.ports.JobHost`
   about the job. :class:`BackendJobHost` reads the backend's job status and, when
-  a :class:`JobLiveness` is given, checks against the processes themselves: a job
-  whose files say it ended (an ``exit_code`` written early) or whose directory was
-  removed, while a process with its marker still runs, is still running. The
-  exit code and the output are read from the job's files; they are reported as
-  what the sandbox says, never as verified facts.
+  a :class:`JobLiveness` is given, checks it against the leader itself: a job whose
+  files say it ended (an ``exit_code`` written early) or whose directory was
+  removed while its leader still runs is still running. The exit code and the
+  output are read from the job's files; they are reported as what the sandbox
+  says, never as verified facts (the verifier, not the exit code, decides whether
+  the goal is complete).
 
 What the supervisor last saw of each job (state, exit code, the last lines of
 output) is kept in the registry too, for ``atrox goal status``.
@@ -42,17 +51,19 @@ from typing import Any, Final, Protocol
 from atrox.core import AtroxError, Clock, atomic_write_bytes, canonical_json
 from atrox.events import format_ts
 from atrox.goals.errors import GoalFileError
-from atrox.sandbox import ExecBackend, JobId, JobNotFound, JobState
+from atrox.sandbox import ExecBackend, JobId, JobIdentity, JobNotFound, JobState
 
 __all__ = [
     "JOBS_FILE",
     "BackendJobHost",
     "GoalJobs",
+    "Identify",
     "JobCheck",
     "JobLiveness",
     "JobRegistry",
     "JobSeen",
     "JobStopper",
+    "JobsEnded",
     "OwnedJob",
     "observed",
     "tail_lines",
@@ -68,6 +79,9 @@ _TAIL_LINES: Final[int] = 5
 _TAIL_LINE_CHARS: Final[int] = 200
 _RUNNING: Final[str] = "running"
 
+Identify = Callable[[JobId], JobIdentity | None]
+"""Gives the identity of a job the session's backend just started."""
+
 
 @dataclass(frozen=True, slots=True)
 class OwnedJob:
@@ -78,6 +92,8 @@ class OwnedJob:
         command: The command line it runs (cut to a few hundred characters).
         started_at: When it was started.
         session: The number of the work session that started it.
+        group: The job's process session id (its leader's pid), if known.
+        group_started: Its leader's start time (clock ticks since boot), if known.
         state: What the supervisor last saw: ``running``, ``exited``,
             ``killed`` or ``lost``.
         exit_code: The exit code the sandbox reported, once it ended.
@@ -90,6 +106,8 @@ class OwnedJob:
     command: str
     started_at: str
     session: int = 0
+    group: int | None = None
+    group_started: int | None = None
     state: str = _RUNNING
     exit_code: int | None = None
     output_bytes: int = 0
@@ -101,6 +119,11 @@ class OwnedJob:
         """Whether it was running when last seen."""
         return self.state == _RUNNING
 
+    @property
+    def identity(self) -> JobIdentity:
+        """Which processes are the job's (see :class:`~atrox.sandbox.JobIdentity`)."""
+        return JobIdentity(self.job_id, self.group, self.group_started)
+
     def to_json(self) -> dict[str, Any]:
         """Return the JSON form."""
         return {
@@ -108,6 +131,8 @@ class OwnedJob:
             "command": self.command,
             "started_at": self.started_at,
             "session": self.session,
+            "group": self.group,
+            "group_started": self.group_started,
             "state": self.state,
             "exit_code": self.exit_code,
             "output_bytes": self.output_bytes,
@@ -120,11 +145,14 @@ class OwnedJob:
         """Read the JSON form."""
         code = data.get("exit_code")
         checked = data.get("checked_at")
+        group, started = data.get("group"), data.get("group_started")
         return cls(
             job_id=JobId(str(data["job_id"])),
             command=str(data.get("command", "")),
             started_at=str(data.get("started_at", "")),
             session=int(data.get("session", 0)),
+            group=group if isinstance(group, int) else None,
+            group_started=started if isinstance(started, int) else None,
             state=str(data.get("state", _RUNNING)),
             exit_code=code if isinstance(code, int) else None,
             output_bytes=int(data.get("output_bytes", 0)),
@@ -163,12 +191,12 @@ class JobRegistry:
         """
         return next((job for job in self.jobs() if job.job_id == job_id), None)
 
-    def running(self) -> frozenset[JobId]:
+    def running(self) -> tuple[OwnedJob, ...]:
         """The jobs not yet seen to end (blocking); a damaged file gives none."""
         try:
-            return frozenset(job.job_id for job in self.jobs() if job.running)
+            return tuple(job for job in self.jobs() if job.running)
         except GoalFileError:
-            return frozenset()
+            return ()
 
     def put(self, job: OwnedJob) -> None:
         """Add ``job``, or replace the record with its id (blocking).
@@ -184,9 +212,7 @@ class JobRegistry:
             while len(jobs) > _KEPT_JOBS:
                 ended = next((known for known in jobs if not known.running), None)
                 jobs.remove(ended if ended is not None else jobs[0])
-            document = {"format": _FORMAT, "jobs": [known.to_json() for known in jobs]}
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_bytes(self.path, canonical_json(document).encode("utf-8") + b"\n")
+            self._write(jobs)
 
     def remove(self, job_id: str) -> None:
         """Drop the record of ``job_id`` (blocking); the goal no longer owns it.
@@ -198,10 +224,23 @@ class JobRegistry:
         with self._lock:
             jobs = self._read()
             kept = [known for known in jobs if known.job_id != job_id]
-            if len(kept) == len(jobs):
-                return
-            document = {"format": _FORMAT, "jobs": [known.to_json() for known in kept]}
-            atomic_write_bytes(self.path, canonical_json(document).encode("utf-8") + b"\n")
+            if len(kept) != len(jobs):
+                self._write(kept)
+
+    def clear(self) -> None:
+        """Drop every record (blocking): the goal owns no job any more.
+
+        Raises:
+            OSError: If the file cannot be written.
+        """
+        with self._lock:
+            if self.path.exists():
+                self._write([])
+
+    def _write(self, jobs: list[OwnedJob]) -> None:
+        document = {"format": _FORMAT, "jobs": [known.to_json() for known in jobs]}
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(self.path, canonical_json(document).encode("utf-8") + b"\n")
 
     def _read(self) -> tuple[OwnedJob, ...]:
         try:
@@ -226,6 +265,11 @@ def tail_lines(text: str) -> tuple[str, ...]:
     return tuple(line[:_TAIL_LINE_CHARS] for line in lines[-_TAIL_LINES:])
 
 
+def _unknown(job_id: JobId) -> JobIdentity | None:
+    del job_id
+    return None
+
+
 class GoalJobs:
     """What a goal's work session tells about its background jobs (``JobKeeper``).
 
@@ -234,19 +278,43 @@ class GoalJobs:
     (:meth:`spared`).
     """
 
-    def __init__(self, registry: JobRegistry, clock: Clock, *, session: int) -> None:
-        """Record into ``registry`` for work session number ``session``."""
+    def __init__(
+        self,
+        registry: JobRegistry,
+        clock: Clock,
+        *,
+        session: int,
+        identify: Identify = _unknown,
+    ) -> None:
+        """Record into ``registry`` for work session number ``session``.
+
+        Args:
+            registry: The goal's job registry.
+            clock: Time source.
+            session: The work session's number.
+            identify: Gives the identity of a job the session's backend started
+                (``DockerBackend.job_identity``); without one no identity is
+                known and the Docker sandbox spares nothing.
+        """
         self._registry: Final[JobRegistry] = registry
         self._clock: Final[Clock] = clock
         self._session: Final[int] = session
+        self._identify: Final[Identify] = identify
+
+    def with_identity(self, identify: Identify) -> "GoalJobs":
+        """The same keeper, with the session's backend's ``identify``."""
+        return GoalJobs(self._registry, self._clock, session=self._session, identify=identify)
 
     async def started(self, job_id: JobId, command: str) -> str | None:
         """Record ``job_id`` as the goal's own; return a line for the model."""
+        identity = self._identify(job_id)
         job = OwnedJob(
             job_id=job_id,
             command=command.strip()[:_MAX_COMMAND],
             started_at=format_ts(self._clock.now()),
             session=self._session,
+            group=identity.session if identity is not None else None,
+            group_started=identity.started if identity is not None else None,
         )
         try:
             await asyncio.to_thread(self._registry.put, job)
@@ -261,9 +329,9 @@ class GoalJobs:
             "and end your turn."
         )
 
-    def spared(self) -> frozenset[JobId]:
-        """The goal's jobs that may outlive the session."""
-        return self._registry.running()
+    def spared(self) -> frozenset[JobIdentity]:
+        """The goal's jobs that may outlive the session, by identity."""
+        return frozenset(job.identity for job in self._registry.running())
 
 
 class JobSeen(Enum):
@@ -298,23 +366,39 @@ class JobCheck:
     detail: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class JobsEnded:
+    """What ending every agent process in the sandbox did.
+
+    Attributes:
+        reached: Whether the sandbox answered (otherwise nothing was killed).
+        killed: The processes (or jobs) that were killed, as the host saw them.
+        survivors: What was still alive afterwards.
+        detail: Why the sandbox could not be reached, if it could not.
+    """
+
+    reached: bool
+    killed: tuple[str, ...] = ()
+    survivors: tuple[str, ...] = ()
+    detail: str = ""
+
+
 class JobStopper(Protocol):
-    """Kills a job in the sandbox (a goal that stops ends its jobs)."""
+    """Ends every agent process in the sandbox (a goal that stops ends its jobs)."""
 
-    async def kill(self, job_id: JobId) -> JobCheck:
-        """Kill ``job_id`` and everything it started; a job that ended is left alone.
+    async def end_all(self) -> JobsEnded:
+        """Kill every process of the agent's user, sparing nothing.
 
-        Returns:
-            What became of it; ``UNREACHABLE`` if the sandbox did not answer.
+        Never raises for a failure of the sandbox (``reached`` is then false).
         """
         ...
 
 
 class JobLiveness(Protocol):
-    """Says from the processes themselves whether a job still runs (Docker: ``/proc``)."""
+    """Says from the processes themselves whether a job's leader still runs."""
 
-    async def alive(self, job_id: JobId) -> bool:
-        """Whether a process of ``job_id`` runs.
+    async def alive(self, job: OwnedJob) -> bool | None:
+        """Whether ``job``'s leader runs (by its recorded identity); ``None`` if unknown.
 
         Raises:
             SandboxError: If the sandbox does not answer.
@@ -326,40 +410,41 @@ class JobLiveness(Protocol):
 class _Alive:
     """A :class:`JobLiveness` from a function (the Docker backend's ``job_alive``)."""
 
-    check: Callable[[JobId], Awaitable[bool]]
+    check: Callable[[JobIdentity], Awaitable[bool]]
 
-    async def alive(self, job_id: JobId) -> bool:
-        return await self.check(job_id)
+    async def alive(self, job: OwnedJob) -> bool | None:
+        return await self.check(job.identity) if job.identity.known else None
 
 
 class BackendJobHost:
     """A :class:`~atrox.goals.ports.JobHost` over an ``ExecBackend`` (see the module docstring)."""
 
     def __init__(self, backend: ExecBackend, *, liveness: JobLiveness | None = None) -> None:
-        """Watch jobs in ``backend``; ``liveness`` checks the processes themselves."""
+        """Watch jobs in ``backend``; ``liveness`` checks the leaders themselves."""
         self._backend: Final[ExecBackend] = backend
         self._liveness: Final[JobLiveness | None] = liveness
 
     @classmethod
     def with_alive(
-        cls, backend: ExecBackend, alive: Callable[[JobId], Awaitable[bool]]
+        cls, backend: ExecBackend, alive: Callable[[JobIdentity], Awaitable[bool]]
     ) -> "BackendJobHost":
-        """A host whose liveness check is ``await alive(job_id)``."""
+        """A host whose liveness check is ``await alive(identity)``."""
         return cls(backend, liveness=_Alive(alive))
 
-    async def check(self, job_id: JobId) -> JobCheck:
-        """Look at ``job_id``; failures of the sandbox come back as ``UNREACHABLE``."""
+    async def check(self, job: OwnedJob) -> JobCheck:
+        """Look at ``job``; failures of the sandbox come back as ``UNREACHABLE``."""
         try:
-            return await self._check(job_id)
+            return await self._check(job)
         except (AtroxError, OSError) as exc:
             return JobCheck(JobSeen.UNREACHABLE, detail=f"the sandbox did not answer: {exc}")
 
-    async def _check(self, job_id: JobId) -> JobCheck:
+    async def _check(self, job: OwnedJob) -> JobCheck:  # noqa: PLR0911 - one per finding
+        job_id = job.job_id
         try:
             status = await self._backend.job_status(job_id)
         except JobNotFound:
             status = None
-        alive = await self._liveness.alive(job_id) if self._liveness is not None else None
+        alive = await self._liveness.alive(job) if self._liveness is not None else None
         if status is None:
             if alive:
                 return JobCheck(
@@ -368,6 +453,12 @@ class BackendJobHost:
                     "job still runs",
                 )
             return JobCheck(JobSeen.LOST, detail=f"its record under .agent/jobs/{job_id} is gone")
+        if alive is False and status.state is JobState.RUNNING:
+            return JobCheck(
+                JobSeen.LOST,
+                output_bytes=status.output_bytes,
+                detail="its leader process is gone, though its files say it runs",
+            )
         if status.state is JobState.RUNNING:
             return JobCheck(JobSeen.RUNNING, output_bytes=status.output_bytes)
         if alive:
@@ -391,20 +482,17 @@ class BackendJobHost:
             output_bytes=status.output_bytes,
         )
 
-    async def kill(self, job_id: JobId) -> JobCheck:
-        """Kill ``job_id`` (see :class:`JobStopper`)."""
+    async def end_all(self) -> JobsEnded:
+        """Kill every running job of the backend (a backend without processes to list)."""
         try:
-            status = await self._backend.kill_job(job_id)
-        except JobNotFound:
-            return JobCheck(JobSeen.LOST, detail=f"there is no job {job_id} to stop")
+            running = [job for job in await self._backend.list_jobs() if not job.done]
+            for job in running:
+                with contextlib.suppress(JobNotFound):
+                    await self._backend.kill_job(job.job_id)
+            left = [job.job_id for job in await self._backend.list_jobs() if not job.done]
         except (AtroxError, OSError) as exc:
-            return JobCheck(JobSeen.UNREACHABLE, detail=f"the sandbox did not answer: {exc}")
-        return JobCheck(
-            JobSeen.DONE,
-            exit_code=status.exit_code,
-            killed=status.state is JobState.KILLED,
-            output_bytes=status.output_bytes,
-        )
+            return JobsEnded(False, detail=f"the sandbox did not answer: {exc}")
+        return JobsEnded(True, killed=tuple(job.job_id for job in running), survivors=tuple(left))
 
     async def output_tail(self, job_id: JobId, max_bytes: int) -> bytes:
         """The last ``max_bytes`` of the job's output (empty if it has none).

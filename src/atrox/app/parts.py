@@ -28,7 +28,7 @@ from atrox.engine import (
 from atrox.events import EventBus
 from atrox.extensions.plugins import ActivePlugins, PluginAgent, PluginCommand
 from atrox.providers import ModelProfile, Provider
-from atrox.sandbox import ExecBackend, JobId
+from atrox.sandbox import ExecBackend, JobIdentity
 from atrox.tools import JobObserver, Tool
 
 __all__ = [
@@ -217,8 +217,8 @@ class JobKeeper(JobObserver, Protocol):
     agent can write.
     """
 
-    def spared(self) -> frozenset[JobId]:
-        """The jobs that may outlive the session (asked as it ends)."""
+    def spared(self) -> frozenset[JobIdentity]:
+        """The jobs that may outlive the session (asked as it ends), by identity."""
         ...
 
 

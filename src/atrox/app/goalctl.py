@@ -73,6 +73,8 @@ from atrox.goals import (
     GoalSupervisor,
     JobCheck,
     JobSeen,
+    JobsEnded,
+    OwnedJob,
     SessionControls,
     SupervisorSettings,
     VerifierRun,
@@ -164,9 +166,14 @@ def goal_extension(request: WorkRequest) -> Extension:
     """Return the extension that gives a work session the goal tools and job keeper."""
 
     async def extension(parts: SessionParts) -> Contribution:
-        del parts
         tools = goal_tools(request.report, limits=request.limits, jobs=request.registry)
-        return Contribution(tools=tools, jobs=request.jobs)
+        jobs = request.jobs
+        backend = parts.backend
+        if jobs is not None and isinstance(backend, DockerBackend):
+            # The identity the start script read from /proc: what the end of the
+            # session spares, and nothing a process can claim for itself.
+            jobs = jobs.with_identity(backend.job_identity)
+        return Contribution(tools=tools, jobs=jobs)
 
     return extension
 
@@ -521,15 +528,15 @@ class SandboxJobs:
         info = await inspect_container(container_name_for(sandbox), runner=self._runner())
         return None if info.running else info.status
 
-    async def check(self, job_id: JobId) -> JobCheck:
-        """Look at ``job_id`` (see the class docstring)."""
+    async def check(self, job: OwnedJob) -> JobCheck:
+        """Look at ``job`` (see the class docstring)."""
         try:
             stopped = await self._container()
         except SandboxError as exc:
             return JobCheck(JobSeen.UNREACHABLE, detail=str(exc))
         if stopped is None:
-            return await self._backend_host().check(job_id)
-        code = await asyncio.to_thread(self._exit_code, job_id)
+            return await self._backend_host().check(job)
+        code = await asyncio.to_thread(self._exit_code, job.job_id)
         if code is not None:
             return JobCheck(JobSeen.DONE, exit_code=code)
         return JobCheck(
@@ -538,15 +545,30 @@ class SandboxJobs:
             "restarted), so nothing of the job runs any more",
         )
 
-    async def kill(self, job_id: JobId) -> JobCheck:
-        """Kill ``job_id``; with its container stopped or gone, nothing of it runs."""
+    async def end_all(self) -> JobsEnded:
+        """Kill every agent process in the sandbox, nothing spared.
+
+        With the container stopped or gone nothing runs; with Docker, every process
+        of the agent's user is killed (``end_agent_processes()``), and what was
+        killed is reported as the host saw it (``docker top``).
+        """
         try:
             stopped = await self._container()
         except SandboxError as exc:
-            return JobCheck(JobSeen.UNREACHABLE, detail=str(exc))
+            return JobsEnded(False, detail=str(exc))
         if stopped is not None:
-            return JobCheck(JobSeen.LOST, detail=f"the sandbox container is {stopped}")
-        return await self._backend_host().kill(job_id)
+            return JobsEnded(True)
+        host = self._backend_host()
+        docker = self._docker
+        if docker is None:
+            return await host.end_all()
+        try:
+            before = await docker.agent_processes()
+            left = await docker.end_agent_processes()
+        except SandboxError as exc:
+            return JobsEnded(False, detail=str(exc))
+        killed = tuple(line for line in before if line not in left)
+        return JobsEnded(True, killed=killed, survivors=left)
 
     async def output_tail(self, job_id: JobId, max_bytes: int) -> bytes:
         """The end of the job's output (from the host's copy if the container is gone)."""

@@ -23,6 +23,7 @@ from atrox.goals import (
     GoalStore,
     GoalSupervisor,
     JobSeen,
+    OwnedJob,
     SupervisorSettings,
 )
 from atrox.goals.testing import FakeVerifier, ScriptedSession, ScriptedWorkRunner
@@ -107,6 +108,18 @@ async def crash(task: "asyncio.Future[Any]") -> None:
         await task
 
 
+def owned_job(backend: DockerBackend, job: JobId, command: str) -> OwnedJob:
+    """The registry record the harness keeps of ``job`` (its identity from the start)."""
+    identity = backend.job_identity(job)
+    assert identity is not None
+    assert identity.known
+    return OwnedJob(job, command, "t", group=identity.session, group_started=identity.started)
+
+
+async def _alive(backend: DockerBackend, pattern: str) -> bool:
+    return any(pattern in line for line in await backend.agent_processes())
+
+
 async def test_the_goals_job_survives_the_session_end_and_the_rest_is_killed(
     sandbox: SandboxConfig,
 ) -> None:
@@ -117,29 +130,88 @@ async def test_the_goals_job_survives_the_session_end_and_the_rest_is_killed(
         "env -i setsid sh -c 'sleep 602' </dev/null >/dev/null 2>&1 & echo started"
     )
     assert stray.ok, stray.stderr_text
-    left = await backend.end_agent_processes(spare=[owned])
+    identity = backend.job_identity(owned)
+    assert identity is not None
+    left = await backend.end_agent_processes(spare=[identity])
     assert any("sleep 600" in line for line in left), left
     assert not any("sleep 601" in line or "sleep 602" in line for line in left), left
-    assert await backend.job_alive(owned)
-    assert not await backend.job_alive(other)
+    assert await backend.job_alive(identity)
+    other_identity = backend.job_identity(other)
+    assert other_identity is not None
+    assert not await backend.job_alive(other_identity)
     await backend.kill_job(owned)
-    assert not await backend.job_alive(owned)
+    assert not await backend.job_alive(identity)
+
+
+async def test_a_process_that_claims_a_spared_jobs_marker_is_killed(
+    sandbox: SandboxConfig,
+) -> None:
+    """The review's probe: the environment marker is the agent's to set."""
+    backend = DockerBackend(sandbox)
+    owned = await backend.start_job("sleep 603")
+    identity = backend.job_identity(owned)
+    assert identity is not None
+    spoof = await backend.run(
+        f"ATROX_JOB_ID={owned} setsid sh -c 'exec sleep 604' </dev/null >/dev/null 2>&1 "
+        "& echo started"
+    )
+    assert spoof.ok, spoof.stderr_text
+    assert await _alive(backend, "sleep 604")
+    left = await backend.end_agent_processes(spare=[identity])
+    assert any("sleep 603" in line for line in left), left
+    assert not any("sleep 604" in line for line in left), left
+    await backend.end_agent_processes()
+
+
+async def test_nothing_is_spared_once_the_jobs_leader_is_gone(sandbox: SandboxConfig) -> None:
+    backend = DockerBackend(sandbox)
+    # The leader exits at once; a child stays behind in the job's session.
+    job = await backend.start_job("sleep 605 & exit 0")
+    identity = backend.job_identity(job)
+    assert identity is not None
+    for _ in range(50):
+        if not await backend.job_alive(identity):
+            break
+        await asyncio.sleep(0.1)
+    assert not await backend.job_alive(identity)
+    assert await _alive(backend, "sleep 605")
+    left = await backend.end_agent_processes(spare=[identity])
+    assert not any("sleep 605" in line for line in left), left
 
 
 async def test_job_files_written_by_the_agent_do_not_end_the_wait(
     tmp_path: Path, sandbox: SandboxConfig
 ) -> None:
     backend = DockerBackend(sandbox)
-    job = await backend.start_job("sleep 600")
+    job = await backend.start_job("sleep 606")
+    record = owned_job(backend, job, "sleep 606")
     # The agent writes an exit code for a job that still runs.
     faked = await backend.run(f"echo 0 > .agent/jobs/{job}/exit_code")
     assert faked.ok, faked.stderr_text
     assert (await backend.job_status(job)).done  # the files are fooled ...
     jobs = SandboxJobs(atrox_config(tmp_path, sandbox), ws(sandbox), SystemClock())
-    check = await jobs.check(job)
+    check = await jobs.check(record)
     assert check.seen is JobSeen.RUNNING  # ... the host's check is not
     assert "still runs" in check.detail
     await backend.kill_job(job)
+
+
+async def test_ending_the_goals_jobs_kills_every_agent_process(
+    tmp_path: Path, sandbox: SandboxConfig
+) -> None:
+    backend = DockerBackend(sandbox)
+    await backend.start_job("sleep 607")
+    spoof = await backend.run(
+        "setsid sh -c 'exec sleep 608' </dev/null >/dev/null 2>&1 & echo started"
+    )
+    assert spoof.ok, spoof.stderr_text
+    jobs = SandboxJobs(atrox_config(tmp_path, sandbox), ws(sandbox), SystemClock())
+    ended = await jobs.end_all()
+    assert ended.reached
+    assert ended.survivors == ()
+    assert any("sleep 607" in line for line in ended.killed), ended.killed
+    assert any("sleep 608" in line for line in ended.killed), ended.killed
+    assert await backend.agent_processes() == ()
 
 
 async def test_a_real_job_is_waited_for_across_a_supervisor_restart(
@@ -165,7 +237,11 @@ async def test_a_real_job_is_waited_for_across_a_supervisor_restart(
     )
     await until(lambda: store.load_record(spec.goal_id).state is GoalState.WAITING_ON_JOB)
     job = JobId(str(runner.results[0].metadata["job_id"]))
-    assert await backend.job_alive(job)
+    # The harness recorded the job with its identity, which the next session spares.
+    owned = store.job_registry(spec.goal_id).get(job)
+    assert owned is not None
+    assert owned.identity.known
+    assert await backend.job_alive(owned.identity)
     await crash(first)  # the supervisor dies; the container and the job go on
     assert store.load_record(spec.goal_id).state is GoalState.WAITING_ON_JOB
     second = supervisor(spec, store, runner, SandboxJobs(config, ws(sandbox), clock))

@@ -37,6 +37,7 @@ __all__ = [
     "ExecResult",
     "HealthReport",
     "JobId",
+    "JobIdentity",
     "JobNotFound",
     "JobOutput",
     "JobState",
@@ -160,6 +161,34 @@ class JobStatus:
     def done(self) -> bool:
         """True once the job is no longer running."""
         return self.state is not JobState.RUNNING
+
+
+@dataclass(frozen=True, slots=True)
+class JobIdentity:
+    """Which processes are a background job's, as the harness saw it start.
+
+    A job runs in a session of its own (``setsid``): its leader's pid is the
+    session id, and every process the job starts stays in that session unless it
+    starts a new one (a process can never join a session it did not create). The
+    leader's start time tells the leader apart from a later process that got the
+    same pid. Both are read by the harness's own start script from ``/proc`` of
+    the process it started (``$!``), never from files the job can write.
+
+    Attributes:
+        job_id: The job.
+        session: The job's session id (its leader's pid); ``None`` if unknown.
+        started: The leader's start time (``/proc/<pid>/stat`` field 22, clock
+            ticks since boot); ``None`` if unknown.
+    """
+
+    job_id: JobId
+    session: int | None = None
+    started: int | None = None
+
+    @property
+    def known(self) -> bool:
+        """Whether the session and the start time are both known."""
+        return self.session is not None and self.started is not None
 
 
 @dataclass(frozen=True, slots=True)

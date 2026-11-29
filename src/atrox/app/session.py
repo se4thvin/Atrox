@@ -255,7 +255,7 @@ from atrox.sandbox import (
     DockerBackend,
     ExecBackend,
     HostBackend,
-    JobId,
+    JobIdentity,
     JobNotFound,
     ProcessRunner,
 )
@@ -2182,7 +2182,7 @@ async def _end_durable_files(
     durable: DurableFiles,
     backend: ExecBackend,
     guardrails: Callable[[], bool],
-    spared: Callable[[], frozenset[JobId]] = frozenset,
+    spared: Callable[[], frozenset[JobIdentity]] = frozenset,
 ) -> None:
     """At session end: a last check of the protected files, then the session record.
 
@@ -2220,29 +2220,31 @@ async def _end_durable_files(
 
 
 async def _still_running(
-    backend: ExecBackend, stop: bool, spared: frozenset[JobId] = frozenset()
+    backend: ExecBackend, stop: bool, spared: frozenset[JobIdentity] = frozenset()
 ) -> bool:
     """Whether the agent left anything running in ``backend`` (killing it first if ``stop``).
 
     With ``spared`` jobs (owned by a goal, see :func:`_end_durable_files`) the
     other jobs are killed one by one, and then (Docker) every other process of the
-    agent's user, whether a job record names it or not; the spared jobs' processes
-    survive and count as running.
+    agent's user: only the processes in the session of a spared job whose leader
+    still runs with its recorded start time survive, and count as running.
     """
     if isinstance(backend, DockerBackend):
         if not stop:
             return bool(await backend.agent_processes())
         if spared:
+            ids = {identity.job_id for identity in spared}
             for job in await backend.list_jobs():
-                if not job.done and job.job_id not in spared:
+                if not job.done and job.job_id not in ids:
                     with contextlib.suppress(JobNotFound):
                         await backend.kill_job(job.job_id)
         # Job records live in the workspace; only the host's view decides.
         return bool(await backend.end_agent_processes(spare=spared))
+    ids = {identity.job_id for identity in spared}
     jobs = [job for job in await backend.list_jobs() if not job.done]
     if stop:
         for job in jobs:
-            if job.job_id not in spared:
+            if job.job_id not in ids:
                 await backend.kill_job(job.job_id)
         jobs = [job for job in await backend.list_jobs() if not job.done]
     return bool(jobs)

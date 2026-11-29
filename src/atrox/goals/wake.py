@@ -60,6 +60,7 @@ __all__ = [
     "WakeCondition",
     "WakeSettings",
     "WakeSource",
+    "sparing_lines",
     "wait_lines",
 ]
 
@@ -67,6 +68,9 @@ Notify = Callable[[str, str], None]
 """``notify(code, message)``: a warning on the goal's event stream."""
 
 _OUTPUT_ID: Final[str] = "wake"
+_MAX_NAP_S: Final[float] = 60.0
+"""The longest single sleep on the clock: a wait re-checks the wall clock at least
+this often, so a host that was suspended does not oversleep."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +86,8 @@ class Wake:
             answer).
         exit_code: Its exit code, as the sandbox reports it.
         output: The end of its output, through the tier-0 pipeline.
+        note: What the agent said when it went to sleep (its own words, shown
+            fenced as data).
     """
 
     reason: str
@@ -90,6 +96,7 @@ class Wake:
     ended: str | None = None
     exit_code: int | None = None
     output: str = ""
+    note: str = ""
 
 
 class WakeCondition(Protocol):
@@ -141,11 +148,11 @@ class _Timer:
 
     async def wait(self) -> Wake:
         if self._at is not None:
-            remaining = (self._at - self._clock.now()).total_seconds()
-            if remaining > 0:
-                await self._clock.sleep(remaining)
-        why = f" ({self._reason})" if self._reason else ""
-        return Wake(f"the sleep you asked for is over{why}")
+            # Against the wall clock, in short naps: time a suspended host spent
+            # asleep counts.
+            while (remaining := (self._at - self._clock.now()).total_seconds()) > 0:
+                await self._clock.sleep(min(remaining, _MAX_NAP_S))
+        return Wake("the sleep you asked for is over", note=self._reason)
 
 
 class _Immediately:
@@ -189,14 +196,16 @@ class _JobWait:
         unreachable = 0
         told: set[str] = set()
         while True:
-            check = await self._host.check(self._job_id)
+            check = await self._host.check(owned)
             owned = await self._note(owned, check)
             if check.detail and check.seen is JobSeen.RUNNING and check.detail not in told:
                 told.add(check.detail)
                 self._notify("goal.job_tampered", check.detail)
             if check.seen is JobSeen.DONE:
+                await self._forget()
                 return await self._ended(owned, check)
             if check.seen is JobSeen.LOST:
+                await self._forget()
                 return await self._lost(owned, check)
             unreachable = unreachable + 1 if check.seen is JobSeen.UNREACHABLE else 0
             if unreachable == 1:
@@ -208,7 +217,9 @@ class _JobWait:
             if timeout is not None and now >= timeout:
                 return self._timed_out(owned, check)
             pause = min(
-                self._settings.poll_s * 2 ** max(0, unreachable - 1), self._settings.max_poll_s
+                self._settings.poll_s * 2 ** max(0, unreachable - 1),
+                self._settings.max_poll_s,
+                _MAX_NAP_S,
             )
             if timeout is not None:
                 pause = min(pause, max(0.0, (timeout - now).total_seconds()))
@@ -220,6 +231,11 @@ class _JobWait:
         except GoalFileError as exc:
             self._notify("goal.job_registry", f"the goal's job registry cannot be read: {exc}")
             return None
+
+    async def _forget(self) -> None:
+        """The job ended: the goal no longer owns it (it ages out of the registry)."""
+        with contextlib.suppress(GoalFileError, OSError):
+            await asyncio.to_thread(self._registry.remove, self._job_id)
 
     async def _note(self, owned: OwnedJob, check: JobCheck) -> OwnedJob:
         """Keep what was seen in the registry (a new tail only when the output grew)."""
@@ -283,8 +299,9 @@ class _JobWait:
                 ended="unknown",
             )
         return Wake(
-            f"stopped waiting for {self._job_id}{waited} (the timeout); it is still "
-            "running. Check on it, wait again, or stop it",
+            f"stopped waiting for {self._job_id}{waited} (the timeout) while it was still "
+            "running; it was stopped, with every other process of the goal. Start it "
+            "again if it is still needed",
             job_id=self._job_id,
             command=owned.command,
             ended="running",
@@ -329,6 +346,18 @@ class ClockWakes:
                 ended="unknown",
             )
         )
+
+
+def sparing_lines(jobs: tuple[OwnedJob, ...]) -> list[str]:
+    """Lines for a person about every process group the goal spares at a session's end."""
+    lines = []
+    for job in jobs:
+        if job.group is not None and job.group_started is not None:
+            what = f"process session {job.group} (leader started at tick {job.group_started})"
+        else:
+            what = "no process group (its identity is unknown; it is not spared)"
+        lines.append(f"{job.job_id}: {what}: {job.command[:80]}")
+    return lines
 
 
 def wait_lines(record: GoalRecord, job: OwnedJob | None) -> list[str]:

@@ -30,7 +30,10 @@ container is healthy the result is returned as the command's own.
 **Jobs live in the container.** A background job is started with ``setsid`` and
 leaves its pid, merged output and exit code in ``/workspace/.agent/jobs/<id>/``.
 Nothing about a job is kept in this object, so jobs survive a harness restart and any
-new ``DockerBackend`` for the same container finds them again.
+new ``DockerBackend`` for the same container finds them again. The one exception is
+:meth:`DockerBackend.job_identity`: the session id and leader start time the start
+script read from ``/proc`` of the process it started, which callers that must tell a
+job's processes from anything else (a goal sparing its jobs) record themselves.
 
 **Host-executed and memory files are read-only while guardrails are on.** With
 ``protect_host_paths`` (the default; the application turns it off together with the
@@ -82,6 +85,7 @@ from atrox.sandbox.backend import (
     ExecResult,
     HealthReport,
     JobId,
+    JobIdentity,
     JobNotFound,
     JobOutput,
     JobState,
@@ -208,9 +212,20 @@ setsid sh -c '
   code=$?
   echo "$code" > "$dir/exit_code.tmp" && mv -f "$dir/exit_code.tmp" "$dir/exit_code"
 ' atrox-job "$dir" "$@" < /dev/null > /dev/null 2>&1 &
+leader=$!
 tries=0
 while [ ! -s "$dir/pid" ] && [ "$tries" -lt 200 ]; do sleep 0.05; tries=$((tries + 1)); done
-cat "$dir/pid"
+# The job's identity, from /proc of the process this script started ($!), never
+# from the job's files: its session id and its leader's start time.
+identity="- -"
+stat=""
+if { read -r stat < "/proc/$leader/stat"; } 2>/dev/null; then
+  set -f
+  set -- ${stat##*) }
+  set +f
+  if [ "${4:-}" = "$leader" ] && [ -n "${20:-}" ]; then identity="$leader ${20}"; fi
+fi
+echo "$(cat "$dir/pid") $identity"
 """
 
 # args: JOBS_ROOT [JOB_ID...]   (no ids: every job). One line per job:
@@ -278,42 +293,55 @@ fi
 """
 )
 
-# args: JOB_ID   Prints `alive` if a process carries the job's marker, else `gone`.
-# The kernel's view of the processes, not the job's files (which the agent can write).
+# leader_of SESSION STARTED: true if SESSION's leader runs and started at STARTED (the
+# job's identity, recorded host-side when it started). Fields after the command name
+# in /proc/<pid>/stat: f[0] state, f[3] session, f[19] start time.
+_SH_IDENTITY: Final[str] = r"""
+fields() {
+  local stat=""
+  { read -r stat < "/proc/$1/stat"; } 2>/dev/null || return 1
+  local rest="${stat##*) }"
+  set -f
+  f=($rest)
+  set +f
+}
+leader_of() {
+  fields "$1" || return 1
+  [ "${f[0]}" != Z ] && [ "${f[3]}" = "$1" ] && [ "${f[19]}" = "$2" ]
+}
+"""
+
+# args: SESSION STARTED   Prints `alive` if the job's leader still runs, else `gone`.
 _SH_JOB_ALIVE: Final[str] = (
-    _SH_FUNCTIONS
+    _SH_IDENTITY
     + r"""
-for proc in /proc/[0-9]*; do
-  pid="${proc#/proc/}"
-  [ "$pid" = "$$" ] && continue
-  if has_marker "$pid" "ATROX_JOB_ID=$1"; then echo alive; exit 0; fi
-done
-echo gone
+if leader_of "$1" "$2"; then echo alive; else echo gone; fi
 """
 )
 
-# args: JOB_ID...   Kill every process of this user except those that carry the
-# marker of one of the given jobs (and zombies, which only their parent can reap).
-# Stops them first so they cannot fork while /proc is walked; exit 7 if some survive.
+# args: SESSION:STARTED...   Kill every process of this user except those in the
+# session of a job whose leader still runs with that start time (the identities the
+# harness recorded; nothing a process can set for itself). PID 1 and zombies are
+# left alone. A process is stopped first so it cannot fork while /proc is walked;
+# the spared sessions are checked again on every pass, so a process that left a
+# spared session (setsid) is killed on the next one. Exit 7 if some survive.
 _SH_END_SPARING: Final[str] = (
-    _SH_FUNCTIONS
+    _SH_IDENTITY
     + r"""
-spare=("$@")
 for pass in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+  valid=" "
+  for pair in "$@"; do
+    if leader_of "${pair%%:*}" "${pair#*:}"; then valid="$valid${pair%%:*} "; fi
+  done
   found=0
   for proc in /proc/[0-9]*; do
     pid="${proc#/proc/}"
     [ "$pid" = "$$" ] && continue
+    [ "$pid" = 1 ] && continue
     [ -O "$proc" ] || continue
-    stat=""
-    { read -r stat < "$proc/stat"; } 2>/dev/null || continue
-    rest="${stat##*) }"
-    [ "${rest%% *}" = Z ] && continue
-    keep=0
-    for id in "${spare[@]}"; do
-      if has_marker "$pid" "ATROX_JOB_ID=$id"; then keep=1; break; fi
-    done
-    [ "$keep" = 1 ] && continue
+    fields "$pid" || continue
+    [ "${f[0]}" = Z ] && continue
+    case "$valid" in *" ${f[3]} "*) continue ;; esac
     found=1
     if [ "$pass" -le 2 ]; then kill -STOP "$pid" 2>/dev/null; else kill -KILL "$pid" 2>/dev/null; fi
   done
@@ -466,6 +494,7 @@ class DockerBackend:
         self._protect: Final[bool] = protect_host_paths
         self._machine: Final[StateMachine[ContainerState]] = new_container_machine()
         self._lock: Final[asyncio.Lock] = asyncio.Lock()
+        self._identities: Final[dict[JobId, JobIdentity]] = {}
 
     # --- lifecycle -------------------------------------------------------------------
 
@@ -856,7 +885,7 @@ class DockerBackend:
                 processes.append(line.strip())
         return tuple(processes)
 
-    async def end_agent_processes(self, *, spare: Collection[JobId] = ()) -> tuple[str, ...]:
+    async def end_agent_processes(self, *, spare: Collection[JobIdentity] = ()) -> tuple[str, ...]:
         """Kill every process of the agent's user in the container; return what survived.
 
         For the end of a session with guardrails on: nothing the agent started may
@@ -866,41 +895,44 @@ class DockerBackend:
 
         Args:
             spare: Background jobs that may survive (a goal's own jobs, recorded by
-                the harness, never read from the workspace): their processes, and
-                everything they started, are left alone; every other process of
-                the agent's user is killed. A spared job's processes are among
-                those returned while they run.
+                the harness as they started, never read from the workspace): the
+                processes in the session of such a job, while its leader still runs
+                with the recorded start time, are left alone. Nothing a process can
+                set for itself (its environment, the job's files) spares it. Every
+                other process of the agent's user is killed. Spared processes are
+                among those returned while they run.
 
         Raises:
             SandboxError: If Docker does not answer.
         """
         if not await self.agent_processes():
             return ()
-        if spare:
-            ids = [check_job_id(job_id) for job_id in sorted(spare)]
+        pairs = [f"{identity.session}:{identity.started}" for identity in spare if identity.known]
+        if pairs:
             with suppress(SandboxError):
-                await self._control(_SH_END_SPARING, *ids)
+                await self._control(_SH_END_SPARING, *sorted(pairs))
             return await self.agent_processes()
         argv = [*self._exec_prefix(None, {}, None, False), "kill", "-KILL", "-1"]
         with suppress(SandboxError):
             await self._runner.run(argv, timeout_s=self._options.control_timeout_s)
         return await self.agent_processes()
 
-    async def job_alive(self, job_id: JobId) -> bool:
-        """Whether any process of the job still runs, whatever its files say.
+    async def job_alive(self, identity: JobIdentity) -> bool:
+        """Whether the job's leader still runs (the identity recorded at its start).
 
-        Looks for the job's marker in the environment of the container's processes
-        (the kernel's view): a job whose ``exit_code`` was written, or whose
-        directory was removed, by someone else is still found while it runs. A
-        process the agent started with the same marker counts too, so the answer
-        can only err towards "alive".
+        Read from the kernel's view of the processes, not the job's files: a job
+        whose ``exit_code`` was written, or whose directory was removed, by
+        someone else is still found while it runs, and nothing else can pass for
+        it. An identity that is not known counts as not running.
 
         Raises:
             SandboxError: If the container cannot be reached.
         """
-        result = await self._control(_SH_JOB_ALIVE, check_job_id(job_id))
+        if not identity.known:
+            return False
+        result = await self._control(_SH_JOB_ALIVE, str(identity.session), str(identity.started))
         if result.exit_code != 0:
-            raise SandboxError(_script_failure("looking for the job's processes", result))
+            raise SandboxError(_script_failure("looking for the job's leader", result))
         return result.stdout.strip() == b"alive"
 
     # --- jobs ------------------------------------------------------------------------
@@ -924,9 +956,24 @@ class DockerBackend:
         )
         if result.exit_code == _EXIT_EXISTS:
             raise SandboxError(f"job {job_id} already exists")
-        if result.exit_code != 0 or not result.stdout.strip().isdigit():
+        words = result.stdout.split()
+        if result.exit_code != 0 or not words or not words[0].isdigit():
             raise SandboxError(_script_failure("starting the job", result))
+        session, started = [*words, b"-", b"-"][1:3]
+        self._identities[job_id] = JobIdentity(
+            job_id,
+            int(session) if session.isdigit() else None,
+            int(started) if started.isdigit() else None,
+        )
         return job_id
+
+    def job_identity(self, job_id: JobId) -> JobIdentity | None:
+        """The identity of a job this backend started (see :class:`JobIdentity`).
+
+        Kept only in this object, from the start script's own view of the process
+        it started; ``None`` for a job another backend started.
+        """
+        return self._identities.get(job_id)
 
     async def job_status(self, job_id: JobId) -> JobStatus:
         """Return the job's state as recorded inside the container."""

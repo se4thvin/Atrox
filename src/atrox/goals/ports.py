@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Final, Protocol
 
 from atrox.core import GoalId
-from atrox.goals.jobs import GoalJobs, JobCheck, JobRegistry
+from atrox.goals.jobs import GoalJobs, JobCheck, JobRegistry, JobsEnded, OwnedJob
 from atrox.goals.record import VerifierRun
 from atrox.goals.tools import GoalReport, WakeLimits
 from atrox.sandbox import ExecBackend, JobId
@@ -287,17 +287,17 @@ class ProgressProbe(Protocol):
 class JobHost(Protocol):
     """Looks at background jobs in the workspace's sandbox (no model involved)."""
 
-    async def check(self, job_id: JobId) -> JobCheck:
-        """Look at ``job_id`` once; a sandbox that does not answer is ``UNREACHABLE``.
+    async def check(self, job: OwnedJob) -> JobCheck:
+        """Look at ``job`` once (by its recorded identity); a silent sandbox is ``UNREACHABLE``.
 
         Never raises for a failure of the sandbox.
         """
         ...
 
-    async def kill(self, job_id: JobId) -> JobCheck:
-        """Kill ``job_id`` and what it started; ``UNREACHABLE`` if the sandbox did not answer.
+    async def end_all(self) -> JobsEnded:
+        """Kill every process of the agent's user in the sandbox, sparing nothing.
 
-        Never raises for a failure of the sandbox.
+        Never raises for a failure of the sandbox (``reached`` is then false).
         """
         ...
 
