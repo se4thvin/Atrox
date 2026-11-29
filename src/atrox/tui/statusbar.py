@@ -141,7 +141,10 @@ def _figures(status: StatusModel, palette: Palette) -> list[Text]:
     parts.append(Text(status.mode, style=palette.secondary))
     if status.tainted:
         # Untrusted content was read: memory goes to the inbox, outward actions ask.
-        parts.insert(1, Text("untrusted content", style=f"bold {palette.warning}"))
+        label = "untrusted content"
+        if status.taint_source:
+            label += f" ({status.taint_source})"
+        parts.insert(1, Text(label, style=f"bold {palette.warning}"))
     return parts
 
 

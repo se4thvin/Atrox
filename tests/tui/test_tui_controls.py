@@ -1,11 +1,12 @@
 """The slash commands wired to the session's controls, and the engine-owned queue."""
 
+import asyncio
 import json
 import os
 import sys
 from pathlib import Path
 
-from tui_fixtures import make_config, running
+from tui_fixtures import call, make_config, running
 
 from atrox.app import AppPaths, Contribution, SessionParts, TrustState, TrustStore
 from atrox.app.safetyctl import open_snapshot_store
@@ -16,6 +17,7 @@ from atrox.providers import TextDelta
 from atrox.providers.fake import Delay, response
 from atrox.safety import SnapshotMeta
 from atrox.tui.blocks import Notice, UserBlock
+from atrox.tui.trust import TrustCard
 
 MCP_SERVER = Path(__file__).parents[1] / "extensions" / "mcp_test_server.py"
 
@@ -159,6 +161,8 @@ async def test_memory_and_skills(tmp_path: Path) -> None:
         session_env=home_env(tmp_path),
         memory={"enabled": True},
         skills={"enabled": True},
+        project_trusted=False,
+        permissions={"workspace": "auto"},
     ) as ui:
         await ui.send("/memory")
         await ui.send("/skills")
@@ -264,3 +268,49 @@ async def test_hooks_lists_and_approves_what_was_shown(tmp_path: Path) -> None:
         await ui.pilot.pause()
         assert any("approved .atrox/hooks.json:Stop[0][0]" in text for text in notices(ui))
         assert await ui.app.session.pending_hooks() == ()
+
+
+# --- trust prompt and taint -------------------------------------------------------------
+
+
+async def test_an_untrusted_workspace_shows_its_taint_and_offers_trust(tmp_path: Path) -> None:
+    async with running(
+        tmp_path,
+        project_trusted=False,
+        offer_trust=True,
+        quiet_s=0.7,
+        permissions={"workspace": "auto"},
+    ) as ui:
+        last = ui.screen_text().splitlines()[-1]
+        assert "untrusted content (workspace: not trusted)" in last
+        (card,) = ui.app.query(TrustCard)
+        assert card.has_focus
+        assert "this workspace is not trusted" in ui.screen_text()
+        # Typing right away goes to the prompt; it does not decide.
+        await ui.pilot.press("n", "t")
+        await ui.pilot.pause()
+        assert ui.app.prompt.text == "nt"
+        assert list(ui.app.query(TrustCard))
+        await asyncio.sleep(0.8)
+        await ui.pilot.press("n")
+        await ui.pilot.pause()
+        assert not list(ui.app.query(TrustCard))
+        assert any("carrying on untrusted" in text for text in notices(ui))
+        assert not ui.app.trusted_now
+
+
+async def test_the_approval_card_names_the_taint_source(tmp_path: Path) -> None:
+    async with running(
+        tmp_path,
+        response(tool_calls=[call("write", path="a.py", content="a\n")]),
+        response("ok"),
+        project_trusted=False,
+        permissions={"workspace": "auto"},
+    ) as ui:
+        await ui.send("write")
+        await ui.wait_for(lambda: bool(ui.app.approvals))
+        text = ui.screen_text()
+        assert "this session has read untrusted content" in text
+        assert "source: workspace" in text
+        await ui.pilot.press("3")
+        await ui.settle()

@@ -33,6 +33,7 @@ from atrox.events import (
     ModelTextDelta,
     ModelToolCallDelta,
     PolicyModeChanged,
+    SessionTainted,
     StateChanged,
     ToolCallStarted,
 )
@@ -70,6 +71,7 @@ class StatusModel:
         guardrails: ``False`` while the master switch is off.
         tainted: Whether the session has read untrusted content (web pages,
             third-party tool output); ``None`` while the session does not say.
+        taint_source: What tainted it, in a few words (``mcp: mcp__web__fetch``).
         sandbox: The backend: ``docker`` or ``host``.
         sandbox_state: The container's state, once an event reported one.
         compact_threshold: Fraction of the history budget at which the history is
@@ -90,6 +92,7 @@ class StatusModel:
     mode: str = "default"
     guardrails: bool = True
     tainted: bool | None = None
+    taint_source: str = ""
     sandbox: str = "docker"
     sandbox_state: str | None = None
     compact_threshold: float = 0.8
@@ -139,6 +142,10 @@ class StatusModel:
             return False
         if isinstance(event, ModelResponseComplete):
             return self._completed(event)
+        if isinstance(event, SessionTainted):
+            self.tainted = True
+            self.taint_source = f"{event.source_kind}: {event.source}"
+            return True
         if isinstance(event, PolicyModeChanged):
             self.mode = event.mode
             self.guardrails = event.guardrails == "on"

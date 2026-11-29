@@ -17,6 +17,7 @@ from atrox.events import (
     ModelTextDelta,
     ModelTimings,
     PolicyModeChanged,
+    SessionTainted,
     StateChanged,
 )
 from atrox.safety import Action, ApprovalPrompt
@@ -304,3 +305,13 @@ def test_untrusted_content_shows_in_the_status_line() -> None:
     assert "untrusted content" not in status_line(status, DARK, width=140, busy=False).plain
     status.tainted = True
     assert "untrusted content" in status_line(status, DARK, width=140, busy=False).plain
+
+
+def test_a_taint_event_sets_the_source() -> None:
+    status = StatusModel(model="qwen3")
+    status.apply(
+        envelope(SessionTainted(source_kind="mcp", source="mcp__web__fetch", detail="web page"))
+    )
+    assert (status.tainted, status.taint_source) == (True, "mcp: mcp__web__fetch")
+    line = status_line(status, DARK, width=160, busy=False).plain
+    assert "untrusted content (mcp: mcp__web__fetch)" in line

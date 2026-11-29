@@ -70,12 +70,31 @@ async def run_tui(
             project_trusted=request.project_trusted,
         )
         await session.start(request.status)
+        config = request.loaded.config
+        offer = (
+            not request.project_trusted
+            and request.reload is not None
+            and config.permissions.workspace == "auto"
+            and config.guardrails.enabled
+        )
         try:
-            app = AtroxApp(session, responder=responder, env=request.env)
+            app = AtroxApp(
+                session,
+                responder=responder,
+                env=request.env,
+                project_trusted=request.project_trusted,
+                offer_trust=offer,
+            )
             returned = await app.run_async(headless=headless, auto_pilot=auto_pilot)
             code = returned if returned is not None else _EXIT_OK
         finally:
             await session.close()
+        if app.trusted_now and request.reload is not None:
+            # Trusted before any turn ran: start again with the project's settings,
+            # skills and hooks, untainted. The empty session is left behind.
+            request.status("project trusted; reopening the session with its settings")
+            request = request.reload()
+            continue
         request.status(f"session saved; continue it with: atrox --resume {session.session_id}")
         if app.switch_to is None:
             return code

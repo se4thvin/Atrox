@@ -75,6 +75,7 @@ from atrox.tui.state import BUSY_STATES, UiState, new_ui_machine
 from atrox.tui.statusbar import StatusBar
 from atrox.tui.text import display_path, format_tokens
 from atrox.tui.theme import DARK, LIGHT, choose_palette, palette_named, textual_theme
+from atrox.tui.trust import TrustCard
 from atrox.tui.viewer import TextViewer
 
 __all__ = ["FRAME_S", "TICK_S", "TUI_QUEUE_SIZE", "AtroxApp"]
@@ -127,7 +128,7 @@ class AtroxApp(App[int]):
         Binding("escape", "escape", "interrupt", show=False),
     ]
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - keyword options of one application
         self,
         session: Session,
         *,
@@ -135,6 +136,8 @@ class AtroxApp(App[int]):
         env: Mapping[str, str],
         frame_s: float = FRAME_S,
         approval_quiet_s: float = QUIET_S,
+        project_trusted: bool = True,
+        offer_trust: bool = False,
     ) -> None:
         """Create the application.
 
@@ -144,10 +147,15 @@ class AtroxApp(App[int]):
             env: The environment (theme choice).
             frame_s: Shortest time between two draws.
             approval_quiet_s: Seconds without input before an approval key counts.
+            project_trusted: Whether the user trusts the project; a session in an
+                untrusted one starts tainted (shown at once in the status line).
+            offer_trust: Show the one-key trust prompt (``atrox.tui.trust``).
         """
         super().__init__()
         self.session: Final[Session] = session
         self.switch_to: SessionId | None = None
+        self.trusted_now: bool = False
+        self._offer_trust: Final[bool] = offer_trust
         self._responder: Final[TuiResponder] = responder
         self._frame_s: Final[float] = frame_s
         self._approval_quiet_s: Final[float] = approval_quiet_s
@@ -168,6 +176,13 @@ class AtroxApp(App[int]):
             compact_threshold=session.context.compact_threshold,
             window_tokens=session.context.window_tokens,
         )
+        workspace_setting = session.config.permissions.workspace
+        if workspace_setting == "untrusted" or (
+            workspace_setting == "auto" and not project_trusted
+        ):
+            # The engine announces it with the first turn; the user should see it now.
+            self.status.tainted = True
+            self.status.taint_source = "workspace: not trusted"
         self.conversation: Final[Conversation] = Conversation()
         self.view: Final[EventView] = EventView(self.conversation)
         self.composer: Final[Composer] = Composer(InputHistory())
@@ -222,6 +237,29 @@ class AtroxApp(App[int]):
         self._spawn(self._index_workspace())
         self.set_interval(TICK_S, self._tick)
         self.prompt.focus()
+        if self._offer_trust:
+            card = TrustCard(display_path(self.session.workspace), quiet_s=self._approval_quiet_s)
+            await self.composer.mount(card, before=self.composer.queue_strip)
+            card.focus()
+
+    async def on_trust_card_decided(self, message: TrustCard.Decided) -> None:
+        """Trust the project (and reopen the session with it), or carry on untrusted."""
+        for card in self.query(TrustCard):
+            await card.remove()
+        self.prompt.focus()
+        if not message.trust:
+            await self.say("carrying on untrusted; /trust trusts the project later")
+            return
+        reply = await self.controls.trust("")
+        if reply.kind is NoticeKind.ERROR:
+            await self.reply(reply)
+            return
+        if self.busy or self.session.last_result is not None:
+            # Work has begun under taint, which stays with this session.
+            await self.reply(reply)
+            return
+        self.trusted_now = True
+        await self.leave()
 
     async def on_unmount(self) -> None:
         """Detach from the session and stop the tasks (the caller closes the session)."""
@@ -413,7 +451,11 @@ class AtroxApp(App[int]):
         # Bounded, but not free for a large action: prepared off the event loop.
         body = await asyncio.to_thread(approval_body, prompt)
         card = ApprovalCard(
-            prompt, body, quiet_s=self._approval_quiet_s, tainted=self.status.tainted is True
+            prompt,
+            body,
+            quiet_s=self._approval_quiet_s,
+            tainted=self.status.tainted is True,
+            taint_source=self.status.taint_source,
         )
         await self.composer.mount(card, before=self.composer.queue_strip)
         self._approvals.append(card)
