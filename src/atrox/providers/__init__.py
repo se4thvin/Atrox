@@ -12,6 +12,8 @@ Model clients, model profiles, tool-call parsing and repair, and token estimates
 * ``retry``: the retry, backoff and total-timeout rules both clients share.
 * ``factory``: ``build_provider``, which creates the client a configuration asks
   for. Only the two clients and the factory import ``httpx``.
+* ``health``: ``probe_server``, which asks a server for its models without a
+  generation request (imported from ``atrox.providers.health``).
 * ``profiles``: ``ModelProfile``, the local (``qwen3``, ``generic``) and Claude
   profiles, selection.
 * ``toolcalls``, ``jsonrepair``, ``schema``: defensive tool-call parsing.

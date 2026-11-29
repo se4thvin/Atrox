@@ -399,6 +399,22 @@ class SessionStore:
             raise SessionError(f"session {session_id} does not exist") from None
         return _parse(data, path.name)
 
+    def header(self, session_id: SessionId) -> SessionHeader:
+        """Read only the header of a session (its first line).
+
+        Cheap whatever the length of the session; for listings.
+
+        Raises:
+            SessionError: If the session does not exist or its header is damaged.
+        """
+        path = self.path(session_id)
+        try:
+            with path.open("rb") as handle:
+                first = handle.readline()
+        except FileNotFoundError:
+            raise SessionError(f"session {session_id} does not exist") from None
+        return _parse(first, path.name).header
+
     def resume(self, session_id: SessionId) -> tuple[StoredSession, SessionLog]:
         """Read a session and open it for appending.
 
