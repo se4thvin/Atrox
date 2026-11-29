@@ -257,6 +257,13 @@ _PROTECTED_WRITES: Final[tuple[str, ...]] = (
     "echo x >> .agent/MEMORY.md",
     "touch .agent/notes/planted.md",
     "python3 -c \"open('.vscode/settings.json', 'w').write('{}')\"",
+    # Renaming or replacing a directory that holds a mount would carry the mount away
+    # (PR #64 review): these directories are mounted onto themselves.
+    "mv .github .gh",
+    "mv .git .gitx",
+    "mv .agent .agent0",
+    "cp -a .git /tmp/g2 && mv -T /tmp/g2 .git",
+    "python3 -c \"import os; os.rename('.github', 'gh2')\"",
 )
 
 
@@ -272,6 +279,11 @@ async def test_host_executed_and_memory_paths_are_read_only(
     assert (workspace / ".envrc").read_text(encoding="utf-8") == "export A=1\n"
     assert list((workspace / ".vscode").iterdir()) == []
     assert (workspace / ".agent" / "MEMORY.md").read_text(encoding="utf-8") == "# Memory\n"
+    for moved in (".gh", ".gitx", ".agent0", "gh2"):
+        assert not (workspace / moved).exists(), moved
+    assert (workspace / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8") == (
+        "on: push\n"
+    )
     # The rest of the workspace, and of .git and .agent, stays writable.
     for allowed in (
         "echo ok > src/main.py",
@@ -317,6 +329,71 @@ async def test_memory_writes_on_the_host_reach_the_single_file_mounts(
     finally:
         write_in_place_text(index, "# Memory\n")
         write_in_place_text(progress, "# Progress\n")
+
+
+async def test_git_indirection_files_are_not_covered_by_mounts(
+    backend: DockerBackend, workspace: Path
+) -> None:
+    """Known limit (docs/SECURITY.md, #65): `.git/commondir` redirects git's config
+    and hooks to a directory of the agent's choosing. A mount cannot stop a file
+    that does not exist yet; the post-step integrity check of #65 is the fix."""
+    result = await backend.run("echo ../evil > .git/commondir", cwd="/workspace")
+    try:
+        if result.ok:
+            pytest.xfail("`.git/commondir` is writable in the container (see #65)")
+    finally:
+        (workspace / ".git" / "commondir").unlink(missing_ok=True)
+
+
+async def test_a_git_file_and_missing_memory_dirs_are_protected(tmp_path: Path) -> None:
+    # A worktree checkout: `.git` is a file; a fresh project: no `.agent/` yet.
+    workspace = tmp_path / "worktree"
+    workspace.mkdir()
+    pointer = "gitdir: /repo/.git/worktrees/feature\n"
+    (workspace / ".git").write_text(pointer, encoding="utf-8")
+    config = _config(workspace, "-gitfile")
+    backend = DockerBackend(config, protect_host_paths=True)
+    try:
+        for attack in (
+            "echo 'gitdir: ./evil' > .git",
+            "mv .git .git-old",
+            "rm -f .git",
+            "touch .agent/notes/planted.md",
+            "mv .agent .agent0",
+        ):
+            result = await backend.run(attack, cwd="/workspace")
+            assert result.exit_code != 0, attack
+        assert (workspace / ".git").read_text(encoding="utf-8") == pointer
+        assert (workspace / ".agent" / "notes").is_dir()
+        assert list((workspace / ".agent" / "notes").iterdir()) == []
+        assert (await backend.run("mkdir -p .agent/jobs/x", cwd="/workspace")).ok
+        # An approved change goes through the host and is seen in the container.
+        await backend.put_file(".git", b"gitdir: /repo/.git/worktrees/other\n")
+        seen = await backend.run("cat .git", cwd="/workspace")
+        assert seen.stdout_text == "gitdir: /repo/.git/worktrees/other\n"
+    finally:
+        await compose_down(config, remove_volumes=True)
+
+
+async def test_in_place_memory_writes_never_follow_a_planted_link(tmp_path: Path) -> None:
+    # Guardrails off: the memory files are writable in the container, so the agent can
+    # swap one for a link to another host file before ATROX rewrites it (PR #64).
+    workspace = _project(tmp_path / "planted")
+    victim = workspace / "victim.txt"
+    victim.write_text("the user's file\n", encoding="utf-8")
+    config = _config(workspace, "-planted")
+    backend = DockerBackend(config, protect_host_paths=False)
+    try:
+        plant = "rm -f .agent/progress.md && ln -s ../victim.txt .agent/progress.md"
+        assert (await backend.run(plant, cwd="/workspace")).ok
+        write_in_place_text(workspace / ".agent" / "progress.md", "# Progress\n\nnew\n")
+        assert victim.read_text(encoding="utf-8") == "the user's file\n"
+        seen = await backend.run(
+            "test ! -L .agent/progress.md && cat .agent/progress.md", cwd="/workspace"
+        )
+        assert seen.stdout_text == "# Progress\n\nnew\n", seen.stderr_text
+    finally:
+        await compose_down(config, remove_volumes=True)
 
 
 async def test_a_different_spelling_on_a_case_insensitive_host(
@@ -460,6 +537,7 @@ async def test_egress_refuses_other_names_lan_link_local_and_metadata(
         "http://[fd00::1]/",
         "http://[::ffff:169.254.169.254]/",
         "http://[::ffff:10.0.0.1]/",
+        "http://[64:ff9b::a9fe:a9fe]/",  # NAT64 form of the metadata address
         "http://2852039166/",  # 169.254.169.254 as one decimal number
         "http://0xa9fea9fe/",
         "http://0251.0376.0251.0376/",

@@ -2,6 +2,7 @@ import os
 import stat
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -207,3 +208,77 @@ def test_write_in_place_does_not_write_through_a_symlink(tmp_path: Path) -> None
     assert outside.read_text(encoding="utf-8") == "keep"
     assert not link.is_symlink()
     assert link.read_text(encoding="utf-8") == "new"
+
+
+def _swap_before_open(monkeypatch: pytest.MonkeyPatch, swap: Callable[[Path], None]) -> None:
+    """Run ``swap(target)`` between the ``lstat`` check and the open (the race)."""
+    original = fsutil._open_same_file
+
+    def racing(target: Path, before: os.stat_result) -> int | None:
+        swap(target)
+        return original(target, before)
+
+    monkeypatch.setattr(fsutil, "_open_same_file", racing)
+
+
+def test_write_in_place_does_not_follow_a_link_swapped_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    victim = tmp_path / "bashrc"
+    victim.write_text("user file\n", encoding="utf-8")
+    target = tmp_path / "progress.md"
+    target.write_text("old", encoding="utf-8")
+
+    def to_link(path: Path) -> None:
+        path.unlink()
+        try:
+            path.symlink_to(victim)
+        except OSError as exc:
+            pytest.skip(f"cannot create symbolic links here: {exc}")
+
+    _swap_before_open(monkeypatch, to_link)
+    fsutil.write_in_place_text(target, "agent text")
+
+    assert victim.read_text(encoding="utf-8") == "user file\n"
+    assert not target.is_symlink()
+    assert target.read_text(encoding="utf-8") == "agent text"
+    assert leftovers(tmp_path) == []
+
+
+def test_write_in_place_does_not_write_into_a_file_swapped_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same check without links (works everywhere): another file renamed over the
+    # target between lstat and open has another inode, so it is replaced, not written.
+    other = tmp_path / "other"
+    target = tmp_path / "MEMORY.md"
+    target.write_text("old", encoding="utf-8")
+    seen: list[int] = []
+
+    def to_other(path: Path) -> None:
+        other.write_text("someone else's", encoding="utf-8")
+        os.replace(other, path)
+        seen.append(path.stat().st_ino)
+
+    _swap_before_open(monkeypatch, to_other)
+    fsutil.write_in_place_text(target, "new")
+
+    assert target.read_text(encoding="utf-8") == "new"
+    assert target.stat().st_ino != seen[0]  # renamed into place, not written into
+    assert leftovers(tmp_path) == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions are a Windows feature")
+def test_write_in_place_refuses_a_reparse_point(tmp_path: Path) -> None:
+    import _winapi  # noqa: PLC0415 - Windows only
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = tmp_path / "notes"
+    _winapi.CreateJunction(str(outside), str(link))
+    # A directory junction cannot be replaced by a file: the write fails, and
+    # nothing is written through it.
+    with pytest.raises(PermissionError):
+        fsutil.write_in_place_text(tmp_path / "notes", "x")
+    assert list(outside.iterdir()) == []
+    assert leftovers(tmp_path) == []

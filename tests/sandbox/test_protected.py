@@ -62,27 +62,36 @@ def test_memory_files_are_found_like_the_others(tmp_path: Path) -> None:
     (tmp_path / ".agent" / "jobs").mkdir()
     (tmp_path / ".agent" / "MEMORY.md").write_text("# Memory\n", encoding="utf-8")
 
-    found = [(path.relative, path.is_dir) for path in find_protected_paths(tmp_path)]
-    assert found == [(".agent/MEMORY.md", False), (".agent/notes", True)]
+    found = [(path.relative, path.read_only) for path in find_protected_paths(tmp_path)]
+    assert found == [(".agent/MEMORY.md", True), (".agent/notes", True), (".agent", False)]
 
 
 def test_finds_existing_paths_only(tmp_path: Path) -> None:
     found = find_protected_paths(_repository(tmp_path))
 
-    assert [(path.relative, path.is_dir) for path in found] == [
-        (".git/hooks", True),
-        (".git/config", False),
-        (".vscode", True),
-        (".envrc", False),
+    assert [(path.relative, path.is_dir, path.read_only) for path in found] == [
+        (".git/hooks", True, True),
+        (".git/config", False, True),
+        (".vscode", True, True),
+        (".envrc", False, True),
+        # The directory holding protected paths: mounted onto itself, writable, so
+        # that `mv .git .old` cannot carry the read-only mounts away.
+        (".git", True, False),
     ]
     assert found[0].source == tmp_path / ".git" / "hooks"
     assert str(found[0].target) == "/workspace/.git/hooks"
 
 
-def test_a_git_file_instead_of_a_directory_is_skipped(tmp_path: Path) -> None:
+def test_a_git_file_is_mounted_read_only(tmp_path: Path) -> None:
     # A worktree or submodule: `.git` is a file naming the real git directory.
     (tmp_path / ".git").write_text("gitdir: /elsewhere\n", encoding="utf-8")
-    assert find_protected_paths(tmp_path) == ()
+    found = find_protected_paths(tmp_path)
+    assert [(path.relative, path.is_dir, path.read_only) for path in found] == [
+        (".git", False, True)
+    ]
+    assert is_protected(PurePosixPath(".git"))
+    write_host_file(tmp_path, PurePosixPath(".git"), b"gitdir: ../repo/.git/worktrees/x\n")
+    assert (tmp_path / ".git").read_bytes() == b"gitdir: ../repo/.git/worktrees/x\n"
 
 
 def test_links_are_never_mounted(tmp_path: Path) -> None:
@@ -97,7 +106,9 @@ def test_links_are_never_mounted(tmp_path: Path) -> None:
     _symlink(workspace / ".git" / "hooks", outside / "hooks", is_dir=True)
     (workspace / ".envrc").write_text("", encoding="utf-8")
 
-    assert [path.relative for path in find_protected_paths(workspace)] == [".envrc"]
+    # `.git` itself is plain, so it is still anchored against renames.
+    found = [(path.relative, path.read_only) for path in find_protected_paths(workspace)]
+    assert found == [(".envrc", True), (".git", False)]
 
 
 def test_is_protected_matches_whole_components() -> None:
@@ -194,16 +205,23 @@ def test_override_mounts_the_protected_paths_read_only(tmp_path: Path) -> None:
     service = _override(config, protect=True)["services"]["sandbox"]  # type: ignore[index]
     assert service["labels"] == {
         "atrox.config": project.config_digest,
-        "atrox.protected": ".git/hooks .git/config .vscode .envrc",
+        "atrox.protected": (
+            ".git/hooks .git/config .vscode .envrc .agent/notes .agent/inbox .agent/log"
+        ),
     }
     volumes = service["volumes"]
-    assert [volume["target"] for volume in volumes] == [
-        "/workspace/.git/hooks",
-        "/workspace/.git/config",
-        "/workspace/.vscode",
-        "/workspace/.envrc",
+    # Starting a guarded container creates the memory directories first.
+    assert [(volume["target"], volume["read_only"]) for volume in volumes] == [
+        ("/workspace/.git/hooks", True),
+        ("/workspace/.git/config", True),
+        ("/workspace/.vscode", True),
+        ("/workspace/.envrc", True),
+        ("/workspace/.agent/notes", True),
+        ("/workspace/.agent/inbox", True),
+        ("/workspace/.agent/log", True),
+        ("/workspace/.git", False),
+        ("/workspace/.agent", False),
     ]
-    assert all(volume["read_only"] is True for volume in volumes)
     assert all(volume["type"] == "bind" for volume in volumes)
     assert all(volume["bind"] == {"create_host_path": False} for volume in volumes)
     assert volumes[0]["source"] == (tmp_path / ".git" / "hooks").resolve().as_posix()

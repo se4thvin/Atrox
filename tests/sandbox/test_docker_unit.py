@@ -1134,7 +1134,8 @@ async def test_changing_the_guardrails_mode_recreates_the_container(
     await on.ensure_running()
     first = sim.container_id
     volumes = sim.overrides[-1]["services"]["sandbox"]["volumes"]  # type: ignore[index]
-    assert [volume["target"] for volume in volumes] == ["/workspace/.vscode"]
+    read_only = [volume["target"] for volume in volumes if volume["read_only"]]
+    assert "/workspace/.vscode" in read_only
 
     off = DockerBackend(config, runner=sim.runner, assets=assets_dir(), protect_host_paths=False)
     await off.ensure_running()

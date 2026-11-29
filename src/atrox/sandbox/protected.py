@@ -24,6 +24,14 @@ later (a new ``.envrc``, a fresh ``.vscode/``) is writable in the container; the
 policy engine's always-ask rule still covers the tools' writes to it. The container is
 recreated, and the paths scanned again, whenever the set changes.
 
+**Parents are anchored.** ``rename(2)`` refuses to move a mount point, but not the
+directory that holds one: ``mv .git .old`` would carry the read-only mounts away and
+leave a fresh, writable ``.git``. So every existing directory above a protected path
+(``.git``, ``.github``, ``.agent``) is mounted onto itself, writable. A ``.git`` that
+is a *file* (worktree or submodule checkout) is mounted read-only itself. Git's
+indirection files (``.git/commondir``, ``.git/modules/*``, config includes) are not
+covered by any mount; see ``docs/SECURITY.md``.
+
 **What is never mounted.** A path is only mounted if it and every directory above it
 is a plain directory or file *on the host*: no symbolic link, junction or other reparse
 point. Docker resolves a bind-mount source on the host, so mounting a link the
@@ -58,12 +66,15 @@ from typing import Final
 from atrox.core.errors import SandboxError
 
 __all__ = [
+    "GIT_FILE",
     "HOST_EXECUTED_PATHS",
+    "MEMORY_DIRS",
     "MEMORY_PATHS",
     "PROTECTED_PATHS",
     "ProtectedPath",
     "find_protected_paths",
     "is_protected",
+    "prepare_memory_dirs",
     "write_host_file",
 ]
 
@@ -110,6 +121,13 @@ container while guardrails are on."""
 PROTECTED_PATHS: Final[tuple[str, ...]] = HOST_EXECUTED_PATHS + MEMORY_PATHS
 """Everything mounted read-only while guardrails are on."""
 
+GIT_FILE: Final[str] = ".git"
+"""Mounted read-only as well when it is a *file* (a worktree or submodule checkout)."""
+
+MEMORY_DIRS: Final[tuple[str, ...]] = (".agent/notes", ".agent/inbox", ".agent/log")
+"""Memory directories created on the host before the scan, so that they are mounted
+even in a fresh project (``.agent/`` belongs to ATROX)."""
+
 _REPARSE_POINT: Final[int] = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT; 0 off Windows
 _O_NOFOLLOW: Final[int] = getattr(os, "O_NOFOLLOW", 0)
 _O_DIRECTORY: Final[int] = getattr(os, "O_DIRECTORY", 0)
@@ -126,11 +144,16 @@ class ProtectedPath:
         relative: The path relative to the workspace root, with ``/`` separators.
         source: The path on the host.
         is_dir: Whether it is a directory (else a regular file).
+        read_only: ``True`` for a protected path. ``False`` for a directory that
+            only *contains* one (``.git``, ``.github``, ``.agent``): it is mounted
+            onto itself, writable, so that it cannot be renamed or replaced, which
+            would carry the read-only mount away with it.
     """
 
     relative: str
     source: Path
     is_dir: bool
+    read_only: bool = True
 
     @property
     def target(self) -> PurePosixPath:
@@ -181,22 +204,57 @@ def find_protected_paths(workspace: Path) -> tuple[ProtectedPath, ...]:
         workspace: The resolved host workspace directory.
     """
     found: list[ProtectedPath] = []
+    anchors: list[str] = []
+
+    def add(relative: str, *, is_dir: bool, read_only: bool) -> None:
+        source = workspace.joinpath(*relative.split("/"))
+        found.append(ProtectedPath(relative, source, is_dir=is_dir, read_only=read_only))
+
+    if _plain_kind(workspace, GIT_FILE) is False:
+        # A worktree or submodule checkout: `.git` is a file naming the git
+        # directory, and rewriting it points host git at a directory of the
+        # agent's choosing.
+        add(GIT_FILE, is_dir=False, read_only=True)
     for relative in PROTECTED_PATHS:
+        parts = relative.split("/")
+        for depth in range(1, len(parts)):
+            parent = "/".join(parts[:depth])
+            if parent not in anchors and _plain_kind(workspace, parent) is True:
+                anchors.append(parent)
         kind = _plain_kind(workspace, relative)
         if kind is not None:
-            found.append(
-                ProtectedPath(
-                    relative=relative,
-                    source=workspace.joinpath(*relative.split("/")),
-                    is_dir=kind,
-                )
-            )
+            add(relative, is_dir=kind, read_only=True)
+    for parent in anchors:
+        add(parent, is_dir=True, read_only=False)
     return tuple(found)
 
 
+def prepare_memory_dirs(workspace: Path) -> None:
+    """Create the memory directories on the host if they are missing.
+
+    Nothing is created through a link: a missing directory is only made when every
+    directory above it is plain.
+    """
+    for relative in MEMORY_DIRS:
+        parent = relative.rsplit("/", 1)[0]
+        target = workspace.joinpath(*relative.split("/"))
+        if _plain_kind(workspace, relative) is not None:
+            continue
+        with suppress(OSError):
+            if not (workspace / parent).exists():
+                (workspace / parent).mkdir()
+            if _plain_kind(workspace, parent) is True and not os.path.lexists(target):
+                target.mkdir()
+
+
 def is_protected(relative: PurePosixPath) -> bool:
-    """Whether a workspace-relative path is, or lies below, one of :data:`PROTECTED_PATHS`."""
+    """Whether a workspace-relative path is, or lies below, one of :data:`PROTECTED_PATHS`.
+
+    ``.git`` itself counts too: it is mounted read-only when it is a file.
+    """
     parts = relative.parts
+    if parts == (GIT_FILE,):
+        return True
     for protected in PROTECTED_PATHS:
         prefix = tuple(protected.split("/"))
         if parts[: len(prefix)] == prefix:
@@ -221,7 +279,7 @@ def write_host_file(workspace: Path, relative: PurePosixPath, data: bytes) -> No
     parts = relative.parts
     if not parts or relative.is_absolute() or any(part in {"", ".", ".."} for part in parts):
         raise SandboxError(f"not a workspace-relative file path: {relative}")
-    in_place = relative.as_posix() in PROTECTED_PATHS
+    in_place = relative.as_posix() in (*PROTECTED_PATHS, GIT_FILE)
     try:
         if sys.platform != "win32" and os.open in os.supports_dir_fd:
             _write_posix(workspace, parts, data, in_place=in_place)

@@ -54,7 +54,7 @@ It has to be selected explicitly and is meant for people who know they want that
 | `cpus` | CPU is capped (ATROX default: half the host's cores). |
 | `init: true` | A minimal init reaps finished background jobs. |
 | no Docker socket, no host mounts except the workspace | The container cannot reach the host's Docker or files outside the project. |
-| read-only mounts of host-executed files (guardrails on) | `.git/hooks`, `.git/config`, `.vscode`, `.github/workflows`, `.envrc`, `.atrox`, `.mcp.json`, `.claude` and the rest of the list in `docs/SECURITY.md`, plus the agent's memory files, are read-only inside the container when ATROX starts it with guardrails on. Only paths that exist at start are covered. |
+| read-only mounts of host-executed files (guardrails on) | `.git/hooks`, `.git/config`, `.vscode`, `.github/workflows`, `.envrc`, `.atrox`, `.mcp.json`, `.claude` and the rest of the list in `docs/SECURITY.md`, plus the agent's memory files, are read-only inside the container when ATROX starts it with guardrails on, and the directories holding them (`.git`, `.github`, `.agent`) cannot be renamed. Only paths that exist at start are covered; `.git` is only partly protected (see `docs/SECURITY.md`). |
 
 Writable places:
 

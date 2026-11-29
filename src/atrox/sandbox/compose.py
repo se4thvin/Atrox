@@ -23,7 +23,7 @@ from typing import Final
 from atrox.core.config import SandboxConfig
 from atrox.core.errors import SandboxError
 from atrox.sandbox.process import AsyncioProcessRunner, ProcessResult, ProcessRunner
-from atrox.sandbox.protected import ProtectedPath, find_protected_paths
+from atrox.sandbox.protected import ProtectedPath, find_protected_paths, prepare_memory_dirs
 
 __all__ = [
     "CONFIG_LABEL",
@@ -277,6 +277,8 @@ def compose_project(
     )
     if protect_host_paths is None:
         return project
+    if protect_host_paths and require_workspace:
+        prepare_memory_dirs(workspace)
     protected = find_protected_paths(workspace) if protect_host_paths else ()
     digest = _config_digest(project, protect_host_paths=protect_host_paths, protected=protected)
     return dataclasses.replace(
@@ -296,21 +298,31 @@ def _config_digest(
         "files": list(project.files),
         "profiles": list(project.profiles),
         "protect_host_paths": protect_host_paths,
-        "protected": [[path.relative, path.is_dir] for path in protected],
+        "protected": [[path.relative, path.is_dir, path.read_only] for path in protected],
+        # The compose files' contents, not just their names: compose recreates the
+        # container on its own when they change.
+        "file_digests": [
+            hashlib.sha256((project.directory / name).read_bytes()).hexdigest()
+            for name in project.files
+        ],
     }
     encoded = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:_CONFIG_DIGEST_LENGTH]
 
 
 def _override(digest: str, protected: tuple[ProtectedPath, ...]) -> str:
-    """Return the generated compose override: labels plus the read-only mounts."""
+    """Return the generated compose override: labels plus the mounts.
+
+    Protected paths are mounted read-only; the directories that contain them are
+    mounted onto themselves, writable, so they cannot be renamed away.
+    """
     volumes = [
         {
             "type": "bind",
             # `$` would start a compose interpolation; `$$` is a literal dollar.
             "source": path.source.as_posix().replace("$", "$$"),
             "target": str(path.target),
-            "read_only": True,
+            "read_only": path.read_only,
             "bind": {"create_host_path": False},
         }
         for path in protected
@@ -318,7 +330,7 @@ def _override(digest: str, protected: tuple[ProtectedPath, ...]) -> str:
     service: dict[str, object] = {
         "labels": {
             CONFIG_LABEL: digest,
-            PROTECTED_LABEL: " ".join(path.relative for path in protected),
+            PROTECTED_LABEL: " ".join(path.relative for path in protected if path.read_only),
         }
     }
     if volumes:
@@ -439,12 +451,16 @@ async def compose_up(  # noqa: PLR0913 - independent keyword options
             f"container {project.container_name} is running for another workspace "
             f"({current.workspace}); stop it first or set a different sandbox.container_name"
         )
-    if current.running and current.config != project.config_digest:
+    args = ["up", "--detach", "--no-color"]
+    if current.running and (build or current.config != project.config_digest):
         plain = compose_project(config, assets=assets, docker=project.docker)
         await _compose(plain, runner, CONTROL_TIMEOUT_S, "stop")
         # Scanned again now that nothing runs in the container.
         project = compose_project(config, assets=assets, protect_host_paths=protect_host_paths)
-    args = ["up", "--detach", "--no-color"]
+    elif current.running:
+        # Same configuration: never let compose recreate it from a scan taken while
+        # it runs (it would on its own for a new image id, for example).
+        args.append("--no-recreate")
     if build:
         args.append("--build")
     await _compose(project, runner, timeout_s, *args)
