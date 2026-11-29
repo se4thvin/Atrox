@@ -66,9 +66,11 @@ class ScriptedCompactor:
         results: Sequence[CompactionResult | Exception | None],
         *,
         due_above: int | None = None,
+        due_from_call: int | None = None,
     ) -> None:
         self.results = list(results)
         self.due_above = due_above
+        self.due_from_call = due_from_call
         self.requests: list[CompactionRequest] = []
         self.due_calls: list[tuple[int, int]] = []
         self.started = asyncio.Event()
@@ -76,6 +78,8 @@ class ScriptedCompactor:
 
     def due(self, history_tokens: int, history_budget_tokens: int) -> bool:
         self.due_calls.append((history_tokens, history_budget_tokens))
+        if self.due_from_call is not None:
+            return len(self.due_calls) >= self.due_from_call
         return self.due_above is not None and history_tokens > self.due_above
 
     async def compact(self, request: CompactionRequest) -> CompactionResult | None:
@@ -146,16 +150,13 @@ async def test_an_overflow_is_compacted_and_the_request_made_again() -> None:
 
 
 async def test_the_compactor_is_asked_at_the_safe_point_before_each_request() -> None:
-    compactor = ScriptedCompactor([CompactionResult(SUMMARY)], due_above=10)
+    # Not due before the first request, due before the second one.
+    compactor = ScriptedCompactor([CompactionResult(SUMMARY)], due_from_call=2)
     rig = rig_with(
         compactor, [response(tool_calls=[call("bash", command="ls")]), response("Done.")]
     )
-    compactor.due_above = None  # not due before the first request
 
-    task = asyncio.create_task(rig.agent.run_turn("go"))
-    await wait_until(lambda: len(compactor.due_calls) >= 1)
-    compactor.due_above = 0  # due before the second one
-    result = await task
+    result = await rig.agent.run_turn("go")
 
     assert result.completed
     assert len(compactor.due_calls) == 2
