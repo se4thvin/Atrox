@@ -1,0 +1,92 @@
+# ATROX Architecture
+
+This is the binding technical contract for the codebase. `docs/DESIGN.md` says *what* ATROX does and why; this file says *how the code is organised*. CI enforces the parts marked **(enforced)**. Changing this file requires a PR that touches nothing else.
+
+## 1. Package layout
+
+Single Python package, `src/` layout, distribution name `atrox`, import name `atrox`, Python ≥ 3.11 (developed on 3.12).
+
+```
+src/atrox/
+  core/          L0  pure types and primitives: messages, tool specs, ids, errors,
+                     results, Clock protocol, StateMachine, immutable config models
+  events/        L1  the JSONL event protocol (event dataclasses + codec)
+  tracing/       L1  run tracer: writes events + metrics to JSONL
+  providers/     L2  model clients (chat_completions, anthropic), model profiles,
+                     tool-call parsing/repair, token accounting
+  sandbox/       L2  exec backends (docker, host) behind one ExecBackend protocol
+  safety/        L3  policy engine, taint tracking, snapshots, audit log
+  tools/         L3  built-in tools (bash, read, edit, write, grep, glob, todo)
+  context/       L3  context budget, output pipeline (tier 0), masking (tier 1),
+                     compaction (tier 2)
+  memory/        L3  .agent/ file layout, memory tools, progress/log writers
+  extensions/    L3  mcp client, tool catalogue + tool_search, skills, AGENTS.md,
+                     hooks, plugins, config importers
+  engine/        L4  agent loop state machine, tool dispatch, subagents
+  goals/         L5  goal supervisor (long-horizon runs, sleep/wake, verification)
+  app/           L6  composition root: builds a Session from config, wires layers
+  tui/           L7  terminal UI (Textual)
+  cli/           L7  `atrox` entry point, headless `-p` mode, subcommands
+```
+
+## 2. Dependency rules (enforced)
+
+1. **Layers only import downward.** A module in layer *N* may import from layers < *N*, never from ≥ *N* except its own package. `import-linter` `layers` contract.
+2. **Peers in L3 are independent.** `safety`, `tools`, `context`, `memory`, `extensions` never import each other. They talk through protocols in `core` and are composed by `engine`/`app`. `import-linter` `independence` contract.
+3. **No import cycles** anywhere, including inside a package. `import-linter` + a `pydeps`-style cycle check in CI.
+4. **`core` imports nothing from `atrox`** and only the standard library + pydantic.
+5. **Only `app` constructs concrete implementations of cross-layer dependencies.** Everything else receives them through constructor parameters typed as protocols. No service locators, no module-level singletons.
+6. **Third-party SDKs stay at the edge:** `httpx` only in `providers`; `mcp` only in `extensions/mcp`; `docker`/subprocess only in `sandbox`; `textual` only in `tui`.
+
+## 3. State
+
+- **No module-level mutable state.** Module globals are constants only (`Final`). (Reviewed; lint where possible.)
+- **Config is immutable** (frozen pydantic models), loaded once in `app`, passed down.
+- **Every multi-step lifecycle is an explicit state machine**, built on `core.statemachine.StateMachine`:
+  - states are an `enum.Enum`;
+  - legal transitions are a literal table (`dict[State, frozenset[State]]`) next to the enum;
+  - `transition(to)` raises `IllegalTransition` for anything not in the table and emits a `StateChanged` event;
+  - no boolean flags that stand in for a state (`self._running`, `self._compacting` … are not allowed);
+  - every machine has a test that walks every legal transition and asserts every illegal one raises.
+  Required machines: agent loop (engine), compaction (context), tool call lifecycle (engine), MCP server connection (extensions), goal (goals), sandbox container (sandbox).
+- **Persistent state lives on disk** in documented formats (session JSONL, `.agent/` files, goal files), written atomically (write temp → fsync → rename) so a crash never leaves a half-written file.
+
+## 4. Concurrency
+
+- `asyncio` throughout. No threads except where a library forces it (wrap with `asyncio.to_thread`).
+- Cancellation is the interruption mechanism: Esc in the TUI cancels the current task; every await point must be cancellation-safe (clean up in `finally`).
+- Timeouts on every external call (model, sandbox exec, MCP, hooks), from config, never infinite.
+- One `Clock` protocol (in `core`) for time and sleep, so goal/retry logic is testable with a fake clock.
+
+## 5. Event protocol
+
+- The engine never prints. It emits typed events (`events/`), and front ends render them. Headless mode writes them as JSONL to stdout; the TUI subscribes in-process.
+- Every event has `type`, `session_id`, `seq` (monotonic), `ts`. Schemas are versioned (`protocol_version`) and documented in `docs/PROTOCOL.md`.
+- The tracer is just another subscriber.
+
+## 6. Local-LLM rules (must hold for every change)
+
+These come from research reports 02 and 06 and protect the llama.cpp prompt cache on hybrid models, where any change to earlier tokens forces a full re-read.
+
+1. **History is append-only** between compactions. Never edit, reorder or re-serialise earlier messages.
+2. **The prompt prefix is frozen per session:** system prompt, tool definitions (fixed order), AGENTS.md and memory index. No timestamps or changing values in it. Deferred tools are appended, never inserted.
+3. **Deterministic serialisation:** stable key order, no floats with varying precision, same whitespace every time.
+4. **Every tool result passes through the tier-0 output pipeline** before it reaches history (cap + spill to file).
+5. **Never depend on hosted-only features** (server-side tool search, prompt-caching headers, Responses API) for core behaviour; they may be optional optimisations.
+6. **Tool calls are parsed defensively:** native `tool_calls`, plus calls leaked into `content`/`reasoning_content` in Qwen XML, Hermes and JSON forms. A parse failure is fed back to the model, never raised to the user.
+
+## 7. Errors
+
+- Library code raises typed exceptions from `core.errors` (all subclass `AtroxError`). No bare `except:`; `except Exception` only at process/task boundaries, and it must log and emit an `Error` event.
+- Expected failures that the model should see (tool errors, policy denials, parse failures) are **values** (`ToolResult(is_error=True, …)`), not exceptions.
+
+## 8. Testing
+
+- `pytest` + `pytest-asyncio`. Unit tests never touch the network, Docker or a real model: use `providers.fake.ScriptedProvider`, `sandbox.fake.FakeBackend` and the fake `Clock`.
+- Integration tests are marked `@pytest.mark.docker` / `@pytest.mark.llm` and skipped unless enabled.
+- Evals live in `evals/` (task dirs with `task.md` + `verify.sh`) and run through `atrox eval`.
+- New behaviour comes with tests; bug fixes come with a regression test.
+
+## 9. Tooling (enforced in CI)
+
+`uv` for environments · `ruff check` + `ruff format --check` · `mypy --strict src` · `lint-imports` · `pytest` · coverage report (target ≥ 85% for `core`, `engine`, `context`, `safety`).
