@@ -51,7 +51,12 @@ from atrox.safety.audit import (
     Json,
     VerifyReport,
 )
-from atrox.safety.commands import Finding, classify_command, read_only_refusal
+from atrox.safety.commands import (
+    EXPLORE_COMMANDS_HINT,
+    Finding,
+    classify_command,
+    read_only_refusal,
+)
 from atrox.safety.integrity import (
     FILE_CHANGE_KIND,
     INSTRUCTION_NAMES,
@@ -117,6 +122,7 @@ __all__ = [
     "DEFAULT_EXCLUDES",
     "DEFAULT_MEMORY_TOOLS",
     "DEFAULT_TRUSTED_TOOLS",
+    "EXPLORE_COMMANDS_HINT",
     "FILE_CHANGE_KIND",
     "GENESIS_HASH",
     "INSTRUCTION_NAMES",

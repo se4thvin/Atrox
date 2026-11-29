@@ -175,10 +175,17 @@ def fork_session(
         clock: Source of the creation time.
 
     Raises:
-        SessionError: If the source does not exist or ``upto`` is out of range.
+        SessionError: If the source does not exist, is a subagent's session, or
+            ``upto`` is out of range.
     """
     ids = ids if ids is not None else IdGenerator()
     clock = clock if clock is not None else SystemClock()
-    return SessionStore(paths.sessions).fork(
-        source, ids.session_id(), created_at=format_ts(clock.now()), upto=upto
-    )
+    store = SessionStore(paths.sessions)
+    header = store.header(source)
+    if header.parent_relation == "subagent":
+        # Its prompt names tools (a restricted `bash`) that a fork would not have.
+        raise SessionError(
+            f"{source} is the session of a subagent of {header.parent_session_id}; "
+            "it cannot be forked"
+        )
+    return store.fork(source, ids.session_id(), created_at=format_ts(clock.now()), upto=upto)

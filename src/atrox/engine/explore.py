@@ -15,9 +15,13 @@ What the child gets
   AGENTS.md only if ``explore.agents_md`` is on, no skills, no memory index. It is
   built once per session, so every exploration of a session sends the same bytes.
 * **Read-only tools:** the session's ``read``, ``grep`` and ``glob``, and ``bash``
-  wrapped in :class:`ReadOnlyBash`, which runs only command lines that
-  ``atrox.safety.read_only_refusal`` accepts. Tools that are not read-only are
-  left out. There is no ``explore`` tool in the child: **no nesting**.
+  wrapped in :class:`ReadOnlyBash`, which runs only command lines on the
+  allow-list of ``atrox.safety.read_only_refusal`` (a fixed set of reading
+  programs called by bare name, ``git`` with read-only subcommands, pipes between
+  them) and switches off git's repository settings that run programs. On the host
+  backend (``ExploreDeps.shell`` off) there is no ``bash`` at all. Tools that are
+  not read-only are left out. There is no ``explore`` tool in the child:
+  **no nesting**.
 * **The same model client and sandbox** as the parent. On a single-slot server the
   parent waits while the child works (the parent's request is over before its
   tools run), and explorations run one at a time (``explore.concurrency``; a
@@ -25,15 +29,21 @@ What the child gets
 * **The same approval gate,** behind :class:`ExploreGate`: a call that is not
   read-only is denied before the session's gate is asked, and a call the gate
   would put before a person is denied as well (the helper cannot ask; the main
-  agent can). Denials, rules and audit records are the parent's.
+  agent can). Denials, rules and audit records are the parent's. The user's
+  ``PreToolUse`` hooks run for every call of the helper, with deny-only effect.
 * **Its own caps:** steps (``explore.max_steps``, and the tool's ``max_steps``
-  argument can only lower it), tokens and wall-clock time. With a context
-  factory (``ExploreDeps.context_hooks``) its history is masked and compacted like
-  any session's.
-* **No memory, hooks or verify nudge.**
+  argument can only lower it), tokens and wall-clock time, for the whole
+  exploration (report turn included). Waiting for a free slot
+  (``explore.concurrency``) does not count against the call's
+  ``engine.tool_timeout_s``: the dispatcher acquires the slot first
+  (``atrox.engine.dispatch.SlottedTool``). With a context factory
+  (``ExploreDeps.context_hooks``) its history is masked and compacted like any
+  session's.
+* **No memory, no other lifecycle hooks, no verify nudge.**
 
 A child session is stored like any session (``parent_session_id`` = the parent,
-``parent_relation`` = ``"subagent"``), so it can be read afterwards.
+``parent_relation`` = ``"subagent"``), so it can be read afterwards; it cannot be
+resumed or forked.
 
 The report
 ----------
@@ -41,8 +51,10 @@ The report
 The prompt asks for an answer with ``path:line`` evidence, well under the cap. If
 the child stops for a cap (steps, tokens, time, repeated denials, loop guard,
 no progress, context overflow) before it answered, it gets one more turn in which
-every tool call is denied and it is told to write the report from what it has;
-that turn is bounded by its own time limit. If there is still no report, the
+every tool call is denied and it is told to write the report from what it has.
+That turn has no budget of its own: the exploring turn leaves it one step, a
+tenth of the tokens and up to two minutes, and it gets what is left of the
+exploration's budget, at most two steps. If there is still no report, the
 harness writes one: why it stopped and which calls it made. Whatever the text, the
 harness enforces the cap (:func:`cap_report`) and marks the result *pinned*, so
 tier-1 masking never replaces it by a stub.
@@ -90,6 +102,7 @@ Interrupting the parent cancels the running call: the child's turn ends as
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import PurePosixPath
@@ -108,7 +121,6 @@ from atrox.core import (
     ToolResult,
     ToolSpec,
 )
-from atrox.engine._async import DeadlineExceeded, run_with_deadline
 from atrox.engine.approval import (
     ApprovalGate,
     ApprovalOutcome,
@@ -116,7 +128,8 @@ from atrox.engine.approval import (
     ApprovalVerdict,
 )
 from atrox.engine.context_hooks import ContextHooks
-from atrox.engine.loop import Agent, AgentDeps, TurnResult
+from atrox.engine.hooks import HookPoints, HookRecorder, Hooks
+from atrox.engine.loop import Agent, AgentDeps, TurnLimits, TurnResult
 from atrox.engine.prompt import PromptSlot, build_prefix
 from atrox.engine.sessions import SessionHeader, SessionStore
 from atrox.engine.states import LoopState
@@ -133,7 +146,7 @@ from atrox.events import (
     to_wire,
 )
 from atrox.providers import ModelProfile, Provider, estimate_text_tokens
-from atrox.safety import read_only_refusal
+from atrox.safety import EXPLORE_COMMANDS_HINT, read_only_refusal
 from atrox.sandbox import WORKSPACE_ROOT
 from atrox.tools import (
     ERROR_INVALID_ARGUMENTS,
@@ -227,6 +240,18 @@ _REPORT_AFTER: Final[frozenset[str]] = frozenset(
 )
 _SHELL_TOOL: Final[str] = "bash"
 _SHELL_PARAMETERS: Final[tuple[str, ...]] = ("command", "timeout_s")
+# Put in front of every command of the helper's bash. git's repository settings can
+# run programs (fsmonitor, pager, external diff, textconv, hooks); this switches
+# them off for the allowed read-only subcommands and keeps `git status` from
+# rewriting the index.
+_GIT_GUARD: Final[str] = (
+    "export GIT_OPTIONAL_LOCKS=0 GIT_PAGER=cat PAGER=cat GIT_CONFIG_COUNT=3 "
+    "GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=false "
+    "GIT_CONFIG_KEY_1=core.pager GIT_CONFIG_VALUE_1=cat "
+    "GIT_CONFIG_KEY_2=core.hooksPath GIT_CONFIG_VALUE_2=/dev/null; "
+    'git() { case "$1" in diff|show|log|blame) _s="$1"; shift; '
+    'command git "$_s" --no-ext-diff --no-textconv "$@";; *) command git "$@";; esac; }; '
+)
 
 
 # --- the exploration's state machine ------------------------------------------------
@@ -307,6 +332,12 @@ class ExploreDeps:
             runs the child without.
         taint: The parent's taint tracker (see :class:`TaintRelay`); ``None``
             when the session tracks no taint.
+        shell: Whether the helper gets its restricted ``bash``. The composition
+            root turns it off for the host backend: without a container the
+            helper has ``read``, ``grep`` and ``glob`` only.
+        hooks: The session's lifecycle hooks; their ``PreToolUse`` hooks run for
+            the helper's calls too, and can only deny (see :class:`ExploreGate`).
+        hook_recorder: Where those hook decisions are recorded.
     """
 
     provider: Provider
@@ -327,6 +358,9 @@ class ExploreDeps:
     agents_md: PromptSlot | None = None
     context_hooks: Callable[[EventBus], ContextHooks] | None = None
     taint: TaintRelay | None = None
+    shell: bool = True
+    hooks: Hooks | None = None
+    hook_recorder: HookRecorder | None = None
 
 
 # --- the helper's bash --------------------------------------------------------------
@@ -347,11 +381,9 @@ class ReadOnlyBash(BaseTool):
         spec = ToolSpec(
             name=inner.spec.name,
             description=(
-                "Run a read-only command in the workspace and return its output: ls, "
-                "find (without -exec or -delete), wc, head, tail, cat, tree, du, stat, "
-                "file, diff, sed -n, cut, tr, and grep/rg. Pipes and && work. Anything "
-                "that writes files, sets variables, runs programs or scripts, or uses "
-                "the network is refused. Every call starts in the workspace root."
+                "Run a read-only command in the workspace and return its output. Only "
+                f"these work: {EXPLORE_COMMANDS_HINT}. Everything else is refused. "
+                "Every call starts in the workspace root."
             ),
             parameters={
                 "type": "object",
@@ -374,9 +406,8 @@ class ReadOnlyBash(BaseTool):
         if why is None:
             return None
         return (
-            f"Refused: the explore helper runs read-only commands only, and {why}. "
-            "Use `read`, `grep` or `glob`, or a read-only command such as ls, find, "
-            "wc or head."
+            f"Refused: {why}. The explore helper's bash runs only {EXPLORE_COMMANDS_HINT}. "
+            "Prefer the `read`, `grep` and `glob` tools."
         )
 
     def touches_paths(
@@ -389,7 +420,8 @@ class ReadOnlyBash(BaseTool):
         refusal = self.refusal(args)
         if refusal is not None:
             raise ToolFailure(refusal, ERROR_INVALID_ARGUMENTS)
-        return await self._inner.run(args, ctx)
+        command = f"{_GIT_GUARD}{args['command']}"
+        return await self._inner.run({**args, "command": command}, ctx)
 
 
 # --- the helper's gate --------------------------------------------------------------
@@ -408,17 +440,26 @@ class _Allowed:
 class ExploreGate:
     """The helper's approval gate: read-only calls only, and nobody is asked.
 
-    Every call that is not read-only (or a ``bash`` line that is not) is denied
-    here; the others go to the parent's gate, whose deny rules, audit log and
-    always-ask rules apply as for the parent's own calls. A call that gate would
-    put before a person is denied: the helper cannot ask, the main agent can.
-    While the exploration is ``REPORTING`` every call is denied.
+    Every call that is not read-only (or a ``bash`` line off the allow-list) is
+    denied here. Then the session's ``PreToolUse`` hooks run (with ``hooks``), with
+    deny-only effect: a hook's denial, its ``ask``, a replacement of the arguments
+    and ``continue: false`` all deny the call. The rest goes to the parent's gate,
+    whose deny rules, audit log and always-ask rules apply as for the parent's own
+    calls; a call that gate would put before a person is denied: the helper cannot
+    ask, the main agent can. While the exploration is ``REPORTING`` every call is
+    denied.
     """
 
-    def __init__(self, inner: ApprovalGate | None, machine: StateMachine[ExploreState]) -> None:
+    def __init__(
+        self,
+        inner: ApprovalGate | None,
+        machine: StateMachine[ExploreState],
+        hooks: HookPoints | None = None,
+    ) -> None:
         """Wrap ``inner`` (the parent's gate; ``None`` allows) for one exploration."""
         self._inner: Final[ApprovalGate | None] = inner
         self._machine: Final[StateMachine[ExploreState]] = machine
+        self._hooks: Final[HookPoints | None] = hooks
         self._allowed: Final[dict[str, _Allowed]] = {}
 
     def allowed(self, tool_call_id: str) -> "_Allowed | None":
@@ -443,6 +484,9 @@ class ExploreGate:
             refusal = tool.refusal(request.arguments)
             if refusal is not None:
                 return ApprovalVerdict.deny(refusal, rule="explore.read_only_command")
+        refusal = await self._hook_refusal(request)
+        if refusal is not None:
+            return ApprovalVerdict.deny(refusal, by="hook", rule="hook.pre_tool_use")
         verdict = (
             ApprovalVerdict.allow(rule="explore.read_only")
             if self._inner is None
@@ -463,6 +507,28 @@ class ExploreGate:
                 summary=request.summary,
             )
         return verdict
+
+    async def _hook_refusal(self, request: ApprovalRequest) -> str | None:
+        """Run the ``PreToolUse`` hooks; return why they stop the call, if they do."""
+        if self._hooks is None:
+            return None
+        call = request.call
+        decision = await self._hooks.pre_tool_use(call.name, request.arguments, call.id)
+        if decision.deny is not None:
+            return decision.deny
+        if decision.ask is not None:
+            return (
+                f"A PreToolUse hook wants a person to decide ({decision.ask}), and the "
+                "explore helper cannot ask. Leave this call out."
+            )
+        if decision.updated_input is not None:
+            return (
+                "A PreToolUse hook wanted to change this call's arguments; the explore "
+                "helper does not run changed calls. Leave it out."
+            )
+        if decision.stop is not None:
+            return f"A PreToolUse hook stopped this call: {decision.stop}"
+        return None
 
     async def wait(self, request: ApprovalRequest, approval_id: str) -> ApprovalVerdict:
         """Deny: :meth:`check` never asks, so nothing waits for a person."""
@@ -524,13 +590,23 @@ class ExploreTool(BaseTool):
         settings = deps.settings
         super().__init__(_spec(settings), read_only=True)
         self._deps: Final[ExploreDeps] = deps
-        self._registry: Final[ToolRegistry] = ToolRegistry(_child_tools(deps.tools))
+        self._registry: Final[ToolRegistry] = ToolRegistry(
+            _child_tools(deps.tools, shell=deps.shell)
+        )
         self._prefix = build_prefix(
             self._registry.specs(),
             system_prompt=EXPLORE_SYSTEM_PROMPT,
             agents_md=deps.agents_md if settings.agents_md else None,
         )
         self._slots: Final[asyncio.Semaphore] = asyncio.Semaphore(settings.concurrency)
+
+    def slot(self) -> AbstractAsyncContextManager[object]:
+        """One of the ``explore.concurrency`` slots (``atrox.engine.dispatch.SlottedTool``).
+
+        The dispatcher holds it while a call runs, and waits for it before the
+        call's time limit starts.
+        """
+        return self._slots
 
     @property
     def child_tools(self) -> tuple[str, ...]:
@@ -557,8 +633,7 @@ class ExploreTool(BaseTool):
         limit = self._deps.settings.max_steps
         asked = args.get("max_steps")
         steps = limit if asked is None else max(2, min(int(asked), limit))
-        async with self._slots:
-            return await self._explore(task, paths, steps, ctx)
+        return await self._explore(task, paths, steps, ctx)
 
     async def _explore(  # noqa: PLR0915 - one exploration, start to clean-up
         self, task: str, paths: tuple[str, ...], steps: int, ctx: ToolContext
@@ -585,7 +660,20 @@ class ExploreTool(BaseTool):
         machine = new_explore_machine()
         bus = _ChildBus(child_id, clock, forward)
         machine.subscribe(bus.state_observer(EXPLORE_MACHINE_NAME))
-        gate = ExploreGate(deps.approval, machine)
+        gate = ExploreGate(
+            deps.approval,
+            machine,
+            None
+            if deps.hooks is None
+            else HookPoints(
+                deps.hooks,
+                bus=bus,
+                pipeline=deps.pipeline,
+                ids=deps.ids,
+                session_id=child_id,
+                recorder=deps.hook_recorder,
+            ),
+        )
         hooks = deps.context_hooks(bus) if deps.context_hooks is not None else None
         header = SessionHeader(
             session_id=child_id,
@@ -615,13 +703,22 @@ class ExploreTool(BaseTool):
         try:
             log = deps.store.create(header) if deps.store is not None else None
             agent = Agent(self._child_deps(bus, gate, hooks, steps, ctx), header, log=log)
-            first = await agent.run_turn(_first_message(task, paths, steps))
+            first = await agent.run_turn(
+                _first_message(task, paths, steps), limits=_exploring_limits(deps.settings, steps)
+            )
             tally.add(first)
             reason = first.reason
             text = first.text.strip() if first.completed else ""
             if not text and first.reason in _REPORT_AFTER:
                 machine.transition(ExploreState.REPORTING, reason=first.reason)
-                text = await self._report_turn(agent, first, tally)
+                second = await agent.run_turn(
+                    _report_now(first),
+                    limits=_reporting_limits(
+                        deps.settings, steps, tally, clock.monotonic() - started
+                    ),
+                )
+                tally.add(second)
+                text = second.text.strip() if second.completed else ""
             machine.transition(ExploreState.FINISHED, reason=reason)
             if text:
                 report, truncated = cap_report(text, deps.settings.report_max_tokens)
@@ -665,18 +762,6 @@ class ExploreTool(BaseTool):
                         duration_ms=round(max(0.0, clock.monotonic() - started) * _MS_PER_S),
                     ),
                 )
-
-    async def _report_turn(self, agent: Agent, first: TurnResult, tally: _Tally) -> str:
-        """Ask the helper once more, with every tool denied, for the report it owes."""
-        seconds = min(_REPORT_TURN_S, self._deps.settings.max_seconds)
-        try:
-            second = await run_with_deadline(
-                self._deps.clock, agent.run_turn(_report_now(first)), seconds
-            )
-        except DeadlineExceeded:
-            return ""
-        tally.add(second)
-        return second.text.strip() if second.completed else ""
 
     def _child_deps(
         self,
@@ -783,18 +868,47 @@ def _spec(settings: ExploreConfig) -> ToolSpec:
     )
 
 
-def _child_tools(tools: Sequence[Tool]) -> tuple[Tool, ...]:
-    """The helper's tools: the read-only ones, ``bash`` restricted, no ``explore``."""
+def _child_tools(tools: Sequence[Tool], *, shell: bool) -> tuple[Tool, ...]:
+    """The helper's tools: read-only ones, ``bash`` restricted (or left out), no ``explore``."""
     chosen: list[Tool] = []
     for tool in tools:
         name = tool.spec.name
         if isinstance(tool, ExploreTool) or name == EXPLORE_TOOL_NAME:
             continue  # no nesting
-        if name == _SHELL_TOOL and not isinstance(tool, ReadOnlyBash):
-            chosen.append(ReadOnlyBash(tool))
+        if name == _SHELL_TOOL:
+            if shell:
+                chosen.append(tool if isinstance(tool, ReadOnlyBash) else ReadOnlyBash(tool))
         elif tool.read_only:
             chosen.append(tool)
     return tuple(chosen)
+
+
+def _exploring_limits(settings: ExploreConfig, steps: int) -> TurnLimits:
+    """The caps of the exploring turn: the budget less what the report turn keeps.
+
+    The report turn keeps one step, a tenth of the tokens and up to two minutes (a
+    quarter of a shorter time budget), so the two turns together stay within
+    ``steps``, ``max_tokens`` and ``max_seconds`` (plus the request in flight when
+    a cap is reached).
+    """
+    reserve_s = min(_REPORT_TURN_S, settings.max_seconds / 4)
+    return TurnLimits(
+        max_steps=max(1, steps - 1),
+        max_tokens=settings.max_tokens - settings.max_tokens // 10,
+        max_seconds=settings.max_seconds - reserve_s,
+    )
+
+
+def _reporting_limits(
+    settings: ExploreConfig, steps: int, tally: _Tally, elapsed: float
+) -> TurnLimits:
+    """The caps of the report turn: what is left of the budget, at most two steps."""
+    used = tally.input_tokens + tally.output_tokens
+    return TurnLimits(
+        max_steps=min(2, max(1, steps - tally.steps)),
+        max_tokens=max(1, settings.max_tokens - used),
+        max_seconds=max(1.0, settings.max_seconds - elapsed),
+    )
 
 
 def _first_message(task: str, paths: tuple[str, ...], steps: int) -> str:

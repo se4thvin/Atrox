@@ -230,7 +230,7 @@ from atrox.providers import (
 from atrox.safety import DenialTracker, TaintSource
 from atrox.tools import ToolContext, ToolRegistry
 
-__all__ = ["Agent", "AgentDeps", "QueuedMessage", "TurnEndReason", "TurnResult"]
+__all__ = ["Agent", "AgentDeps", "QueuedMessage", "TurnEndReason", "TurnLimits", "TurnResult"]
 
 T = TypeVar("T")
 
@@ -343,6 +343,21 @@ class AgentDeps:
 
 
 @dataclass(frozen=True, slots=True)
+class TurnLimits:
+    """Caps of one turn that replace ``EngineConfig``'s for that turn only.
+
+    Attributes:
+        max_steps: Most model requests.
+        max_tokens: Most tokens (prompt plus output, summed over the requests).
+        max_seconds: Longest wall-clock time.
+    """
+
+    max_steps: int
+    max_tokens: int
+    max_seconds: float
+
+
+@dataclass(frozen=True, slots=True)
 class QueuedMessage:
     """A message waiting for the current turn to end (``Agent.queue``).
 
@@ -405,6 +420,7 @@ class _Turn:
 
     turn_id: TurnId
     started: float
+    limits: TurnLimits
     steps: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
@@ -721,15 +737,20 @@ class Agent:
 
     # --- turns ------------------------------------------------------------------------
 
-    async def run_turn(self, text: str) -> TurnResult:
+    async def run_turn(self, text: str, *, limits: TurnLimits | None = None) -> TurnResult:
         """Append the user's message and run the loop until the turn ends.
+
+        Args:
+            text: The user's message.
+            limits: Caps for this turn instead of ``EngineConfig``'s (a subagent
+                that splits one budget over two turns); ``None`` uses the config.
 
         Raises:
             IllegalTransition: If a turn is already running or the agent is closed.
             asyncio.CancelledError: If the calling task is cancelled; the turn has
                 then ended as ``interrupted`` and the history is valid.
         """
-        return await self._run(UserMessage.from_text(text), queued=False)
+        return await self._run(UserMessage.from_text(text), queued=False, limits=limits)
 
     async def resume_turn(self) -> TurnResult:
         """Carry on without a new user message (after an interrupted turn).
@@ -824,7 +845,9 @@ class Agent:
         finally:
             self.close(reason, detail)
 
-    async def _run(self, first: UserMessage | None, *, queued: bool) -> TurnResult:
+    async def _run(
+        self, first: UserMessage | None, *, queued: bool, limits: TurnLimits | None = None
+    ) -> TurnResult:
         state = self._machine.state
         if state not in _RESTING:
             # RUNNING_TOOLS -> AWAITING_MODEL is a legal move of the loop itself, so
@@ -836,7 +859,16 @@ class Agent:
         self._machine.transition(
             LoopState.AWAITING_MODEL, reason="resume" if first is None else "user message"
         )
-        turn = _Turn(turn_id=self._deps.ids.turn_id(), started=self._clock.monotonic())
+        config = self._config
+        turn = _Turn(
+            turn_id=self._deps.ids.turn_id(),
+            started=self._clock.monotonic(),
+            limits=(
+                limits
+                if limits is not None
+                else TurnLimits(config.max_steps, config.max_turn_tokens, config.max_turn_seconds)
+            ),
+        )
         self._turn = turn
         self._guard.reset()
         self._denials.reset()
@@ -1031,7 +1063,7 @@ class Agent:
         return CANCELLED_TEXT
 
     def _deadline(self, turn: _Turn) -> float:
-        return turn.started + self._config.max_turn_seconds
+        return turn.started + turn.limits.max_seconds
 
     # --- the loop ---------------------------------------------------------------------
 
@@ -1306,29 +1338,31 @@ class Agent:
         return None if stop is None else _End("denial_limit", LoopState.INTERRUPTED, stop)
 
     def _cap_reached(self, turn: _Turn) -> _End | None:
-        config = self._config
-        if turn.steps >= config.max_steps:
+        limits = turn.limits
+        if turn.steps >= limits.max_steps:
             return _End(
                 "step_limit",
                 LoopState.INTERRUPTED,
                 f"stopped after {turn.steps} model requests (engine.max_steps)",
             )
         used = turn.input_tokens + turn.output_tokens
-        if used >= config.max_turn_tokens:
+        if used >= limits.max_tokens:
             return _End(
                 "token_limit",
                 LoopState.INTERRUPTED,
                 f"stopped after {used} tokens (engine.max_turn_tokens)",
             )
-        if self._clock.monotonic() - turn.started >= config.max_turn_seconds:
+        if self._clock.monotonic() - turn.started >= limits.max_seconds:
             return self._time_limit()
         return None
 
     def _time_limit(self) -> _End:
+        turn = self._turn
+        seconds = turn.limits.max_seconds if turn is not None else self._config.max_turn_seconds
         return _End(
             "time_limit",
             LoopState.INTERRUPTED,
-            f"stopped after {self._config.max_turn_seconds:g} s (engine.max_turn_seconds)",
+            f"stopped after {seconds:g} s (engine.max_turn_seconds)",
         )
 
     # --- compaction hook (atrox.engine.compaction) --------------------------------------

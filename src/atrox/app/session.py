@@ -1121,6 +1121,16 @@ class Session:
                     workspace=str(workspace),
                     agents_md=slots.agents_md,
                     taint=taint,
+                    # Without a container the helper gets no shell at all.
+                    shell=not isinstance(backend, HostBackend),
+                    hooks=slots.hooks,
+                    hook_recorder=(
+                        AuditHookRecorder(
+                            audit_log(config, workspace=workspace, clock=clock), session_id
+                        )
+                        if slots.hooks is not None
+                        else None
+                    ),
                 ),
             ),
             slots.tools,

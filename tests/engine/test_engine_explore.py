@@ -8,7 +8,15 @@ from pathlib import Path
 from typing import Any, Final
 
 import pytest
-from engine_fixtures import CREATED_AT, MODEL, GateTool, assert_valid_history, fixed_ids, wait_until
+from engine_fixtures import (
+    CREATED_AT,
+    MODEL,
+    GateTool,
+    assert_valid_history,
+    fixed_ids,
+    simple_spec,
+    wait_until,
+)
 
 from atrox.context import MemoryOutputSink, OutputPipeline
 from atrox.core import (
@@ -21,6 +29,7 @@ from atrox.core import (
     ToolCallId,
     ToolCallPart,
     ToolMessage,
+    ToolResult,
     TurnId,
     Usage,
     UserMessage,
@@ -63,10 +72,12 @@ from atrox.events import (
     encode,
 )
 from atrox.events.types import Envelope
+from atrox.extensions.hooks import HookEvent, HookOutcome
 from atrox.providers import estimate_text_tokens
 from atrox.providers.fake import RawToolCall, ScriptedProvider, ScriptStep, response
 from atrox.safety import TaintSources, TaintTracker
 from atrox.tools import (
+    BaseTool,
     BashTool,
     GlobTool,
     GrepTool,
@@ -164,6 +175,7 @@ def make_rig(  # noqa: PLR0913 - one keyword per thing a test changes
     history: Sequence[Any] = (),
     header: SessionHeader | None = None,
     agents_md: str | None = None,
+    hooks: Any = None,
 ) -> Rig:
     clock = FakeClock()
     sandbox = FakeSandbox(FILES, clock=clock)
@@ -193,6 +205,7 @@ def make_rig(  # noqa: PLR0913 - one keyword per thing a test changes
             workspace="/workspace",
             agents_md=StaticSlot(agents_md) if agents_md is not None else None,
             taint=taint,
+            hooks=hooks,
         )
     )
     registry = default_registry().extended((tool,))
@@ -348,7 +361,7 @@ async def test_a_write_or_a_mutating_command_is_refused_and_changes_nothing() ->
     completed = {e.tool_call_id: e for e in child if isinstance(e, ToolCallCompleted)}
     denied = [e for e in child if isinstance(e, ToolCallDenied)]
     assert [d.rule for d in denied] == ["explore.read_only_command"]
-    assert "read-only commands only" in denied[0].reason
+    assert "explore helper's bash runs only" in denied[0].reason
     unknown = [e for e in completed.values() if e.name in ("write", "explore")]
     assert len(unknown) == 2
     assert all(e.is_error and "unknown tool" in e.content.lower() for e in unknown)
@@ -413,11 +426,16 @@ async def test_read_only_bash_runs_readers_and_refuses_the_rest() -> None:
     assert set(bash.spec.parameters["properties"]) == {"command", "timeout_s"}
     refused = await bash.run({"command": 'python -c \'open("x","w")\''}, ctx)
     assert refused.is_error
-    assert "`python` is not one of the read-only commands" in refused.content
+    assert "`python` is not one of the allowed commands" in refused.content
     assert not sandbox.backend.calls
     ran = await bash.run({"command": "ls src"}, ctx)
     assert not ran.is_error
-    assert sandbox.backend.calls
+    (ran_call,) = sandbox.backend.calls
+    command = str(ran_call.cmd)
+    # git's repository settings that can run programs are switched off first.
+    assert command.endswith("ls src")
+    assert "core.fsmonitor" in command
+    assert "--no-ext-diff --no-textconv" in command
 
 
 # --- caps and the report --------------------------------------------------------------
@@ -426,11 +444,10 @@ async def test_read_only_bash_runs_readers_and_refuses_the_rest() -> None:
 async def test_a_helper_stopped_by_its_step_cap_is_asked_for_its_report() -> None:
     rig = make_rig(
         [
-            response(tool_calls=[explore(max_steps=2)]),
+            # Three steps in all: two to explore, the last one for the report.
+            response(tool_calls=[explore(max_steps=3)]),
             response(tool_calls=[call("grep", pattern="DELAY")]),
             response(tool_calls=[call("read", path="src/retry.py")]),
-            # The report turn: a tool call is refused, then the report comes.
-            response(tool_calls=[call("glob", pattern="**/*.py")]),
             response(REPORT),
             response("done"),
         ]
@@ -440,14 +457,12 @@ async def test_a_helper_stopped_by_its_step_cap_is_asked_for_its_report() -> Non
 
     report = explore_result(rig)
     assert report.text.startswith(REPORT)
-    assert "[explore: step_limit, 4 steps, 2 tool calls]" in report.text
+    assert "[explore: step_limit, 3 steps, 2 tool calls]" in report.text
     report_turn = rig.provider.calls[3].messages
     assert "Exploring is over (you used all your steps)" in report_turn[-1].text
-    denied = [e for e in rig.child_events() if isinstance(e, ToolCallDenied)]
-    assert [d.rule for d in denied] == ["explore.reporting"]
     (ended,) = rig.of(SubagentEnded)
     assert ended.reason == "step_limit"
-    assert ended.steps == 4
+    assert ended.steps == 3
 
 
 async def test_without_any_report_the_harness_writes_one() -> None:
@@ -456,15 +471,17 @@ async def test_without_any_report_the_harness_writes_one() -> None:
         [
             response(tool_calls=[explore(max_steps=2)]),
             response(tool_calls=[call("grep", pattern="DELAY")]),
-            always_calling,
-            # The report turn has the same step cap (2): two refused calls.
-            always_calling,
+            # The report turn has the one step left: its call is refused.
             always_calling,
             response("I could not get an answer."),
         ]
     )
 
     await rig.agent.run_turn("go")
+
+    denied = [e for e in rig.child_events() if isinstance(e, ToolCallDenied)]
+    assert [d.rule for d in denied] == ["explore.reporting"]
+    assert rig.provider.remaining == 0
 
     report = explore_result(rig)
     assert report.is_error
@@ -726,3 +743,165 @@ async def test_the_parent_is_tainted_when_the_helper_read_something_that_taints(
     source = tracker.source
     assert source is not None
     assert (source.kind.value, source.name) == ("memory_inbox", "bash")
+
+
+# --- review round: budgets, host, hooks, slots, forks ----------------------------------
+
+
+async def test_the_report_turn_shares_the_remaining_budget() -> None:
+    heavy = Usage(input_tokens=5_000, output_tokens=10)
+    rig = make_rig(
+        [
+            response(tool_calls=[explore()]),
+            response(tool_calls=[call("grep", pattern="a")], usage=heavy),
+            response(tool_calls=[call("grep", pattern="b")], usage=heavy),
+            # The report turn: its call is refused and the budget is spent, so no
+            # second request is made (a fresh budget would allow 12 more).
+            response(tool_calls=[call("glob", pattern="*")], usage=heavy),
+            response("done"),
+        ],
+        settings=ExploreConfig(max_tokens=8_000),
+    )
+
+    await rig.agent.run_turn("go")
+
+    assert rig.provider.remaining == 0
+    (ended,) = rig.of(SubagentEnded)
+    assert (ended.reason, ended.steps) == ("token_limit", 3)
+    assert explore_result(rig).is_error
+
+
+async def test_the_report_turn_never_gets_more_than_two_steps() -> None:
+    keeps_calling = response(tool_calls=[call("glob", pattern="*")])
+    rig = make_rig(
+        [
+            response(tool_calls=[explore()]),
+            # Three refused calls in a row end the exploring turn (denial_limit).
+            response(tool_calls=[call("bash", command=f"rm f{n}") for n in range(3)]),
+            keeps_calling,
+            keeps_calling,
+            response("done"),
+        ]
+    )
+
+    await rig.agent.run_turn("go")
+
+    assert rig.provider.remaining == 0
+    (ended,) = rig.of(SubagentEnded)
+    assert (ended.reason, ended.steps) == ("denial_limit", 3)  # 1 exploring + 2 reporting
+
+
+def test_on_the_host_the_helper_has_no_shell() -> None:
+    rig = make_rig([])
+    host = ExploreTool(
+        ExploreDeps(
+            provider=rig.provider,
+            bus=rig.bus,
+            clock=rig.clock,
+            ids=fixed_ids(),
+            pipeline=OutputPipeline(ContextConfig(), MemoryOutputSink("/x")),
+            tools=(ReadTool(), GrepTool(), GlobTool(), BashTool()),
+            parent_session_id=PARENT,
+            model=MODEL,
+            shell=False,
+        )
+    )
+
+    assert host.child_tools == ("read", "grep", "glob")
+
+
+class _Waiting(BaseTool):
+    """A read-only tool that moves the fake clock, like a slow search."""
+
+    def __init__(self, seconds: float) -> None:
+        super().__init__(simple_spec("wait"), read_only=True)
+        self._seconds = seconds
+
+    async def _run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        assert isinstance(ctx.clock, FakeClock)
+        ctx.clock.advance(self._seconds)
+        return ToolResult.ok("waited")
+
+
+class ScriptedHooks:
+    """PreToolUse hooks with a fixed answer per tool; every other event is unhandled."""
+
+    def __init__(self, answers: Mapping[str, HookOutcome]) -> None:
+        self.answers = answers
+        self.seen: list[tuple[str, dict[str, Any]]] = []
+
+    def handles(self, event: HookEvent) -> bool:
+        return event is HookEvent.PRE_TOOL_USE
+
+    async def run(
+        self,
+        event: HookEvent,
+        payload: Mapping[str, Any],
+        *,
+        match: str | None = None,
+        tool_call_id: str | None = None,
+    ) -> HookOutcome:
+        self.seen.append((str(match), dict(payload["tool_input"])))
+        return self.answers.get(str(match), HookOutcome(event=event))
+
+
+async def test_the_users_pre_tool_use_hooks_can_deny_the_helpers_calls() -> None:
+    event = HookEvent.PRE_TOOL_USE
+    hooks = ScriptedHooks(
+        {
+            "read": HookOutcome(event=event, permission="deny", permission_reason="no .env"),
+            "grep": HookOutcome(event=event, permission="ask", permission_reason="check"),
+            "glob": HookOutcome(event=event, updated_input={"pattern": "**"}),
+            "bash": HookOutcome(event=event, permission="allow"),
+        }
+    )
+    rig = make_rig(
+        [
+            response(tool_calls=[explore()]),
+            response(
+                tool_calls=[
+                    call("read", path=".env"),
+                    call("grep", pattern="KEY"),
+                    call("glob", pattern="*"),
+                    call("bash", command="ls"),
+                ]
+            ),
+            response(REPORT),
+            response("done"),
+        ],
+        hooks=hooks,
+    )
+
+    await rig.agent.run_turn("go")
+
+    assert [tool for tool, _ in hooks.seen] == ["read", "grep", "glob", "bash"]
+    denied = {e.tool_call_id: e for e in rig.child_events() if isinstance(e, ToolCallDenied)}
+    assert [d.rule for d in denied.values()] == ["hook.pre_tool_use"] * 3
+    reasons = [d.reason for d in denied.values()]
+    assert reasons[0] == "no .env"
+    assert "cannot ask" in reasons[1]
+    assert "change this call's arguments" in reasons[2]
+    (ended,) = rig.of(SubagentEnded)
+    assert ended.tool_calls == 1  # only the bash call the hook let through ran
+
+
+async def test_waiting_for_the_explore_slot_does_not_use_up_the_call_timeout() -> None:
+    rig = make_rig(
+        [
+            response(tool_calls=[explore("first"), explore("second")]),
+            response(tool_calls=[call("wait", value="1")]),
+            response("report one"),
+            response(tool_calls=[call("wait", value="2")]),
+            response("report two"),
+            response("done"),
+        ],
+        engine=EngineConfig(tool_timeout_s=100),
+        child_tools=(_Waiting(60),),
+    )
+
+    # Each exploration takes 60 s of the 100 s limit; the second waits 60 s first.
+    await rig.agent.run_turn("go")
+
+    results = [m for m in rig.agent.history if isinstance(m, ToolMessage)]
+    assert [r.text.split("\n")[0] for r in results] == ["report one", "report two"]
+    assert not any(r.is_error for r in results)

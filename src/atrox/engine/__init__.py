@@ -45,6 +45,7 @@ from atrox.engine.dispatch import (
     CallOutcome,
     CallRouter,
     RoutedCall,
+    SlottedTool,
     ToolDispatcher,
 )
 from atrox.engine.explore import (
@@ -90,7 +91,14 @@ from atrox.engine.hooks import (
     StopDecision,
     permission_mode_name,
 )
-from atrox.engine.loop import Agent, AgentDeps, QueuedMessage, TurnEndReason, TurnResult
+from atrox.engine.loop import (
+    Agent,
+    AgentDeps,
+    QueuedMessage,
+    TurnEndReason,
+    TurnLimits,
+    TurnResult,
+)
 from atrox.engine.memory import HandoffReason, ModelAsker, SessionMemory, where_note
 from atrox.engine.policy import PolicyApprovalGate
 from atrox.engine.prompt import (
@@ -187,6 +195,7 @@ __all__ = [
     "SessionMemory",
     "SessionStore",
     "SessionTaint",
+    "SlottedTool",
     "StaticSlot",
     "StopDecision",
     "StoredSession",
@@ -195,6 +204,7 @@ __all__ = [
     "ToolCallState",
     "ToolDispatcher",
     "TurnEndReason",
+    "TurnLimits",
     "TurnRecord",
     "TurnResult",
     "VerifyTracker",

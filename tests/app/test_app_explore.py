@@ -1,18 +1,20 @@
 """The ``explore`` tool in an app session: wiring, policy, stored child sessions."""
 
+import dataclasses
 import json
 from pathlib import Path
 
 import pytest
 from app_fixtures import make_config, make_workspace, trace_events
 
-from atrox.app import build_session, latest_session, list_sessions
+from atrox.app import build_session, fork_session, latest_session, list_sessions
 from atrox.app.paths import AppPaths
 from atrox.app.testing import fake_wiring
 from atrox.core import SessionError, ToolMessage
 from atrox.engine import EXPLORE_TOOL_NAME, SessionStore
 from atrox.events import SubagentEnded, SubagentEvent, SubagentStarted, ToolCallDenied, decode
 from atrox.providers.fake import RawToolCall, response
+from atrox.sandbox import HostBackend
 
 REPORT = "## Answer\nIt is in app.py.\n\n## Evidence\n- `app.py:1` - the constant"
 
@@ -85,3 +87,34 @@ async def test_explore_can_be_switched_off(tmp_path: Path) -> None:
     )
     async with session:
         assert EXPLORE_TOOL_NAME not in [spec.name for spec in session.tools]
+
+
+async def test_on_the_host_backend_the_helper_gets_no_shell(tmp_path: Path) -> None:
+    workspace = make_workspace(tmp_path)
+    fakes = fake_wiring(
+        response(tool_calls=[call("explore", task="Where is LIMIT?")]),
+        response(REPORT),
+        response("done"),
+    )
+    wiring = dataclasses.replace(fakes.wiring, backend=HostBackend(workspace))
+    session = build_session(make_config(tmp_path), workspace=workspace, wiring=wiring)
+    async with session:
+        await session.run("where is LIMIT?")
+
+    child_request = fakes.provider.calls[1]
+    assert [spec.name for spec in child_request.tools] == ["read", "grep", "glob"]
+
+
+async def test_a_subagent_session_cannot_be_forked(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    fakes = fake_wiring(
+        response(tool_calls=[call("explore", task="x")]), response(REPORT), response("done")
+    )
+    session = build_session(config, workspace=make_workspace(tmp_path), wiring=fakes.wiring)
+    async with session:
+        await session.run("go")
+    paths = AppPaths.from_config(config)
+    (child,) = [s for s in list_sessions(paths, subagents=True) if s.parent_relation]
+
+    with pytest.raises(SessionError, match="cannot be forked"):
+        fork_session(paths, child.session_id)
