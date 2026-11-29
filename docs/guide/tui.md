@@ -33,6 +33,29 @@ start completes commands.
 
 An interrupted turn stays in the session; `/continue` carries it on.
 
+## When the model server goes away
+
+If the model server does not answer (LM Studio was stopped, the model is reloading,
+the network dropped), the turn is not lost: the UI waits for the server like a goal
+or `atrox -p` does (`[watchdog]`, see [Reliability](../RELIABILITY.md)). The status
+line and a notice say `model server unavailable — retrying in Ns`, counting down to
+the next check, and the turn carries on by itself once the server answers (your
+message is already in the session; nothing is sent twice).
+
+| Key | While waiting for the model server |
+|---|---|
+| Ctrl+R | check the server now |
+| Esc, Ctrl+C | stop waiting; `/continue` carries the turn on later |
+| Enter | queue the message: sent once the turn carries on and ends |
+
+Slash commands that need no model (`/help`, `/model`, `/mode`, `/sessions`,
+`/queue`, `/theme`, ...) keep working; those that would start or change the turn
+(`/continue`, `/compact`, `/undo`, `/rewind`, `/trust`, plugin commands) wait. The
+UI checks at most 5 s after the outage and then at most every 60 s
+(`first_wait_s` and `max_wait_s` cap at those, since a person is watching), and
+runs your `restart_command` like a goal would, if you set one. If the server is not
+up when you start `atrox`, it waits the same way before the UI opens (Ctrl+C stops).
+
 ## Slash commands
 
 | Command | What it does |

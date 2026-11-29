@@ -66,6 +66,7 @@ def test_every_legal_ui_transition_works_and_every_other_raises() -> None:
                 UiState.RUNNING: [UiState.RUNNING],
                 UiState.STOPPING: [UiState.RUNNING, UiState.STOPPING],
                 UiState.CANCELLING: [UiState.RUNNING, UiState.STOPPING, UiState.CANCELLING],
+                UiState.WAITING: [UiState.RUNNING, UiState.WAITING],
                 UiState.CLOSED: [UiState.CLOSED],
             }[start]
             for step in path:

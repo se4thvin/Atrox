@@ -92,6 +92,8 @@ REPLAY_MESSAGES: Final[int] = 60
 _TURN_PURPOSE: Final[str] = "turn"
 _MS_PER_S: Final[int] = 1000
 _FOLLOW_SLACK: Final[int] = 2
+_COUNTED_DOWN: Final[frozenset[str]] = frozenset({"model.waiting", "model.back", "model.gave_up"})
+"""Watchdog warnings (``Session.tell_model_status``) the UI's wait notice shows instead."""
 
 
 class Conversation(VerticalScroll):
@@ -239,7 +241,10 @@ class EventView:
         elif isinstance(event, CompactionFailed):
             await self._set_compaction(f"compaction failed: {event.reason}", NoticeKind.WARNING)
         elif isinstance(event, WarningEvent):
-            await self._notice(event.message, NoticeKind.WARNING)
+            if event.code not in _COUNTED_DOWN:
+                # Those steps are on screen already: the UI's own wait notice
+                # (``atrox.tui.waiting``) counts them down; the trace keeps them.
+                await self._notice(event.message, NoticeKind.WARNING)
         elif isinstance(event, ErrorEvent):
             await self._notice(event.message, NoticeKind.ERROR)
         elif isinstance(event, LoopGuardTriggered):

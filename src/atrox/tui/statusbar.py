@@ -9,6 +9,11 @@ always drawn (first, if the line is too narrow for everything): ``UNTRUSTED`` wh
 the session has read untrusted content and ``GUARDRAILS OFF`` while the master
 switch is off. Both are bold reversed text, so they stand out without colour too
 (``NO_COLOR``); hovering the line shows where the untrusted content came from.
+
+While the UI waits for the model server (``atrox.tui.waiting``) the left side says so
+instead of the activity, with the countdown to the next check::
+
+    ! model server unavailable — retrying in 12s · Ctrl+R retry now · Esc stop   UNTRUSTED
 """
 
 from typing import ClassVar, Final
@@ -57,6 +62,7 @@ def status_line(  # noqa: PLR0913 - the parts of one line
     frame: int = 0,
     elapsed_s: int = 0,
     queued: int = 0,
+    waiting: str = "",
 ) -> Text:
     """Return the status line for ``status``, cut to ``width`` cells.
 
@@ -68,8 +74,18 @@ def status_line(  # noqa: PLR0913 - the parts of one line
         frame: The spinner frame.
         elapsed_s: Seconds the current turn has been running.
         queued: Messages waiting for the turn to end.
+        waiting: What the wait for the model server shows (``""``: no wait).
     """
-    left = _activity(status, palette, busy=busy, frame=frame, elapsed_s=elapsed_s, queued=queued)
+    if waiting:
+        left = Text(no_wrap=True, overflow="ellipsis")
+        left.append("! ", style=f"bold {palette.warning}")
+        left.append(waiting, style=f"bold {palette.warning}")
+        if queued:
+            left.append(f"  {GLYPH.dot} {queued} queued", style=palette.secondary)
+    else:
+        left = _activity(
+            status, palette, busy=busy, frame=frame, elapsed_s=elapsed_s, queued=queued
+        )
     badge = Text()
     if status.tainted:
         # Untrusted content was read: outward actions ask every time, memory goes to
@@ -166,6 +182,7 @@ class StatusBar(Static):
         self.frame: int = 0
         self.elapsed_s: int = 0
         self.queued: int = 0
+        self.waiting: str = ""
 
     def paint(self) -> None:
         """Draw the line again from the model and the activity fields."""
@@ -181,6 +198,7 @@ class StatusBar(Static):
                 frame=self.frame,
                 elapsed_s=self.elapsed_s,
                 queued=self.queued,
+                waiting=self.waiting,
             )
         )
 

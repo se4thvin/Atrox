@@ -23,6 +23,7 @@ from atrox.sandbox import ExecResult
 from atrox.sandbox.fake import FakeCall
 from atrox.tui.app import AtroxApp
 from atrox.tui.responder import TuiResponder
+from atrox.tui.waiting import WatchdogFactory, session_watchdog
 
 MODEL = "qwen3-test"
 SIZE = (110, 40)
@@ -116,6 +117,7 @@ async def running(  # noqa: PLR0913 - keyword options of one fixture
     project_trusted: bool = True,
     offer_trust: bool = False,
     goal_poll_s: float = 0.05,
+    watchdog: WatchdogFactory = session_watchdog,
     **sections: Any,
 ) -> AsyncIterator[Harness]:
     """Start a fake session for ``scripts`` and run the app over it."""
@@ -142,6 +144,7 @@ async def running(  # noqa: PLR0913 - keyword options of one fixture
         approval_quiet_s=quiet_s,
         offer_trust=offer_trust,
         goal_poll_s=goal_poll_s,
+        watchdog=watchdog,
     )
     try:
         async with app.run_test(size=size) as pilot:
