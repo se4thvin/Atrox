@@ -351,13 +351,14 @@ class RewindOutcome:
     audit_problem: str | None = None
 
 
-async def rewind_workspace(
+async def rewind_workspace(  # noqa: PLR0913 - independent keyword options
     config: AtroxConfig,
     workspace: Path,
     steps: int,
     *,
     force: bool = False,
     env: Mapping[str, str] | None = None,
+    session_id: str | None = None,
 ) -> tuple[RestoreResult, Snapshot, str | None]:
     """Undo the last ``steps`` write steps of ``workspace`` (``atrox undo`` is one step).
 
@@ -371,6 +372,8 @@ async def rewind_workspace(
         force: Overwrite files that are in the way although no snapshot holds
             them. Their content is lost; only for a restore a person asked for.
         env: Environment git inherits ``PATH`` from.
+        session_id: The session the undo was asked from (``None`` for the
+            command line); recorded in the audit log.
 
     Returns:
         What the restore did, the snapshot the workspace now matches, and why the
@@ -382,16 +385,7 @@ async def rewind_workspace(
     """
     store = open_snapshot_store(config, workspace, env=env)
     meta = SnapshotMeta(kind=SnapshotKind.MANUAL, extra={"by": "user"})
-    if force:
-        snapshots = await store.list()
-        targets = undo_targets(snapshots)
-        if steps < 1 or len(targets) < steps:
-            # Let the store word the refusal.
-            result = await store.rewind(steps, meta=meta)
-        else:
-            result = await store.restore(targets[steps - 1].id, meta=meta, force=True)
-    else:
-        result = await store.rewind(steps, meta=meta)
+    result = await store.rewind(steps, meta=meta, force=force)
     restored = next(snapshot for snapshot in await store.list() if snapshot.id == result.restored)
     problem = await asyncio.to_thread(
         record_user_action,
@@ -399,8 +393,13 @@ async def rewind_workspace(
         workspace,
         RESTORE_ACTION,
         result.restored,
-        session_id=restored.session_id,
-        details={"steps": steps, "undo_snapshot": result.undo_snapshot, "force": force},
+        session_id=session_id,
+        details={
+            "steps": steps,
+            "undo_snapshot": result.undo_snapshot,
+            "force": force,
+            "restored_session": restored.session_id,
+        },
     )
     return result, restored, problem
 

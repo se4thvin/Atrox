@@ -122,7 +122,13 @@ from pathlib import Path
 from types import MappingProxyType, TracebackType
 from typing import Any, Final, TypeVar
 
-from atrox.app.mcpctl import TrustOutcome, approve_servers, revoke_servers
+from atrox.app.mcpctl import (
+    ServerRow,
+    TrustOutcome,
+    approve_servers,
+    pending_servers,
+    revoke_servers,
+)
 from atrox.app.memoryctl import MemoryOverview, memory_overview
 from atrox.app.parts import (
     Contribution,
@@ -131,6 +137,8 @@ from atrox.app.parts import (
     Notice,
     SessionParts,
     SkillsSummary,
+    ToolApprovals,
+    ToolChange,
 )
 from atrox.app.paths import AppPaths, workspace_key
 from atrox.app.safetyctl import (
@@ -250,6 +258,7 @@ _SINGLE_SLOTS: Final[tuple[str, ...]] = (
     "memory",
     "mcp_status",
     "skills_summary",
+    "tool_approvals",
 )
 """Contributions only one extension may make."""
 
@@ -369,6 +378,7 @@ class _Live:
     compaction: _CompactOnRequest | None
     mcp_status: Callable[[], tuple[McpServerState, ...]] | None
     skills_summary: SkillsSummary | None
+    tool_approvals: ToolApprovals | None
 
 
 @dataclass(slots=True)
@@ -386,6 +396,7 @@ class _Slots:
     memory: SessionMemory | None = None
     mcp_status: Callable[[], tuple[McpServerState, ...]] | None = None
     skills_summary: SkillsSummary | None = None
+    tool_approvals: ToolApprovals | None = None
     wrappers: list[Callable[[ApprovalGate], ApprovalGate]] = field(default_factory=list)
     after_turn: list[Callable[[], None]] = field(default_factory=list)
 
@@ -607,9 +618,17 @@ class Session:
         self._ready()
         if self._turn_lock.locked():
             raise AtroxError("a turn is running: interrupt it before undoing")
-        result, restored, problem = await rewind_workspace(
-            self._config, self.workspace, steps, force=force, env=self._env
-        )
+        # Held for the whole restore: a turn asked for meanwhile is refused (as
+        # a second turn is), so no tool writes while files are put back.
+        async with self._turn_lock:
+            result, restored, problem = await rewind_workspace(
+                self._config,
+                self.workspace,
+                steps,
+                force=force,
+                env=self._env,
+                session_id=self.session_id,
+            )
         return RewindOutcome(result=result, restored=restored, audit_problem=problem)
 
     async def snapshots(self) -> SnapshotsOverview:
@@ -651,24 +670,54 @@ class Session:
         summary = self._started().skills_summary
         return summary if summary is not None else SkillsSummary()
 
-    async def approve_mcp_servers(
-        self, names: Sequence[str] = (), *, everything: bool = False
-    ) -> TrustOutcome:
-        """Approve project MCP servers that wait for it (``atrox mcp trust``).
+    async def pending_mcp_servers(self) -> tuple[ServerRow, ...]:
+        """The project MCP servers waiting for approval, with their definitions.
 
+        Show each ``definition`` and ``fingerprint``; approve with
+        :meth:`approve_mcp_servers` passing the fingerprints that were shown.
+        """
+        return await asyncio.to_thread(pending_servers, self._config, self.workspace, env=self._env)
+
+    async def approve_mcp_servers(self, approvals: Mapping[str, str]) -> TrustOutcome:
+        """Approve project MCP servers exactly as they were shown (``atrox mcp trust``).
+
+        The definitions are read again; a server whose fingerprint is not the
+        one shown is not approved (``TrustOutcome.mismatched``): show it again.
         Takes effect from the next session on: this one's tool list is fixed.
+
+        Args:
+            approvals: ``{server name: fingerprint shown}``.
 
         Raises:
             OSError: If the approvals file cannot be written.
         """
         return await asyncio.to_thread(
-            approve_servers,
-            self._config,
-            self.workspace,
-            names,
-            env=self._env,
-            everything=everything,
+            approve_servers, self._config, self.workspace, approvals, env=self._env
         )
+
+    def pending_tool_changes(self) -> tuple[ToolChange, ...]:
+        """MCP tools whose definition changed and that are disabled until approved.
+
+        Raises:
+            IllegalTransition: If the session is not started.
+        """
+        approvals = self._started().tool_approvals
+        return approvals.pending() if approvals is not None else ()
+
+    def approve_tool_change(self, tool: str, definition_hash: str) -> bool:
+        """Re-enable ``tool`` with the new definition whose hash the user was shown.
+
+        The approval is kept for later sessions.
+
+        Returns:
+            ``False`` if ``tool`` has no pending change with that hash (it
+            changed again: show it again).
+
+        Raises:
+            IllegalTransition: If the session is not started.
+        """
+        approvals = self._started().tool_approvals
+        return approvals.approve(tool, definition_hash) if approvals is not None else False
 
     async def revoke_mcp_servers(
         self, names: Sequence[str] = (), *, everything: bool = False
@@ -1040,6 +1089,7 @@ class Session:
             compaction=compaction,
             mcp_status=slots.mcp_status,
             skills_summary=slots.skills_summary,
+            tool_approvals=slots.tool_approvals,
         )
 
     def _approval(

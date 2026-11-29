@@ -8,7 +8,7 @@ The grammar::
 
     atrox mcp list [--probe] [--json]
     atrox mcp import SOURCE [--overwrite] [--dry-run]
-    atrox mcp trust [NAME ...] [--all] [--revoke]
+    atrox mcp trust [NAME ...] [--all] [--revoke] [--tool] [--fingerprint FP]
     atrox mcp login NAME
     atrox undo [--force]
     atrox rewind N [--force]
@@ -172,6 +172,18 @@ def _add_mcp(commands: Any, add_config_options: AddOptions) -> None:
     trust.add_argument("names", metavar="NAME", nargs="*", help="the servers to approve")
     trust.add_argument("--all", dest="everything", action="store_true", help="every waiting server")
     trust.add_argument("--revoke", action="store_true", help="take approvals back")
+    trust.add_argument(
+        "--tool",
+        action="store_true",
+        help="the names are tools whose definition changed (disabled until approved)",
+    )
+    trust.add_argument(
+        "--fingerprint",
+        metavar="FP",
+        default=None,
+        help="approve without a prompt: the fingerprint (or tool definition hash) shown "
+        "by `atrox mcp trust`; refused if the definition is not that one any more",
+    )
     add_config_options(trust)
     login = mcp_sub.add_parser(
         "login", help="connect to a server and complete its OAuth sign-in", allow_abbrev=False
@@ -199,4 +211,6 @@ def ops_values(values: Mapping[str, Any]) -> dict[str, Any]:
         "dry_run": bool(values.get("dry_run")),
         "everything": bool(values.get("everything")),
         "revoke": bool(values.get("revoke")),
+        "tool": bool(values.get("tool")),
+        "fingerprint": values.get("fingerprint"),
     }

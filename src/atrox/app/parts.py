@@ -36,6 +36,8 @@ __all__ = [
     "Notice",
     "SessionParts",
     "SkillsSummary",
+    "ToolApprovals",
+    "ToolChange",
     "Warn",
 ]
 
@@ -79,6 +81,37 @@ class McpServerState:
     state: str
     tools: int = 0
     error: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ToolChange:
+    """An MCP tool whose definition changed; disabled until the user approves it.
+
+    Attributes:
+        tool: The model-facing tool name.
+        server: The server offering it.
+        approved_hash: The definition hash approved before (empty if unknown).
+        definition_hash: The hash of the new definition; approving binds to it.
+    """
+
+    tool: str
+    server: str
+    approved_hash: str
+    definition_hash: str
+
+
+@dataclass(frozen=True, slots=True)
+class ToolApprovals:
+    """What a session can do about changed tool definitions.
+
+    Attributes:
+        pending: Lists the changes waiting for approval.
+        approve: ``approve(tool, definition_hash)``: accept that exact new
+            definition; ``False`` if it is not (or no longer) the pending one.
+    """
+
+    pending: Callable[[], tuple[ToolChange, ...]]
+    approve: Callable[[str, str], bool]
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,6 +201,7 @@ class Contribution:
         after_turn: Called after every turn, whatever its outcome.
         mcp_status: Reports the live state of the session's MCP servers.
         skills_summary: What the session's skill discovery found.
+        tool_approvals: Lists and approves changed MCP tool definitions.
         close: Awaited when the session closes (extensions close in reverse order).
     """
 
@@ -184,6 +218,7 @@ class Contribution:
     after_turn: Callable[[], None] | None = None
     mcp_status: Callable[[], tuple[McpServerState, ...]] | None = None
     skills_summary: SkillsSummary | None = None
+    tool_approvals: ToolApprovals | None = None
     close: Callable[[], Awaitable[None]] | None = None
 
 

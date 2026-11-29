@@ -10,19 +10,25 @@ only words it.
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Any, Final
 
 from atrox.app.mcpctl import (
     McpOverview,
+    ServerRow,
+    TrustOutcome,
     approve_servers,
+    approve_tools,
     import_mcp_servers,
     login_server,
     mcp_overview,
+    pending_servers,
+    pending_tools,
     probe_servers,
     revoke_servers,
 )
+from atrox.app.mcppins import PendingTool
 from atrox.app.memoryctl import garden_memory, memory_overview
 from atrox.app.paths import AppPaths
 from atrox.app.safetyctl import rewind_workspace, snapshot_diff, snapshots_overview, verify_audit
@@ -166,7 +172,7 @@ async def _mcp_import(
     return _OK
 
 
-async def _mcp_trust(
+async def _mcp_trust(  # noqa: PLR0911 - one return per outcome
     invocation: Invocation, runtime: Runtime, console: Console, settings: Settings
 ) -> int:
     config, workspace = settings.loaded.config, settings.workspace
@@ -177,45 +183,156 @@ async def _mcp_trust(
         outcome = await asyncio.to_thread(
             revoke_servers, config, workspace, invocation.names, everything=invocation.everything
         )
-        verb = "approval taken back"
-    elif invocation.names or invocation.everything:
-        outcome = await asyncio.to_thread(
-            approve_servers,
-            config,
-            workspace,
-            invocation.names,
-            env=runtime.env,
-            everything=invocation.everything,
+        return _report_trust(console, outcome, "approval taken back")
+    if invocation.tool:
+        return await _trust_tools(invocation, runtime, console, settings)
+    rows = await asyncio.to_thread(pending_servers, config, workspace, env=runtime.env)
+    tools = await asyncio.to_thread(pending_tools, config, workspace, env=runtime.env)
+    if not invocation.names and not invocation.everything:
+        return _show_pending(console, rows, tools)
+    by_name = {row.name: row for row in rows}
+    chosen = list(by_name) if invocation.everything else list(dict.fromkeys(invocation.names))
+    unknown = [name for name in chosen if name not in by_name]
+    shown = [by_name[name] for name in chosen if name in by_name]
+    for name in unknown:
+        console.err(clean_text(f"atrox: {name}: no such server waits here (see `atrox mcp list`)"))
+    if not shown:
+        console.err("atrox: nothing changed")
+        return _PROBLEM
+    approvals = _confirmed(
+        invocation,
+        runtime,
+        console,
+        {row.name: row.fingerprint for row in shown},
+        lambda: _show_servers(console, shown),
+    )
+    if approvals is None:
+        return _PROBLEM
+    outcome = await asyncio.to_thread(
+        approve_servers, config, workspace, approvals, env=runtime.env
+    )
+    code = _report_trust(console, outcome, "approved")
+    return _PROBLEM if unknown else code
+
+
+async def _trust_tools(
+    invocation: Invocation, runtime: Runtime, console: Console, settings: Settings
+) -> int:
+    config, workspace = settings.loaded.config, settings.workspace
+    changes = await asyncio.to_thread(pending_tools, config, workspace, env=runtime.env)
+    by_tool = {change.tool: change for change in changes}
+    chosen = list(by_tool) if invocation.everything else list(dict.fromkeys(invocation.names))
+    if not chosen:
+        return _show_pending(console, (), changes)
+    unknown = [tool for tool in chosen if tool not in by_tool]
+    shown = [by_tool[tool] for tool in chosen if tool in by_tool]
+    for tool in unknown:
+        console.err(clean_text(f"atrox: {tool}: no changed definition of it is waiting"))
+    if not shown:
+        return _PROBLEM
+
+    def show() -> None:
+        for change in shown:
+            console.line(clean_text(f"{change.tool}  (MCP server `{change.server}`)"))
+            console.line(f"    approved before  {change.approved or '-'}")
+            console.line(f"    new definition   {change.proposed}")
+
+    approvals = _confirmed(
+        invocation, runtime, console, {change.tool: change.proposed for change in shown}, show
+    )
+    if approvals is None:
+        return _PROBLEM
+    outcome = await asyncio.to_thread(approve_tools, config, workspace, approvals, env=runtime.env)
+    code = _report_trust(console, outcome, "approved")
+    return _PROBLEM if unknown else code
+
+
+def _confirmed(
+    invocation: Invocation,
+    runtime: Runtime,
+    console: Console,
+    shown: dict[str, str],
+    show: Callable[[], None],
+) -> dict[str, str] | None:
+    """Show what would be approved and return ``{name: fingerprint shown}`` if confirmed.
+
+    The approval carries the fingerprint that was displayed, so what is approved is
+    what the user saw. Confirmed by ``--fingerprint`` (one name) or, on a terminal,
+    by answering ``y``. ``None`` means nothing is to be approved.
+    """
+    show()
+    if invocation.fingerprint is not None:
+        if len(shown) != 1:
+            console.error("--fingerprint goes with exactly one name")
+            return None
+        ((name, fingerprint),) = shown.items()
+        # The fingerprint the user gives is what is approved; a definition that
+        # is not that one any more is refused by the approval itself.
+        return {name: invocation.fingerprint if invocation.fingerprint else fingerprint}
+    if not runtime.stdin.isatty():
+        console.error(
+            "approving needs a confirmation: run this in a terminal, or pass the "
+            "fingerprint shown above with --fingerprint"
         )
-        verb = "approved"
-    else:
-        return _show_pending(console, mcp_overview(config, workspace, env=runtime.env))
+        return None
+    console.out(f"Approve {len(shown)} definition{'s' if len(shown) != 1 else ''} as shown? [y/N] ")
+    answer = runtime.stdin.readline().strip().lower()
+    if answer not in ("y", "yes"):
+        console.err("atrox: nothing approved")
+        return None
+    return shown
+
+
+def _report_trust(console: Console, outcome: TrustOutcome, verb: str) -> int:
     if outcome.changed:
         console.line(clean_text(f"{verb}: {', '.join(outcome.changed)}"))
+    for name in outcome.mismatched:
+        console.err(
+            clean_text(
+                f"atrox: {name} changed after it was shown and was NOT approved; "
+                "review it again with `atrox mcp trust`"
+            )
+        )
     for name in outcome.unknown:
-        console.err(clean_text(f"atrox: {name}: no such server waits here (see `atrox mcp list`)"))
+        console.err(clean_text(f"atrox: {name}: nothing of that name waits for approval"))
     if outcome.audit_problem is not None:
         console.err(f"atrox: warning: not recorded in the audit log: {outcome.audit_problem}")
     if not outcome.changed:
         console.err("atrox: nothing changed")
-    return _OK if outcome.changed and not outcome.unknown else _PROBLEM
+    ok = outcome.changed and not outcome.unknown and not outcome.mismatched
+    return _OK if ok else _PROBLEM
 
 
-def _show_pending(console: Console, overview: McpOverview) -> int:
-    pending = [row for row in overview.servers if row.status in ("pending", "changed")]
-    if not pending:
-        console.line("no project MCP server waits for approval")
-        return _OK
-    for row in pending:
+def _show_servers(console: Console, rows: "Sequence[ServerRow]") -> None:
+    for row in rows:
         note = " (CHANGED since you approved it)" if row.status == "changed" else ""
         console.line(clean_text(f"{row.name}{note}  from {row.source}"))
         definition = json.dumps(row.definition, indent=2, ensure_ascii=False)
         for line in definition.splitlines():
             console.line(clean_text(f"    {line}"))
         console.line(f"    fingerprint {row.fingerprint}")
-    console.line("")
-    console.line("A project server runs on this machine as your user, outside the sandbox.")
-    console.line("Approve one with `atrox mcp trust NAME` (or all with `--all`).")
+
+
+def _show_pending(
+    console: Console, rows: "Sequence[ServerRow]", tools: "Sequence[PendingTool]"
+) -> int:
+    if not rows and not tools:
+        console.line("no project MCP server or changed tool waits for approval")
+        return _OK
+    if rows:
+        _show_servers(console, rows)
+        console.line("")
+        console.line("A project server runs on this machine as your user, outside the sandbox.")
+        console.line("Approve one with `atrox mcp trust NAME` (or all with `--all`).")
+    if tools:
+        if rows:
+            console.line("")
+        console.line("Tools whose definition changed (disabled until approved):")
+        for change in tools:
+            console.line(
+                clean_text(f"  {change.tool}  (server `{change.server}`) now {change.proposed}")
+            )
+        console.line("Approve with `atrox mcp trust --tool NAME` (or `--tool --all`).")
     return _OK
 
 

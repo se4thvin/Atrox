@@ -235,6 +235,7 @@ class ToolCatalogue:
         *,
         reserved: Iterable[str] = (),
         notify: Notify | None = None,
+        pinned: Mapping[str, str] | None = None,
     ) -> None:
         """Read the sources once and freeze the prefix parts.
 
@@ -246,6 +247,11 @@ class ToolCatalogue:
                 add). ``tool_search`` and ``call_tool`` are always reserved.
             notify: Told about tools that appear, disappear or change later, and
                 about entries dropped for their name.
+            pinned: ``{tool name: definition hash}`` the user approved in an
+                earlier session. A tool offered now with another hash starts
+                disabled (``CHANGED``) until :meth:`approve`; a
+                ``tools.definition_changed`` notice says so. Tools not named here
+                are taken as offered.
         """
         self.settings: Final[ToolSearchSettings] = settings or ToolSearchSettings()
         self._sources: Final[tuple[ToolSource, ...]] = tuple(sources)
@@ -260,6 +266,20 @@ class ToolCatalogue:
             **{entry.name: _Slot(entry, loaded=True) for entry in plan.loaded},
             **{entry.name: _Slot(entry, loaded=False) for entry in plan.deferred},
         }
+        for name, approved in sorted((pinned or {}).items()):
+            slot = self._slots.get(name)
+            if slot is None or slot.entry.digest == approved:
+                continue
+            slot.pending = slot.entry
+            slot.machine.transition(Availability.CHANGED, reason="definition changed")
+            self._tell(
+                NOTICE_DEFINITION_CHANGED,
+                slot.entry,
+                "changed its definition since you approved it and is disabled until the "
+                "change is approved",
+                approved_hash=approved,
+                definition_hash=slot.entry.digest,
+            )
 
     # --- views ----------------------------------------------------------------------
 
@@ -284,6 +304,17 @@ class ToolCatalogue:
                 ]
             )
         )
+
+    def definition_hashes(self) -> dict[str, tuple[str, str]]:
+        """Return ``{tool name: (source, definition hash)}`` of the usable tools.
+
+        Tools that are disabled (changed and not approved, or removed) are left out.
+        """
+        return {
+            name: (slot.entry.source, slot.entry.digest)
+            for name, slot in sorted(self._slots.items())
+            if slot.machine.state is Availability.ACTIVE
+        }
 
     def pending_changes(self) -> dict[str, str]:
         """Return ``{tool name: new definition hash}`` of the changes awaiting approval."""
@@ -386,7 +417,12 @@ class ToolCatalogue:
             return False
         slot.entry, slot.pending = slot.pending, None
         slot.machine.transition(Availability.ACTIVE, reason="definition approved")
-        self._tell(NOTICE_APPROVED, slot.entry, "has an approved new definition")
+        self._tell(
+            NOTICE_APPROVED,
+            slot.entry,
+            "has an approved new definition",
+            definition_hash=slot.entry.digest,
+        )
         return True
 
     def _seen(self, slot: _Slot, entry: ToolEntry) -> None:

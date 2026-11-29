@@ -127,6 +127,7 @@ class Invocation:
         out: ``eval run --out``: the directory for the results.
         tasks_dir: ``eval run --tasks-dir``: the directory holding the suites.
         work_dir: ``eval run --work-dir``: where temporary workspaces are created.
+        eval_home: ``eval run --eval-home``: the ATROX home of the runs.
         replay: ``eval run --replay``: play the tasks' scripted solutions.
         eval_resume: ``eval run --resume``: continue the evaluation in ``--out``.
         no_fail: ``eval run --no-fail``: failed runs do not make the exit code 1.
@@ -141,6 +142,8 @@ class Invocation:
         dry_run: ``mcp import --dry-run``.
         everything: ``mcp trust --all``.
         revoke: ``mcp trust --revoke``.
+        tool: ``mcp trust --tool``: the names are changed tools.
+        fingerprint: ``mcp trust --fingerprint``: the definition that was shown.
     """
 
     command: str
@@ -168,6 +171,7 @@ class Invocation:
     out: Path | None = None
     tasks_dir: Path | None = None
     work_dir: Path | None = None
+    eval_home: Path | None = None
     replay: bool = False
     eval_resume: bool = False
     no_fail: bool = False
@@ -181,6 +185,8 @@ class Invocation:
     dry_run: bool = False
     everything: bool = False
     revoke: bool = False
+    tool: bool = False
+    fingerprint: str | None = None
 
 
 def _names(text: str) -> list[str]:
@@ -512,6 +518,16 @@ def _add_eval_commands(commands: Any) -> None:
         help="the directory holding the suites (default: ./evals/tasks)",
     )
     run.add_argument(
+        "--eval-home",
+        metavar="DIR",
+        type=Path,
+        default=None,
+        help="the ATROX home of the runs: its config.toml, mcp.json, skills/ and "
+        "user/ (the home directory sessions see) are used, and the sessions and "
+        "traces go there. Default: an empty home under --out, so no setting, "
+        "skill or MCP server of this machine's user affects the results",
+    )
+    run.add_argument(
         "--work-dir",
         metavar="DIR",
         type=Path,
@@ -627,6 +643,7 @@ def parse(argv: Sequence[str] | None = None) -> Invocation:
         out=values.get("out"),
         tasks_dir=values.get("tasks_dir"),
         work_dir=values.get("work_dir"),
+        eval_home=values.get("eval_home"),
         replay=bool(values.get("replay")),
         eval_resume=bool(values.get("eval_resume")),
         no_fail=bool(values.get("no_fail")),

@@ -111,6 +111,9 @@ async def skills_extension(parts: SessionParts) -> Contribution:
         return Contribution(agents_md=instructions)
     timeout_s = parts.config.skills.discovery_timeout_s
     try:
+        # On a timeout the worker thread is not stopped (threads cannot be); it
+        # ends by itself within the directory limits of the discovery, and its
+        # result is dropped.
         async with asyncio.timeout(timeout_s):
             catalog = await asyncio.to_thread(
                 find_skills,

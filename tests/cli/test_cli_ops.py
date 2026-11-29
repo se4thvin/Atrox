@@ -196,8 +196,14 @@ def test_mcp_list_trust_and_revoke(cli: Cli) -> None:
 
     assert cli("mcp", "trust") == 0
     assert "proj" in cli.out
-    assert "fingerprint" in cli.out
-    assert cli("mcp", "trust", "proj") == 0, cli.err
+    fingerprint = rows["proj"]["fingerprint"]
+    assert f"fingerprint {fingerprint}" in cli.out
+    # Without a terminal to confirm on, approving needs the fingerprint shown.
+    assert cli("mcp", "trust", "proj") == 1
+    assert "needs a confirmation" in cli.err
+    assert cli("mcp", "trust", "proj", "--fingerprint", "0" * 64) == 1
+    assert "NOT approved" in cli.err
+    assert cli("mcp", "trust", "proj", "--fingerprint", fingerprint) == 0, cli.err
     assert "approved: proj" in cli.out
     assert cli("mcp", "list", "--json") == 0
     rows = {row["name"]: row for row in json.loads(cli.out)["servers"]}

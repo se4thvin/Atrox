@@ -34,7 +34,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 from atrox import __version__
-from atrox.app.parts import Contribution, McpServerState, SessionParts
+from atrox.app.mcppins import PendingTool, ToolPins, server_key
+from atrox.app.parts import (
+    Contribution,
+    McpServerState,
+    SessionParts,
+    ToolApprovals,
+    ToolChange,
+    Warn,
+)
 from atrox.app.paths import AppPaths
 from atrox.app.safetyctl import record_user_action
 from atrox.app.skillsctl import user_home
@@ -51,15 +59,19 @@ __all__ = [
     "MCP_SERVER_SLOW",
     "SERVER_APPROVED_ACTION",
     "SERVER_REVOKED_ACTION",
+    "TOOL_APPROVED_ACTION",
     "ImportOutcome",
     "McpOverview",
     "ServerRow",
     "TrustOutcome",
     "approve_servers",
+    "approve_tools",
     "import_mcp_servers",
     "login_server",
     "mcp_extension",
     "mcp_overview",
+    "pending_servers",
+    "pending_tools",
     "probe_servers",
     "revoke_servers",
 ]
@@ -76,6 +88,8 @@ SERVER_APPROVED_ACTION: Final[str] = "mcp.server_approved"
 """Audit action: the user approved a project server definition."""
 SERVER_REVOKED_ACTION: Final[str] = "mcp.server_revoked"
 """Audit action: the user took an approval back."""
+TOOL_APPROVED_ACTION: Final[str] = "mcp.tool_approved"
+"""Audit action: the user approved a changed tool definition."""
 
 _USER_FILE: Final[str] = "mcp.json"
 _PROJECT_FILES: Final[tuple[tuple[str, ...], ...]] = ((".mcp.json",), (".atrox", "mcp.json"))
@@ -175,17 +189,23 @@ async def mcp_extension(parts: SessionParts) -> Contribution:
         setup_tool_search,
     )
 
+    keys = _server_keys(loaded.servers, home, workspace)
+    pins = ToolPins(home)
     manager = _manager(loaded.servers, parts.config, parts.clock, home, parts=parts)
     manager.start()
     try:
         await manager.wait_started(parts.config.mcp.startup_wait_s)
         _report_startup(parts, manager.status())
+        pinned = await asyncio.to_thread(pins.approved, keys)
+        notify = _pinning_notify(pins, keys, parts.warn)
         setup = setup_tool_search(
             [McpToolSource(manager)],
             ToolSearchSettings(**parts.config.tool_search.model_dump()),
             reserved=parts.tool_names,
-            notify=parts.warn,
+            notify=notify,
+            pinned=pinned,
         )
+        await asyncio.to_thread(_pin_first_seen, pins, keys, setup.catalogue.definition_hashes())
     except BaseException:
         # Also a cancelled start: no server process may be left behind.
         await _close_fully(manager)
@@ -205,7 +225,91 @@ async def mcp_extension(parts: SessionParts) -> Contribution:
             for item in manager.status()
         )
 
-    return Contribution(tools=setup.tools, close=close, mcp_status=status)
+    catalogue = setup.catalogue
+
+    def pending() -> tuple[ToolChange, ...]:
+        catalogue.refresh()
+        recorded = {change.tool: change for change in pins.pending(keys)}
+        return tuple(
+            ToolChange(
+                tool=tool,
+                server=(recorded[tool].server if tool in recorded else ""),
+                approved_hash=(recorded[tool].approved if tool in recorded else ""),
+                definition_hash=digest,
+            )
+            for tool, digest in catalogue.pending_changes().items()
+        )
+
+    def approve(tool: str, definition_hash: str) -> bool:
+        # The catalogue's notice (`tools.definition_approved`) updates the pins.
+        return catalogue.approve(tool, definition_hash)
+
+    return Contribution(
+        tools=setup.tools,
+        close=close,
+        mcp_status=status,
+        tool_approvals=ToolApprovals(pending=pending, approve=approve),
+    )
+
+
+def _server_keys(
+    servers: "Sequence[McpServerConfig]", home: Path, workspace: Path
+) -> dict[str, str]:
+    """Return ``{server name: pin key}``: user servers by name, project ones per workspace."""
+    from atrox.safety import workspace_id_for  # noqa: PLC0415 - only with servers
+
+    user_file = str(home / _USER_FILE)
+    project = workspace_id_for(workspace)
+    return {
+        server.name: server_key(
+            server.name, project=None if server.source == user_file else project
+        )
+        for server in servers
+    }
+
+
+def _pin_first_seen(
+    pins: ToolPins, keys: Mapping[str, str], hashes: Mapping[str, tuple[str, str]]
+) -> None:
+    """Take the tools seen for the first time as approved."""
+    by_key: dict[str, dict[str, str]] = {}
+    for tool, (server, digest) in hashes.items():
+        if server in keys:
+            by_key.setdefault(keys[server], {})[tool] = digest
+    for key, tools in by_key.items():
+        pins.record_seen(key, tools)
+
+
+def _pinning_notify(pins: ToolPins, keys: Mapping[str, str], warn: Warn) -> Warn:
+    """Pass the catalogue's notices on, keeping the pin file in step with them."""
+
+    def notify(code: str, message: str, details: Mapping[str, Any]) -> None:
+        key = keys.get(str(details.get("source", "")))
+        tool = str(details.get("tool", ""))
+        if key is not None and tool:
+            try:
+                if code == "tools.definition_changed":
+                    pins.record_change(
+                        key,
+                        tool,
+                        str(details.get("approved_hash", "")),
+                        str(details.get("definition_hash", "")),
+                    )
+                elif code == "tools.definition_approved":
+                    digest = str(details.get("definition_hash", ""))
+                    if digest:
+                        pins.approve(key, tool, digest)
+            except OSError as exc:
+                warn(
+                    MCP_CONFIG_PROBLEM,
+                    f"MCP: the approved tool definitions could not be saved: {exc}",
+                    {"server": details.get("source"), "source": str(pins.path)},
+                )
+        if code == "tools.definition_changed":
+            message += f" (review and approve it with `atrox mcp trust --tool {tool}`)"
+        warn(code, message, details)
+
+    return notify
 
 
 def _report_startup(parts: SessionParts, statuses: "Sequence[ServerStatus]") -> None:
@@ -438,34 +542,52 @@ class TrustOutcome:
     """What ``atrox mcp trust`` did.
 
     Attributes:
-        changed: Names of the servers approved (or whose approval was revoked).
-        unknown: Names given that match no server the action applies to.
+        changed: Names of the servers (or tools) approved, or whose approval was
+            revoked.
+        unknown: Names given that match nothing the action applies to.
+        mismatched: Names whose definition is no longer the one the user saw
+            (the fingerprint differs): not approved; show them again.
         audit_problem: Why the audit record could not be written, if it could not.
     """
 
     changed: tuple[str, ...] = ()
     unknown: tuple[str, ...] = ()
+    mismatched: tuple[str, ...] = ()
     audit_problem: str | None = None
+
+
+def pending_servers(
+    config: AtroxConfig, workspace: Path, *, env: Mapping[str, str]
+) -> tuple[ServerRow, ...]:
+    """Return the project servers that wait for approval, with what an approval pins.
+
+    Show ``definition`` and ``fingerprint`` to the user, then pass the fingerprint
+    the user saw to :func:`approve_servers`.
+    """
+    overview = mcp_overview(config, workspace, env=env)
+    return tuple(row for row in overview.servers if row.status in ("pending", "changed"))
 
 
 def approve_servers(
     config: AtroxConfig,
     workspace: Path,
-    names: Sequence[str],
+    approvals: Mapping[str, str],
     *,
     env: Mapping[str, str],
-    everything: bool = False,
 ) -> TrustOutcome:
-    """Approve the current definitions of project servers that wait for approval.
+    """Approve project servers, each exactly in the definition the user was shown.
 
-    Approval is pinned to the definition: if it changes, the server waits again.
+    The configuration is read again and every fingerprint recomputed: a server
+    whose definition changed after it was shown (the workspace is writable from
+    the sandbox) is not approved but reported in ``mismatched``. Approval is pinned
+    to the definition: if it changes later, the server waits again.
 
     Args:
         config: The configuration.
         workspace: The project the servers belong to.
-        names: The servers to approve.
+        approvals: ``{server name: fingerprint shown}`` (``ServerRow.fingerprint``
+            of :func:`pending_servers`).
         env: The environment (not used to expand anything that is shown).
-        everything: Approve every waiting server.
 
     Raises:
         OSError: If the approvals file cannot be written.
@@ -474,13 +596,16 @@ def approve_servers(
 
     home = AppPaths.from_config(config).home
     pending = {item.config.name: item for item in _load(home, workspace, env).pending_trust}
-    wanted = sorted(pending) if everything else list(dict.fromkeys(names))
     store = McpTrustStore(home)
     approved: list[str] = []
+    mismatched: list[str] = []
     problem: str | None = None
-    for name in wanted:
+    for name, shown in approvals.items():
         item = pending.get(name)
         if item is None:
+            continue
+        if item.fingerprint != shown:
+            mismatched.append(name)
             continue
         store.approve(workspace, name, item.fingerprint)
         approved.append(name)
@@ -496,7 +621,72 @@ def approve_servers(
         )
     return TrustOutcome(
         changed=tuple(approved),
-        unknown=tuple(name for name in wanted if name not in pending),
+        unknown=tuple(name for name in approvals if name not in pending),
+        mismatched=tuple(mismatched),
+        audit_problem=problem,
+    )
+
+
+def pending_tools(
+    config: AtroxConfig, workspace: Path, *, env: Mapping[str, str]
+) -> tuple[PendingTool, ...]:
+    """Return the changed tool definitions recorded for this workspace's servers.
+
+    Recorded by the sessions that saw the change; no server is started.
+    """
+    home = AppPaths.from_config(config).home
+    keys = _server_keys(_load(home, workspace, env).servers, home, workspace)
+    return ToolPins(home).pending(keys)
+
+
+def approve_tools(
+    config: AtroxConfig,
+    workspace: Path,
+    approvals: Mapping[str, str],
+    *,
+    env: Mapping[str, str],
+) -> TrustOutcome:
+    """Approve changed tool definitions recorded by earlier sessions.
+
+    Args:
+        config: The configuration.
+        workspace: The project directory (for its approved servers).
+        approvals: ``{tool name: definition hash shown}``; a tool whose recorded
+            new definition has another hash is not approved (``mismatched``).
+        env: The environment.
+
+    Raises:
+        OSError: If the file cannot be written.
+    """
+    home = AppPaths.from_config(config).home
+    pins = ToolPins(home)
+    pending = {change.tool: change for change in pending_tools(config, workspace, env=env)}
+    approved: list[str] = []
+    mismatched: list[str] = []
+    problem: str | None = None
+    for tool, shown in approvals.items():
+        change = pending.get(tool)
+        if change is None:
+            continue
+        if change.proposed != shown:
+            mismatched.append(tool)
+            continue
+        pins.approve(change.key, tool, change.proposed)
+        approved.append(tool)
+        problem = (
+            record_user_action(
+                config,
+                workspace,
+                TOOL_APPROVED_ACTION,
+                tool,
+                details={"definition_hash": change.proposed, "server": change.server},
+            )
+            or problem
+        )
+    return TrustOutcome(
+        changed=tuple(approved),
+        unknown=tuple(tool for tool in approvals if tool not in pending),
+        mismatched=tuple(mismatched),
         audit_problem=problem,
     )
 

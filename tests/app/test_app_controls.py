@@ -173,7 +173,10 @@ async def test_trust_actions(tmp_path: Path) -> None:
         config, workspace=workspace, env=home_env(tmp_path), wiring=fake_wiring().wiring
     )
     async with session:
-        approved = await session.approve_mcp_servers(["proj"])
+        (row,) = await session.pending_mcp_servers()
+        refused = await session.approve_mcp_servers({"proj": "0" * 64})
+        assert (refused.changed, refused.mismatched) == ((), ("proj",))
+        approved = await session.approve_mcp_servers({"proj": row.fingerprint})
         assert approved.changed == ("proj",)
         revoked = await session.revoke_mcp_servers(everything=True)
         assert revoked.changed == ("proj",)
