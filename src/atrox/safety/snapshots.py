@@ -22,8 +22,10 @@ reason) as canonical JSON in the commit message. Unchanged files cost a ``stat``
 no I/O; identical content is stored once.
 
 **What is captured.** Every file in the workspace except what the *store's own*
-exclude list names (``node_modules/``, ``.venv/``, ``__pycache__/`` and
-``.agent/logs/`` by default) and files larger than ``max_file_bytes``. The exclude
+exclude list names (``node_modules/``, ``.venv/``, ``__pycache__/``,
+``.agent/logs/`` and the harness's own history, ``.agent/log/``,
+``.agent/progress.md`` and ``.agent/inbox/``, by default) and files larger than
+``max_file_bytes``. The exclude
 list comes from the user's configuration only. Nothing inside the workspace can
 change it: ``.gitignore`` files are deliberately **not** honoured, because the agent
 can write them, and because ignored files (``.env``, local databases) are exactly
@@ -138,6 +140,10 @@ DEFAULT_EXCLUDES: Final[tuple[str, ...]] = (
     ".venv/",
     "__pycache__/",
     ".agent/logs/",
+    # The record of what happened: an undo must not rewind it.
+    ".agent/log/",
+    ".agent/progress.md",
+    ".agent/inbox/",
 )
 """What snapshots leave out unless the user's configuration says otherwise."""
 _CONFIG_MARK: Final[str] = "# --- managed by atrox: do not edit below ---"
