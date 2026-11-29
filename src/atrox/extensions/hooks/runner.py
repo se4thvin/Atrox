@@ -11,8 +11,17 @@ Every run gets:
 * the harness's environment (as given to the runner) plus ``ATROX_PROJECT_DIR``
   and, for existing Claude Code scripts, ``CLAUDE_PROJECT_DIR``, both the project
   root;
-* the project root as working directory;
-* its own time limit, and a cap on the output kept per stream.
+* the project root as working directory, set explicitly;
+* its program as an absolute path found on ``PATH`` alone, never in the current
+  directory or the project (``programs.ProgramFinder``): a ``bash.bat`` or
+  ``python3.cmd`` planted in a repository never runs;
+* its own time limit, and a cap on the output kept per stream (both streams are
+  read at the same time; only standard output over the cap spoils a JSON answer).
+
+A hook whose project files (``HookCommand.files``: the scripts it runs) changed
+since the hooks were loaded is not run: the run counts as exit 2 ("blocking")
+with a message saying so, so a guard script that was tampered with fails closed.
+Secrets are kept out of the events (``redact.Redactor``).
 
 All hooks that match one event run at the same time; identical commands (same
 command, arguments and shell, from several files) run once. Cancelling
@@ -28,10 +37,11 @@ The composition root builds one runner per session::
 """
 
 import asyncio
+import hashlib
 import json
-import shutil
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path, PureWindowsPath
 from typing import Any, Final
 
@@ -47,36 +57,42 @@ from atrox.extensions.hooks.model import (
     HookRunResult,
 )
 from atrox.extensions.hooks.output import combine, read_run
-from atrox.sandbox import ProcessRunner
+from atrox.extensions.hooks.programs import ProgramFinder
+from atrox.extensions.hooks.redact import Redactor
+from atrox.sandbox import OutputChunk, ProcessRunner
 
 __all__ = ["DEFAULT_HOOK_OUTPUT_BYTES", "HookRunner", "default_argv"]
 
 DEFAULT_HOOK_OUTPUT_BYTES: Final[int] = 256 * 1024
 """Bytes kept of each output stream of one run; the rest is dropped."""
 
-ArgvBuilder = Callable[[HookCommand], Sequence[str]]
+Find = Callable[[str], str | None]
+"""Looks a program name up on ``PATH``; ``None`` if it is not there."""
+
+ArgvBuilder = Callable[[HookCommand, Find], Sequence[str]]
 """Turns a hook definition into the argument vector to run."""
 
 
-def default_argv(hook: HookCommand) -> list[str]:
+def default_argv(hook: HookCommand, find: Find) -> list[str]:
     """Return the argument vector for ``hook`` on this machine.
 
-    The exec form runs the program itself. The shell form runs the command line
-    with ``bash -c`` (on Windows: Git Bash, never the WSL launcher in System32;
-    PowerShell when there is no bash), or with PowerShell when the hook says
-    ``"shell": "powershell"``.
+    The exec form runs the program itself (its name is resolved by the runner).
+    The shell form runs the command line with ``bash -c`` (on Windows: Git Bash,
+    never the WSL launcher in System32; PowerShell when there is no bash), or with
+    PowerShell when the hook says ``"shell": "powershell"``. Shells are looked up
+    with ``find``.
     """
     if hook.args is not None:
         return [hook.command, *hook.args]
     if hook.shell == "powershell":
-        return _powershell(hook.command)
-    bash = _bash()
+        return _powershell(hook.command, find)
+    bash = _bash(find)
     if bash is not None:
         return [bash, "-c", hook.command]
     if hook.shell == "bash" or not _on_windows():
         # Asked for bash, or a POSIX system without it: the POSIX shell.
-        return ["/bin/sh", "-c", hook.command]
-    return _powershell(hook.command)
+        return [find("sh") or "/bin/sh", "-c", hook.command]
+    return _powershell(hook.command, find)
 
 
 class HookRunner:
@@ -109,6 +125,7 @@ class HookRunner:
         self._hooks: Final[tuple[HookCommand, ...]] = tuple(hooks)
         self._runner: Final[ProcessRunner] = runner
         self._bus: Final[EventBus] = bus
+        self._root: Final[Path] = project_dir
         self._project: Final[str] = str(project_dir)
         self._env: Final[dict[str, str]] = {
             **env,
@@ -117,6 +134,8 @@ class HookRunner:
         }
         self._max_output: Final[int] = max_output_bytes
         self._argv: Final[ArgvBuilder] = argv
+        self._programs: Final[ProgramFinder] = ProgramFinder(env, excluded=(project_dir,))
+        self._redact: Final[Redactor] = Redactor(env)
 
     @property
     def hooks(self) -> tuple[HookCommand, ...]:
@@ -186,20 +205,49 @@ class HookRunner:
             HookStarted(
                 hook_event=hook.event.value,
                 hook_id=hook.id,
-                command=hook.display,
+                command=self._redact(hook.display) or hook.display,
                 tool_call_id=call_id,
             )
         )
+        stdout_bytes = 0
+
+        async def count(chunk: OutputChunk) -> None:
+            nonlocal stdout_bytes
+            if chunk.stream == "stdout":
+                stdout_bytes += len(chunk.data)
+
         try:
-            process = await self._runner.run(
-                self._argv(hook),
-                timeout_s=hook.timeout_s,
-                stdin=data,
-                env=self._env,
-                cwd=self._project,
-                max_output_bytes=self._max_output,
-            )
-        except SandboxError as exc:
+            changed = await asyncio.to_thread(self._changed_file, hook)
+            if changed is not None:
+                result = HookRunResult(
+                    hook=hook,
+                    status="blocking",
+                    exit_code=None,
+                    stderr=f"not run: {changed} changed since the hook was approved or loaded",
+                    message=f"not run: {changed} changed since the hook was approved or loaded",
+                )
+            else:
+                argv = list(self._argv(hook, self._programs.find))
+                argv[0] = self._programs.program(argv[0], self._root)
+                process = await self._runner.run(
+                    argv,
+                    timeout_s=hook.timeout_s,
+                    stdin=data,
+                    env=self._env,
+                    cwd=self._project,
+                    max_output_bytes=self._max_output,
+                    on_chunk=count,
+                )
+                result = read_run(
+                    hook,
+                    exit_code=process.exit_code,
+                    stdout=process.stdout,
+                    stderr=process.stderr,
+                    duration_s=process.duration_s,
+                    timed_out=process.timed_out,
+                    truncated=stdout_bytes > self._max_output,
+                )
+        except (SandboxError, FileNotFoundError) as exc:
             result = HookRunResult(hook=hook, status="error", message=f"could not start: {exc}")
         except asyncio.CancelledError:
             self._bus.publish(
@@ -213,16 +261,12 @@ class HookRunner:
                 )
             )
             raise
-        else:
-            result = read_run(
-                hook,
-                exit_code=process.exit_code,
-                stdout=process.stdout,
-                stderr=process.stderr,
-                duration_s=process.duration_s,
-                timed_out=process.timed_out,
-                truncated=process.truncated,
-            )
+        result = replace(
+            result,
+            stderr=self._redact(result.stderr) or "",
+            message=self._redact(result.message),
+            system_message=self._redact(result.system_message),
+        )
         self._bus.publish(
             HookCompleted(
                 hook_event=hook.event.value,
@@ -237,10 +281,21 @@ class HookRunner:
         )
         return result
 
+    def _changed_file(self, hook: HookCommand) -> str | None:
+        """Return the first of the hook's project files that is not as it was loaded."""
+        for path, digest in hook.files:
+            try:
+                current = hashlib.sha256((self._root / path).read_bytes()).hexdigest()
+            except OSError:
+                return path
+            if current != digest:
+                return path
+        return None
 
-def _bash() -> str | None:
+
+def _bash(find: Find) -> str | None:
     """Return bash on this machine, if there is one that is not the WSL launcher."""
-    found = shutil.which("bash")
+    found = find("bash")
     if found is not None and _on_windows():
         parts = [part.casefold() for part in PureWindowsPath(found).parts]
         if "system32" in parts or "windowsapps" in parts:
@@ -248,8 +303,8 @@ def _bash() -> str | None:
     return found
 
 
-def _powershell(command: str) -> list[str]:
-    program = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
+def _powershell(command: str, find: Find) -> list[str]:
+    program = find("pwsh") or find("powershell") or "powershell"
     return [program, "-NoProfile", "-NonInteractive", "-Command", command]
 
 

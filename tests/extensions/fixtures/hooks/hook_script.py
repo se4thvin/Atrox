@@ -7,6 +7,7 @@ Keys of the argument, all optional:
 * ``stdout``: text (or a JSON value, written as JSON) for standard output;
 * ``stdout_file``: a file whose content is written to standard output;
 * ``stderr``: text for standard error;
+* ``stderr_bytes``: that many bytes of filler on standard error, first;
 * ``exit``: the exit status (default 0).
 
 Only the standard library; runs on every platform.
@@ -30,6 +31,9 @@ if "record" in spec:
         }
         handle.write(json.dumps(entry) + "\n")
 time.sleep(float(spec.get("sleep", 0)))
+if "stderr_bytes" in spec:
+    sys.stderr.write("e" * int(spec["stderr_bytes"]))
+    sys.stderr.flush()
 if "stdout" in spec:
     out = spec["stdout"]
     sys.stdout.write(out if isinstance(out, str) else json.dumps(out))

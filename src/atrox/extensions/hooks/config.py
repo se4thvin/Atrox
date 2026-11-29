@@ -44,7 +44,10 @@ changed. Nothing here asks the user; :func:`hook_trust_store` records the answer
 
 import hashlib
 import json
+import re
+import shlex
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Final, Literal
 
@@ -70,6 +73,7 @@ __all__ = [
     "hook_trust_store",
     "load_hooks_config",
     "parse_hooks",
+    "referenced_files",
 ]
 
 USER_HOOKS_FILE: Final[str] = "hooks.json"
@@ -85,6 +89,9 @@ HOOKS_TRUST_FILE: Final[tuple[str, ...]] = ("hooks", "trust.json")
 """The approvals of project hooks, below the ATROX home directory."""
 
 _HOOKS_KEY: Final[str] = "hooks"
+_PROJECT_VARIABLE: Final[re.Pattern[str]] = re.compile(
+    r"\$(?:\{(?:CLAUDE|ATROX)_PROJECT_DIR\}|(?:CLAUDE|ATROX)_PROJECT_DIR\b)"
+)
 _SHELLS: Final[frozenset[str]] = frozenset({"bash", "powershell"})
 _CHANGED_REASON: Final[str] = (
     "its definition changed since you approved it; it does not run until you approve "
@@ -199,7 +206,7 @@ def load_hooks_config(
     document = _read(user_file, problems)
     if document is not None:
         found, bad = parse_hooks(document, origin="user", source=str(user_file), env=env)
-        hooks.extend(found)
+        hooks.extend(_with_files(hook, project_dir) for hook in found)
         problems.extend(bad)
     pending: list[PendingHook] = []
     if project_dir is not None:
@@ -216,7 +223,9 @@ def load_hooks_config(
                 document, origin=origin, source=str(path), env=None, project=True
             )
             problems.extend(bad)
-            written.extend((hook, document, origin) for hook in as_written)
+            written.extend(
+                (_with_files(hook, project_dir), document, origin) for hook in as_written
+            )
         approved = hook_trust_store(home).approved(project_dir) if written else {}
         for hook, document, origin in written:
             fingerprint = hook_fingerprint(hook)
@@ -232,8 +241,14 @@ def load_hooks_config(
                 document, origin=origin, source=hook.source, env=env, project=True
             )
             problems.extend(problem for problem in bad if problem.hook_id == hook.id)
-            hooks.extend(candidate for candidate in expanded if candidate.id == hook.id)
-    return LoadedHooks(tuple(hooks), tuple(pending), tuple(problems))
+            hooks.extend(
+                replace(candidate, files=hook.files)
+                for candidate in expanded
+                if candidate.id == hook.id
+            )
+    every = (*hooks, *(item.hook for item in pending))
+    scripts = sorted({path for hook in every for path, _ in hook.files})
+    return LoadedHooks(tuple(hooks), tuple(pending), tuple(problems), tuple(scripts))
 
 
 def hook_fingerprint(hook: HookCommand) -> str:
@@ -241,7 +256,9 @@ def hook_fingerprint(hook: HookCommand) -> str:
 
     It covers what decides what runs: the event, the matcher, the command, the
     arguments and the shell, as written (pass the definition with ``${VAR}``
-    unexpanded, as in :class:`PendingHook`). The time limit is left out.
+    unexpanded, as in :class:`PendingHook`), and the content of every project file
+    the command names (``HookCommand.files``): an approved hook whose script is
+    changed waits for approval again. The time limit is left out.
     """
     payload: dict[str, Any] = {
         "event": hook.event.value,
@@ -249,11 +266,63 @@ def hook_fingerprint(hook: HookCommand) -> str:
         "command": hook.command,
         "args": None if hook.args is None else list(hook.args),
         "shell": hook.shell,
+        "files": [list(entry) for entry in hook.files],
     }
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
 
+def referenced_files(hook: HookCommand, project_dir: Path) -> tuple[tuple[str, str], ...]:
+    """Return the project files ``hook`` names, as ``(relative path, SHA-256)``.
+
+    Every word of the command (split as a shell would, for the shell form) and
+    every argument is read as a path, with ``$CLAUDE_PROJECT_DIR`` and
+    ``$ATROX_PROJECT_DIR`` (also in ``${...}`` form) standing for the project root
+    and relative paths taken from it, which is the hook's working directory. Each
+    word that names an existing file inside the project is listed, sorted.
+    """
+    root = _resolved(project_dir)
+    if root is None:
+        return ()
+    words: list[str]
+    if hook.args is not None:
+        words = [hook.command, *hook.args]
+    else:
+        try:
+            words = shlex.split(hook.command, posix=True)
+        except ValueError:
+            words = hook.command.split()
+    found: dict[str, str] = {}
+    for word in words:
+        for piece in word.split("="):  # --config=tools/x.py
+            text = _PROJECT_VARIABLE.sub(lambda _: str(project_dir), piece).strip()
+            if not text or text.startswith("-"):
+                continue
+            path = Path(text) if Path(text).is_absolute() else project_dir / text
+            real = _resolved(path)
+            if real is None or not real.is_relative_to(root) or not real.is_file():
+                continue
+            try:
+                digest = hashlib.sha256(real.read_bytes()).hexdigest()
+            except OSError:
+                continue
+            found[real.relative_to(root).as_posix()] = digest
+    return tuple(sorted(found.items()))
+
+
 # --- internals ----------------------------------------------------------------------
+
+
+def _with_files(hook: HookCommand, project_dir: Path | None) -> HookCommand:
+    if project_dir is None:
+        return hook
+    return replace(hook, files=referenced_files(hook, project_dir))
+
+
+def _resolved(path: Path) -> Path | None:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def _parse_handler(  # noqa: PLR0913 - the fields of one definition
@@ -292,6 +361,7 @@ def _parse_handler(  # noqa: PLR0913 - the fields of one definition
     timeout = handler.get("timeout", DEFAULT_TIMEOUT_S)
     if isinstance(timeout, bool) or not isinstance(timeout, int | float) or timeout <= 0:
         raise ValueError("`timeout` must be a positive number of seconds")
+    written = command if args is None else " ".join((command, *args))
     if args is not None and env is not None:
         try:
             command = expand_variables(command, env)
@@ -308,6 +378,7 @@ def _parse_handler(  # noqa: PLR0913 - the fields of one definition
         timeout_s=min(float(timeout), MAX_TIMEOUT_S),
         source=source,
         project=project,
+        written=written,
     )
 
 

@@ -79,7 +79,7 @@ from atrox.safety.commands import (
     host_is_loopback,
     host_matches,
 )
-from atrox.safety.paths import PathResolver, host_executed
+from atrox.safety.paths import PathResolver, host_executed, path_components, path_suffix_match
 from atrox.safety.rules import (
     DEFAULT_SHELL_TOOLS,
     Action,
@@ -261,7 +261,7 @@ class Policy:
     :meth:`evaluate`, so the same object answers for every state.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - the parts of one session's rules
         self,
         permissions: PermissionsConfig | None = None,
         project: ProjectPermissions | None = None,
@@ -269,6 +269,7 @@ class Policy:
         sandboxed: bool = True,
         shell_tools: frozenset[str] = DEFAULT_SHELL_TOOLS,
         harness_tools: frozenset[str] = DEFAULT_HARNESS_TOOLS,
+        host_executed_paths: Sequence[str] = (),
     ) -> None:
         """Build the policy from configuration.
 
@@ -280,6 +281,10 @@ class Policy:
                 backend (``False``) a shell command asks unless a rule allows it.
             shell_tools: Tools whose ``command`` argument is a shell command line.
             harness_tools: Tools that only keep the harness's own notes.
+            host_executed_paths: Workspace-relative files the host runs besides
+                the built-in list: the scripts configured hooks run
+                (``LoadedHooks.script_paths``). Writing to one, or naming one in a
+                shell command, is ``builtin.host-executed-file``.
 
         Raises:
             ConfigError: If a rule pattern is not valid or a ``relax`` entry names
@@ -290,6 +295,9 @@ class Policy:
         self._sandboxed: Final[bool] = sandboxed
         self._shell_tools: Final[frozenset[str]] = shell_tools
         self._harness_tools: Final[frozenset[str]] = harness_tools
+        self._scripts: Final[tuple[tuple[str, ...], ...]] = tuple(
+            parts for parts in (path_components(path) for path in host_executed_paths) if parts
+        )
         self._trusted_hosts: Final[tuple[str, ...]] = tuple(user.trusted_hosts)
         self.default_mode: Final[PermissionMode] = PermissionMode(user.mode)
 
@@ -503,11 +511,13 @@ class Policy:
             rule = _ACTION_KINDS.get(action.kind, RULE_UNLISTED_ACTION)
             return (Finding(rule, f"{action.kind}: {action.tool}"),)
         if subject.shell is not None:
-            return classify_shell(subject.shell, trusted_hosts=self._trusted_hosts)
+            return classify_shell(
+                subject.shell, trusted_hosts=self._trusted_hosts
+            ) + self._script_findings(subject.shell.invocations)
         found: list[Finding] = []
         if not action.read_only:
             for path in subject.all_paths:
-                name = host_executed(path)
+                name = host_executed(path) or self._hook_script(path)
                 if name is not None:
                     found.append(
                         Finding(
@@ -527,6 +537,29 @@ class Policy:
         if action.outward_facing:
             found.append(Finding(RULE_OUTWARD_TOOL, f"`{action.tool}` can act outside the sandbox"))
         return tuple(found)
+
+    def _hook_script(self, path: str) -> str | None:
+        found = path_suffix_match(path, self._scripts)
+        return None if found is None else f"{found}, run by a hook"
+
+    def _script_findings(self, invocations: Sequence[Invocation]) -> tuple[Finding, ...]:
+        """A shell command that names a hook's script asks: it may rewrite it."""
+        if not self._scripts:
+            return ()
+        for invocation in invocations:
+            words = (*invocation.argv, *(redirect.target for redirect in invocation.redirects))
+            for word in words:
+                for piece in word.split("="):
+                    name = self._hook_script(piece)
+                    if name is not None:
+                        return (
+                            Finding(
+                                RULE_HOST_EXECUTED_FILE,
+                                f"touches {piece} ({name})",
+                                argv=invocation.argv,
+                            ),
+                        )
+        return ()
 
     def _relaxed(self, finding: Finding, subject: Subject, tool_rule: SessionRule | None) -> bool:
         """Whether the user lifted the built-in rule behind ``finding`` for this action."""

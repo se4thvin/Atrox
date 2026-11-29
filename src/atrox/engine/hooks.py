@@ -366,7 +366,8 @@ class HookPoints:
             event, {"stop_hook_active": active, "last_assistant_message": last_message}
         )
         stop = await self._stopped(outcome, "turn", None)
-        if stop is not None or not (outcome.blocked or outcome.context):
+        # Only a block keeps the turn going; context alone does not (as in Claude Code).
+        if stop is not None or not outcome.blocked:
             return StopDecision(stop=stop)
         proceed = await self._capped((*outcome.reasons, *outcome.context))
         await self._decided(event, "block", proceed or "", outcome, "turn", None)

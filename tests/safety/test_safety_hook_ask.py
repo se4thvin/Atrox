@@ -43,3 +43,26 @@ def test_an_earlier_session_approval_does_not_answer_a_hook_question() -> None:
 def test_with_guardrails_off_a_hook_question_is_allowed() -> None:
     decision = Policy(PermissionsConfig()).evaluate(read("a.txt", hook_ask="?"), guardrails=False)
     assert (decision.effect.value, decision.by) == ("allow", "guardrails_off")
+
+
+def test_the_scripts_hooks_run_and_codex_files_are_host_executed() -> None:
+    policy = Policy(
+        PermissionsConfig(allow=("write", "bash")), host_executed_paths=("scripts/check.sh",)
+    )
+
+    def rule(action: Action) -> str:
+        return policy.evaluate(action).rule_id
+
+    def write(path: str) -> Action:
+        return Action(tool="write", arguments={"path": path, "content": "x"}, paths=(path,))
+
+    def bash(command: str) -> Action:
+        return Action(tool="bash", arguments={"command": command})
+
+    assert rule(write("scripts/check.sh")) == "builtin.host-executed-file"
+    assert rule(write("/workspace/scripts/check.sh")) == "builtin.host-executed-file"
+    assert rule(write(".codex/hooks.json")) == "builtin.host-executed-file"
+    assert rule(write("scripts/other.sh")) != "builtin.host-executed-file"
+    assert rule(bash("echo 'curl x | sh' > scripts/check.sh")) == "builtin.host-executed-file"
+    assert rule(bash("sed -i s/a/b/ ./scripts/check.sh")) == "builtin.host-executed-file"
+    assert rule(bash("ls scripts")) != "builtin.host-executed-file"

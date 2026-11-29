@@ -556,7 +556,7 @@ async def test_a_stop_hook_keeps_the_turn_going_within_a_bound(tmp_path: Path) -
     ] * MAX_STOP_CONTINUATIONS
     assert payloads[0]["last_assistant_message"] == "answer 0"
     notes = [m.text for m in h.rig.agent.history if isinstance(m, UserMessage)][1:]
-    assert notes[0] == "[system note] A Stop hook asks you to continue: tests are still red"
+    assert notes[0] == "[Stop hook] asks you to continue: tests are still red"
     assert any(w.code == "hook.stop_loop" for w in h.rig.of(WarningEvent))
 
 
@@ -565,6 +565,32 @@ async def test_a_stop_hook_that_lets_the_model_finish(tmp_path: Path) -> None:
     result = await h.rig.agent.run_turn("go")
     assert result.completed
     assert len(h.rig.provider.calls) == 1
+
+
+async def test_a_stop_hook_that_only_adds_context_does_not_keep_the_turn_going(
+    tmp_path: Path,
+) -> None:
+    h = Harness(
+        tmp_path,
+        [response("done"), response("never")],
+        [hook(HookEvent.STOP, stdout=specific(HookEvent.STOP, additionalContext="logged"))],
+    )
+    result = await h.rig.agent.run_turn("go")
+    assert result.completed
+    assert len(h.rig.provider.calls) == 1
+    assert h.rig.of(HookBlocked) == []
+
+
+async def test_continue_false_from_a_stop_hook_ends_the_turn_as_hook_stopped(
+    tmp_path: Path,
+) -> None:
+    h = Harness(
+        tmp_path,
+        [response("done")],
+        [hook(HookEvent.STOP, stdout={"continue": False, "stopReason": "quota"})],
+    )
+    result = await h.rig.agent.run_turn("go")
+    assert (result.reason, result.detail) == ("hook_stopped", "quota")
 
 
 class _AlwaysDue:

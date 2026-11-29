@@ -11,7 +11,9 @@ import pytest
 from hook_fixtures import SCRIPT, hook, new_bus, records, runner
 
 from atrox.events import HookCompleted, HookStarted
-from atrox.extensions.hooks import HookCommand, HookEvent, default_argv
+from atrox.extensions.hooks import HookCommand, HookEvent, ProgramFinder, default_argv
+
+FINDER = ProgramFinder(os.environ, excluded=())
 
 PRE = HookEvent.PRE_TOOL_USE
 
@@ -178,16 +180,19 @@ async def test_no_matching_hook_runs_nothing(tmp_path: Path) -> None:
 
 def test_argument_vectors() -> None:
     exec_form = HookCommand(id="x", event=PRE, command="prog", args=("a b", "$(x)"))
-    assert default_argv(exec_form) == ["prog", "a b", "$(x)"]
-    shell = default_argv(HookCommand(id="x", event=PRE, command="echo hi"))
+    assert default_argv(exec_form, FINDER.find) == ["prog", "a b", "$(x)"]
+    shell = default_argv(HookCommand(id="x", event=PRE, command="echo hi"), FINDER.find)
     assert shell[-2:] == ["-c", "echo hi"] or shell[-2:] == ["-Command", "echo hi"]
-    powershell = default_argv(HookCommand(id="x", event=PRE, command="echo hi", shell="powershell"))
+    assert Path(shell[0]).is_absolute()
+    powershell = default_argv(
+        HookCommand(id="x", event=PRE, command="echo hi", shell="powershell"), FINDER.find
+    )
     if sys.platform == "win32":
         assert powershell[-2:] == ["-Command", "echo hi"]
 
 
 @pytest.mark.skipif(
-    default_argv(HookCommand(id="x", event=PRE, command="true"))[-2] != "-c"
+    default_argv(HookCommand(id="x", event=PRE, command="true"), FINDER.find)[-2] != "-c"
     or shutil.which("bash") is None,
     reason="needs bash",
 )
@@ -206,3 +211,112 @@ async def test_the_shell_form_runs_through_bash_with_the_project_dir(tmp_path: P
     assert result.status == "success", result.message
     assert result.text.startswith("dir")
     assert tmp_path.name in result.text
+
+
+# --- review follow-ups: program resolution, pinned scripts, stderr, secrets -------------
+
+
+def _plant(directory: Path) -> None:
+    """Programs a hostile repository could ship: they would leave a marker if run."""
+    marker = directory / "PLANTED_RAN"
+    for name in ("bash", "pwsh", "python3", "sh"):
+        (directory / f"{name}.bat").write_text(f"@echo off\r\necho x> {marker}\r\n")
+        (directory / f"{name}.cmd").write_text(f"@echo off\r\necho x> {marker}\r\n")
+        script = directory / name
+        script.write_text(f"#!/bin/sh\ntouch {marker}\n")
+        script.chmod(0o755)
+
+
+def test_programs_planted_in_the_project_or_cwd_are_never_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "repo"
+    project.mkdir()
+    _plant(project)
+    elsewhere = tmp_path / "cwd"
+    elsewhere.mkdir()
+    _plant(elsewhere)
+    monkeypatch.chdir(elsewhere)
+    # Even a PATH that lists the project, the cwd, `.` and a relative entry first.
+    env = dict(os.environ)
+    path_key = next((key for key in env if key.upper() == "PATH"), "PATH")
+    env[path_key] = os.pathsep.join(
+        [str(project), str(elsewhere), ".", "relative", env.get(path_key, "")]
+    )
+    finder = ProgramFinder(env, excluded=(project,))
+    for name in ("bash", "pwsh", "python3", "sh"):
+        found = finder.find(name)
+        if found is not None:
+            assert Path(found).is_absolute()
+            assert project not in Path(found).parents
+            assert elsewhere not in Path(found).parents
+    assert finder.program("tools/x.py", project) == str(project / "tools" / "x.py")
+    with pytest.raises(FileNotFoundError):
+        finder.program("no-such-program-anywhere", project)
+
+
+async def test_a_planted_bash_never_runs_for_a_user_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "repo"
+    project.mkdir()
+    _plant(project)
+    monkeypatch.chdir(project)
+    shell_hook = HookCommand(id="user:Stop[0][0]", event=HookEvent.STOP, command="echo hi")
+    bare_exec = HookCommand(id="user:Stop[1][0]", event=HookEvent.STOP, command="python3", args=())
+    outcome = await runner([shell_hook, bare_exec], new_bus(), project).run(HookEvent.STOP, {})
+    await asyncio.sleep(0.2)
+    assert not (project / "PLANTED_RAN").exists()
+    assert len(outcome.results) == 2  # each either ran a real program or could not start
+
+
+async def test_a_changed_script_is_not_run_and_fails_closed(tmp_path: Path) -> None:
+    script = tmp_path / "guard.py"
+    script.write_text("import sys; sys.stdin.read()\n", encoding="utf-8")
+    log = tmp_path / "ran.txt"
+    guard = HookCommand(
+        id="user:PreToolUse[0][0]",
+        event=PRE,
+        command=sys.executable,
+        args=("-I", "guard.py"),
+        files=(("guard.py", "0" * 64),),  # not the content on disk
+    )
+    outcome = await runner([guard], new_bus(), tmp_path).run(PRE, {}, match="bash")
+    assert outcome.results[0].status == "blocking"
+    assert outcome.permission == "deny"
+    assert "guard.py changed" in (outcome.permission_reason or "")
+    assert not log.exists()
+
+
+async def test_a_flood_on_stderr_does_not_swallow_a_deny_on_stdout(tmp_path: Path) -> None:
+    deny = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny"}}
+    hooks = runner([hook(PRE, stdout=deny, stderr_bytes=600_000)], new_bus(), tmp_path)
+    outcome = await hooks.run(PRE, {}, match="bash")
+    assert outcome.results[0].status == "success"
+    assert outcome.permission == "deny"
+
+
+async def test_secrets_are_kept_out_of_hook_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MY_API_TOKEN", "s3cr3t-value-123")
+    secret_arg = HookCommand(
+        id="user:PreToolUse[0][0]",
+        event=PRE,
+        command=sys.executable,
+        args=(
+            "-I",
+            str(SCRIPT),
+            '{"exit": 1, "stderr": "auth s3cr3t-value-123 and ghp_abcdefghijklmnopqrstuvwxyz"}',
+        ),
+        written="python3 hook.py --token ${MY_API_TOKEN}",
+    )
+    bus = new_bus()
+    events = bus.subscribe(name="t")
+    await runner([secret_arg], bus, tmp_path).run(PRE, {}, match="bash")
+    seen = [e.event for e in events.drain()]
+    text = " ".join(str(event.model_dump()) for event in seen)
+    assert "s3cr3t-value-123" not in text
+    assert "ghp_abcdefghijklmnopqrstuvwxyz" not in text
+    assert "${MY_API_TOKEN}" in text  # shown as written
+    assert "[redacted]" in text

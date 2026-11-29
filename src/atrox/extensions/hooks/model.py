@@ -82,6 +82,12 @@ class HookCommand:
         timeout_s: Time limit of one run, at most :data:`MAX_TIMEOUT_S`.
         source: The file it was read from.
         project: Whether a project file defined it (it then needs approval).
+        written: The command line as written in the file (``${VAR}`` unexpanded),
+            shown in events instead of the expanded one, which may hold a secret.
+        files: The project files the command runs or reads (scripts named in the
+            command or the arguments), as ``(path relative to the project root,
+            SHA-256)`` when the hooks were loaded. They are part of the approval
+            fingerprint, and a hook whose file has changed since does not run.
     """
 
     id: str
@@ -93,10 +99,14 @@ class HookCommand:
     timeout_s: float = DEFAULT_TIMEOUT_S
     source: str = ""
     project: bool = False
+    written: str | None = None
+    files: tuple[tuple[str, str], ...] = ()
 
     @property
     def display(self) -> str:
-        """The command as one line, for events and prompts."""
+        """The command as one line, as written, for events and prompts."""
+        if self.written is not None:
+            return self.written
         if self.args is None:
             return self.command
         return " ".join((self.command, *self.args))
@@ -136,11 +146,22 @@ class PendingHook:
 
 @dataclass(frozen=True, slots=True)
 class LoadedHooks:
-    """The hooks of a session: the ones that run, the ones waiting, the problems."""
+    """The hooks of a session: the ones that run, the ones waiting, the problems.
+
+    Attributes:
+        hooks: The hooks that may run.
+        pending_trust: Project hooks waiting for approval.
+        problems: What could not be used.
+        script_paths: Project-relative paths (POSIX form) of every project file a
+            configured hook runs, pending ones included. A write to one of them is
+            a way to run code on the host: pass them to the policy
+            (``Policy(host_executed_paths=...)``) so such a write always asks.
+    """
 
     hooks: tuple[HookCommand, ...] = ()
     pending_trust: tuple[PendingHook, ...] = ()
     problems: tuple[HookConfigProblem, ...] = ()
+    script_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

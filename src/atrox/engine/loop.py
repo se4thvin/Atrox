@@ -1169,7 +1169,9 @@ class Agent:
             return done
         active = turn.stop_continuations > 0
         decision = await self._section(turn, hooks.stop(turn.text, active=active))
-        if decision.stop is not None or decision.proceed is None:
+        if decision.stop is not None:
+            return _End("hook_stopped", LoopState.INTERRUPTED, decision.stop)
+        if decision.proceed is None:
             return done
         if turn.stop_continuations >= MAX_STOP_CONTINUATIONS:
             self._publish(
@@ -1184,7 +1186,7 @@ class Agent:
             )
             return done
         turn.stop_continuations += 1
-        self._note(f"[system note] A Stop hook asks you to continue: {decision.proceed}")
+        self._note(f"[Stop hook] asks you to continue: {decision.proceed}")
         return None
 
     def _unusable(self, turn: _Turn, response: _Response) -> str | None:
