@@ -38,6 +38,12 @@ dev = [
 [tool.hatch.build.targets.wheel]
 packages = ["src/atrox"]
 
+# The sandbox image and compose files live in `sandbox/` at the repository root; ship
+# them inside the wheel so an installed `atrox` can build and start its sandbox
+# (found by atrox.sandbox.compose.assets_dir).
+[tool.hatch.build.targets.wheel.force-include]
+"sandbox" = "atrox/sandbox/_assets"
+
 # --- ruff -------------------------------------------------------------------------
 
 [tool.ruff]

@@ -1,0 +1,164 @@
+# The ATROX sandbox
+
+This directory is the machine the agent works on: a Docker image with a normal
+development toolchain, and the compose files that run it locked down. ATROX starts it
+for you (`DockerBackend.ensure_running()` runs the same `docker compose` commands shown
+here), but everything works by hand too.
+
+| File | What it is |
+|---|---|
+| `Dockerfile` | Ubuntu 24.04 with Python 3 (pip, venv), Node.js + npm, build-essential, cmake, git, curl, wget, jq, ripgrep, unzip, ffmpeg. Runs as the non-root user `atrox` (uid 1000). |
+| `compose.yaml` | The hardened container (`atrox-sandbox`), open network. |
+| `compose.gpu.yaml` | Opt-in override: NVIDIA GPUs. |
+| `compose.egress.yaml` + `egress/` | Opt-in override: all traffic through an allowlist proxy. |
+
+## Quick start
+
+```bash
+cd sandbox
+export ATROX_WORKSPACE=/path/to/your/project      # PowerShell: $env:ATROX_WORKSPACE = "C:/path/to/project"
+docker compose -p atrox up -d                     # builds the image the first time
+docker exec -it atrox-sandbox bash                # look around
+docker compose -p atrox down                      # remove the container (keeps installed packages)
+docker compose -p atrox down --volumes            # ...and delete the installed packages too
+```
+
+On Windows give the workspace with forward slashes (`C:/Users/me/project`).
+
+## Modes
+
+| Mode | Command | Config |
+|---|---|---|
+| Default: hardened, open internet | `docker compose -p atrox up -d` | `sandbox.network = "open"` |
+| GPU | `docker compose -p atrox -f compose.yaml -f compose.gpu.yaml up -d` | `sandbox.gpu = true` |
+| Allowlist egress | `docker compose -p atrox -f compose.yaml -f compose.egress.yaml --profile egress-proxy up -d` | `sandbox.network = "allowlist"` |
+| No sandbox at all | (none: commands run on your machine) | `sandbox.backend = "host"` |
+
+GPU and allowlist egress can be combined by passing both override files.
+
+The **host backend** is not a mode of this container; it skips it. Commands then run
+as you, with your files, credentials and network, and none of the limits below apply.
+It has to be selected explicitly and is meant for people who know they want that.
+
+## What the hardening does
+
+| Setting | Effect |
+|---|---|
+| `user: 1000:1000` | Nothing runs as root. There is no `sudo`. |
+| `read_only: true` | The root filesystem cannot be changed. Writable places are listed below. |
+| `cap_drop: [ALL]` | No Linux capabilities, not even the Docker default set. |
+| `no-new-privileges` | setuid binaries cannot raise privileges. |
+| `pids_limit` | A fork bomb hits a ceiling (default 1024 processes and threads). |
+| `init: true` | A minimal init reaps finished background jobs. |
+| no Docker socket, no host mounts except the workspace | The container cannot reach the host's Docker or files outside the project. |
+
+Writable places:
+
+| Path | Backed by | Lifetime |
+|---|---|---|
+| `/workspace` | bind mount of `ATROX_WORKSPACE` | your project; permanent |
+| `/home/atrox/.local` | named volume `home-local` | until `down --volumes` |
+| `/tmp` | tmpfs, 2 GiB (`ATROX_TMP_SIZE`) | until the container stops |
+| `/home/atrox/.cache` | tmpfs, 2 GiB (`ATROX_CACHE_SIZE`) | until the container stops |
+
+Both tmpfs mounts allow executing files, because compilers and test runners need that.
+They count against the container's memory.
+
+The network is **open by default**: the container can reach the internet and your LAN.
+That is a deliberate default (see `docs/DESIGN.md` section 13); use the allowlist mode
+when the agent handles untrusted content. Secrets are never put into the container.
+
+This reduces what a hijacked agent can do; it is not a guarantee. A container shares
+the host kernel. For a stronger boundary run it under gVisor (`runtime: runsc`) or in
+a VM.
+
+## Installing packages
+
+The agent can install what it needs without root:
+
+```bash
+pip install requests          # as non-root this goes to ~/.local, same as: pip install --user requests
+python3 -m venv .venv         # virtual environments work as usual
+npm install -g typescript     # global npm packages go to ~/.local as well
+npm install                   # project-local node_modules live in the workspace
+```
+
+`~/.local/bin` is on `PATH`. These installs live in the `home-local` volume, so they
+survive restarts and `down`, and are shared by every project that uses the same
+container name.
+
+**System packages cannot be installed at run time.** `apt-get install` needs root and
+a writable root filesystem, and the container has neither. Add system packages to the
+image instead: either edit the `apt-get install` list in `Dockerfile`, or keep your own
+image on top of this one:
+
+```dockerfile
+FROM atrox-sandbox:latest
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends graphviz \
+    && rm -rf /var/lib/apt/lists/*
+USER atrox
+```
+
+Build it (`docker build -t my-sandbox .`) and set `sandbox.image = "my-sandbox"`
+(or `ATROX_IMAGE=my-sandbox` when using compose by hand).
+
+Because `$HOME` itself is read-only, tool configuration is redirected into
+`~/.local` through the `XDG_*` variables; `git config --global` writes to
+`~/.local/config/git/config`.
+
+## GPU
+
+`compose.gpu.yaml` reserves all NVIDIA GPUs for the container. It needs the NVIDIA
+Container Toolkit on the host (version 1.17.8 or newer; older versions have known
+container-escape bugs) or Docker Desktop with WSL 2 GPU support. Without the override
+the container has no GPU access at all. The image contains no CUDA libraries; install
+the Python wheels that bundle them (`pip install torch`), or build the image on a CUDA
+base: `ATROX_BASE_IMAGE=nvidia/cuda:12.6.3-base-ubuntu24.04 docker compose -p atrox build`.
+
+## Allowlist egress
+
+With `compose.egress.yaml` and the `egress-proxy` profile:
+
+* the sandbox is attached only to an internal network that has no route out;
+* the one thing it can reach is a squid proxy (`atrox-sandbox-egress`), and
+  `HTTP_PROXY` / `HTTPS_PROXY` point at it;
+* the proxy allows the domains in `egress/allowlist.txt` (PyPI, npm, GitHub by
+  default) on ports 80 and 443 and refuses everything else;
+* private (RFC 1918), loopback, link-local and cloud-metadata addresses
+  (`169.254.169.254`) are refused even if an allowed name resolves to them;
+* every request is logged: `docker logs atrox-sandbox-egress`.
+
+Edit `egress/allowlist.txt`, or point `ATROX_ALLOWLIST` at your own file, then restart
+the proxy. Tools that ignore the proxy variables simply cannot connect. DNS names are
+resolved by the proxy, not in the sandbox, and only HTTP(S) is possible: `git` over
+SSH and other raw TCP protocols do not work in this mode.
+
+## Variables
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ATROX_WORKSPACE` | (required) | Host directory mounted at `/workspace`. |
+| `ATROX_CONTAINER_NAME` | `atrox-sandbox` | Container name; the proxy is `<name>-egress`. |
+| `ATROX_IMAGE` | `atrox-sandbox:latest` | Image tag to build and run. |
+| `ATROX_BASE_IMAGE` | `ubuntu:24.04` | Base image of the build. |
+| `ATROX_PIDS_LIMIT` | `1024` | Process and thread limit. |
+| `ATROX_TMP_SIZE` / `ATROX_CACHE_SIZE` | `2g` | tmpfs sizes. |
+| `ATROX_ALLOWLIST` | `./egress/allowlist.txt` | Allowlist file for the proxy. |
+
+Build arguments of the image: `BASE_IMAGE`, `NODE_VERSION`, `ATROX_UID`, `ATROX_GID`.
+On a Linux host where your uid is not 1000, build with your own uid so files the agent
+creates in the workspace belong to you, and change `user:` and the tmpfs `uid`/`gid`
+in `compose.yaml` to match.
+
+## How ATROX uses the container
+
+* Commands run with `docker exec` as `atrox`, wrapped in `timeout` *inside* the
+  container, so a timeout kills the command and its children, not just the client.
+* Background jobs are detached with `setsid` and keep their state in
+  `/workspace/.agent/jobs/<id>/` (`command`, `pid`, `output`, `exit_code`), so they
+  outlive the harness and are found again after a restart. Stopping the container
+  ends them.
+* One container serves one workspace. ATROX refuses to take over a running container
+  that was started for a different project; stop it first or set a different
+  `sandbox.container_name`.

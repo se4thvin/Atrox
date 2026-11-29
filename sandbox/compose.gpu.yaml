@@ -1,0 +1,16 @@
+# Opt-in override: give the sandbox the host's NVIDIA GPUs.
+#
+#   docker compose -p atrox -f compose.yaml -f compose.gpu.yaml up -d
+#
+# Needs the NVIDIA Container Toolkit on the host (>= 1.17.8; earlier versions have
+# container-escape bugs). Without this file the container sees no GPU.
+
+services:
+  sandbox:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

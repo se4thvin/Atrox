@@ -1,0 +1,23 @@
+# Opt-in override: route all sandbox traffic through the allowlist proxy.
+#
+#   docker compose -p atrox -f compose.yaml -f compose.egress.yaml \
+#       --profile egress-proxy up -d
+#
+# The sandbox leaves the open network and joins one with no route out; the only
+# thing it can reach is the proxy, which allows the domains in egress/allowlist.txt
+# and refuses private, link-local and cloud-metadata addresses.
+
+services:
+  sandbox:
+    networks: !override
+      - isolated
+    depends_on:
+      egress-proxy:
+        condition: service_healthy
+    environment:
+      HTTP_PROXY: http://egress-proxy:3128
+      HTTPS_PROXY: http://egress-proxy:3128
+      http_proxy: http://egress-proxy:3128
+      https_proxy: http://egress-proxy:3128
+      NO_PROXY: localhost,127.0.0.1
+      no_proxy: localhost,127.0.0.1

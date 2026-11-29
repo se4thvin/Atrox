@@ -1,0 +1,3 @@
+# The image build needs only the Dockerfile.
+*
+!Dockerfile

@@ -1,4 +1,88 @@
 """Layer L2: ``atrox.sandbox``.
 
 Execution backends (Docker, host) behind one ``ExecBackend`` protocol.
+
+* :mod:`~atrox.sandbox.backend` - the protocol and its value types.
+* :mod:`~atrox.sandbox.docker` - ``DockerBackend``: the hardened container.
+* :mod:`~atrox.sandbox.host` - ``HostBackend``: the host itself, opt-in, no isolation.
+* :mod:`~atrox.sandbox.fake` - ``FakeBackend`` for the tests of other layers
+  (imported from there, like ``atrox.core.testing``).
+* :mod:`~atrox.sandbox.compose` - ``compose_up`` / ``compose_down`` /
+  ``compose_status``, the functions behind ``atrox sandbox ...``.
+* :mod:`~atrox.sandbox.lifecycle` - the container state machine.
+* :mod:`~atrox.sandbox.process` - the only place that spawns host processes.
+
+The image and compose files live in the repository's ``sandbox/`` directory.
 """
+
+from atrox.sandbox.backend import (
+    DEFAULT_JOB_OUTPUT_BYTES,
+    TIMEOUT_EXIT_CODE,
+    WORKSPACE_ROOT,
+    Command,
+    ExecBackend,
+    ExecEvent,
+    ExecResult,
+    HealthReport,
+    JobId,
+    JobNotFound,
+    JobOutput,
+    JobState,
+    JobStatus,
+    OutputChunk,
+    SandboxFileNotFound,
+)
+from atrox.sandbox.compose import (
+    ComposeProject,
+    ContainerInfo,
+    assets_dir,
+    compose_build,
+    compose_down,
+    compose_project,
+    compose_status,
+    compose_stop,
+    compose_up,
+    inspect_container,
+)
+from atrox.sandbox.docker import DockerBackend, DockerOptions
+from atrox.sandbox.host import HostBackend, HostOptions
+from atrox.sandbox.lifecycle import CONTAINER_TRANSITIONS, ContainerState, new_container_machine
+from atrox.sandbox.process import AsyncioProcessRunner, ProcessResult, ProcessRunner
+
+__all__ = [
+    "CONTAINER_TRANSITIONS",
+    "DEFAULT_JOB_OUTPUT_BYTES",
+    "TIMEOUT_EXIT_CODE",
+    "WORKSPACE_ROOT",
+    "AsyncioProcessRunner",
+    "Command",
+    "ComposeProject",
+    "ContainerInfo",
+    "ContainerState",
+    "DockerBackend",
+    "DockerOptions",
+    "ExecBackend",
+    "ExecEvent",
+    "ExecResult",
+    "HealthReport",
+    "HostBackend",
+    "HostOptions",
+    "JobId",
+    "JobNotFound",
+    "JobOutput",
+    "JobState",
+    "JobStatus",
+    "OutputChunk",
+    "ProcessResult",
+    "ProcessRunner",
+    "SandboxFileNotFound",
+    "assets_dir",
+    "compose_build",
+    "compose_down",
+    "compose_project",
+    "compose_status",
+    "compose_stop",
+    "compose_up",
+    "inspect_container",
+    "new_container_machine",
+]
