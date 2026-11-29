@@ -11,7 +11,7 @@ src/atrox/
   core/          L0  pure types and primitives: messages, tool specs, ids, errors,
                      results, Clock protocol, StateMachine, immutable config models
   events/        L1  the JSONL event protocol (event dataclasses + codec)
-  tracing/       L1  run tracer: writes events + metrics to JSONL
+  tracing/       L1b run tracer: writes events + metrics to JSONL (may import events)
   providers/     L2  model clients (chat_completions, anthropic), model profiles,
                      tool-call parsing/repair, token accounting
   sandbox/       L2  exec backends (docker, host) behind one ExecBackend protocol
@@ -31,12 +31,12 @@ src/atrox/
 
 ## 2. Dependency rules (enforced)
 
-1. **Layers only import downward.** A module in layer *N* may import from layers < *N*, never from ≥ *N* except its own package. `import-linter` `layers` contract.
+1. **Layers only import downward.** A module in layer *N* may import from layers < *N*, never from ≥ *N* except its own package. Packages that share a layer label never import each other. `tracing` (L1b) sits one step above `events` (L1): it may import `events`, and `events` may not import it. `import-linter` `layers` contract.
 2. **Peers in L3 are independent.** `safety`, `tools`, `context`, `memory`, `extensions` never import each other. They talk through protocols in `core` and are composed by `engine`/`app`. `import-linter` `independence` contract.
-3. **No import cycles** anywhere, including inside a package. `import-linter` + a `pydeps`-style cycle check in CI.
-4. **`core` imports nothing from `atrox`** and only the standard library + pydantic.
+3. **No import cycles** anywhere, including inside a package. `import-linter` `acyclic_siblings` contract + a module-graph cycle test (`tests/test_import_graph.py`) that also catches a package `__init__` ↔ child-module cycle.
+4. **`core` imports nothing from `atrox`** and only the standard library + pydantic. Checked by `tests/test_import_graph.py`.
 5. **Only `app` constructs concrete implementations of cross-layer dependencies.** Everything else receives them through constructor parameters typed as protocols. No service locators, no module-level singletons.
-6. **Third-party SDKs stay at the edge:** `httpx` only in `providers`; `mcp` only in `extensions/mcp`; `docker`/subprocess only in `sandbox`; `textual` only in `tui`.
+6. **Third-party SDKs stay at the edge:** `httpx` only in `providers`; `mcp` only in `extensions/mcp`; `docker`/subprocess only in `sandbox`; `textual` only in `tui`. `import-linter` `forbidden` contracts for `httpx`, `mcp` (package level: `extensions`) and `textual`.
 
 ## 3. State
 

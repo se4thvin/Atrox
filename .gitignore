@@ -221,3 +221,25 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# --- ATROX ---
+# Agent runtime state (memory, progress logs, goal files, session traces).
+.agent/
+
+# Coverage artefacts
+coverage.json
+
+# import-linter
+.import_linter_cache/
+
+# IDEs and editors
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini

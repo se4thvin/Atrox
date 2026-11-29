@@ -5,14 +5,14 @@ Thanks for helping. Read `docs/ARCHITECTURE.md` first — it is the contract eve
 ## Setup
 
 ```bash
-uv sync --all-extras          # creates .venv with dev tools
-uv run pytest                 # unit tests (no Docker, no model needed)
+uv sync                       # creates .venv with the dev tools (Python 3.12, see .python-version)
+uv run pytest                 # unit tests (no Docker, no model needed); add --cov for coverage
 uv run ruff check . && uv run ruff format --check .
-uv run mypy src
+uv run mypy src tests
 uv run lint-imports           # layer + cycle rules
 ```
 
-Optional integration tests: `uv run pytest -m docker` (needs Docker) and `uv run pytest -m llm` (needs an OpenAI-compatible server, `ATROX_TEST_BASE_URL`).
+Integration tests are skipped unless enabled: `uv run pytest --run-docker` (needs Docker; or `ATROX_RUN_DOCKER=1`) and `uv run pytest --run-llm` (needs an OpenAI-compatible server, `ATROX_TEST_BASE_URL`; or `ATROX_RUN_LLM=1`). Add `-m docker` / `-m llm` to run only those tests.
 
 ## Workflow
 
