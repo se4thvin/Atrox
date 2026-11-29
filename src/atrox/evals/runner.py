@@ -43,10 +43,15 @@ remaining runs are not started: the model server or Docker is evidently gone.
 
 Every step that opens something closes it in a ``finally``, so cancelling the
 runner (Ctrl+C) in the middle of a run still removes the container and the
-workspace. Model servers with one slot want ``parallel=1`` (the default).
+workspace. File work runs in worker threads, which cannot be interrupted: a
+cancelled run waits for its thread to finish before it cleans up and re-raises,
+so no thread is still creating, reading or deleting files once the runner has
+returned (and a workspace made just as the run was cancelled is removed too).
+Model servers with one slot want ``parallel=1`` (the default).
 """
 
 import asyncio
+import contextlib
 import io
 import json
 import os
@@ -59,8 +64,9 @@ import tempfile
 from collections import Counter
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, TypeVar
 
 from atrox.app import Session
 from atrox.core import AssistantMessage, AtroxConfig, AtroxError, Clock, SystemClock
@@ -104,6 +110,8 @@ INFRA_END_REASONS: Final[frozenset[str]] = frozenset({"provider_unavailable", "e
 
 MAX_CONSECUTIVE_INFRA_ERRORS: Final[int] = 3
 """Infrastructure errors in a row after which no further run is started."""
+
+_T = TypeVar("_T")
 
 _END_TIMEOUT: Final[str] = "eval_timeout"
 _END_ERROR: Final[str] = "error"
@@ -281,7 +289,7 @@ class EvalRunner:
         started_at = format_ts(self._clock.now())
         config = self._config_for(task)
         try:
-            workspace = await asyncio.to_thread(self._prepare, task)
+            workspace = await _in_thread(partial(self._prepare, task), discard=_remove_tree)
         except OSError as exc:
             return _infra_record(task, repeat, started_at, exc)
         removed = False
@@ -342,7 +350,7 @@ class EvalRunner:
         the container that had it mounted is removed.
         """
         for attempt in range(_REMOVE_ATTEMPTS):
-            if await asyncio.to_thread(_remove_tree, workspace):
+            if await _in_thread(partial(_remove_tree, workspace)):
                 return True
             if attempt + 1 < _REMOVE_ATTEMPTS:
                 await self._clock.sleep(_REMOVE_RETRY_S * (attempt + 1))
@@ -374,7 +382,7 @@ class EvalRunner:
             verdict = await self._verify(session, task, end_reason)
         finally:
             await session.close()
-        metrics = await asyncio.to_thread(_trace_metrics, session)
+        metrics = await _in_thread(partial(_trace_metrics, session))
         return RunRecord.model_validate(
             {
                 "steps": result.steps if result is not None else metrics.get("requests", 0),
@@ -411,8 +419,8 @@ class EvalRunner:
             return _Verdict(exit_code, output, self._clock.monotonic() - begun, **fields)
 
         try:
-            archive = await asyncio.to_thread(
-                _verifier_archive, task, _run_report(session, task, end_reason)
+            archive = await _in_thread(
+                partial(_verifier_archive, task, _run_report(session, task, end_reason))
             )
             installed = await backend.run(
                 install_command(eval_dir), stdin=archive, timeout_s=_INSTALL_TIMEOUT_S
@@ -502,6 +510,30 @@ def _verifier_archive(task: EvalTask, report: bytes) -> bytes:
             info.mtime = _ARCHIVE_MTIME
             archive.addfile(info, io.BytesIO(data))
     return buffer.getvalue()
+
+
+async def _in_thread(
+    function: Callable[[], _T], *, discard: Callable[[_T], object] | None = None
+) -> _T:
+    """Run blocking ``function`` in a worker thread and return its result.
+
+    A thread cannot be interrupted. If the caller is cancelled while ``function``
+    runs, this waits until it has finished, hands its result to ``discard`` (when
+    given: undo what it made, such as a new directory), and only then re-raises
+    the cancellation. ``asyncio.to_thread`` alone would raise at once and leave the
+    thread working on files the caller's clean-up is about to remove.
+    """
+    job = asyncio.ensure_future(asyncio.to_thread(function))
+    try:
+        return await asyncio.shield(job)
+    except asyncio.CancelledError:
+        while not job.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({job})
+        if not job.cancelled() and job.exception() is None and discard is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await _in_thread(partial(discard, job.result()))
+        raise
 
 
 def _remove_tree(path: Path) -> bool:
