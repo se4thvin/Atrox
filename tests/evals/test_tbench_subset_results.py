@@ -168,6 +168,18 @@ def test_trial_verdicts() -> None:
     assert trial_row({}).status == "infra_error"
 
 
+def test_a_model_server_outage_is_an_infrastructure_error() -> None:
+    def ended(reason: str, steps: int, reward: float) -> str:
+        agent = {"metadata": {"end_reason": reason, "steps": steps}}
+        verifier = {"rewards": {"reward": reward}}
+        return trial_row(result("t", agent_result=agent, verifier_result=verifier)).status
+
+    assert ended("provider_unavailable", 4, 0.0) == "infra_error"
+    assert ended("error", 0, 0.0) == "infra_error"  # never reached the model
+    assert ended("error", 3, 0.0) == "failed"  # the agent had its chance
+    assert ended("provider_unavailable", 4, 1.0) == "passed"  # the verifier decides a pass
+
+
 def test_a_job_directory_becomes_the_summary(tmp_path: Path) -> None:
     for name, data in (
         ("b", result("b", verifier_result={"rewards": {"reward": 0.0}})),

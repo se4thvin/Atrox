@@ -8,10 +8,14 @@ Verdicts, in the spirit of ``atrox eval run`` (an infrastructure failure is not 
 attempt):
 
 * ``passed``: the verifier ran and the reward is 1 or more;
+* ``infra_error``: ATROX's turn ended because the model server could not be
+  reached (``provider_unavailable``), or with an ``error`` before the first model
+  request (the container could not be probed, the session did not start): the
+  agent never had its chance, whatever the verifier then said. Also: no reward for
+  any reason but an agent timeout (the environment did not build, the verifier
+  crashed ...). Left out of the pass rate;
 * ``failed``: the verifier ran and the reward is below 1, or the agent ran out of
-  time (``AgentTimeoutError``) and there is no reward;
-* ``infra_error``: no reward for any other reason (the environment did not build,
-  the verifier crashed ...). Left out of the pass rate.
+  time (``AgentTimeoutError``) and there is no reward.
 """
 
 import json
@@ -36,6 +40,8 @@ __all__ = [
 
 TRIAL_RESULT_FILE: Final[str] = "result.json"
 _AGENT_TIMEOUT: Final[str] = "AgentTimeoutError"
+_END_UNAVAILABLE: Final[str] = "provider_unavailable"
+_END_ERROR: Final[str] = "error"
 _PASS_REWARD: Final[float] = 1.0
 _PERCENT: Final[int] = 100
 
@@ -83,18 +89,21 @@ def trial_row(data: Mapping[str, Any]) -> TrialRow:
     reward = float(reward) if isinstance(reward, int | float) else None
     exception = _mapping(data.get("exception_info")).get("exception_type")
     exception = exception if isinstance(exception, str) else None
-    status: TrialStatus
-    if reward is not None:
-        status = "passed" if reward >= _PASS_REWARD else "failed"
-    elif exception == _AGENT_TIMEOUT:
-        status = "failed"
-    else:
-        status = "infra_error"
     agent = _mapping(data.get("agent_result"))
     metadata = _mapping(agent.get("metadata"))
     execution = _mapping(data.get("agent_execution"))
     end_reason = metadata.get("end_reason")
     steps = metadata.get("steps")
+    infra_turn = end_reason == _END_UNAVAILABLE or (end_reason == _END_ERROR and not steps)
+    status: TrialStatus
+    if reward is not None and reward >= _PASS_REWARD:
+        status = "passed"
+    elif infra_turn:
+        status = "infra_error"
+    elif reward is not None or exception == _AGENT_TIMEOUT:
+        status = "failed"
+    else:
+        status = "infra_error"
     return TrialRow(
         task=short_name(str(data.get("task_name") or data.get("trial_name") or "?")),
         trial=str(data.get("trial_name") or "?"),

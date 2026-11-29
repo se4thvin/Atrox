@@ -13,6 +13,7 @@ from atrox.app import Wiring
 from atrox.core import ConfigError, SystemClock, Usage
 from atrox.evals.tbench import (
     TbenchOutcome,
+    TbenchResponder,
     agent_overrides,
     fill_context,
     run_instruction,
@@ -20,6 +21,7 @@ from atrox.evals.tbench import (
     tbench_config,
 )
 from atrox.providers.fake import Delay, RawToolCall, ScriptedProvider, response
+from atrox.safety import Action, ApprovalChoice, ApprovalOrigin, ApprovalPrompt, Finding
 
 USAGE = Usage(input_tokens=1200, output_tokens=30, cached_input_tokens=800)
 
@@ -37,7 +39,8 @@ def bash(command: str) -> RawToolCall:
 def test_the_configuration_suits_an_unattended_disposable_container(tmp_path: Path) -> None:
     config = config_for(tmp_path)
     assert config.paths.home == tmp_path / "home"
-    assert (config.permissions.mode, config.permissions.unattended) == ("accept-edits", "allow")
+    assert config.permissions.mode == "accept-edits"
+    assert config.permissions.unattended == "deny"  # not used: TbenchResponder answers
     assert config.permissions.workspace == "trusted"
     assert (config.snapshots.enabled, config.tracing.enabled) == (False, True)
     assert config.memory.session_end_handoff == "harness"
@@ -48,10 +51,10 @@ def test_settings_of_the_home_config_and_the_environment_are_kept(tmp_path: Path
     home = tmp_path / "home"
     home.mkdir()
     (home / "config.toml").write_text(
-        '[permissions]\nunattended = "deny"\n[snapshots]\nenabled = true\n'
+        '[permissions]\nmode = "default"\n[snapshots]\nenabled = true\n'
     )
     config = tbench_config(home, env={"ATROX_PROVIDER__MODEL": "from-env"})
-    assert (config.permissions.unattended, config.snapshots.enabled) == ("deny", True)
+    assert (config.permissions.mode, config.snapshots.enabled) == ("default", True)
     assert config.provider.model == "from-env"
     with pytest.raises(ConfigError):
         tbench_config(home, overrides={"engine": {"max_steps": -1}}, env={})
@@ -278,3 +281,106 @@ def test_the_harbor_agent_takes_its_kwargs(tmp_path: Path) -> None:
     )
     assert (AtroxAgent.name(), agent.version()) == ("atrox", agent.version())
     assert agent.model_name == "qwen"
+
+
+def prompt(rule_id: str, *, findings: tuple[Finding, ...] = ()) -> ApprovalPrompt:
+    return ApprovalPrompt(
+        approval_id="a1",
+        action=Action(tool="bash", arguments={"command": "x"}),
+        rule_id=rule_id,
+        reason="because",
+        findings=findings,
+    )
+
+
+@pytest.mark.parametrize(
+    "rule",
+    ["builtin.git-remote-write", "builtin.http-write", "builtin.outward-tool",
+     "builtin.network-domain", "builtin.secret-use", "builtin.unparseable-shell"],
+)  # fmt: skip
+async def test_the_responder_denies_every_always_ask_action(rule: str) -> None:
+    answer = await TbenchResponder().respond(prompt(rule))
+    assert (answer.choice, answer.origin, answer.approver) == (
+        ApprovalChoice.DENY,
+        ApprovalOrigin.UNATTENDED,
+        "tbench",
+    )
+    assert answer.feedback is not None
+    assert rule in answer.feedback
+    assert "benchmark runs never approve" in answer.feedback
+
+
+async def test_the_responder_allows_other_questions_once() -> None:
+    answer = await TbenchResponder().respond(prompt("ask.user-rule"))
+    assert answer.choice is ApprovalChoice.ALLOW_ONCE
+    flagged = Finding(rule_id="builtin.http-write", detail="curl -X POST")
+    assert (await TbenchResponder().respond(prompt("x", findings=(flagged,)))).choice is (
+        ApprovalChoice.DENY
+    )
+
+
+async def test_in_a_run_outward_actions_are_denied_and_container_work_runs(
+    tmp_path: Path,
+) -> None:
+    container = FakeContainer()
+    provider = ScriptedProvider(
+        [
+            response(tool_calls=[bash("pip install -q requests")]),
+            response(tool_calls=[bash("git push origin main")]),
+            response("Done."),
+        ]
+    )
+    outcome = await run_instruction(
+        "Install and publish.",
+        container,
+        config=config_for(tmp_path),
+        workspace=tmp_path / "workspace",
+        env={},
+        wiring=Wiring(provider=provider),
+    )
+    assert outcome.end_reason == "completed"
+    commands = container.commands()
+    assert any("pip install -q requests" in command for command in commands)
+    assert not any("git push" in command for command in commands)
+    assert outcome.metrics["tool_denials"] == 1
+    denial = str(provider.calls[2].messages[-1])
+    assert "benchmark runs never approve" in denial
+
+
+async def test_a_second_cancellation_during_the_clean_up_keeps_the_outcome(
+    tmp_path: Path,
+) -> None:
+    long = "".join(f"line {n}" + chr(10) for n in range(5000))
+
+    def answer(call: Call) -> Out | None:
+        return Out(stdout=long) if "seq" in call.command else None
+
+    container = GatedContainer(handler=answer)
+    provider = ScriptedProvider(
+        [
+            response(tool_calls=[bash("seq 5000")]),
+            response(tool_calls=[bash("tail .agent/logs/out/*.log")]),
+            response("Done."),
+        ]
+    )
+    seen: list[TbenchOutcome] = []
+    task = asyncio.ensure_future(
+        run_instruction(
+            "Count.",
+            container,
+            config=config_for(tmp_path),
+            workspace=tmp_path / "workspace",
+            env={},
+            wiring=Wiring(provider=provider),
+            on_outcome=seen.append,
+        )
+    )
+    await container.waiting.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.sleep(0)
+    container.gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert [outcome.end_reason for outcome in seen] == ["completed"]

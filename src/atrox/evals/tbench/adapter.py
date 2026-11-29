@@ -24,9 +24,14 @@ agent's Harbor kwargs). Then, as for ``atrox eval run``: tracing on, the session
 handoff by the harness, a sandbox container name of none. And, because the task
 container is a disposable sandbox nobody watches:
 
-* ``permissions.mode`` is ``accept-edits`` and ``permissions.unattended`` is
-  ``allow`` unless the configuration sets them. Built-in always-ask rules still
-  apply (and still deny in a tainted session); hard denials stay denials.
+* ``permissions.mode`` is ``accept-edits`` unless the configuration sets it.
+* Questions are answered by :class:`TbenchResponder`, not by
+  ``permissions.unattended``: an action a built-in always-ask rule asks about
+  (outward-facing commands and tools, ``git push``, HTTP writes, new network
+  domains, secrets ...) is **denied**, with a message telling the model so; any
+  other question (an ``ask`` rule of the eval home's config, a tool without a
+  default) is allowed once. Ordinary work in the container (shell commands,
+  package installs, edits) does not ask at all. Hard denials stay denials.
 * ``permissions.workspace`` is ``trusted``: the task's files are the benchmark's,
   not a stranger's repository.
 * snapshots are off unless configured: they would snapshot the empty host
@@ -52,10 +57,18 @@ from atrox.evals.tbench.backend import (
     TaskShell,
     probe_container,
 )
+from atrox.safety import (
+    BUILTIN_RULES,
+    ApprovalChoice,
+    ApprovalOrigin,
+    ApprovalPrompt,
+    ApprovalResponse,
+)
 
 __all__ = [
     "CONFIG_FILE",
     "TbenchOutcome",
+    "TbenchResponder",
     "agent_overrides",
     "fill_context",
     "run_instruction",
@@ -103,6 +116,33 @@ class TbenchOutcome:
         return value if isinstance(value, int) else 0
 
 
+class TbenchResponder:
+    """Answers the approval questions of a Terminal-Bench run, where nobody watches.
+
+    Benchmark tasks need nothing outside their container, so whatever a built-in
+    always-ask rule stops (it acts outside the sandbox or survives it) is denied,
+    and the model is told why so it can carry on another way. Any other question
+    is allowed once: the container is disposable.
+    """
+
+    async def respond(self, prompt: ApprovalPrompt) -> ApprovalResponse:
+        """Deny always-ask actions; allow everything else once."""
+        if prompt.findings or prompt.rule_id in BUILTIN_RULES:
+            return ApprovalResponse(
+                ApprovalChoice.DENY,
+                ApprovalOrigin.UNATTENDED,
+                feedback=(
+                    f"denied: this action needs a person's approval ({prompt.reason}; rule "
+                    f"{prompt.rule_id}), and benchmark runs never approve such actions. "
+                    "The task can be solved inside the container; do it another way"
+                ),
+                approver="tbench",
+            )
+        return ApprovalResponse(
+            ApprovalChoice.ALLOW_ONCE, ApprovalOrigin.UNATTENDED, approver="tbench"
+        )
+
+
 def tbench_config(
     home: Path,
     *,
@@ -133,7 +173,6 @@ def tbench_config(
         update={
             "workspace": "trusted",
             **({} if chosen("permissions.mode") else {"mode": "accept-edits"}),
-            **({} if chosen("permissions.unattended") else {"unattended": "allow"}),
         }
     )
     snapshots = config.snapshots.model_copy(
@@ -215,7 +254,9 @@ async def run_instruction(  # noqa: PLR0913 - independent keyword options
             sink=spill,
             system_prompt=system_prompt_for(workdir),
         )
-        session = build_session(config, workspace=workspace, env=env, wiring=wired)
+        session = build_session(
+            config, workspace=workspace, env=env, wiring=wired, responder=TbenchResponder()
+        )
         await session.start()
         started = (str(session.session_id), session.model)
         result = await session.run(instruction)
@@ -253,17 +294,20 @@ async def _settle(
     The clean-up runs as a task of its own: in a task that is being cancelled,
     the session's clean-up (task groups, timeouts) would see the cancellation
     again and stop half-way. A cancellation that arrives during the clean-up
-    still waits for it and reports the outcome, then goes on.
+    (or several) still waits for it and reports the outcome, then goes on.
     """
-    try:
-        outcome = await asyncio.shield(cleanup)
-    except asyncio.CancelledError:
-        outcome = await cleanup
-        if on_outcome is not None:
-            on_outcome(outcome)
-        raise
+    cancelled = False
+    while True:
+        try:
+            outcome = await asyncio.shield(cleanup)
+            break
+        except asyncio.CancelledError:
+            # Cancelled (perhaps more than once) while cleaning up: keep waiting.
+            cancelled = True
     if on_outcome is not None:
         on_outcome(outcome)
+    if cancelled:
+        raise asyncio.CancelledError
     return outcome
 
 

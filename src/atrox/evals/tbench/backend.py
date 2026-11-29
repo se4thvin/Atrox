@@ -19,9 +19,14 @@ What differs from the Docker backend, and why:
   output once the command has finished.
 * A timeout is enforced inside the container with GNU ``timeout`` when the image
   has it (killing the ``docker exec`` client alone would leave the command
-  running), and by Harbor's own exec timeout as a backstop.
+  running), and by Harbor's own exec timeout as a backstop. Harbor reports that
+  one as a plain ``RuntimeError`` (no type or code to check), so the elapsed time
+  tells a timeout from a failure; the command's processes are then found by the
+  marker in their environment (:data:`EXEC_MARKER`) and killed.
 * Background jobs live in ``/tmp/atrox-jobs/<id>/`` (pid, output, exit code), not
-  in the workspace, so they leave nothing in the task's files.
+  in the workspace, so they leave nothing in the task's files. A kill reaches the
+  job's process group (``setsid``, where the image has it) and every process with
+  the job's marker (:data:`JOB_MARKER`), so children die too without ``setsid``.
 * Spilled tool output (:class:`SpillMirror`) is written on the host and copied
   into ``<root>/.agent/logs/out`` when a command or a file read names it, so the
   model's ``read``, ``grep`` and ``bash`` find the file a truncation note names,
@@ -39,6 +44,7 @@ import tempfile
 from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 from typing import Final, Protocol
 
 from atrox.context import DEFAULT_SPILL_DIR, FileOutputSink
@@ -60,7 +66,9 @@ from atrox.sandbox import (
 )
 
 __all__ = [
+    "EXEC_MARKER",
     "JOBS_DIR",
+    "JOB_MARKER",
     "SPILL_SUBDIR",
     "ContainerFacts",
     "ShellOutput",
@@ -74,6 +82,12 @@ JOBS_DIR: Final[str] = "/tmp/atrox-jobs"
 """Where the background jobs of a run keep their files, inside the container."""
 
 SPILL_SUBDIR: Final[str] = DEFAULT_SPILL_DIR
+
+EXEC_MARKER: Final[str] = "ATROX_EXEC_ID"
+"""Set in the environment of every command, so a timed-out one can be found and killed."""
+
+JOB_MARKER: Final[str] = "ATROX_JOB_ID"
+"""Set in the environment of every background job, so all its processes can be killed."""
 """Where spilled tool output is copied, relative to the workspace root."""
 
 _BACKEND_NAME: Final[str] = "tbench"
@@ -331,17 +345,25 @@ class TaskContainerBackend:
             if self._facts.has_timeout
             else script
         )
+        marker = secrets.token_hex(8)
         begun = self._clock.monotonic()
         try:
             output = await self._shell.exec(
                 wrapped,
                 cwd=str(directory),
-                env=variables or None,
+                env={**variables, EXEC_MARKER: marker},
                 timeout_sec=math.ceil(limit) + _EXEC_GRACE_S,
             )
         except Exception as exc:
+            # Harbor reports its exec timeout as a plain RuntimeError; there is no
+            # exception type or code to check, so the elapsed time decides. The
+            # command is still running in the container then (only the
+            # `docker exec` client was killed): find its processes by the marker
+            # in their environment and kill them.
             duration = self._clock.monotonic() - begun
-            if "timed out" in str(exc).lower():
+            if duration >= limit:
+                with contextlib.suppress(Exception):
+                    await _exec(self._shell, _kill_marked(EXEC_MARKER, marker))
                 return ExecResult(TIMEOUT_EXIT_CODE, duration_s=duration, timed_out=True)
             raise SandboxError(f"the task container did not run the command: {exc}") from exc
         finally:
@@ -404,7 +426,9 @@ class TaskContainerBackend:
             f"{detach} bash -c {shlex.quote(body)} </dev/null >/dev/null 2>&1 & "
             f"echo $! > {folder}/pid"
         )
-        output = await _exec(self._shell, launch, cwd=str(directory), env=variables or None)
+        output = await _exec(
+            self._shell, launch, cwd=str(directory), env={**variables, JOB_MARKER: job_id}
+        )
         if output.return_code != 0:
             raise SandboxError(f"starting the job failed: {(output.stdout or '')[-300:]}")
         return job_id
@@ -436,15 +460,24 @@ class TaskContainerBackend:
         return JobOutput(data=data, offset=offset, next_offset=offset + len(data))
 
     async def kill_job(self, job_id: JobId) -> JobStatus:
-        """Kill the job and its process group; no-op if it already ended."""
-        folder = shlex.quote(f"{JOBS_DIR}/{_check_job_id(job_id)}")
+        """Kill the job and everything it started; no-op if it already ended.
+
+        The job's process group is signalled (it has one of its own when the image
+        has ``setsid``), and so is every process whose environment carries the
+        job's marker (:data:`JOB_MARKER`), which also finds children that left the
+        group or a job started without ``setsid``.
+        """
+        checked = _check_job_id(job_id)
+        folder = shlex.quote(f"{JOBS_DIR}/{checked}")
         script = (
             f"[ -d {folder} ] || exit {_EXIT_NOT_FOUND}; "
             f"[ -f {folder}/exit_code ] && exit 0; "
             f"pid=$(cat {folder}/pid 2>/dev/null) || exit 0; : > {folder}/killed; "
             'kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null; '
+            f"{_kill_marked(JOB_MARKER, checked, 'TERM')}; "
             f"sleep {_KILL_AFTER_S / 10:g}; "
-            'kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null; true'
+            'kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null; '
+            f"{_kill_marked(JOB_MARKER, checked, 'KILL')}; true"
         )
         output = await _exec(self._shell, script)
         if output.return_code == _EXIT_NOT_FOUND:
@@ -608,6 +641,8 @@ def _check_env(env: Mapping[str, str] | None) -> dict[str, str]:
     for name, value in (env or {}).items():
         if not name.isidentifier() or not name.isascii():
             raise SandboxError(f"invalid environment variable name: {name!r}")
+        if name in (EXEC_MARKER, JOB_MARKER):
+            raise SandboxError(f"environment variable {name} is reserved for the sandbox")
         if "\x00" in value:
             raise SandboxError(f"environment variable {name} contains a NUL byte")
         checked[name] = value
@@ -647,12 +682,27 @@ def _unbase64(text: str) -> bytes:
         raise SandboxError(f"the job's output could not be decoded: {exc}") from exc
 
 
-_STATES: Final[dict[str, JobState]] = {
-    "running": JobState.RUNNING,
-    "exited": JobState.EXITED,
-    "killed": JobState.KILLED,
-    "lost": JobState.LOST,
-}
+_STATES: Final[Mapping[str, JobState]] = MappingProxyType(
+    {
+        "running": JobState.RUNNING,
+        "exited": JobState.EXITED,
+        "killed": JobState.KILLED,
+        "lost": JobState.LOST,
+    }
+)
+
+
+def _kill_marked(variable: str, value: str, signal: str = "KILL") -> str:
+    """Return a script that signals every process whose environment has ``variable=value``.
+
+    Reads ``/proc/<pid>/environ``; the script's own shell does not carry the marker.
+    """
+    entry = shlex.quote(f"{variable}={value}")
+    return (
+        "for p in /proc/[0-9]*; do "
+        f"tr '\\0' '\\n' < \"$p/environ\" 2>/dev/null | grep -qx -- {entry} && "
+        f'kill -{signal} "${{p#/proc/}}" 2>/dev/null; done'
+    )
 
 
 def _parse_status(line: str) -> JobStatus | None:

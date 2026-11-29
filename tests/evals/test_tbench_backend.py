@@ -10,6 +10,7 @@ from tbench_fakes import Call, FakeContainer, Out
 from atrox.core import SandboxError
 from atrox.core.clock import FakeClock
 from atrox.evals.tbench import ContainerFacts, SpillMirror, TaskContainerBackend, probe_container
+from atrox.evals.tbench.backend import EXEC_MARKER, JOB_MARKER
 from atrox.sandbox import (
     TIMEOUT_EXIT_CODE,
     ExecBackend,
@@ -60,7 +61,10 @@ async def test_run_wraps_the_command_in_timeout_inside_the_container() -> None:
     assert result == ExecResult(0, b"hi\n", b"", duration_s=result.duration_s)
     call = container.calls[-1]
     assert call.command == "timeout -k 5 10 bash -c 'echo hi'"
-    assert (call.cwd, call.env, call.timeout_sec) == ("/app/src", {"A": "1"}, 40)
+    assert (call.cwd, call.timeout_sec) == ("/app/src", 40)
+    assert call.env is not None
+    assert call.env["A"] == "1"
+    assert len(call.env[EXEC_MARKER]) == 16  # finds the command again after a timeout
 
 
 async def test_run_without_gnu_timeout_relies_on_harbors_timeout() -> None:
@@ -90,9 +94,39 @@ async def test_a_timeout_is_a_value() -> None:
     result = await backend(FakeContainer(handler=slow), clock=clock).run("sleep 60", timeout_s=10)
     assert (result.exit_code, result.timed_out) == (TIMEOUT_EXIT_CODE, True)
 
-    harbor_timeout = FakeContainer(fail_with=RuntimeError("Command timed out after 40 seconds"))
-    result = await backend(harbor_timeout).run("sleep 60", timeout_s=10)
-    assert result.timed_out
+
+async def test_harbors_own_timeout_is_told_by_the_elapsed_time_and_kills_by_marker() -> None:
+    clock = FakeClock()
+
+    class Stuck(FakeContainer):
+        async def exec(
+            self,
+            command: str,
+            cwd: str | None = None,
+            env: dict[str, str] | None = None,
+            timeout_sec: int | None = None,
+        ) -> Out:
+            if command == "sleep 60":
+                self.calls.append(Call(command, cwd, env, timeout_sec))
+                clock.advance(40)
+                raise RuntimeError("anything at all")  # no text is matched
+            return await super().exec(command, cwd, env, timeout_sec)
+
+    container = Stuck()
+    facts = ContainerFacts(PurePosixPath("/app"), has_timeout=False, has_setsid=False)
+    result = await TaskContainerBackend(container, facts, clock=clock).run("sleep 60", timeout_s=10)
+    assert (result.exit_code, result.timed_out) == (TIMEOUT_EXIT_CODE, True)
+    marker = container.calls[0].env
+    assert marker is not None
+    kill = container.calls[-1].command
+    assert f"grep -qx -- {EXEC_MARKER}={marker[EXEC_MARKER]}" in kill
+    assert "/proc/[0-9]*" in kill
+
+
+async def test_an_early_failure_is_not_a_timeout() -> None:
+    container = FakeContainer(fail_with=RuntimeError("Command timed out after 40 seconds"))
+    with pytest.raises(SandboxError, match="did not run the command"):
+        await backend(container).run("sleep 60", timeout_s=10)
 
 
 async def test_a_container_that_fails_is_a_sandbox_error() -> None:
@@ -115,6 +149,7 @@ async def test_paths_must_stay_in_the_workspace(path: str) -> None:
 @pytest.mark.parametrize(
     ("bad", "match"),
     [({"cmd": ""}, "empty"), ({"cmd": "x", "env": {"1A": "x"}}, "variable"),
+     ({"cmd": "x", "env": {"ATROX_JOB_ID": "x"}}, "reserved"),
      ({"cmd": "x", "timeout_s": 0}, "timeout")],
 )  # fmt: skip
 async def test_bad_arguments_are_refused(bad: dict[str, Any], match: str) -> None:
@@ -165,6 +200,7 @@ async def test_jobs_start_detached_and_report_their_state() -> None:
     assert launch.cwd == "/app/srv"
     assert f"mkdir -p /tmp/atrox-jobs/{job}" in launch.command
     assert "setsid nohup bash -c" in launch.command
+    assert launch.env == {JOB_MARKER: job}
     assert f"echo $! > /tmp/atrox-jobs/{job}/pid" in launch.command
     jobs = await sandbox.list_jobs()
     assert [(s.job_id, s.state, s.exit_code, s.pid) for s in jobs] == [
@@ -200,7 +236,11 @@ async def test_kill_marks_the_job_and_kills_its_group() -> None:
     container = FakeContainer(handler=answer)
     status = await backend(container).kill_job(JobId("job-1"))
     assert status.state is JobState.KILLED
-    assert 'kill -TERM -- "-$pid"' in container.calls[-2].command
+    kill = container.calls[-2].command
+    assert 'kill -TERM -- "-$pid"' in kill
+    # Without setsid there is no group of its own: the marker finds the processes.
+    assert f"grep -qx -- {JOB_MARKER}=job-1 && kill -TERM" in kill
+    assert f"grep -qx -- {JOB_MARKER}=job-1 && kill -KILL" in kill
 
 
 async def test_spilled_output_is_copied_in_only_when_named_and_removed_again(

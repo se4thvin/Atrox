@@ -21,6 +21,7 @@ nothing here needs it except ``agent`` and the two job functions that run Harbor
 
 from atrox.evals.tbench.adapter import (
     TbenchOutcome,
+    TbenchResponder,
     agent_overrides,
     fill_context,
     run_instruction,
@@ -68,6 +69,7 @@ __all__ = [
     "TaskShell",
     "TbenchJobSpec",
     "TbenchOutcome",
+    "TbenchResponder",
     "TrialRow",
     "agent_overrides",
     "choose_tasks",
