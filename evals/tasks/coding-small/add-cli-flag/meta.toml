@@ -1,0 +1,4 @@
+tags = ["python", "cli", "feature"]
+timeout_s = 900
+max_steps = 40
+difficulty = "easy"

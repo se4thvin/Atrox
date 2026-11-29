@@ -153,6 +153,9 @@ def test_every_command_is_reachable() -> None:
             ["trust"],
             ["trust", "--list"],
             ["trust", "--revoke"],
+            ["eval", "run"],
+            ["eval", "report", "results.json"],
+            ["eval", "compare", "a.json", "b.json"],
         )
     }
     assert reached == COMMANDS

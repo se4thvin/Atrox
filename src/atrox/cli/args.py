@@ -16,6 +16,7 @@ The grammar::
     atrox sandbox up|down|status|shell
     atrox trust [DIR] | --list | --revoke [DIR]
     atrox doctor
+    atrox eval run [--suite S] [--tasks T] [--repeat N] [--out DIR] | report R | compare A B
 
 The configuration options (``--model``, ``--sandbox`` ...) are accepted before and
 after a subcommand. They become the ``overrides`` of ``load_config``, the last and
@@ -68,6 +69,9 @@ COMMANDS: Final[frozenset[str]] = frozenset(
         "trust.list",
         "trust.revoke",
         "doctor",
+        "eval.run",
+        "eval.report",
+        "eval.compare",
     }
 )
 """Every value :attr:`Invocation.command` can take."""
@@ -112,6 +116,15 @@ class Invocation:
         replace: ``sandbox up --replace``.
         volumes: ``sandbox down --volumes``.
         path: The directory of ``atrox trust``; ``None`` means the workspace.
+        suites: ``eval run --suite``: the suites to run; empty means all.
+        task_names: ``eval run --tasks``: the tasks to run; empty means all.
+        repeat: ``eval run --repeat``: runs per task.
+        parallel: ``eval run --parallel``: most runs at the same time.
+        out: ``eval run --out``: the directory for the results.
+        tasks_dir: ``eval run --tasks-dir``: the directory holding the suites.
+        work_dir: ``eval run --work-dir``: where temporary workspaces are created.
+        replay: ``eval run --replay``: play the tasks' scripted solutions.
+        results: The results files of ``eval report`` (one) and ``eval compare`` (two).
     """
 
     command: str
@@ -132,6 +145,20 @@ class Invocation:
     replace: bool = False
     volumes: bool = False
     path: Path | None = None
+    suites: tuple[str, ...] = ()
+    task_names: tuple[str, ...] = ()
+    repeat: int = 1
+    parallel: int = 1
+    out: Path | None = None
+    tasks_dir: Path | None = None
+    work_dir: Path | None = None
+    replay: bool = False
+    results: tuple[Path, ...] = ()
+
+
+def _names(text: str) -> list[str]:
+    """Split a comma-separated list of names."""
+    return [name.strip() for name in text.split(",") if name.strip()]
 
 
 def _positive(text: str) -> int:
@@ -371,7 +398,87 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one block per 
         "--json", dest="as_json", action="store_true", help="with --list: one JSON object"
     )
     _add_config_options(trust)
+    _add_eval_commands(commands)
     return parser
+
+
+def _add_eval_commands(commands: Any) -> None:
+    """Add ``atrox eval run|report|compare``."""
+    evals = commands.add_parser(
+        "eval",
+        help="run the evaluation suites and report on their results",
+        description="Run evaluation tasks (evals/tasks/<suite>/<task>/), each in a fresh "
+        "sandbox workspace, and report pass rates with confidence intervals.",
+        allow_abbrev=False,
+    )
+    sub = evals.add_subparsers(dest="action", metavar="ACTION", required=True)
+    run = sub.add_parser(
+        "run",
+        help="run tasks and write results.json and a summary table",
+        description="Run every chosen task --repeat times. Exit code 0 if every run "
+        "passed, 1 if any failed or could not be judged, 2 for a usage error.",
+        allow_abbrev=False,
+    )
+    run.add_argument(
+        "--suite",
+        dest="suites",
+        metavar="NAME[,NAME]",
+        type=_names,
+        action="extend",
+        default=[],
+        help="only these suites (default: all)",
+    )
+    run.add_argument(
+        "--tasks",
+        dest="task_names",
+        metavar="TASK[,TASK]",
+        type=_names,
+        action="extend",
+        default=[],
+        help="only these tasks: a task id, or suite/task-id",
+    )
+    run.add_argument("--repeat", metavar="N", type=_positive, default=1, help="runs per task")
+    run.add_argument(
+        "--parallel",
+        metavar="N",
+        type=_positive,
+        default=1,
+        help="most runs at the same time (default 1; keep 1 for a single-slot model server)",
+    )
+    run.add_argument(
+        "--out",
+        metavar="DIR",
+        type=Path,
+        default=None,
+        help="directory for results.json, summary.md, sessions and traces (default: "
+        "<atrox home>/evals/<time>); an existing one is continued",
+    )
+    run.add_argument(
+        "--tasks-dir",
+        metavar="DIR",
+        type=Path,
+        default=None,
+        help="the directory holding the suites (default: ./evals/tasks)",
+    )
+    run.add_argument(
+        "--work-dir",
+        metavar="DIR",
+        type=Path,
+        default=None,
+        help="where the temporary workspaces are created (default: the system's)",
+    )
+    run.add_argument(
+        "--replay",
+        action="store_true",
+        help="no model and no Docker: play each task's replay.json against an "
+        "in-memory sandbox (tests the runner, not a model)",
+    )
+    _add_config_options(run)
+    report = sub.add_parser("report", help="print the summary of a results file")
+    report.add_argument("results", metavar="RESULTS", type=Path, nargs=1)
+    report.add_argument("--json", dest="as_json", action="store_true", help="one JSON object")
+    compare = sub.add_parser("compare", help="compare two results files task by task")
+    compare.add_argument("results", metavar="RESULTS", type=Path, nargs=2)
 
 
 def config_overrides(namespace: argparse.Namespace) -> dict[str, Any]:
@@ -457,4 +564,13 @@ def parse(argv: Sequence[str] | None = None) -> Invocation:
         replace=bool(values.get("replace")),
         volumes=bool(values.get("volumes")),
         path=values.get("path"),
+        suites=tuple(values.get("suites") or ()),
+        task_names=tuple(values.get("task_names") or ()),
+        repeat=values.get("repeat", 1),
+        parallel=values.get("parallel", 1),
+        out=values.get("out"),
+        tasks_dir=values.get("tasks_dir"),
+        work_dir=values.get("work_dir"),
+        replay=bool(values.get("replay")),
+        results=tuple(values.get("results") or ()),
     )

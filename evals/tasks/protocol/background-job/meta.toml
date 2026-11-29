@@ -1,0 +1,4 @@
+tags = ["bash", "background-job"]
+timeout_s = 420
+max_steps = 20
+difficulty = "medium"

@@ -1,0 +1,6 @@
+A-1001  Okafor Ltd          84.60
+A-1002  Brightwell          54.15
+A-1003  Walk-in sale         6.00
+A-1004  Tannery Co          99.20
+A-1005  Reyes & Co          14.25
+TOTAL                     258.20

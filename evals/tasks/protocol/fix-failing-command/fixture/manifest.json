@@ -1,0 +1,8 @@
+{
+  "name": "nightly",
+  "parts": [
+    "sections/header.txt",
+    "sections/body.txt",
+    "sections/fotter.txt",
+  ]
+}

@@ -48,3 +48,33 @@ jobs:
 
       - name: Tests
         run: uv run pytest --cov --cov-report=term-missing
+
+  # Keeps the eval runner from rotting: the whole path (task loading, fresh
+  # workspace, session, verifier, metrics, results, report) with a scripted model
+  # and the in-memory sandbox. No model server and no Docker.
+  evals-replay:
+    name: evals replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv and Python
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Replay two protocol tasks
+        run: >
+          uv run atrox eval run --replay --suite protocol
+          --tasks create-and-edit,edit-near-miss --repeat 2
+          --out "$RUNNER_TEMP/evals"
+
+      - name: Report and compare
+        run: |
+          uv run atrox eval report "$RUNNER_TEMP/evals"
+          uv run atrox eval compare "$RUNNER_TEMP/evals" "$RUNNER_TEMP/evals/results.json"

@@ -1,0 +1,4 @@
+tags = ["bash", "error-recovery", "edit"]
+timeout_s = 420
+max_steps = 20
+difficulty = "easy"

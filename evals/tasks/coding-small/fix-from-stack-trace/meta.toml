@@ -1,0 +1,4 @@
+tags = ["python", "stack-trace", "bugfix"]
+timeout_s = 900
+max_steps = 40
+difficulty = "easy"

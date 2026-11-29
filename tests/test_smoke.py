@@ -26,6 +26,7 @@ PACKAGES: Final[tuple[str, ...]] = (
     "engine",
     "goals",
     "app",
+    "evals",
     "tui",
     "cli",
 )
