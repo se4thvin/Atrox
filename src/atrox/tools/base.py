@@ -12,6 +12,7 @@ a failing sandbox. Each error result carries ``metadata["error_kind"]`` (one of 
 ``ERROR_*`` constants) so the engine can tell them apart without parsing text.
 """
 
+import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -27,6 +28,7 @@ from atrox.sandbox.backend import WORKSPACE_ROOT, ExecBackend
 __all__ = [
     "ERROR_COMMAND_FAILED",
     "ERROR_INVALID_ARGUMENTS",
+    "ERROR_IO",
     "ERROR_MULTIPLE_MATCHES",
     "ERROR_NOT_FOUND",
     "ERROR_NO_MATCH",
@@ -35,6 +37,7 @@ __all__ = [
     "ERROR_UNSUPPORTED",
     "BaseTool",
     "EditFailures",
+    "PathLocks",
     "Tool",
     "ToolContext",
     "ToolFailure",
@@ -55,6 +58,9 @@ ERROR_MULTIPLE_MATCHES: Final[str] = "multiple_matches"
 """``edit``: ``old_text`` was found more than once and ``replace_all`` is off."""
 ERROR_COMMAND_FAILED: Final[str] = "command_failed"
 """A command ran and failed: non-zero exit or timeout (``bash``), bad regex (``grep``)."""
+ERROR_IO: Final[str] = "io_error"
+"""The sandbox works but the file could not be read or written (a parent is a
+file, permission denied, read-only directory)."""
 ERROR_SANDBOX: Final[str] = "sandbox"
 """The sandbox backend itself failed; the tool did not run to completion."""
 
@@ -124,6 +130,23 @@ class EditFailures:
         return self._counts.get(path, 0)
 
 
+class PathLocks:
+    """One ``asyncio.Lock`` per file, so overlapping writes to a file take turns.
+
+    ``edit`` is read-modify-write; two calls on the same file running at once
+    (parallel tool calls) would otherwise both succeed and one change would be
+    lost. Owned by a :class:`ToolContext`; keyed by the resolved path.
+    """
+
+    def __init__(self) -> None:
+        """Create an empty set of locks."""
+        self._locks: Final[dict[str, asyncio.Lock]] = {}
+
+    def lock(self, path: str) -> asyncio.Lock:
+        """Return the lock for ``path``, creating it on first use."""
+        return self._locks.setdefault(path, asyncio.Lock())
+
+
 @dataclass(frozen=True, slots=True)
 class ToolContext:
     """Everything a tool may use while it runs. Built once per session by the engine.
@@ -135,6 +158,7 @@ class ToolContext:
         workspace_root: The workspace root inside the sandbox. Paths given to tools
             are relative to it, or absolute under it.
         edit_failures: Per-file count of consecutive failed edits.
+        path_locks: Per-file locks that serialise ``edit``/``write``/``todo``.
     """
 
     backend: ExecBackend
@@ -142,6 +166,7 @@ class ToolContext:
     limits: ToolLimits = field(default_factory=ToolLimits)
     workspace_root: PurePosixPath = WORKSPACE_ROOT
     edit_failures: EditFailures = field(default_factory=EditFailures)
+    path_locks: PathLocks = field(default_factory=PathLocks)
 
 
 @runtime_checkable
@@ -204,7 +229,9 @@ class BaseTool(ABC):
 
     ``run`` checks the arguments against the spec's schema (coercing the harmless
     slips local models make, e.g. ``"5"`` for an integer), calls :meth:`_run`, and
-    turns :class:`ToolFailure` and ``SandboxError`` into error results.
+    turns :class:`ToolFailure` and ``SandboxError`` into error results. Strings
+    that cannot be encoded as UTF-8 (a lone surrogate: half of an emoji escape
+    pair) are refused here, once, for every tool.
     """
 
     def __init__(
@@ -237,6 +264,14 @@ class BaseTool(ABC):
                 f"Invalid arguments for {self.spec.name}: {problems}",
                 error_kind=ERROR_INVALID_ARGUMENTS,
             )
+        broken = _unencodable(checked.value, "")
+        if broken is not None:
+            return ToolResult.error(
+                f"Invalid arguments for {self.spec.name}: `{broken}` contains a broken "
+                "character (half of a \\u escape pair, not valid Unicode text). Send "
+                "the call again with that character written out or removed.",
+                error_kind=ERROR_INVALID_ARGUMENTS,
+            )
         try:
             return await self._run(checked.value, ctx)
         except ToolFailure as failure:
@@ -247,3 +282,24 @@ class BaseTool(ABC):
     @abstractmethod
     async def _run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         """Run with schema-checked ``args``. May raise ``ToolFailure``/``SandboxError``."""
+
+
+def _unencodable(value: Any, where: str) -> str | None:
+    """Return the name of the first string in ``value`` that is not valid UTF-8 text."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return where
+        return None
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            found = _unencodable(item, f"{where}.{key}" if where else str(key))
+            if found is not None:
+                return found
+    elif isinstance(value, list | tuple):
+        for index, item in enumerate(value):
+            found = _unencodable(item, f"{where}[{index}]")
+            if found is not None:
+                return found
+    return None

@@ -70,8 +70,9 @@ class GrepTool(BaseTool):
     """Searches with ``rg`` and returns paths, matching lines or counts.
 
     Hidden files are searched; ``.git`` and ``.agent`` are not, and ``.gitignore``
-    is respected. Results are sorted by path and capped at ``limit`` lines, with a
-    footer saying how many were left out.
+    is respected whether or not the workspace is a git repository. Results are
+    sorted by path and capped at ``limit`` lines, with a footer saying how many
+    were left out.
     """
 
     def __init__(self) -> None:
@@ -99,12 +100,17 @@ class GrepTool(BaseTool):
         target = await resolve_path(ctx, args.get("path", "."))
         if target.kind == "missing":
             raise ToolFailure(f"No such file or directory: {target.display}", ERROR_NOT_FOUND)
+        if target.kind == "other":
+            raise ToolFailure(
+                f"{target.display} is not a regular file or directory.", ERROR_NOT_FOUND
+            )
         where = target.relative(ctx.workspace_root)
 
         rg_args = [
             "--no-heading",
             "--with-filename",
             "--hidden",
+            "--no-require-git",
             "--sort",
             "path",
             "--max-columns",
@@ -127,7 +133,9 @@ class GrepTool(BaseTool):
                 "The search timed out. Search a smaller directory or add a glob.",
                 ERROR_COMMAND_FAILED,
             )
-        lines = [line.removeprefix("./") for line in result.stdout_text.splitlines()]
+        # Split at newlines only: str.splitlines would also cut a matching line at a
+        # form feed or a Unicode line separator.
+        lines = [line.removeprefix("./") for line in result.stdout_text.split("\n") if line]
         if not lines:
             if result.exit_code == RG_NO_MATCH or result.ok:
                 return ToolResult.ok("No matches found.", **metadata, matches=0)

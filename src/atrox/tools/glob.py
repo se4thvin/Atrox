@@ -45,7 +45,9 @@ _SPEC: Final[ToolSpec] = ToolSpec(
 class GlobTool(BaseTool):
     """Lists files matching a glob with ``rg --files``, sorted by modification time.
 
-    The pattern is matched relative to ``path``. At most ``limits.glob_limit`` paths
+    The pattern is matched relative to ``path``. ``.gitignore`` is respected (with
+    or without a git repository), except that a pattern naming ignored files
+    explicitly (``*.log``) lists them. At most ``limits.glob_limit`` paths
     are returned (relative to the workspace root), with a footer when there are more.
     """
 
@@ -65,6 +67,10 @@ class GlobTool(BaseTool):
         directory: str = args.get("path", ".")
         if not pattern:
             raise ToolFailure("pattern is empty")
+        if pattern.startswith("!"):
+            raise ToolFailure(
+                "pattern must not start with `!`; give a pattern for the files you want."
+            )
         if pattern.startswith("/"):
             # An absolute pattern is accepted inside the workspace and matched from
             # its root; models write these out of habit.
@@ -90,6 +96,7 @@ class GlobTool(BaseTool):
                 "--files",
                 "--null",
                 "--hidden",
+                "--no-require-git",
                 "--sortr",
                 "modified",
                 "--glob",

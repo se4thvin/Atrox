@@ -32,7 +32,7 @@ pytest_plugins = ("tool_fixtures",)
         ("/workspace/src/a.py", "/workspace/src/a.py"),
         ("/workspace", "/workspace"),
         (".", "/workspace"),
-        ("~/x", "/workspace/~/x"),
+        ("a b/café (1).txt", "/workspace/a b/café (1).txt"),
     ],
 )
 def test_normalize_accepts_paths_in_the_workspace(given: str, expected: str) -> None:
@@ -173,3 +173,50 @@ async def test_other_sandbox_failures_are_not_mistaken_for_missing_tools(
     sandbox.backend.queue(SandboxError("container is not available"))
     with pytest.raises(SandboxError, match="not available"):
         await resolve_path(ctx, "a.txt")
+
+
+@pytest.mark.parametrize(
+    ("given", "message"),
+    [
+        ("src\\win.py", "path contains a backslash. Use forward slashes: 'src/win.py'"),
+        ("C:\\Users\\me\\a.txt", "is a Windows path; it does not exist in the sandbox."),
+        ("c:/proj/a.txt", "is a Windows path"),
+        (
+            "nl.txt\n",
+            "path contains a control character (such as a newline or tab). Did you mean 'nl.txt'?",
+        ),
+        ("a\tb.txt", "Did you mean 'ab.txt'?"),
+        ("x\r", "Did you mean 'x'?"),
+        (" sp.txt", "path has leading or trailing whitespace. Did you mean 'sp.txt'?"),
+        ("sp.txt  ", "Did you mean 'sp.txt'?"),
+        (
+            "~/t.txt",
+            "`~` is not expanded here. Use a path relative to the workspace root "
+            "(/workspace), e.g. 't.txt'.",
+        ),
+        ("~", "e.g. 'path/to/file'."),
+    ],
+)
+async def test_malformed_paths_are_refused_with_the_corrected_form(
+    sandbox: FakeSandbox, ctx: ToolContext, given: str, message: str
+) -> None:
+    with pytest.raises(ToolFailure) as caught:
+        normalize_path(given, WORKSPACE_ROOT)
+    assert message in caught.value.message
+    assert caught.value.kind == ERROR_INVALID_ARGUMENTS
+
+    tools = default_registry()
+    for name, extra in (
+        ("read", {}),
+        ("write", {"content": "x"}),
+        ("edit", {"old_text": "a", "new_text": "b"}),
+        ("grep", {"pattern": "x"}),
+        ("glob", {"pattern": "*"}),
+    ):
+        tool = tools.get(name)
+        result = await tool.run({"path": given, **extra}, ctx)
+        assert result.is_error, name
+        assert message in result.content, name
+        assert tool.touches_paths({"path": given, **extra}) == []
+    assert sandbox.backend.files == {}
+    assert sandbox.backend.calls == []

@@ -17,11 +17,20 @@ WSL are supported, macOS works only with GNU coreutils first on ``PATH``
 (best-effort), and native Windows is not supported. When they are missing the tool
 call fails with :data:`MISSING_POSIX_TOOLS`, not with a confusing path error.
 
-A link swapped in between the check and the use is not detected: the model already
-has a shell in the same sandbox, so that race gives it nothing new.
+Names a small model produces by mistake are refused with the corrected form
+instead of creating a junk file: backslashes, Windows drive paths, a leading
+``~``, leading or trailing whitespace and control characters. A file that really
+has such a name can still be handled with ``bash``.
+
+Limits of the check: a *hard* link to a file outside the workspace cannot be told
+apart from an ordinary file (writes replace the link by rename and so stay inside;
+reads show the linked content). A link swapped in between the check and the use is
+not detected: the model already has a shell in the same sandbox, so that race gives
+it nothing new there. Policy must not rely on these checks or on ``touches_paths``.
 """
 
 import posixpath
+import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Final, Literal
@@ -59,6 +68,8 @@ exit 0
 
 _KINDS: Final[dict[str, PathKind]] = {"d": "dir", "f": "file", "o": "other", "m": "missing"}
 _PROBE_FIELDS: Final[int] = 4
+_DRIVE_PREFIX: Final[re.Pattern[str]] = re.compile(r"[A-Za-z]:")
+_BACKSLASH: Final[str] = chr(92)
 _NOT_RUNNABLE: Final[frozenset[int]] = frozenset({126, 127})
 _TOOL_PROBLEMS: Final[tuple[str, ...]] = (
     "not found",
@@ -105,12 +116,39 @@ def normalize_path(path: str, root: PurePosixPath) -> PurePosixPath:
     """Return ``path`` as a normalised absolute path under ``root`` (lexical only).
 
     Raises:
-        ToolFailure: If the path is empty, has a NUL byte or leaves the workspace.
+        ToolFailure: If the path is empty, malformed (see the module docstring)
+            or leaves the workspace.
     """
     if not path.strip():
         raise ToolFailure("path is empty")
     if "\x00" in path:
         raise ToolFailure("path contains a NUL byte")
+    if any(not char.isprintable() for char in path):
+        cleaned = "".join(char for char in path if char.isprintable()).strip()
+        raise ToolFailure(
+            "path contains a control character (such as a newline or tab). "
+            f"Did you mean {cleaned!r}?"
+        )
+    if path != path.strip():
+        raise ToolFailure(
+            f"path has leading or trailing whitespace. Did you mean {path.strip()!r}?"
+        )
+    if _DRIVE_PREFIX.match(path):
+        raise ToolFailure(
+            f"{path!r} is a Windows path; it does not exist in the sandbox. Use a path "
+            f"relative to the workspace root ({root}) with forward slashes, e.g. "
+            "'src/app.py'."
+        )
+    if _BACKSLASH in path:
+        raise ToolFailure(
+            f"path contains a backslash. Use forward slashes: {path.replace(_BACKSLASH, '/')!r}"
+        )
+    if path.startswith("~"):
+        rest = path.lstrip("~").lstrip("/") or "path/to/file"
+        raise ToolFailure(
+            f"`~` is not expanded here. Use a path relative to the workspace root "
+            f"({root}), e.g. {rest!r}."
+        )
     normalised = PurePosixPath(posixpath.normpath(posixpath.join(str(root), path)))
     if normalised != root and root not in normalised.parents:
         raise ToolFailure(

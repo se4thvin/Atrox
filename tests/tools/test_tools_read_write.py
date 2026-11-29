@@ -4,13 +4,16 @@ import codecs
 
 import pytest
 
-from atrox.core import FakeClock
-from atrox.sandbox import ExecResult
+from atrox.core import FakeClock, SandboxError
+from atrox.sandbox import ExecResult, HealthReport
 from atrox.tools import (
     ERROR_INVALID_ARGUMENTS,
+    ERROR_IO,
     ERROR_NOT_FOUND,
     ERROR_OUTSIDE_WORKSPACE,
+    ERROR_SANDBOX,
     ERROR_UNSUPPORTED,
+    EditTool,
     ReadTool,
     ToolContext,
     ToolLimits,
@@ -243,3 +246,54 @@ async def test_special_files_are_refused(sandbox: FakeSandbox, ctx: ToolContext)
     assert read.content == "pipe is not a regular file."
     assert written.is_error
     assert read.is_error
+
+
+async def _refuse(path: str, data: bytes = b"") -> bytes:
+    raise SandboxError(f"writing {path} failed: mkdir: cannot create directory: Not a directory")
+
+
+async def _down() -> HealthReport:
+    return HealthReport(ok=False, backend="fake", detail="container is gone")
+
+
+async def test_file_system_refusals_are_io_errors_not_sandbox_failures(
+    sandbox: FakeSandbox, ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sandbox.write("s.txt", "a\n")
+    monkeypatch.setattr(sandbox.backend, "put_file", _refuse)
+    monkeypatch.setattr(sandbox.backend, "get_file", _refuse)
+
+    written = await WriteTool().run({"path": "s.txt/child.txt", "content": "x"}, ctx)
+    read = await ReadTool().run({"path": "s.txt"}, ctx)
+    edited = await EditTool().run({"path": "s.txt", "old_text": "a", "new_text": "b"}, ctx)
+    for result in (written, read, edited):
+        assert result.is_error
+        assert result.metadata["error_kind"] == ERROR_IO
+        assert "Not a directory" in result.content
+    assert written.content.startswith("Cannot write s.txt/child.txt: ")
+    assert read.content.startswith("Cannot read s.txt: ")
+
+    # The same failure with the sandbox down is a sandbox failure.
+    monkeypatch.setattr(sandbox.backend, "health", _down)
+    for result in (
+        await WriteTool().run({"path": "t.txt", "content": "x"}, ctx),
+        await ReadTool().run({"path": "s.txt"}, ctx),
+    ):
+        assert result.metadata["error_kind"] == ERROR_SANDBOX
+        assert result.content.startswith("Sandbox error: writing ")
+
+
+async def test_mode_that_cannot_be_restored_is_reported(
+    sandbox: FakeSandbox, ctx: ToolContext
+) -> None:
+    sandbox.write("run.sh", "old\n")
+    sandbox.modes["/workspace/run.sh"] = 0o4755
+    sandbox.backend.on(
+        "chmod 755 -- ./run.sh", ExecResult(exit_code=1, stderr=b"chmod: Operation not permitted")
+    )
+    result = await WriteTool().run({"path": "run.sh", "content": "new\n"}, ctx)
+    assert result.metadata["error_kind"] == ERROR_IO
+    assert result.content == (
+        "run.sh was written, but its mode 755 could not be restored: chmod: Operation not permitted"
+    )
+    assert sandbox.text("run.sh") == "new\n"

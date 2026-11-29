@@ -54,6 +54,7 @@ async def test_grep_lists_matching_files_by_default(project: FakeSandbox, ctx: T
         "--no-heading",
         "--with-filename",
         "--hidden",
+        "--no-require-git",
         "--sort",
         "path",
         "--max-columns",
@@ -197,7 +198,8 @@ async def test_grep_partial_failure_still_returns_matches(
     project: FakeSandbox, ctx: ToolContext
 ) -> None:
     project.backend.on(
-        "rg --no-config --color never --no-heading --with-filename --hidden --sort path "
+        "rg --no-config --color never --no-heading --with-filename --hidden "
+        "--no-require-git --sort path "
         "--max-columns 300 --max-columns-preview --files-with-matches --glob !.git/ "
         "--glob !.agent/ --regexp x -- .",
         fake_result(stdout="./a.py\n", stderr="rg: ./locked: Permission denied", exit_code=2),
@@ -249,6 +251,7 @@ async def test_glob_lists_newest_first(project: FakeSandbox, ctx: ToolContext) -
         "--files",
         "--null",
         "--hidden",
+        "--no-require-git",
         "--sortr",
         "modified",
         "--glob",
@@ -356,3 +359,27 @@ async def test_ripgrep_that_cannot_be_started_on_a_host_backend(
     broken = await GlobTool().run({"pattern": "*"}, ctx)
     assert broken.content == "Sandbox error: container is not available"
     assert {missing.metadata["error_kind"], broken.metadata["error_kind"]} == {ERROR_SANDBOX}
+
+
+async def test_grep_keeps_a_line_with_unusual_separators_whole(
+    project: FakeSandbox, ctx: ToolContext
+) -> None:
+    project.write("ff.txt", "hit one\x0chit two\u2028hit three\x85end\nlast hit\n")
+    result = await GrepTool().run(
+        {"pattern": "hit", "path": "ff.txt", "output_mode": "content"}, ctx
+    )
+    assert result.content == "ff.txt:1:hit one\x0chit two\u2028hit three\x85end\nff.txt:2:last hit"
+    assert result.metadata["matches"] == 2
+
+
+async def test_grep_refuses_special_files_and_glob_refuses_negation(
+    project: FakeSandbox, ctx: ToolContext
+) -> None:
+    project.backend.queue(fake_result(stdout="/workspace\0/workspace/pipe\0o\0"))
+    fifo = await GrepTool().run({"pattern": "x", "path": "pipe"}, ctx)
+    assert fifo.content == "pipe is not a regular file or directory."
+    assert fifo.metadata["error_kind"] == ERROR_NOT_FOUND
+
+    negated = await GlobTool().run({"pattern": "!*.js"}, ctx)
+    assert negated.is_error
+    assert negated.content.startswith("pattern must not start with `!`")

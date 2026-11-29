@@ -7,7 +7,7 @@ from typing import Any, Final
 from atrox.core.messages import ToolResult, ToolSpec
 from atrox.core.serialization import canonical_json
 from atrox.sandbox.backend import WORKSPACE_ROOT
-from atrox.tools._paths import resolve_path
+from atrox.tools._files import locked_path, store_file
 from atrox.tools.base import BaseTool, ToolContext, ToolFailure
 
 __all__ = ["TODO_FILE", "TODO_FORMAT_VERSION", "TodoTool"]
@@ -100,15 +100,16 @@ class TodoTool(BaseTool):
                 "Set the others to pending or completed and send the list again."
             )
 
-        target = await resolve_path(ctx, TODO_FILE)
-        if target.kind not in ("file", "missing"):
-            raise ToolFailure(f"{TODO_FILE} exists and is not a regular file.")
         document = {
             "version": TODO_FORMAT_VERSION,
             "updated_at": ctx.clock.now().isoformat(timespec="seconds"),
             "todos": todos,
         }
-        await ctx.backend.put_file(str(target.real), (canonical_json(document) + "\n").encode())
+        data = (canonical_json(document) + "\n").encode()
+        async with locked_path(ctx, TODO_FILE) as target:
+            if target.kind not in ("file", "missing"):
+                raise ToolFailure(f"{TODO_FILE} exists and is not a regular file.")
+            await store_file(ctx, target, data)
 
         done = sum(1 for item in todos if item["status"] == "completed")
         return ToolResult.ok(

@@ -1,6 +1,9 @@
 """The edit tool: exact replacement, helpful mismatch errors, encodings."""
 
+import asyncio
 import codecs
+
+import pytest
 
 from atrox.core import FakeClock
 from atrox.tools import (
@@ -380,3 +383,53 @@ async def test_argument_errors(sandbox: FakeSandbox, ctx: ToolContext) -> None:
     # None of these count as failed matches.
     assert ctx.edit_failures.count("geo.py") == 0
     assert sandbox.text("geo.py") == SOURCE
+
+
+async def test_overlapping_edits_of_one_file_do_not_lose_an_update(
+    sandbox: FakeSandbox, ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sandbox.write("conc.txt", "alpha\nbeta\ngamma\n")
+    sandbox.links["/workspace/alias.txt"] = "/workspace/conc.txt"
+    fetch = sandbox.backend.get_file
+
+    async def slow_get_file(path: str) -> bytes:
+        data = await fetch(path)
+        await asyncio.sleep(0)  # let the other calls run between read and write
+        await asyncio.sleep(0)
+        return data
+
+    monkeypatch.setattr(sandbox.backend, "get_file", slow_get_file)
+    edit = EditTool()
+    results = await asyncio.gather(
+        edit.run({"path": "conc.txt", "old_text": "alpha", "new_text": "ALPHA"}, ctx),
+        edit.run({"path": "./conc.txt", "old_text": "beta", "new_text": "BETA"}, ctx),
+        # The same file through a link shares the lock: it is keyed by the real path.
+        edit.run({"path": "alias.txt", "old_text": "gamma", "new_text": "GAMMA"}, ctx),
+    )
+    assert [r.is_error for r in results] == [False, False, False]
+    assert sandbox.text("conc.txt") == "ALPHA\nBETA\nGAMMA\n"
+
+
+async def test_a_write_waiting_for_an_edit_sees_the_file_it_created(
+    sandbox: FakeSandbox, ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = sandbox.backend.put_file
+
+    async def slow_put_file(path: str, data: bytes) -> None:
+        await asyncio.sleep(0)
+        await store(path, data)
+
+    monkeypatch.setattr(sandbox.backend, "put_file", slow_put_file)
+    first, second = await asyncio.gather(
+        WriteTool().run({"path": "new.txt", "content": "one\n"}, ctx),
+        WriteTool().run({"path": "new.txt", "content": "two\n"}, ctx),
+    )
+    assert first.content.startswith("Created new.txt")
+    assert second.content.startswith("Overwrote new.txt")
+    assert sandbox.text("new.txt") == "two\n"
+
+
+def test_different_files_have_different_locks(ctx: ToolContext) -> None:
+    locks = ctx.path_locks
+    assert locks.lock("/workspace/a") is locks.lock("/workspace/a")
+    assert locks.lock("/workspace/a") is not locks.lock("/workspace/b")

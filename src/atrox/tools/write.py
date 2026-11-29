@@ -6,8 +6,8 @@ from typing import Any, Final
 
 from atrox.core.messages import ToolResult, ToolSpec
 from atrox.sandbox.backend import WORKSPACE_ROOT
-from atrox.tools._files import store_file
-from atrox.tools._paths import relative_or_none, resolve_path
+from atrox.tools._files import locked_path, store_file
+from atrox.tools._paths import relative_or_none
 from atrox.tools._text import split_lines
 from atrox.tools.base import BaseTool, ToolContext, ToolFailure
 
@@ -51,17 +51,13 @@ class WriteTool(BaseTool):
 
     async def _run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         content: str = args["content"]
-        target = await resolve_path(ctx, args["path"])
-        if target.kind == "dir":
-            raise ToolFailure(f"{target.display} is a directory; give a file path.")
-        if target.kind == "other":
-            raise ToolFailure(f"{target.display} exists and is not a regular file.")
-        try:
-            data = content.encode("utf-8")
-        except UnicodeEncodeError as exc:
-            raise ToolFailure(f"content is not valid Unicode text: {exc.reason}") from exc
-
-        await store_file(ctx, target, data)
+        data = content.encode("utf-8")
+        async with locked_path(ctx, args["path"]) as target:
+            if target.kind == "dir":
+                raise ToolFailure(f"{target.display} is a directory; give a file path.")
+            if target.kind == "other":
+                raise ToolFailure(f"{target.display} exists and is not a regular file.")
+            await store_file(ctx, target, data)
         ctx.edit_failures.reset(target.display)
 
         created = target.kind == "missing"

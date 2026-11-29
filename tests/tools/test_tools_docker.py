@@ -15,6 +15,8 @@ import pytest
 from atrox.core import SandboxConfig, SystemClock, ToolResult
 from atrox.sandbox import DockerBackend, JobId, JobState, compose_down, compose_up
 from atrox.tools import (
+    ERROR_INVALID_ARGUMENTS,
+    ERROR_IO,
     ERROR_NOT_FOUND,
     ERROR_OUTSIDE_WORKSPACE,
     ERROR_UNSUPPORTED,
@@ -283,8 +285,8 @@ async def test_grep_modes_filters_and_exclusions(ctx: ToolContext) -> None:
     assert bad.is_error
     assert "regex parse error" in bad.content
 
-    # .gitignore is honoured inside a git repository.
-    await _sh(ctx, "cd gs && rm -rf .git && git init -q . && echo 'build/' > .gitignore")
+    # .gitignore is honoured although the workspace is not a git repository.
+    await _sh(ctx, "cd gs && rm -rf .git && echo 'build/' > .gitignore")
     assert await _ok(ctx, "grep", pattern="NEEDLE", path="gs") == (
         "gs/.github/ci.yml\ngs/src/a.py\ngs/src/b.txt"
     )
@@ -359,3 +361,57 @@ async def test_todo_is_stored_in_the_workspace(ctx: ToolContext, config: Sandbox
     )
     assert refused.is_error
     assert json.loads(await _sh(ctx, f"cat {TODO_FILE}")) == stored
+
+
+async def test_grep_keeps_lines_with_form_feeds_whole(ctx: ToolContext) -> None:
+    await _sh(ctx, "mkdir -p ff && printf 'hit one\\fhit two\\nlast hit\\n' > ff/ff.txt")
+    assert await _ok(ctx, "grep", pattern="hit", path="ff", output_mode="content") == (
+        "ff/ff.txt:1:hit one\x0chit two\nff/ff.txt:2:last hit"
+    )
+
+
+# --- review regressions -------------------------------------------------------------
+
+
+async def test_malformed_paths_create_nothing(ctx: ToolContext) -> None:
+    await _sh(ctx, "mkdir -p junk")
+    for bad in ("junk\\win.py", "C:\\junk\\a.txt", "junk/nl.txt\n", " junk/sp.txt", "~/junk.txt"):
+        result = await _call(ctx, "write", path=bad, content="x")
+        assert result.is_error, bad
+        assert result.metadata["error_kind"] == ERROR_INVALID_ARGUMENTS, bad
+    assert (
+        await _sh(ctx, "ls -A junk; ls -A | grep -c -e '^~' -e junk.txt -e 'C:' || true") == "0\n"
+    )
+
+
+async def test_file_system_refusals_are_io_errors(ctx: ToolContext) -> None:
+    await _ok(ctx, "write", path="io/s.txt", content="plain\n")
+    child = await _call(ctx, "write", path="io/s.txt/child.txt", content="x")
+    assert child.is_error
+    assert child.metadata["error_kind"] == ERROR_IO
+    assert child.content.startswith("Cannot write io/s.txt/child.txt: ")
+    assert await _ok(ctx, "read", path="io/s.txt") == "1\tplain"
+
+
+async def test_overlapping_edits_all_land(ctx: ToolContext) -> None:
+    words = ["alpha", "beta", "gamma", "delta"]
+    await _ok(ctx, "write", path="conc/c.txt", content="".join(f"{word}\n" for word in words))
+    results = await asyncio.gather(
+        *(
+            _call(ctx, "edit", path="conc/c.txt", old_text=word, new_text=word.upper())
+            for word in words
+        )
+    )
+    assert [r.is_error for r in results] == [False] * 4
+    assert await _sh(ctx, "cat conc/c.txt") == "ALPHA\nBETA\nGAMMA\nDELTA\n"
+
+
+async def test_invalid_unicode_is_refused_before_anything_runs(ctx: ToolContext) -> None:
+    broken = "a " + chr(0xD83D) + " b"
+    todo = await _call(ctx, "todo", todos=[{"content": broken, "status": "pending"}])
+    written = await _call(ctx, "write", path="uni/" + chr(0xD83D) + ".txt", content="x")
+    for result in (todo, written):
+        assert result.is_error
+        assert result.metadata["error_kind"] == ERROR_INVALID_ARGUMENTS
+        assert "broken character" in result.content
+    assert await _sh(ctx, "ls uni 2>/dev/null | wc -l") == "0\n"

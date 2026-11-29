@@ -174,3 +174,42 @@ async def test_a_sandbox_without_the_helper_commands_is_reported() -> None:
     assert result.is_error
     assert result.metadata["error_kind"] == ERROR_SANDBOX
     assert result.content == MISSING_POSIX_TOOLS
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "where"),
+    [
+        ("bash", {"command": "echo \ud83d"}, "command"),
+        ("read", {"path": "s\ud83d.txt"}, "path"),
+        ("write", {"path": "s\ud83d.txt", "content": "x"}, "path"),
+        ("write", {"path": "s.txt", "content": "half \ud83d emoji"}, "content"),
+        ("edit", {"path": "s.txt", "old_text": "a", "new_text": "\ud83d"}, "new_text"),
+        ("edit", {"path": "s.txt", "old_text": "\ud83d", "new_text": "a"}, "old_text"),
+        ("grep", {"pattern": "\ud83d"}, "pattern"),
+        ("grep", {"pattern": "x", "glob": "\ud83d"}, "glob"),
+        ("glob", {"pattern": "*\ud83d"}, "pattern"),
+        (
+            "todo",
+            {
+                "todos": [
+                    {"content": "ok", "status": "pending"},
+                    {"content": "a \ud83d b", "status": "pending"},
+                ]
+            },
+            "todos[1].content",
+        ),
+    ],
+)
+async def test_strings_that_are_not_valid_unicode_are_refused_by_every_tool(
+    sandbox: FakeSandbox, ctx: ToolContext, tool: str, args: dict[str, Any], where: str
+) -> None:
+    sandbox.write("s.txt", "a\n")
+    result = await default_registry().get(tool).run(args, ctx)
+    assert result.is_error
+    assert result.metadata["error_kind"] == ERROR_INVALID_ARGUMENTS
+    assert result.content.startswith(
+        f"Invalid arguments for {tool}: `{where}` contains a broken character"
+    )
+    assert sandbox.backend.calls == []
+    assert sandbox.text("s.txt") == "a\n"
+    assert list(sandbox.backend.files) == ["/workspace/s.txt"]

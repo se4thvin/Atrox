@@ -16,8 +16,8 @@ from typing import Any, Final
 
 from atrox.core.messages import ToolResult, ToolSpec
 from atrox.sandbox.backend import WORKSPACE_ROOT
-from atrox.tools._files import load_text_file, store_file
-from atrox.tools._paths import relative_or_none, resolve_path
+from atrox.tools._files import load_text_file, locked_path, store_file
+from atrox.tools._paths import relative_or_none
 from atrox.tools._text import encode_text, split_lines
 from atrox.tools.base import (
     ERROR_MULTIPLE_MATCHES,
@@ -107,49 +107,51 @@ class EditTool(BaseTool):
         if old_text == new_text:
             raise ToolFailure("old_text and new_text are identical; nothing to change.")
 
-        target = await resolve_path(ctx, args["path"])
-        name = target.display
-        decoded = await load_text_file(ctx, target)
-        text = decoded.text
+        async with locked_path(ctx, args["path"]) as target:
+            name = target.display
+            decoded = await load_text_file(ctx, target)
+            text = decoded.text
 
-        crlf = _uses_crlf(text)
-        needle = next(
-            (form for form in (old_text, _with_eol(old_text, crlf)) if form in text), None
-        )
-        if needle is None:
-            return self._failed(ctx, name, _no_match_message(name, old_text, text), ERROR_NO_MATCH)
-        count = text.count(needle)
-        if count > 1 and not replace_all:
-            return self._failed(
-                ctx,
-                name,
-                _multiple_matches_message(name, needle, text, count),
-                ERROR_MULTIPLE_MATCHES,
+            crlf = _uses_crlf(text)
+            needle = next(
+                (form for form in (old_text, _with_eol(old_text, crlf)) if form in text), None
             )
+            if needle is None:
+                return self._failed(
+                    ctx, name, _no_match_message(name, old_text, text), ERROR_NO_MATCH
+                )
+            count = text.count(needle)
+            if count > 1 and not replace_all:
+                return self._failed(
+                    ctx,
+                    name,
+                    _multiple_matches_message(name, needle, text, count),
+                    ERROR_MULTIPLE_MATCHES,
+                )
 
-        replacement = _with_eol(new_text, crlf)
-        updated = text.replace(needle, replacement)
-        if updated == text:
-            raise ToolFailure("old_text and new_text are identical; nothing to change.")
-        try:
-            data = encode_text(updated, decoded.encoding)
-        except UnicodeEncodeError as exc:
-            raise ToolFailure(
-                f"{name} is not UTF-8 and new_text has characters its encoding cannot "
-                "hold. Rewrite the file with write (it will be saved as UTF-8).",
-                ERROR_UNSUPPORTED,
-            ) from exc
+            replacement = _with_eol(new_text, crlf)
+            updated = text.replace(needle, replacement)
+            if updated == text:
+                raise ToolFailure("old_text and new_text are identical; nothing to change.")
+            try:
+                data = encode_text(updated, decoded.encoding)
+            except UnicodeEncodeError as exc:
+                raise ToolFailure(
+                    f"{name} is not UTF-8 and new_text has characters its encoding cannot "
+                    "hold. Rewrite the file with write (it will be saved as UTF-8).",
+                    ERROR_UNSUPPORTED,
+                ) from exc
 
-        await store_file(ctx, target, data)
-        ctx.edit_failures.reset(name)
+            await store_file(ctx, target, data)
+            ctx.edit_failures.reset(name)
 
-        plural = "" if count == 1 else "s"
-        diff = _diff_snippet(name, text, updated, ctx.limits.diff_max_lines)
-        return ToolResult.ok(
-            f"Edited {name} ({count} replacement{plural})." + (f"\n{diff}" if diff else ""),
-            path=name,
-            replacements=count,
-        )
+            plural = "" if count == 1 else "s"
+            diff = _diff_snippet(name, text, updated, ctx.limits.diff_max_lines)
+            return ToolResult.ok(
+                f"Edited {name} ({count} replacement{plural})." + (f"\n{diff}" if diff else ""),
+                path=name,
+                replacements=count,
+            )
 
     @staticmethod
     def _failed(ctx: ToolContext, name: str, message: str, kind: str) -> ToolResult:
