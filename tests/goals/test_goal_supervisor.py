@@ -481,7 +481,8 @@ async def test_the_verifier_error_count_survives_a_supervisor_restart(tmp_path: 
     first = asyncio.ensure_future(
         rig.supervisor(rig.runner(CLAIM), verifier, ScriptedHealth()).run()
     )
-    await wait_until(rig.clock, lambda: verifier.calls >= 3)
+    # The state file, not the call count: the count is saved after the run.
+    await wait_until(rig.clock, lambda: rig.store.load_record(rig.goal_id).infra_failures >= 3)
     first.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await first
