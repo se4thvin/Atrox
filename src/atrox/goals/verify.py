@@ -61,9 +61,14 @@ _CLEANUP_TIMEOUT_S: Final[float] = 30.0
 
 
 def clean_command(directory: str, env: Mapping[str, str] | None = None) -> str:
-    """The command line that runs ``<directory>/verify.sh`` with a clean environment."""
+    """The command line that runs ``<directory>/verify.sh`` with a clean environment.
+
+    Python bytecode is kept under ``<directory>/pycache`` (``PYTHONPYCACHEPREFIX``),
+    so none is read from a ``__pycache__`` of the workspace.
+    """
     extra = [f"{key}={value}" for key, value in sorted((env or {}).items()) if "'" not in value]
-    assignments = " ".join(f"'{item}'" for item in (*CLEAN_ENV, f"HOME={directory}/home", *extra))
+    own = (f"HOME={directory}/home", f"PYTHONPYCACHEPREFIX={directory}/pycache")
+    assignments = " ".join(f"'{item}'" for item in (*CLEAN_ENV, *own, *extra))
     return (
         f"mkdir -m 700 {directory}/home && "
         f"exec /usr/bin/env -i {assignments} /bin/bash {directory}/verify.sh"

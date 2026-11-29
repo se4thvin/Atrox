@@ -426,7 +426,9 @@ class GoalSupervisor:
         if failures == 0:
             return
         delay = min(
-            self._settings.error_backoff_s * 2 ** (failures - 1), self._settings.max_backoff_s
+            self._settings.error_backoff_s * 2 ** (failures - 1),
+            self._settings.max_backoff_s,
+            max(0, self._seconds_left(keeper)),  # never past the deadline
         )
         keeper.warn(
             "goal.backoff",

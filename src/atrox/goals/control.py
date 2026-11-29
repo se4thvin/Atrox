@@ -126,7 +126,8 @@ class GoalControl:
         except GoalNotFoundError:
             return await self.create(spec.with_status(None), script), True
         async with self._locked(goal_id) as keeper:
-            if keeper.state in ENDED_STATES:
+            reopenable = keeper.record.failure == BUDGET_FAILURE
+            if keeper.state in ENDED_STATES and not reopenable:
                 raise GoalError(f"{goal_id} has ended ({keeper.state.value})")
             digest = definition_digest(spec, script)
             if digest == record.approved_digest:
@@ -326,8 +327,13 @@ class GoalControl:
                 still.append("wall-clock time")
             if still:
                 raise GoalError(f"{goal_id}: still used up after the extension: {', '.join(still)}")
-            spec = replace(keeper.spec, budgets=budgets)
             _, script = self._store.pristine(goal_id)
+            if definition_digest(keeper.spec, script) != record.approved_digest:
+                raise GoalError(
+                    f"{goal_id}: the approved copy under the ATROX home changed outside ATROX; "
+                    "check it and approve the goal again (`atrox goal approve`) first"
+                )
+            spec = replace(keeper.spec, budgets=budgets)
             digest = self._store.approve(spec, script)
             keeper.spec = spec
             record.approved_digest = digest

@@ -8,7 +8,7 @@ from app_fixtures import make_config, make_workspace
 
 from atrox.app.goalctl import IsolatedVerifier, SessionRunner, _meter
 from atrox.app.session import Wiring
-from atrox.app.testing import FakeDocker, fake_wiring
+from atrox.app.testing import FAKE_IMAGE_ID, FakeDocker, fake_wiring
 from atrox.core import FakeClock, GoalId, ProviderUnavailable, SessionId
 from atrox.events import EventBus, ModelResponseComplete, SubagentEnded
 from atrox.events.testing import sample_events
@@ -61,7 +61,10 @@ async def test_the_verifier_runs_in_a_fresh_clean_container(tmp_path: Path) -> N
     assert any(m.endswith(f"target={SCRIPT_TARGET},readonly") for m in mounts)
     assert any(m.endswith("target=/workspace") for m in mounts)
     assert argv[argv.index("--entrypoint") + 1] == "/usr/bin/env"
-    assert argv[argv.index(sandbox.image) + 1] == "-i"  # env -i: nothing inherited
+    # The image by its ID, then env -i: nothing inherited.
+    assert argv[argv.index(FAKE_IMAGE_ID) + 1] == "-i"
+    assert sandbox.image not in argv
+    assert argv[argv.index("--label") + 1].startswith("atrox.verifier=")
     assert argv[-2:] == ("/bin/bash", SCRIPT_TARGET)
     env = argv_environment(argv)
     assert env["PATH"] == CLEAN_PATH
@@ -140,3 +143,42 @@ async def test_a_model_server_that_is_away_is_an_outage(tmp_path: Path) -> None:
     )
     assert outcome.infrastructure
     assert outcome.ended == "provider_unavailable"
+
+
+async def test_leftover_verifier_containers_of_the_workspace_are_removed(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    workspace = make_workspace(tmp_path)
+    docker = FakeDocker()
+
+    def handler(call: ProcessCall) -> ProcessResult:
+        if call.argv[1:3] == ("ps", "-aq"):
+            return ProcessResult(exit_code=0, stdout=b"deadbeef01\n")
+        return docker(call)
+
+    runner = ScriptedProcessRunner(handler)
+    verifier = IsolatedVerifier(config, workspace, FakeClock(), wiring=Wiring(runner=runner))
+    await verifier.verify(request(tmp_path))
+    argvs = [call.argv for call in runner.calls]
+    listing = next(a for a in argvs if a[1:3] == ("ps", "-aq"))
+    assert listing[-1].startswith("label=atrox.verifier=")  # this workspace's only
+    assert listing[-1] != "label=atrox.verifier=unknown"
+    first_run = next(i for i, a in enumerate(argvs) if a[1:3] == ("run", "--rm"))
+    assert ("docker", "rm", "-f", "deadbeef01") in argvs[:first_run]
+
+
+async def test_a_networked_verifier_goes_through_the_egress_proxy(tmp_path: Path) -> None:
+    config = make_config(tmp_path, sandbox={"network": "allowlist"})
+    workspace = make_workspace(tmp_path)
+    docker = FakeDocker()
+    runner = ScriptedProcessRunner(docker)
+    sandbox = config.sandbox.model_copy(update={"workspace": workspace})
+    await compose_up(sandbox, runner=runner)
+    verifier = IsolatedVerifier(config, workspace, FakeClock(), wiring=Wiring(runner=runner))
+    await verifier.verify(request(tmp_path, network=True))
+    argv = next(a for a in docker.commands if a[1:3] == ("run", "--rm"))
+    assert argv[argv.index("--network") + 1].endswith("_isolated")
+    env = argv_environment(argv)
+    assert env["HTTPS_PROXY"] == "http://egress-proxy:3128"
+    # Only the agent's container was stopped: the proxy stays up for the verifier.
+    stop = next(a for a in docker.commands if "compose" in a and "stop" in a)
+    assert stop[-1] == "sandbox"

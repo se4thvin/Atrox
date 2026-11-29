@@ -32,7 +32,9 @@ TESTS = (
 # only what the image has (python3, no pytest); `--pin` keeps the tests as written.
 VERIFY = (
     "#!/bin/bash\nset -e\ncd /workspace\n"
-    'python3 -c "import test_calc as t; t.test_add(); t.test_mul()"\n'
+    # The pinned test file runs by its explicit path, never by module name.
+    "python3 -c \"import runpy; t = runpy.run_path('/workspace/test_calc.py'); "
+    "t['test_add'](); t['test_mul']()\"\n"
 )
 
 

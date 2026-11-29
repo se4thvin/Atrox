@@ -473,9 +473,20 @@ async def compose_up(  # noqa: PLR0913 - independent keyword options
 
 
 async def compose_stop(
-    config: SandboxConfig, *, runner: ProcessRunner | None = None, assets: Path | None = None
+    config: SandboxConfig,
+    *,
+    runner: ProcessRunner | None = None,
+    assets: Path | None = None,
+    services: tuple[str, ...] = (),
 ) -> None:
     """Stop the sandbox container without removing it. Kills running jobs.
+
+    Args:
+        config: The sandbox settings.
+        runner: Runs ``docker``.
+        assets: The compose files.
+        services: Only these services (``("sandbox",)`` keeps the egress proxy
+            running); all of the project's by default.
 
     Raises:
         SandboxError: If compose fails, or the container belongs to something else.
@@ -483,7 +494,7 @@ async def compose_stop(
     runner = runner if runner is not None else AsyncioProcessRunner()
     project = _teardown_project(config, assets)
     if (await _own_container(project, runner)).exists:
-        await _compose(project, runner, CONTROL_TIMEOUT_S, "stop")
+        await _compose(project, runner, CONTROL_TIMEOUT_S, "stop", *services)
 
 
 async def compose_down(

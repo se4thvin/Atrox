@@ -18,9 +18,18 @@ run. So the verifier runs in a container of its own (:func:`run_isolated`):
   image directories, ``HOME``, ``LANG``, ``PYTHONNOUSERSITE=1`` and
   ``PYTHONDONTWRITEBYTECODE=1`` (plus the caller's few variables), and the script
   runs as ``/bin/bash /atrox-verify/verify.sh``, by absolute path;
-* **no network** unless the caller allows it (``--network none``);
+* **no network** unless the caller allows it (``--network none``); allowed in
+  allowlist mode, it joins the sandbox's internal network and goes through the
+  egress proxy like the agent does;
+* Python reads no bytecode from the workspace: ``PYTHONDONTWRITEBYTECODE=1`` and
+  ``PYTHONPYCACHEPREFIX`` pointing into the container's own ``/tmp``, so a forged
+  ``__pycache__/*.pyc`` beside a test is never loaded;
 * the same hardening as the sandbox (all capabilities dropped,
-  ``no-new-privileges``, process, memory and CPU limits), as uid 1000.
+  ``no-new-privileges``, process, memory and CPU limits), as uid 1000;
+* the image given by its **ID** (the caller resolves the tag), so a tag moved
+  meanwhile cannot change what runs;
+* labelled with the workspace, so a container a crash left behind is found and
+  removed before the next run (:func:`remove_leftovers`).
 
 What it still trusts: the image, and the workspace contents the script reads. The
 caller stops the agent's container before (so no agent process runs while the
@@ -46,7 +55,9 @@ __all__ = [
     "VERIFY_CONTAINER_PREFIX",
     "IsolatedRun",
     "argv_environment",
+    "image_id",
     "isolated_argv",
+    "remove_leftovers",
     "run_isolated",
 ]
 
@@ -71,8 +82,12 @@ _BASE_ENV: Final[Mapping[str, str]] = MappingProxyType(
         "LANG": "C.UTF-8",
         "PYTHONNOUSERSITE": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
+        # Bytecode is looked up (and written) only under this prefix, never in a
+        # `__pycache__` of the workspace.
+        "PYTHONPYCACHEPREFIX": "/tmp/atrox-pycache",
     }
 )
+_LABEL: Final[str] = "atrox.verifier"
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +105,10 @@ class IsolatedRun:
         memory_limit: Most memory (Docker size, e.g. ``8g``).
         cpus: Most CPU cores, if limited.
         tmp_size: Size of the ``/tmp`` tmpfs.
+        workspace_id: Labels the container, for :func:`remove_leftovers`.
+        network_name: With ``network``: the Docker network to join (the sandbox's
+            internal one in allowlist mode); ``None`` is the default bridge.
+        proxy: With ``network``: the HTTP proxy to set (allowlist mode).
         name: The container name (``atrox-verify-<random>`` by default).
     """
 
@@ -103,6 +122,9 @@ class IsolatedRun:
     memory_limit: str = "8g"
     cpus: float | None = None
     tmp_size: str = "2g"
+    workspace_id: str = ""
+    network_name: str | None = None
+    proxy: str | None = None
     name: str = field(default_factory=lambda: VERIFY_CONTAINER_PREFIX + secrets.token_hex(6))
 
 
@@ -115,9 +137,9 @@ def isolated_argv(run: IsolatedRun, *, docker: str = "docker") -> list[str]:
         "--name",
         run.name,
         "--label",
-        "atrox.verifier=1",
+        f"{_LABEL}={run.workspace_id or 'unknown'}",
         "--network",
-        "bridge" if run.network else "none",
+        (run.network_name or "bridge") if run.network else "none",
         "--read-only",
         "--cap-drop",
         "ALL",
@@ -147,6 +169,10 @@ def isolated_argv(run: IsolatedRun, *, docker: str = "docker") -> list[str]:
     if run.cpus is not None:
         argv[2:2] = ["--cpus", f"{run.cpus:g}"]
     environment = {**_BASE_ENV, **{k: v for k, v in run.env.items() if k not in _BASE_ENV}}
+    if run.network and run.proxy:
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            environment[key] = run.proxy
+        environment["NO_PROXY"] = environment["no_proxy"] = "localhost,127.0.0.1"
     return [
         *argv,
         run.image,
@@ -197,6 +223,42 @@ async def run_isolated(
         timed_out=timed_out,
         truncated=result.truncated,
     )
+
+
+async def remove_leftovers(
+    workspace_id: str, runner: ProcessRunner, *, docker: str = "docker"
+) -> tuple[str, ...]:
+    """Remove verifier containers of this workspace that a crash left behind.
+
+    Returns:
+        The ids removed.
+    """
+    try:
+        listed = await runner.run(
+            [docker, "ps", "-aq", "--filter", f"label={_LABEL}={workspace_id}"],
+            timeout_s=_REMOVE_TIMEOUT_S,
+        )
+    except SandboxError:
+        return ()
+    ids = tuple(line for line in listed.stdout.decode("utf-8", "replace").split() if line)
+    for container in ids:
+        await _remove(container, runner, docker)
+    return ids
+
+
+async def image_id(image: str, runner: ProcessRunner, *, docker: str = "docker") -> str:
+    """Return the ID of ``image`` (what the verifier then runs, whatever the tag does).
+
+    Raises:
+        SandboxError: If the image does not exist.
+    """
+    result = await runner.run(
+        [docker, "image", "inspect", "--format", "{{.Id}}", image], timeout_s=_REMOVE_TIMEOUT_S
+    )
+    found = result.stdout.decode("utf-8", "replace").strip()
+    if result.exit_code != 0 or result.timed_out or not found:
+        raise SandboxError(f"the sandbox image {image} does not exist (`atrox sandbox up`)")
+    return found.splitlines()[0]
 
 
 async def _remove(name: str, runner: ProcessRunner, docker: str) -> None:

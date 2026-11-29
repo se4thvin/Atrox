@@ -20,7 +20,7 @@ from atrox.goals import (
     WorkspaceContext,
     build_prompt,
 )
-from atrox.goals.errors import GoalFileError
+from atrox.goals.errors import GoalError, GoalFileError
 from atrox.goals.keeper import parse_ts
 from atrox.goals.pins import pin_files
 from atrox.goals.testing import FakeVerifier, ScriptedHealth, ScriptedSession
@@ -237,3 +237,27 @@ def test_pinned_files_are_checked_first_by_the_verifier(tmp_path: Path) -> None:
     for bad in ("../outside.py", "/etc/passwd", "tests/missing.py"):
         with pytest.raises(GoalFileError):
             pin_files(b"#!/bin/bash\n", tmp_path, [bad])
+
+
+async def test_extend_refuses_a_changed_pristine_copy(tmp_path: Path) -> None:
+    rig = await make_rig(tmp_path, max_sessions=1)
+    await drive(rig.clock, rig.supervisor(rig.runner(ScriptedSession())).run())
+    assert rig.state() is GoalState.FAILED
+    (rig.store.home(rig.goal_id) / "verify.sh").write_bytes(b"#!/bin/bash\nexit 0\n")
+    with pytest.raises(GoalError, match="approve the goal again"):
+        await rig.control.extend(rig.goal_id, sessions=2)
+    assert rig.state() is GoalState.FAILED
+
+
+async def test_the_error_back_off_never_waits_past_the_deadline(tmp_path: Path) -> None:
+    rig = await make_rig(tmp_path, wall_clock_s=60, no_progress_sessions=50)
+    broken = ScriptedSession(error="the engine crashed")
+    started = rig.clock.monotonic()
+    final = await drive(
+        rig.clock,
+        rig.supervisor(rig.runner(broken), error_backoff_s=1000.0, max_backoff_s=5000.0).run(),
+        step=1.0,
+    )
+    assert final is GoalState.FAILED
+    # Waits of 1000 s and more were asked for; none ran past the 60 s budget.
+    assert rig.clock.monotonic() - started < 120

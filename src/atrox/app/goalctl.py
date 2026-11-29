@@ -43,7 +43,7 @@ from typing import Any, Final
 
 from atrox.app.parts import Contribution, Extension, SessionParts
 from atrox.app.paths import AppPaths
-from atrox.app.sandboxctl import check_docker, image_exists
+from atrox.app.sandboxctl import check_docker
 from atrox.app.session import Session, Wiring, build_session
 from atrox.app.standard import standard_extensions
 from atrox.core import (
@@ -84,8 +84,14 @@ from atrox.safety import (
     TaintSource,
     workspace_id_for,
 )
-from atrox.sandbox import AsyncioProcessRunner, ExecBackend, HostBackend, compose_stop
-from atrox.sandbox.isolated import IsolatedRun, run_isolated
+from atrox.sandbox import (
+    AsyncioProcessRunner,
+    ExecBackend,
+    HostBackend,
+    compose_project,
+    compose_stop,
+)
+from atrox.sandbox.isolated import IsolatedRun, image_id, remove_leftovers, run_isolated
 
 __all__ = [
     "GOAL_RULE_ID",
@@ -127,6 +133,10 @@ _SKIPPED_AGENT_FILES: Final[frozenset[str]] = frozenset({"progress.md", "MEMORY.
 _MAX_FILES: Final[int] = 50_000
 _INTERRUPT_RETRY_S: Final[float] = 0.05
 _UNAVAILABLE: Final[str] = "provider_unavailable"
+_SANDBOX_SERVICE: Final[str] = "sandbox"
+_INTERNAL_NETWORK: Final[str] = "isolated"
+_PROXY: Final[str] = "http://egress-proxy:3128"
+"""The egress proxy on the sandbox's internal network (``sandbox/compose.egress.yaml``)."""
 _FAILED_ENDS: Final[frozenset[str]] = frozenset({"error", _UNAVAILABLE})
 
 
@@ -310,7 +320,9 @@ class IsolatedVerifier:
        (``atrox-verify-<id>``, removed afterwards): workspace bind-mounted, no
        ``~/.local`` volume, empty ``HOME`` and ``/tmp``, read-only root, clean
        environment, ``/bin/bash`` by absolute path, no network unless the goal
-       allows it, the goal's timeout (``atrox.sandbox.isolated``).
+       allows it (in allowlist mode then only through the egress proxy), the
+       image by its ID, the goal's timeout (``atrox.sandbox.isolated``). A
+       verifier container a crash left behind is removed first.
 
     The next work session starts the sandbox container again. With the host backend
     there is no isolation (the script runs on the host with a clean environment);
@@ -343,15 +355,19 @@ class IsolatedVerifier:
             host = HostBackend.from_config(sandbox, runner=runner, clock=self.clock)
             return await BackendVerifier(_Given(host), self.clock).verify(request)
         try:
-            if not await image_exists(sandbox, runner):
-                raise SandboxError(
-                    f"the sandbox image {sandbox.image} does not exist (`atrox sandbox up`)"
-                )
-            await compose_stop(sandbox, runner=runner)
+            workspace_id = workspace_id_for(self.workspace)
+            # A verifier container a crash left behind (only this workspace's).
+            await remove_leftovers(workspace_id, runner)
+            # The image by its ID: a tag moved meanwhile cannot change what runs.
+            image = await image_id(sandbox.image, runner)
+            # Every agent process ends; the egress proxy (allowlist mode) stays up.
+            await compose_stop(sandbox, runner=runner, services=(_SANDBOX_SERVICE,))
             script = request.scratch / "verify.sh"
             await asyncio.to_thread(atomic_write_bytes, script, request.script)
+            allowlist = sandbox.network == "allowlist"
+            project = compose_project(sandbox, require_workspace=False)
             run = IsolatedRun(
-                image=sandbox.image,
+                image=image,
                 workspace=self.workspace,
                 script=script,
                 timeout_s=request.timeout_s,
@@ -361,6 +377,9 @@ class IsolatedVerifier:
                 memory_limit=sandbox.memory_limit,
                 cpus=sandbox.cpus,
                 tmp_size=sandbox.tmp_size,
+                workspace_id=workspace_id,
+                network_name=f"{project.name}_{_INTERNAL_NETWORK}" if allowlist else None,
+                proxy=_PROXY if allowlist else None,
             )
             result = await run_isolated(run, runner)
         except (SandboxError, OSError) as exc:
