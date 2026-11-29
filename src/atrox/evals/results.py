@@ -3,13 +3,16 @@
 ``results.json`` is rewritten atomically after every task run, so an interrupted
 evaluation keeps what it has and ``atrox eval run --out`` with the same directory
 carries on with the runs that are missing.
+
+Schema version 2 names the status of an unjudged run ``infra_error`` (version 1
+called it ``error``; such files are still read).
 """
 
 import json
 from pathlib import Path
 from typing import Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from atrox.core.fsutil import atomic_write_text
 from atrox.evals.errors import EvalError
@@ -25,9 +28,10 @@ __all__ = [
 ]
 
 RESULTS_FILE: Final[str] = "results.json"
-SCHEMA_VERSION: Final[int] = 1
+SCHEMA_VERSION: Final[int] = 2
+_READABLE_VERSIONS: Final[frozenset[int]] = frozenset({1, 2})
 
-RunStatus = Literal["passed", "failed", "error"]
+RunStatus = Literal["passed", "failed", "infra_error"]
 
 
 class _Model(BaseModel):
@@ -42,16 +46,21 @@ class RunRecord(_Model):
         suite: The suite.
         task_id: The task id.
         repeat: Which repeat this is, starting at 1.
-        status: ``passed`` or ``failed`` by ``verify.sh``; ``error`` if the run
-            could not be judged (the session did not start, the sandbox broke).
-            Errors are not counted as attempts in the pass rate.
+        status: ``passed`` or ``failed`` by ``verify.sh``; ``infra_error`` if the
+            infrastructure, not the agent, kept the run from being judged: the
+            session did not start, the model server went away, the engine or the
+            runner raised, the sandbox broke while verifying. Infrastructure
+            errors are not attempts: they are left out of the pass rate, listed
+            separately and made again when the evaluation is resumed.
         end_reason: Why the agent's turn ended (``completed``, ``step_limit``,
             ``loop_guard`` ...); ``eval_timeout`` if the runner had to stop it.
         exit_status: The exit code ``atrox -p`` would have had: 0 completed,
             1 failed, 3 stopped at a limit, 130 interrupted.
         verify_exit_code: Exit status of ``verify.sh``; ``None`` if it did not run.
         verify_output: The end of what ``verify.sh`` printed.
-        error: What went wrong, for ``error`` records and failed turns.
+        verify_timed_out: Whether ``verify.sh`` was killed for running too long.
+        error: What went wrong, for ``infra_error`` records and failed turns.
+        leftover_workspace: The workspace directory, if it could not be removed.
         session_id: The session, which names its trace file.
         model: The model id the session requested.
         context_window: The context window the session worked with, in tokens
@@ -89,7 +98,9 @@ class RunRecord(_Model):
     exit_status: int | None = None
     verify_exit_code: int | None = None
     verify_output: str = ""
+    verify_timed_out: bool = False
     error: str | None = None
+    leftover_workspace: str | None = None
     session_id: str | None = None
     model: str | None = None
     context_window: int | None = None
@@ -116,6 +127,11 @@ class RunRecord(_Model):
     errors: int = Field(default=0, ge=0)
     tools: dict[str, int] = Field(default_factory=dict)
 
+    @field_validator("status", mode="before")
+    @classmethod
+    def _schema_1_status(cls, value: object) -> object:
+        return "infra_error" if value == "error" else value
+
     @property
     def passed(self) -> bool:
         """Whether ``verify.sh`` accepted the run."""
@@ -124,7 +140,7 @@ class RunRecord(_Model):
     @property
     def judged(self) -> bool:
         """Whether the run counts as an attempt (it passed or failed)."""
-        return self.status != "error"
+        return self.status != "infra_error"
 
 
 class EvalResults(_Model):
@@ -200,9 +216,9 @@ def load_results(path: Path) -> EvalResults:
     except (OSError, ValueError) as exc:
         raise EvalError(f"cannot read {file}: {exc}") from exc
     version = raw.get("schema_version") if isinstance(raw, dict) else None
-    if version != SCHEMA_VERSION:
+    if version not in _READABLE_VERSIONS:
         raise EvalError(f"{file}: not a results file of schema version {SCHEMA_VERSION}")
     try:
-        return EvalResults.model_validate(raw)
+        return EvalResults.model_validate({**raw, "schema_version": SCHEMA_VERSION})
     except ValidationError as exc:
         raise EvalError(f"{file}: {exc}") from exc

@@ -8,14 +8,15 @@ A task is a directory ``<root>/<suite>/<task-id>/`` holding:
     Run with ``bash`` in the sandbox after the agent has finished, with
     ``/workspace`` as the working directory. Exit status 0 means the task passed.
     It must be deterministic and must not need the network. The agent never sees
-    it: it is copied into the workspace (``.atrox-eval/verify.sh``) only once the
-    turn is over.
+    it: once the turn is over it is copied from the task directory into a new
+    directory outside the workspace whose name the agent could not know
+    (``$EVAL_DIR``, ``/tmp/atrox-eval-<random>``), and run from there.
 ``fixture/`` (optional)
     Copied into the fresh workspace before the agent starts.
 ``verify/`` (optional)
     Files only the verifier may see (pristine tests, expected output). Copied to
-    ``.atrox-eval/`` next to ``verify.sh`` when the turn is over, so the agent can
-    neither read nor edit them. ``verify.sh`` finds them through ``$EVAL_DIR``.
+    ``$EVAL_DIR`` next to ``verify.sh`` when the turn is over, so the agent can
+    neither read nor edit them.
     The runner adds ``$EVAL_DIR/run.json`` there: ``end_reason`` and ``tool_calls``
     (``name`` and parsed ``arguments`` of every call the agent made), for the few
     tasks that judge *how* the agent worked (it used ``todo``, it started a
@@ -43,7 +44,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from atrox.evals.errors import EvalError
 
 __all__ = [
-    "EVAL_DIR_NAME",
+    "EVAL_DIR_PREFIX",
     "EvalTask",
     "Expectation",
     "Replay",
@@ -54,8 +55,10 @@ __all__ = [
     "load_tasks",
 ]
 
-EVAL_DIR_NAME: Final[str] = ".atrox-eval"
-"""Directory in the workspace that receives ``verify.sh`` and ``verify/``."""
+EVAL_DIR_PREFIX: Final[str] = "/tmp/atrox-eval-"
+"""Start of the sandbox directory that receives ``verify.sh`` and ``verify/``; the
+runner appends a random token. It is outside the workspace and does not exist while
+the agent works."""
 
 _NAME: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _TASK_FILE: Final[str] = "task.md"
@@ -184,6 +187,20 @@ class EvalTask:
     def key(self) -> str:
         """The task's full name, ``<suite>/<task-id>``."""
         return f"{self.suite}/{self.task_id}"
+
+    def read_verify_script(self) -> str:
+        """Read ``verify.sh`` from the task directory again, with LF line endings.
+
+        The runner calls this after the agent's turn, so the verifier that runs is
+        the one in the task source at that moment, never a copy held since before.
+
+        Raises:
+            EvalError: If the file is missing, unreadable or empty.
+        """
+        script = _read(self.directory / _VERIFY_FILE).replace("\r\n", "\n")
+        if not script.strip():
+            raise EvalError(f"{self.key}: {_VERIFY_FILE} is empty")
+        return script
 
 
 def _read(path: Path) -> str:

@@ -4,7 +4,8 @@ The tables are GitHub-flavoured Markdown with padded columns, so the same text
 reads well in a terminal and can be pasted into a pull request.
 
 Pass rates count *judged* runs only (``passed`` or ``failed`` by ``verify.sh``);
-runs with status ``error`` are listed in their own column. Token, step and time
+runs with status ``infra_error`` are counted in their own column and listed below
+the table. Token, step and time
 figures are medians over the judged runs; the failure-path counters (tool errors,
 parse failures, repairs, loop-guard triggers, compactions, denials) are sums.
 """
@@ -14,9 +15,18 @@ from dataclasses import dataclass
 from typing import Final
 
 from atrox.evals.results import EvalResults, RunRecord
-from atrox.evals.stats import median, wilson_interval
+from atrox.evals.stats import (
+    ALPHA,
+    fisher_exact,
+    fisher_min_p,
+    median,
+    sign_test,
+    wilson_interval,
+)
 
 __all__ = [
+    "INSUFFICIENT",
+    "NO_DIFFERENCE",
     "OVERALL",
     "Summary",
     "SummaryRow",
@@ -26,6 +36,10 @@ __all__ = [
 ]
 
 OVERALL: Final[str] = "overall"
+INSUFFICIENT: Final[str] = "insufficient samples"
+"""Verdict of a comparison whose run counts could not show any difference."""
+NO_DIFFERENCE: Final[str] = "no significant difference"
+_SMALLEST_P: Final[float] = 0.001
 _MS_PER_SECOND: Final[int] = 1000
 _DASH: Final[str] = "-"
 
@@ -38,7 +52,7 @@ class SummaryRow:
         name: The task key, ``suite <name>`` or ``overall``.
         runs: Judged runs.
         passes: Runs that passed.
-        errors: Runs that could not be judged.
+        infra_errors: Runs the infrastructure kept from being judged; not attempts.
         rate: ``passes / runs``; ``None`` without judged runs.
         low: Lower end of the Wilson 95% interval of the pass rate.
         high: Upper end of it.
@@ -59,7 +73,7 @@ class SummaryRow:
     name: str
     runs: int
     passes: int
-    errors: int
+    infra_errors: int
     rate: float | None
     low: float
     high: float
@@ -101,7 +115,7 @@ def _row(name: str, records: Sequence[RunRecord]) -> SummaryRow:
         name=name,
         runs=len(judged),
         passes=passes,
-        errors=len(records) - len(judged),
+        infra_errors=len(records) - len(judged),
         rate=passes / len(judged) if judged else None,
         low=low,
         high=high,
@@ -192,7 +206,7 @@ _SUMMARY_HEADER: Final[tuple[str, ...]] = (
     "loop guard",
     "compact",
     "denied",
-    "errors",
+    "infra err",
 )
 
 
@@ -214,7 +228,7 @@ def _summary_cells(row: SummaryRow) -> list[str]:
         str(row.loop_guards),
         str(row.compactions),
         str(row.denials),
-        str(row.errors),
+        str(row.infra_errors),
     ]
 
 
@@ -240,21 +254,36 @@ def format_summary(results: EvalResults) -> str:
     One row per task, then one per suite and the overall row. ``pass`` is passes
     over judged runs, ``95% CI`` the Wilson interval of the pass rate; ``steps``,
     ``tok in``, ``tok out``, ``time s`` and ``ttft s`` are medians per run; the
-    remaining columns are sums.
+    remaining columns are sums, and ``infra err`` counts the runs that were not
+    attempts. Failed runs, infrastructure errors and workspaces that could not be
+    removed are listed below the table.
     """
     summary = summarize(results)
     rows = [_summary_cells(row) for row in (*summary.tasks, *summary.suites, summary.overall)]
-    failed = [
-        f"- {record.task} #{record.repeat}: {record.status}"
-        f" (turn: {record.end_reason or 'not run'}"
-        + (f"; {record.error}" if record.error else "")
-        + ")"
-        for record in sorted(results.runs, key=lambda r: (r.task, r.repeat))
-        if not record.passed
-    ]
+    ordered = sorted(results.runs, key=lambda r: (r.task, r.repeat))
+
+    def lines(status: str) -> list[str]:
+        return [
+            f"- {record.task} #{record.repeat} (turn: {record.end_reason or 'not run'}"
+            + (f"; {record.error}" if record.error else "")
+            + ")"
+            for record in ordered
+            if record.status == status
+        ]
+
     text = f"{_heading(results)}\n\n{_table(_SUMMARY_HEADER, rows)}\n"
+    failed, infra = lines("failed"), lines("infra_error")
     if failed:
-        text += "\nRuns that did not pass:\n" + "\n".join(failed) + "\n"
+        text += "\nFailed runs:\n" + "\n".join(failed) + "\n"
+    if infra:
+        text += (
+            "\nInfrastructure errors (not attempts: left out of the pass rates; "
+            "`eval run --resume` makes them again):\n" + "\n".join(infra) + "\n"
+        )
+    leftovers = [r.leftover_workspace for r in ordered if r.leftover_workspace]
+    if leftovers:
+        text += "\nWorkspaces that could not be removed:\n"
+        text += "\n".join(f"- {path}" for path in leftovers) + "\n"
     return text
 
 
@@ -262,59 +291,142 @@ def _delta(before: float | None, after: float | None, digits: int = 0) -> str:
     return f"{_number(before, digits)} -> {_number(after, digits)}"
 
 
-def _verdict(a: SummaryRow | None, b: SummaryRow | None) -> str:
-    """Say whether two pass rates differ beyond their confidence intervals."""
-    if a is None or b is None or not a.runs or not b.runs:
-        return "only in A" if b is None else "only in B" if a is None else _DASH
-    if b.low > a.high:
-        return "better"
-    if b.high < a.low:
-        return "worse"
-    return "within noise"
+def _direction(up: bool, down: bool, p_value: float, min_p: float) -> str:
+    """Return the verdict for a difference with this p-value."""
+    if min_p >= ALPHA:
+        return INSUFFICIENT
+    if p_value < ALPHA and (up or down):
+        return "better" if up else "worse"
+    return NO_DIFFERENCE
+
+
+def _p(value: float) -> str:
+    return "<0.001" if value < _SMALLEST_P else f"{value:.3f}"
+
+
+def _task_cells(a: SummaryRow | None, b: SummaryRow | None) -> list[str]:
+    """Return ``A pass``, ``B pass``, ``rate``, ``change``, ``p`` and ``verdict`` of a task."""
+    if a is None or b is None:
+        if b is not None:
+            shown = f"{b.passes}/{b.runs}"
+            return [_DASH, shown, f"- -> {_percent(b.rate)}", _DASH, _DASH, "only in B"]
+        shown = f"{a.passes}/{a.runs}" if a is not None else _DASH
+        rate = _percent(a.rate) if a is not None else _DASH
+        return [shown, _DASH, f"{rate} -> -", _DASH, _DASH, "only in A"]
+    cells = [
+        f"{a.passes}/{a.runs}",
+        f"{b.passes}/{b.runs}",
+        f"{_percent(a.rate)} -> {_percent(b.rate)}",
+    ]
+    if a.rate is None or b.rate is None:
+        return [*cells, _DASH, _DASH, INSUFFICIENT]
+    p_value = fisher_exact(a.passes, a.runs, b.passes, b.runs)
+    verdict = _direction(b.rate > a.rate, b.rate < a.rate, p_value, fisher_min_p(a.runs, b.runs))
+    return [*cells, f"{(b.rate - a.rate) * 100:+.0f} pt", _p(p_value), verdict]
+
+
+def _group_cells(pairs: Sequence[tuple[SummaryRow, SummaryRow]]) -> list[str]:
+    """Return the cells of a suite or overall row over the tasks both runs judged.
+
+    The pass counts are pooled over those tasks; the verdict is a paired sign test
+    over them (a task counts as up or down by its pass rate, ties are left out).
+    """
+    if not pairs:
+        return [_DASH, _DASH, "- -> -", _DASH, _DASH, INSUFFICIENT]
+    passes_a, runs_a = sum(a.passes for a, _ in pairs), sum(a.runs for a, _ in pairs)
+    passes_b, runs_b = sum(b.passes for _, b in pairs), sum(b.runs for _, b in pairs)
+    rate_a, rate_b = passes_a / runs_a, passes_b / runs_b
+    wins = sum(1 for a, b in pairs if (b.rate or 0.0) > (a.rate or 0.0))
+    losses = sum(1 for a, b in pairs if (b.rate or 0.0) < (a.rate or 0.0))
+    p_value = sign_test(wins, losses)
+    verdict = _direction(wins > losses, losses > wins, p_value, sign_test(len(pairs), 0))
+    return [
+        f"{passes_a}/{runs_a}",
+        f"{passes_b}/{runs_b}",
+        f"{_percent(rate_a)} -> {_percent(rate_b)}",
+        f"{(rate_b - rate_a) * 100:+.0f} pt",
+        _p(p_value),
+        verdict,
+    ]
+
+
+def _medians(a: SummaryRow | None, b: SummaryRow | None) -> list[str]:
+    return [
+        _delta(a.output_tokens if a else None, b.output_tokens if b else None),
+        _delta(a.seconds if a else None, b.seconds if b else None, 1),
+    ]
+
+
+def _setup_differences(a: EvalResults, b: EvalResults) -> list[str]:
+    """Return one line per setting in which the two runs differ."""
+    fields = (
+        ("model", a.model, b.model),
+        ("mode", a.mode, b.mode),
+        ("atrox version", a.atrox_version, b.atrox_version),
+        ("context window", a.context_window, b.context_window),
+        ("sandbox", a.sandbox, b.sandbox),
+    )
+    return [
+        f"- {name} differs: {first} (A), {second} (B)"
+        for name, first, second in fields
+        if first != second
+    ]
 
 
 def format_comparison(a: EvalResults, b: EvalResults, *, label_a: str, label_b: str) -> str:
     """Return a table comparing two evaluation runs, task by task, ending in a newline.
 
-    ``verdict`` is ``better`` or ``worse`` only when the Wilson 95% intervals of the
-    two pass rates do not overlap; anything else is ``within noise``.
+    Per task, ``p`` is the two-sided p-value of Fisher's exact test on the two pass
+    counts, and ``verdict`` is ``better`` or ``worse`` when it is below 0.05,
+    ``no significant difference`` when it is not, and ``insufficient samples``
+    when the run counts are so small that no outcome could have been significant
+    (3 runs against 3, for example: the most extreme result has p = 0.1).
+
+    The suite and overall rows cover only the tasks both runs judged, so the two
+    sides are the same set of tasks. Their pass counts are pooled over those
+    tasks and their verdict is a paired sign test over them: each task counts as
+    up or down by its pass rate. It needs at least six tasks to be able to reach
+    0.05. Tasks that only one run has are listed and left out.
+
+    Differences in model, mode, version, context window or sandbox between the two
+    runs are pointed out above the table.
     """
     first, second = summarize(a), summarize(b)
-    rows_a = {row.name: row for row in (*first.tasks, *first.suites, first.overall)}
-    rows_b = {row.name: row for row in (*second.tasks, *second.suites, second.overall)}
-    order = [
-        *sorted({r.name for r in first.tasks} | {r.name for r in second.tasks}),
-        *sorted({r.name for r in first.suites} | {r.name for r in second.suites}),
-        OVERALL,
+    tasks_a = {row.name: row for row in first.tasks}
+    tasks_b = {row.name: row for row in second.tasks}
+    names = sorted(tasks_a.keys() | tasks_b.keys())
+    common = [
+        name
+        for name in names
+        if name in tasks_a and name in tasks_b and tasks_a[name].runs and tasks_b[name].runs
     ]
-    rows: list[list[str]] = []
-    for name in order:
-        row_a, row_b = rows_a.get(name), rows_b.get(name)
-        rate_a = row_a.rate if row_a is not None else None
-        rate_b = row_b.rate if row_b is not None else None
-        change = (
-            f"{(rate_b - rate_a) * 100:+.0f} pt"
-            if rate_a is not None and rate_b is not None
-            else _DASH
+    rows: list[list[str]] = [
+        [
+            name,
+            *_task_cells(tasks_a.get(name), tasks_b.get(name)),
+            *_medians(tasks_a.get(name), tasks_b.get(name)),
+        ]
+        for name in names
+    ]
+    suites = sorted({name.split("/", 1)[0] for name in names})
+    groups = [
+        (f"suite {suite}", [name for name in common if name.split("/", 1)[0] == suite])
+        for suite in suites
+    ]
+    for label, members in (*groups, (OVERALL, common)):
+        pairs = [(tasks_a[name], tasks_b[name]) for name in members]
+        noun = "task" if len(members) == 1 else "tasks"
+        rows.append([f"{label} ({len(members)} common {noun})", *_group_cells(pairs), _DASH, _DASH])
+    header = ("task", "A pass", "B pass", "rate", "change", "p", "verdict", "tok out", "time s")
+    text = f"A: {label_a} ({_heading(a)})\nB: {label_b} ({_heading(b)})\n"
+    differences = _setup_differences(a, b)
+    if differences:
+        text += "\nThe two runs were not made the same way:\n" + "\n".join(differences) + "\n"
+    text += f"\n{_table(header, rows)}\n"
+    left_out = [name for name in names if name not in common]
+    if left_out:
+        text += (
+            f"\nLeft out of the suite and overall rows ({len(left_out)}, not judged in both "
+            f"runs): {', '.join(left_out)}\n"
         )
-        rows.append(
-            [
-                name,
-                f"{row_a.passes}/{row_a.runs}" if row_a is not None else _DASH,
-                f"{row_b.passes}/{row_b.runs}" if row_b is not None else _DASH,
-                f"{_percent(rate_a)} -> {_percent(rate_b)}",
-                change,
-                _verdict(row_a, row_b),
-                _delta(
-                    row_a.output_tokens if row_a is not None else None,
-                    row_b.output_tokens if row_b is not None else None,
-                ),
-                _delta(
-                    row_a.seconds if row_a is not None else None,
-                    row_b.seconds if row_b is not None else None,
-                    1,
-                ),
-            ]
-        )
-    header = ("task", "A pass", "B pass", "rate", "change", "verdict", "tok out", "time s")
-    return f"A: {label_a} ({_heading(a)})\nB: {label_b} ({_heading(b)})\n\n{_table(header, rows)}\n"
+    return text

@@ -124,6 +124,8 @@ class Invocation:
         tasks_dir: ``eval run --tasks-dir``: the directory holding the suites.
         work_dir: ``eval run --work-dir``: where temporary workspaces are created.
         replay: ``eval run --replay``: play the tasks' scripted solutions.
+        eval_resume: ``eval run --resume``: continue the evaluation in ``--out``.
+        no_fail: ``eval run --no-fail``: failed runs do not make the exit code 1.
         results: The results files of ``eval report`` (one) and ``eval compare`` (two).
     """
 
@@ -153,6 +155,8 @@ class Invocation:
     tasks_dir: Path | None = None
     work_dir: Path | None = None
     replay: bool = False
+    eval_resume: bool = False
+    no_fail: bool = False
     results: tuple[Path, ...] = ()
 
 
@@ -416,7 +420,8 @@ def _add_eval_commands(commands: Any) -> None:
         "run",
         help="run tasks and write results.json and a summary table",
         description="Run every chosen task --repeat times. Exit code 0 if every run "
-        "passed, 1 if any failed or could not be judged, 2 for a usage error.",
+        "passed; 1 if a run failed, ended in an infrastructure error or was not made; 2 "
+        "for a usage error.",
         allow_abbrev=False,
     )
     run.add_argument(
@@ -451,7 +456,20 @@ def _add_eval_commands(commands: Any) -> None:
         type=Path,
         default=None,
         help="directory for results.json, summary.md, sessions and traces (default: "
-        "<atrox home>/evals/<time>); an existing one is continued",
+        "<atrox home>/evals/<time>); one that holds results needs --resume",
+    )
+    run.add_argument(
+        "--resume",
+        dest="eval_resume",
+        action="store_true",
+        help="continue the evaluation in --out: judged runs are kept; missing runs and "
+        "infrastructure errors are made",
+    )
+    run.add_argument(
+        "--no-fail",
+        dest="no_fail",
+        action="store_true",
+        help="exit with 0 even if runs failed (infrastructure errors still give 1)",
     )
     run.add_argument(
         "--tasks-dir",
@@ -572,5 +590,7 @@ def parse(argv: Sequence[str] | None = None) -> Invocation:
         tasks_dir=values.get("tasks_dir"),
         work_dir=values.get("work_dir"),
         replay=bool(values.get("replay")),
+        eval_resume=bool(values.get("eval_resume")),
+        no_fail=bool(values.get("no_fail")),
         results=tuple(values.get("results") or ()),
     )

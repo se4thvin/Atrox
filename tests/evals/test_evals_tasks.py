@@ -18,6 +18,13 @@ def test_shipped_suites_have_the_agreed_sizes() -> None:
         "protocol": 10,
     }
     assert [task.key for task in tasks] == sorted(task.key for task in tasks)
+    assert by_suite["coding-small"] == [
+        "add-cli-flag",
+        "fix-failing-test",
+        "fix-from-stack-trace",
+        "implement-stockroom",  # replaced a task that restated a public problem
+        "refactor-shared-helper",
+    ]
 
 
 @pytest.mark.parametrize("task", load_tasks(TASKS_DIR), ids=lambda task: task.key)

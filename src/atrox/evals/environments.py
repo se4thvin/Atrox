@@ -11,10 +11,15 @@ it when the run's workspace is no longer needed. Two environments exist:
   Docker, no network: it exists so that CI exercises the whole runner on every pull
   request. The built-in tools really run; ``verify.sh`` cannot (there is no
   shell), so the replay's ``expect`` list decides the verdict in its place.
+
+The two command lines the runner sends to the sandbox for the verifier are built
+here (:func:`install_command`, :func:`verify_command`), so a fake sandbox can
+recognise them (:func:`is_verify_command`).
 """
 
 import contextlib
 import json
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Final, Protocol
@@ -23,20 +28,42 @@ from atrox.app import Session, Wiring, build_session, sandbox_down
 from atrox.app.testing import fake_wiring
 from atrox.core import AtroxConfig, SandboxError
 from atrox.evals.errors import EvalError
-from atrox.evals.tasks import EVAL_DIR_NAME, EvalTask, Expectation
+from atrox.evals.tasks import EVAL_DIR_PREFIX, EvalTask, Expectation
 from atrox.providers.fake import RawToolCall, ScriptStep, response
 from atrox.sandbox import WORKSPACE_ROOT, ExecResult
 from atrox.sandbox.fake import FakeCall, fake_result
 
 __all__ = [
-    "VERIFY_COMMAND",
     "EvalEnvironment",
     "ReplayEnvironment",
     "SandboxEnvironment",
+    "install_command",
+    "is_verify_command",
+    "verify_command",
 ]
 
-VERIFY_COMMAND: Final[str] = f"bash {EVAL_DIR_NAME}/verify.sh"
-"""The command line that runs a task's verifier, from the workspace root."""
+_VERIFY_COMMAND: Final[re.Pattern[str]] = re.compile(
+    rf"bash {re.escape(EVAL_DIR_PREFIX)}[0-9a-f]+/verify\.sh"
+)
+
+
+def install_command(eval_dir: str) -> str:
+    """Return the command that unpacks a tar archive from standard input into ``eval_dir``.
+
+    ``mkdir`` without ``-p``: a directory that already exists is a failure, so the
+    verifier never lands in a directory somebody else made.
+    """
+    return f"mkdir -m 700 {eval_dir} && tar -xf - -C {eval_dir}"
+
+
+def verify_command(eval_dir: str) -> str:
+    """Return the command line that runs the verifier installed in ``eval_dir``."""
+    return f"bash {eval_dir}/verify.sh"
+
+
+def is_verify_command(command: object) -> bool:
+    """Return whether ``command`` is a :func:`verify_command` line."""
+    return isinstance(command, str) and _VERIFY_COMMAND.fullmatch(command) is not None
 
 
 class EvalEnvironment(Protocol):
@@ -106,7 +133,7 @@ class _ReplayShell:
         self.files: Mapping[str, bytes] = {}
 
     def __call__(self, call: FakeCall) -> ExecResult:
-        if call.cmd != VERIFY_COMMAND:
+        if not is_verify_command(call.cmd):
             return fake_result()
         problems = [problem for item in self._expect if (problem := self._check(item))]
         if problems:

@@ -86,7 +86,7 @@ These come from research reports 02 and 06 and protect the llama.cpp prompt cach
 
 - `pytest` + `pytest-asyncio`. Unit tests never touch the network, Docker or a real model: use `providers.fake.ScriptedProvider`, `sandbox.fake.FakeBackend` and the fake `Clock`.
 - Integration tests are marked `@pytest.mark.docker` / `@pytest.mark.llm` and skipped unless enabled.
-- Evals live in `evals/tasks/<suite>/<task-id>/` (`task.md`, `verify.sh`, optional `fixture/`, `verify/`, `meta.toml`, `replay.json`; see `evals/README.md`) and run through `atrox eval run|report|compare`, implemented in `atrox.evals`. Their fixtures are data and are excluded from `ruff`. CI replays two protocol tasks with `ScriptedProvider` + `FakeBackend` (`atrox eval run --replay`) on every PR, so the runner itself stays tested without a model or Docker.
+- Evals live in `evals/tasks/<suite>/<task-id>/` (`task.md`, `verify.sh`, optional `fixture/`, `verify/`, `meta.toml`, `replay.json`; see `evals/README.md`) and run through `atrox eval run|report|compare`, implemented in `atrox.evals`. A run the infrastructure kept from being judged is an `infra_error`, never a failed attempt. Their fixtures are data and are excluded from `ruff`. CI replays two protocol tasks with `ScriptedProvider` + `FakeBackend` (`atrox eval run --replay`) on every PR, so the runner itself stays tested without a model or Docker.
 - New behaviour comes with tests; bug fixes come with a regression test.
 
 ## 9. Tooling (enforced in CI)

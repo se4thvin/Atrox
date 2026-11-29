@@ -17,10 +17,12 @@ below the front ends.
 """
 
 from atrox.evals.environments import (
-    VERIFY_COMMAND,
     EvalEnvironment,
     ReplayEnvironment,
     SandboxEnvironment,
+    install_command,
+    is_verify_command,
+    verify_command,
 )
 from atrox.evals.errors import EvalError
 from atrox.evals.report import Summary, SummaryRow, format_comparison, format_summary, summarize
@@ -34,9 +36,9 @@ from atrox.evals.results import (
     save_results,
 )
 from atrox.evals.runner import EvalRunner, RunStart, exit_status_for
-from atrox.evals.stats import median, wilson_interval
+from atrox.evals.stats import fisher_exact, median, sign_test, wilson_interval
 from atrox.evals.tasks import (
-    EVAL_DIR_NAME,
+    EVAL_DIR_PREFIX,
     EvalTask,
     Expectation,
     Replay,
@@ -48,10 +50,9 @@ from atrox.evals.tasks import (
 )
 
 __all__ = [
-    "EVAL_DIR_NAME",
+    "EVAL_DIR_PREFIX",
     "RESULTS_FILE",
     "SCHEMA_VERSION",
-    "VERIFY_COMMAND",
     "EvalEnvironment",
     "EvalError",
     "EvalResults",
@@ -69,14 +70,19 @@ __all__ = [
     "SummaryRow",
     "TaskMeta",
     "exit_status_for",
+    "fisher_exact",
     "format_comparison",
     "format_summary",
+    "install_command",
+    "is_verify_command",
     "load_results",
     "load_task",
     "load_tasks",
     "median",
     "results_path",
     "save_results",
+    "sign_test",
     "summarize",
+    "verify_command",
     "wilson_interval",
 ]

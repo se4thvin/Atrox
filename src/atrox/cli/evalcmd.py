@@ -9,12 +9,17 @@ directory (``--out``)::
     <out>/home/sessions/      the session files of the runs
     <out>/home/traces/        their event traces and metrics
 
-Progress goes to standard error, the summary table to standard output. Giving an
-``--out`` that already holds results continues that evaluation: runs that were
-judged are not made again.
+Progress goes to standard error, the summary table to standard output.
 
-Exit codes: ``0`` every run passed, ``1`` a run failed or could not be judged,
-``2`` usage or configuration error.
+``--resume`` continues the evaluation in ``--out``: runs that were judged (passed
+or failed) are kept, runs that are missing or ended in an infrastructure error are
+made. Without it, an ``--out`` that already holds results is refused, so two
+evaluations are never mixed by accident.
+
+Exit codes of ``eval run``: ``0`` every run passed; ``1`` a run failed, ended in an
+infrastructure error or was not made; ``2`` usage or configuration error. With
+``--no-fail`` failed runs do not count: the code is ``0`` as long as every run was
+judged.
 """
 
 import dataclasses
@@ -78,6 +83,8 @@ class _Progress:
         self.results = self.results.with_run(record)
         save_results(self.file, self.results)
         self.console.err(f"    {_describe(record)}")
+        if record.leftover_workspace is not None:
+            self.console.err(f"    could not remove the workspace {record.leftover_workspace}")
 
 
 async def eval_run(invocation: Invocation, runtime: Runtime, console: Console) -> int:
@@ -94,20 +101,25 @@ async def eval_run(invocation: Invocation, runtime: Runtime, console: Console) -
             suites=invocation.suites,
             names=invocation.task_names,
         )
+        environment: EvalEnvironment
+        if invocation.replay:
+            environment = ReplayEnvironment()
+            config = config.model_copy(
+                update={"provider": config.provider.model_copy(update={"model": _REPLAY_MODEL})}
+            )
+        else:
+            if config.sandbox.backend == "host" and (wiring is None or wiring.backend is None):
+                raise EvalError(
+                    "eval run needs the docker sandbox: on the host backend the agent and "
+                    "the verifiers would run on this machine, and nothing would be cleaned up"
+                )
+            environment = SandboxEnvironment(env=runtime.env, wiring=wiring)
         stamp = clock.now().strftime("%Y%m%dT%H%M%SZ")
         out = cwd / (invocation.out or AppPaths.from_config(config).home / "evals" / stamp)
-        results = _open_results(out / RESULTS_FILE, console)
+        results = _open_results(out / RESULTS_FILE, invocation, config, environment, console)
     except (ConfigError, EvalError) as exc:
         console.error(str(exc))
         return _USAGE
-    environment: EvalEnvironment
-    if invocation.replay:
-        environment = ReplayEnvironment()
-        config = config.model_copy(
-            update={"provider": config.provider.model_copy(update={"model": _REPLAY_MODEL})}
-        )
-    else:
-        environment = SandboxEnvironment(env=runtime.env, wiring=wiring)
     # Sessions and traces of the runs stay with the results, not in the user's home.
     config = config.model_copy(
         update={"paths": config.paths.model_copy(update={"home": out / "home"})}
@@ -130,12 +142,34 @@ async def eval_run(invocation: Invocation, runtime: Runtime, console: Console) -
         summary = format_summary(final)
         atomic_write_text(out / SUMMARY_FILE, summary)
     except (AtroxError, OSError) as exc:
-        console.error(str(exc))
+        console.error(f"the evaluation stopped: {type(exc).__name__}: {exc}")
         return _NOT_ALL_PASSED
     console.out(summary)
+    return _exit_code(invocation, tasks, final, console)
+
+
+def _exit_code(
+    invocation: Invocation, tasks: tuple[EvalTask, ...], final: EvalResults, console: Console
+) -> int:
+    """Return the exit code for the finished results (see the module docstring)."""
     wanted = {(task.key, number) for task in tasks for number in range(1, invocation.repeat + 1)}
-    passed = {(run.task, run.repeat) for run in final.runs if run.passed}
-    return _OK if wanted <= passed else _NOT_ALL_PASSED
+    by_run = {(run.task, run.repeat): run for run in final.runs}
+    missing = len(wanted - by_run.keys())
+    infra = sum(1 for key in wanted & by_run.keys() if not by_run[key].judged)
+    failed = sum(1 for key in wanted & by_run.keys() if by_run[key].status == "failed")
+    if missing:
+        console.err(
+            f"atrox: {missing} runs were not made: the evaluation stopped after repeated "
+            "infrastructure errors (check the model server and Docker, then use --resume)"
+        )
+    if infra:
+        console.err(
+            f"atrox: {infra} runs ended in an infrastructure error and are not counted; "
+            "--resume makes them again"
+        )
+    if missing or infra:
+        return _NOT_ALL_PASSED
+    return _OK if invocation.no_fail or not failed else _NOT_ALL_PASSED
 
 
 async def _run(  # noqa: PLR0913, PLR0917 - private; everything eval_run prepared
@@ -156,6 +190,7 @@ async def _run(  # noqa: PLR0913, PLR0917 - private; everything eval_run prepare
         tasks,
         repeat=invocation.repeat,
         parallel=invocation.parallel,
+        # Infrastructure errors are not in here: they are made again.
         skip={(run.task, run.repeat) for run in results.runs if run.judged},
         on_start=progress.started,
         on_record=progress.finished,
@@ -165,19 +200,53 @@ async def _run(  # noqa: PLR0913, PLR0917 - private; everything eval_run prepare
     return final
 
 
-def _open_results(results_file: Path, console: Console) -> EvalResults | None:
-    """Return the results already in the output directory, if there are any."""
+def _open_results(
+    results_file: Path,
+    invocation: Invocation,
+    config: AtroxConfig,
+    environment: EvalEnvironment,
+    console: Console,
+) -> EvalResults | None:
+    """Return the results to continue, or ``None`` for a new evaluation.
+
+    Raises:
+        EvalError: If ``--resume`` has nothing to resume, the directory holds
+            results but ``--resume`` was not given, or the stored evaluation was
+            made in another mode or with another model.
+    """
     if not results_file.is_file():
+        if invocation.eval_resume:
+            raise EvalError(f"nothing to resume: no results file at {results_file}")
         return None
+    if not invocation.eval_resume:
+        raise EvalError(
+            f"{results_file} already holds results; continue that evaluation with --resume "
+            "or choose another --out"
+        )
     results = load_results(results_file)
-    console.err(f"atrox: continuing {results_file} ({len(results.runs)} runs recorded)")
+    if results.mode != environment.name:
+        raise EvalError(
+            f"{results_file} was made in {results.mode} mode; it cannot be resumed in "
+            f"{environment.name} mode"
+        )
+    model = config.provider.model
+    if model is not None and results.model is not None and model != results.model:
+        raise EvalError(
+            f"{results_file} was made with the model {results.model}; it cannot be resumed "
+            f"with {model}"
+        )
+    again = sum(1 for run in results.runs if not run.judged)
+    console.err(
+        f"atrox: resuming {results_file}: {len(results.runs) - again} runs kept, "
+        f"{again} infrastructure errors to be made again"
+    )
     return results
 
 
 def _describe(record: RunRecord) -> str:
     """Return the one-line outcome of a run for the progress output."""
     if not record.judged:
-        return f"ERROR: {record.error}"
+        return f"INFRA ERROR (not counted; turn {record.end_reason}): {record.error}"
     facts = [
         f"turn {record.end_reason}",
         f"{record.duration_s:.0f}s",
