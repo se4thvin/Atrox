@@ -21,6 +21,7 @@ from typing import Any, Final, Protocol, runtime_checkable
 
 from atrox.core.clock import Clock
 from atrox.core.errors import AtroxError, SandboxError
+from atrox.core.ids import ToolCallId
 from atrox.core.messages import ToolResult, ToolSpec
 from atrox.providers.schema import validate_arguments
 from atrox.sandbox.backend import WORKSPACE_ROOT, ExecBackend
@@ -164,6 +165,9 @@ class ToolContext:
             are relative to it, or absolute under it.
         edit_failures: Per-file count of consecutive failed edits.
         path_locks: Per-file locks that serialise ``edit``/``write``/``todo``.
+        tool_call_id: Id of the call being run. The session's context has
+            ``None``; the engine hands each call a copy with its id, so a tool
+            that reports about its own work (``explore``) can name the call.
     """
 
     backend: ExecBackend
@@ -172,6 +176,7 @@ class ToolContext:
     workspace_root: PurePosixPath = WORKSPACE_ROOT
     edit_failures: EditFailures = field(default_factory=EditFailures)
     path_locks: PathLocks = field(default_factory=PathLocks)
+    tool_call_id: ToolCallId | None = None
 
 
 @runtime_checkable

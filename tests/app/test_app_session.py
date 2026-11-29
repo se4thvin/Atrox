@@ -357,7 +357,7 @@ async def test_an_extension_adds_tools_and_is_closed_with_the_session(tmp_path: 
     assert seen[0].provider is fakes.provider
     assert seen[0].backend is fakes.sandbox.backend
     assert seen[0].session_id == session.session_id
-    assert [spec.name for spec in fakes.provider.calls[0].tools][-2:] == ["todo", "echo"]
+    assert [spec.name for spec in fakes.provider.calls[0].tools][-3:] == ["todo", "explore", "echo"]
 
 
 async def test_conflicting_extensions_fail_the_start_and_release_everything(

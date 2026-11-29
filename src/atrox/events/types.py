@@ -103,6 +103,9 @@ __all__ = [
     "StateChanged",
     "SteeringDelivered",
     "SteeringQueued",
+    "SubagentEnded",
+    "SubagentEvent",
+    "SubagentStarted",
     "ToolCallApproved",
     "ToolCallAwaitingApproval",
     "ToolCallCompleted",
@@ -1119,6 +1122,87 @@ class HookBlocked(Event):
     tool_call_id: ToolCallId | None = None
 
 
+# --- subagents ----------------------------------------------------------------------
+
+
+class SubagentStarted(Event):
+    """A subagent began work for a tool call of this session (``explore``).
+
+    The subagent is a session of its own (``child_session_id``) with a fresh
+    context. Its events reach this session's stream as ``subagent.event``; its
+    ``session.started`` names this session as ``parent_session_id``.
+
+    Attributes:
+        type: ``"subagent.started"``.
+        tool_call_id: The call of this session the subagent works for.
+        child_session_id: The subagent's session.
+        agent: Which subagent: ``"explore"`` (open vocabulary).
+        task: What it was asked to do; bounded.
+    """
+
+    type: Literal["subagent.started"] = "subagent.started"
+    tool_call_id: ToolCallId | None = None
+    child_session_id: SessionId
+    agent: str
+    task: str
+
+
+class SubagentEvent(Event):
+    """An event of a running subagent, passed on so front ends can show it nested.
+
+    Stream deltas and ``state.changed`` events of the subagent are not passed on:
+    its ``model.response_complete`` and ``tool.completed`` events carry the same
+    content.
+
+    Attributes:
+        type: ``"subagent.event"``.
+        tool_call_id: The call of this session the subagent works for.
+        child_session_id: The subagent's session.
+        envelope: The subagent's event as one wire object: its own ``type``,
+            ``session_id`` (the subagent's), ``seq`` (the subagent's own
+            numbering), ``ts`` and fields. Decode it with ``atrox.events.decode``.
+    """
+
+    type: Literal["subagent.event"] = "subagent.event"
+    tool_call_id: ToolCallId | None = None
+    child_session_id: SessionId
+    envelope: dict[str, Any]
+
+
+class SubagentEnded(Event):
+    """A subagent finished; its report is about to become the tool call's result.
+
+    Attributes:
+        type: ``"subagent.ended"``.
+        tool_call_id: The call of this session the subagent worked for.
+        child_session_id: The subagent's session.
+        agent: As in ``subagent.started``.
+        reason: How its work ended: a ``turn.ended`` reason of the subagent
+            (``completed``, ``step_limit``, ``token_limit``, ``time_limit`` ...) or
+            ``interrupted`` when the call was cancelled.
+        steps: Model requests it made.
+        tool_calls: Tool calls it ran.
+        input_tokens: Prompt tokens it used, summed over its requests.
+        output_tokens: Output tokens it used, summed over its requests.
+        report_tokens: Estimated size of the report handed back; 0 if none.
+        truncated: Whether the harness cut the report to its size limit.
+        duration_ms: How long it worked.
+    """
+
+    type: Literal["subagent.ended"] = "subagent.ended"
+    tool_call_id: ToolCallId | None = None
+    child_session_id: SessionId
+    agent: str
+    reason: str
+    steps: StrictInt = Field(default=0, ge=0)
+    tool_calls: StrictInt = Field(default=0, ge=0)
+    input_tokens: StrictInt = Field(default=0, ge=0)
+    output_tokens: StrictInt = Field(default=0, ge=0)
+    report_tokens: StrictInt = Field(default=0, ge=0)
+    truncated: StrictBool = False
+    duration_ms: StrictInt = Field(default=0, ge=0)
+
+
 class WarningEvent(Event):
     """Something unexpected happened that the harness handled.
 
@@ -1225,6 +1309,9 @@ KnownEvent: TypeAlias = Annotated[
     | HookStarted
     | HookCompleted
     | HookBlocked
+    | SubagentStarted
+    | SubagentEvent
+    | SubagentEnded
     | WarningEvent
     | ErrorEvent
     | TraceTruncated,

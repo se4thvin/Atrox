@@ -107,6 +107,7 @@ __all__ = [
     "CliConfig",
     "ContextConfig",
     "EngineConfig",
+    "ExploreConfig",
     "GuardrailsConfig",
     "IgnoredSetting",
     "LoadedConfig",
@@ -483,6 +484,40 @@ class EngineConfig(_Section):
         return self
 
 
+class ExploreConfig(_Section):
+    """The read-only ``explore`` subagent (``atrox.engine.explore``).
+
+    The main agent hands it a question; it answers from a fresh context with the
+    read-only tools and returns a short report, so the files it reads never reach
+    the main agent's context.
+
+    Attributes:
+        enabled: Whether new sessions get the ``explore`` tool. Turning it off
+            changes the tool list, so it applies to new sessions only.
+        max_steps: Most model requests of one exploration (the model may ask for
+            fewer with the tool's ``max_steps`` argument, never for more).
+        max_tokens: Most tokens (prompt plus output, summed over the requests)
+            one exploration may use.
+        max_seconds: Longest wall-clock time of one exploration, before the
+            helper is told to write its report. Keep it below
+            ``engine.tool_timeout_s``, which ends the call outright.
+        report_max_tokens: Longest report handed back to the main agent; a longer
+            one is cut by the harness.
+        concurrency: Explorations that may run at the same time when the main
+            agent asks for several at once. 1 (the default) runs them one after
+            another, which a single-slot local model server needs.
+        agents_md: Whether the helper's prompt includes the project's AGENTS.md.
+    """
+
+    enabled: bool = True
+    max_steps: int = Field(default=12, gt=1, le=100)
+    max_tokens: int = Field(default=400_000, gt=0)
+    max_seconds: float = Field(default=420.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    report_max_tokens: int = Field(default=1_000, ge=200, le=8_000)
+    concurrency: int = Field(default=1, ge=1, le=16)
+    agents_md: bool = False
+
+
 class ToolsConfig(_Section):
     """Bounds the built-in tools apply (``atrox.tools.ToolLimits``).
 
@@ -800,6 +835,7 @@ class AtroxConfig(_Section):
         sandbox: Execution sandbox settings.
         context: Context budget settings.
         engine: Agent loop limits.
+        explore: The read-only ``explore`` subagent.
         tools: Limits of the built-in tools.
         mcp: Time limits of MCP server connections.
         tool_search: Which extension tools are deferred behind ``tool_search``.
@@ -817,6 +853,7 @@ class AtroxConfig(_Section):
     sandbox: SandboxConfig = SandboxConfig()
     context: ContextConfig = ContextConfig()
     engine: EngineConfig = EngineConfig()
+    explore: ExploreConfig = ExploreConfig()
     tools: ToolsConfig = ToolsConfig()
     mcp: McpConfig = McpConfig()
     tool_search: ToolSearchConfig = ToolSearchConfig()

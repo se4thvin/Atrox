@@ -534,8 +534,8 @@ class Policy:
         self, subject: Subject, mode: PermissionMode
     ) -> PolicyDecision:
         action = subject.action
-        if action.read_only:
-            return PolicyDecision(Effect.ALLOW, "default.read-only", "read-only tool")
+        # A shell command is decided as one even when its tool says it only reads
+        # (the explore helper's `bash`): on the host it asks.
         if subject.shell is not None:
             if self._sandboxed:
                 return PolicyDecision(
@@ -544,6 +544,8 @@ class Policy:
             return PolicyDecision(
                 Effect.ASK, "default.shell-on-host", "shell command on the host (no container)"
             )
+        if action.read_only:
+            return PolicyDecision(Effect.ALLOW, "default.read-only", "read-only tool")
         if action.tool in self._harness_tools:
             return PolicyDecision(Effect.ALLOW, "default.harness-state", "harness bookkeeping")
         if not action.outward_facing and action.paths:

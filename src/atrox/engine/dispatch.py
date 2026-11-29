@@ -57,7 +57,8 @@ approval is requested, ``Notification`` runs alongside the wait.
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from contextlib import AbstractAsyncContextManager, nullcontext
+from dataclasses import dataclass, replace
 from typing import Any, Final, Protocol, runtime_checkable
 
 from atrox.context import PINNED_METADATA_KEY, OutputPipeline
@@ -110,6 +111,7 @@ __all__ = [
     "CallOutcome",
     "CallRouter",
     "RoutedCall",
+    "SlottedTool",
     "ToolDispatcher",
 ]
 
@@ -170,6 +172,20 @@ class RoutedCall(Protocol):
         Asked after the approval verdict, immediately before the tool runs: the
         tool may have been removed, disabled or redefined since it was routed.
         """
+        ...
+
+
+@runtime_checkable
+class SlottedTool(Protocol):
+    """A tool that runs only when one of a limited number of slots is free (``explore``).
+
+    The dispatcher waits for the slot *before* the call's time limit
+    (``EngineConfig.tool_timeout_s``) starts, so time spent waiting for another
+    call of the same tool does not count against this one.
+    """
+
+    def slot(self) -> AbstractAsyncContextManager[object]:
+        """Return the context to hold while the call runs."""
         ...
 
 
@@ -736,10 +752,14 @@ class ToolDispatcher:
         )
         started = self._clock.monotonic()
         timeout_s = self._config.tool_timeout_s
+        slot = tool.slot() if isinstance(tool, SlottedTool) else nullcontext()
         try:
-            raw = await run_with_deadline(
-                self._clock, tool.run(record.arguments, self._context), timeout_s
-            )
+            async with slot:
+                raw = await run_with_deadline(
+                    self._clock,
+                    tool.run(record.arguments, replace(self._context, tool_call_id=call.id)),
+                    timeout_s,
+                )
         except DeadlineExceeded:
             raw = ToolResult.error(
                 f"[{name} did not finish within {timeout_s:g} s and was stopped]",

@@ -177,6 +177,7 @@ from atrox.core import (
     ProviderUnavailable,
     SandboxConfig,
     SandboxError,
+    SessionError,
     SessionId,
     StateMachine,
     SystemClock,
@@ -184,6 +185,7 @@ from atrox.core import (
 )
 from atrox.engine import (
     DEFAULT_SYSTEM_PROMPT,
+    EXPLORE_TOOL_NAME,
     LOOP_MACHINE_NAME,
     Agent,
     AgentDeps,
@@ -194,6 +196,8 @@ from atrox.engine import (
     CompactionResult,
     Compactor,
     ContextHooks,
+    ExploreDeps,
+    ExploreTool,
     HistorySizer,
     Hooks,
     LoopState,
@@ -235,7 +239,17 @@ from atrox.sandbox import (
     HostBackend,
     ProcessRunner,
 )
-from atrox.tools import Tool, ToolContext, ToolLimits, ToolRegistry, default_registry
+from atrox.tools import (
+    BashTool,
+    GlobTool,
+    GrepTool,
+    ReadTool,
+    Tool,
+    ToolContext,
+    ToolLimits,
+    ToolRegistry,
+    default_registry,
+)
 from atrox.tracing import Tracer, read_trace
 
 __all__ = [
@@ -1030,7 +1044,7 @@ class Session:
         log: SessionLog | None = None
         first_seq = 1
         if self._resume is not None:
-            stored, log = store.resume(self._resume)
+            stored, log = _resume_stored(store, self._resume)
             stack.callback(log.close)
             first_seq = resume_seq(stored.next_seq, self.paths.traces / f"{self._resume}.jsonl")
             self._note_resumed(stored, model)
@@ -1061,7 +1075,11 @@ class Session:
             witness=manifest,
         )
         registry: ToolRegistry = default_registry()
-        loading = self._load_extensions(stack, parts, registry.names)
+        loading = self._load_extensions(
+            stack,
+            parts,
+            (*registry.names, EXPLORE_TOOL_NAME) if config.explore.enabled else registry.names,
+        )
         if isinstance(backend, DockerBackend):
             backend.subscribe(bus.state_observer("sandbox"))
             slots = await _alongside(
@@ -1070,8 +1088,7 @@ class Session:
         else:
             slots = await loading
 
-        # 6. Context manager, tools, pipeline, prompt prefix, session file, agent.
-        registry = _session_registry(registry, slots.tools, stored)
+        # 6. Context manager, pipeline, gate, tools, prompt prefix, session file, agent.
         compaction = _compaction(
             stack, slots, lambda: ContextManager(provider, bus, clock, context)
         )
@@ -1093,6 +1110,42 @@ class Session:
             taint=taint,
         )
         approval = _wrapped(approval, slots.wrappers)
+        registry = _session_registry(
+            self._with_explore(
+                registry,
+                ExploreDeps(
+                    provider=provider,
+                    bus=bus,
+                    clock=clock,
+                    ids=self._ids,
+                    pipeline=OutputPipeline(context, sink),
+                    tools=(),
+                    parent_session_id=session_id,
+                    model=model,
+                    settings=config.explore,
+                    engine=config.engine,
+                    context=context,
+                    profile=profile,
+                    approval=approval,
+                    store=store,
+                    workspace=str(workspace),
+                    agents_md=slots.agents_md,
+                    taint=taint,
+                    # Without a container the helper gets no shell at all.
+                    shell=not isinstance(backend, HostBackend),
+                    hooks=slots.hooks,
+                    hook_recorder=(
+                        AuditHookRecorder(
+                            audit_log(config, workspace=workspace, clock=clock), session_id
+                        )
+                        if slots.hooks is not None
+                        else None
+                    ),
+                ),
+            ),
+            slots.tools,
+            stored,
+        )
         deps = AgentDeps(
             provider=provider,
             registry=registry,
@@ -1191,6 +1244,28 @@ class Session:
             tool_approvals=slots.tool_approvals,
             reload_hooks=slots.reload_hooks,
         )
+
+    @staticmethod
+    def _with_explore(registry: ToolRegistry, base: ExploreDeps) -> ToolRegistry:
+        """Add the ``explore`` tool to the built-in tools, unless it is switched off.
+
+        ``base`` holds the session's parts; the helper gets new instances of the
+        read-only built-ins and ``bash`` (which it restricts), and a context
+        manager of its own for each run.
+        """
+        if not base.settings.enabled:
+            return registry
+        provider, clock, context = base.provider, base.clock, base.context
+        explore = ExploreTool(
+            dataclasses.replace(
+                base,
+                tools=(ReadTool(), GrepTool(), GlobTool(), BashTool()),
+                context_hooks=lambda child_bus: ContextHooks(
+                    ContextManager(provider, child_bus, clock, context)
+                ),
+            )
+        )
+        return registry.extended((explore,))
 
     def _approval(  # noqa: PLR0913, PLR0917 - the parts of the gate
         self,
@@ -1758,6 +1833,24 @@ async def _alongside(first: Coroutine[Any, Any, None], second: Coroutine[Any, An
             if error is not None:
                 raise error
     return two.result()
+
+
+def _resume_stored(store: SessionStore, session_id: SessionId) -> tuple[StoredSession, SessionLog]:
+    """Open a stored session to continue it; a subagent's session is refused.
+
+    A subagent's session only exists inside its parent's tool call.
+
+    Raises:
+        SessionError: If the session does not exist, is damaged or open elsewhere,
+            or is a subagent's.
+    """
+    header = store.header(session_id)
+    if header.parent_relation == "subagent":
+        raise SessionError(
+            f"{session_id} is the session of a subagent of {header.parent_session_id}; "
+            "it cannot be resumed on its own (resume its parent instead)"
+        )
+    return store.resume(session_id)
 
 
 def _session_registry(

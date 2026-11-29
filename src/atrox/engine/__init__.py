@@ -16,6 +16,7 @@ The agent loop, tool dispatch, loop guards and the session store.
 * ``taint``: the ``SessionTaint`` hook the taint tracker of ``atrox.safety`` plugs into.
 * ``hooks``: lifecycle hooks (``atrox.extensions.hooks``) at the engine's event points.
 * ``loop``: :class:`Agent`, which ties them together.
+* ``explore``: the read-only ``explore`` subagent, a tool that runs a child :class:`Agent`.
 
 The names below are the public API of the layer; import them from ``atrox.engine``.
 """
@@ -44,7 +45,22 @@ from atrox.engine.dispatch import (
     CallOutcome,
     CallRouter,
     RoutedCall,
+    SlottedTool,
     ToolDispatcher,
+)
+from atrox.engine.explore import (
+    EXPLORE_MACHINE_NAME,
+    EXPLORE_SYSTEM_PROMPT,
+    EXPLORE_TOOL_NAME,
+    EXPLORE_TRANSITIONS,
+    ExploreDeps,
+    ExploreGate,
+    ExploreState,
+    ExploreTool,
+    ReadOnlyBash,
+    TaintRelay,
+    cap_report,
+    new_explore_machine,
 )
 from atrox.engine.guard import (
     DEFAULT_CHECK_TOOLS,
@@ -75,7 +91,14 @@ from atrox.engine.hooks import (
     StopDecision,
     permission_mode_name,
 )
-from atrox.engine.loop import Agent, AgentDeps, QueuedMessage, TurnEndReason, TurnResult
+from atrox.engine.loop import (
+    Agent,
+    AgentDeps,
+    QueuedMessage,
+    TurnEndReason,
+    TurnLimits,
+    TurnResult,
+)
 from atrox.engine.memory import HandoffReason, ModelAsker, SessionMemory, where_note
 from atrox.engine.policy import PolicyApprovalGate
 from atrox.engine.prompt import (
@@ -113,6 +136,10 @@ __all__ = [
     "DEFAULT_INSPECT_TOOLS",
     "DEFAULT_SYSTEM_PROMPT",
     "DEFAULT_VERBATIM_TOOLS",
+    "EXPLORE_MACHINE_NAME",
+    "EXPLORE_SYSTEM_PROMPT",
+    "EXPLORE_TOOL_NAME",
+    "EXPLORE_TRANSITIONS",
     "LOOP_MACHINE_NAME",
     "LOOP_TRANSITIONS",
     "LOST_RESULT_TEXT",
@@ -137,6 +164,10 @@ __all__ = [
     "Compactor",
     "ContextHooks",
     "EmptySlot",
+    "ExploreDeps",
+    "ExploreGate",
+    "ExploreState",
+    "ExploreTool",
     "GuardAction",
     "GuardFinding",
     "HandoffReason",
@@ -156,6 +187,7 @@ __all__ = [
     "PromptPrefix",
     "PromptSlot",
     "QueuedMessage",
+    "ReadOnlyBash",
     "RepetitionDetector",
     "RoutedCall",
     "SessionHeader",
@@ -163,19 +195,24 @@ __all__ = [
     "SessionMemory",
     "SessionStore",
     "SessionTaint",
+    "SlottedTool",
     "StaticSlot",
     "StopDecision",
     "StoredSession",
     "TaintRecord",
+    "TaintRelay",
     "ToolCallState",
     "ToolDispatcher",
     "TurnEndReason",
+    "TurnLimits",
     "TurnRecord",
     "TurnResult",
     "VerifyTracker",
     "build_prefix",
     "call_signature",
+    "cap_report",
     "missing_tool_results",
+    "new_explore_machine",
     "new_loop_machine",
     "new_tool_call_machine",
     "open_tool_calls",

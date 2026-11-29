@@ -22,6 +22,9 @@ output of                              taints?
                                        ``gh``, ``ssh`` ...) or cannot be read with
                                        confidence (:func:`~atrox.safety.commands.
                                        network_fetch`)
+``explore``                            not by itself: each call the helper ran
+                                       is observed as if the session had made
+                                       it (``atrox.engine.explore``)
 an MCP tool (``mcp__<server>__<tool>``) yes, unless the user marks it trusted
 web and fetch tools, and any tool the  yes, unless the user marks it trusted
 harness does not know
@@ -98,6 +101,9 @@ DEFAULT_TRUSTED_TOOLS: Final[frozenset[str]] = frozenset(
         "memory_search",
         "tool_search",
         "skill",
+        # The explore helper's report: the calls the helper ran are observed one by
+        # one through `atrox.engine.explore.TaintRelay`, so its own result is not.
+        "explore",
     }
 )
 """Built-in tools whose output is the workspace or the harness's own state.

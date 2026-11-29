@@ -114,6 +114,9 @@ So a consumer may see **gaps in `seq`** (deltas merged or dropped for it) but ne
 | [`hook.started`](#hookstarted) | lifecycle | A lifecycle hook command was started. |
 | [`hook.completed`](#hookcompleted) | lifecycle | A lifecycle hook command finished, failed or was stopped. |
 | [`hook.blocked`](#hookblocked) | lifecycle | Hooks denied, held back or stopped something. |
+| [`subagent.started`](#subagentstarted) | lifecycle | A subagent began work for a tool call of this session. |
+| [`subagent.event`](#subagentevent) | lifecycle | An event of a running subagent, passed on to show it nested. |
+| [`subagent.ended`](#subagentended) | lifecycle | A subagent finished; its report becomes the tool call's result. |
 | [`warning`](#warning) | lifecycle | Something unexpected happened that the harness handled. |
 | [`error`](#error) | lifecycle | An operation failed. |
 | [`trace.truncated`](#tracetruncated) | lifecycle | A trace file reached its size cap. |
@@ -725,6 +728,65 @@ The hooks of one event decided something that changes what the harness does.
 {"decision":"deny","hook_event":"PreToolUse","hook_ids":["user:PreToolUse[0][0]"],"protocol_version":1,"reason":"pushing is not allowed from this machine","seq":41,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:10.000000Z","type":"hook.blocked"}
 ```
 
+## Events: subagents
+
+A tool call can hand work to a **subagent**: a session of its own, with a fresh context, that runs while the call runs and whose answer becomes the call's result. The one subagent so far is `explore` (`atrox.engine.explore`), a read-only helper that investigates the workspace and returns a short report.
+
+The subagent has its own `session_id`, its own `seq` numbering and its own session file. Its `session.started` names the session that started it in `parent_session_id`, with `parent_relation: "subagent"`. Its events reach the parent's stream wrapped in `subagent.event`, between a `subagent.started` and a `subagent.ended` of the parent, so the parent's stream keeps one `session_id` and one gap-free `seq`, and a reader that does not know these types skips the whole nested stream. To show the subagent nested under its tool call, group by `tool_call_id` and decode each `envelope` as a line of its own. Stream deltas and `state.changed` events of the subagent are not passed on; its `model.response_complete` and `tool.*` events carry the same content. So the inner `seq` of the wrapped envelopes has gaps (they are the subagent's own numbers, increasing but not consecutive); order the nested stream by it, and do not count its gaps as missed events.
+
+Subagents never nest: a subagent has no tool that starts another one. On a single-slot local model server they run one at a time, while the parent waits (`explore.concurrency`, 1 by default).
+
+### `subagent.started`
+
+A subagent began work for a tool call of this session.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `tool_call_id` | string \| null | no | The call of this session the subagent works for. |
+| `child_session_id` | string | yes | The subagent's session. |
+| `agent` | string | yes | Which subagent: `"explore"`. |
+| `task` | string | yes | What it was asked to do; bounded. |
+
+```json
+{"agent":"explore","child_session_id":"ses_01JDV5Q8K0000000000000000F","protocol_version":1,"seq":43,"session_id":"ses_01JDV5Q8K0000000000000000A","task":"Where is the retry delay configured?","tool_call_id":"call_01JDV5Q8K0000000000000000E","ts":"2026-11-28T12:00:10.500000Z","type":"subagent.started"}
+```
+
+### `subagent.event`
+
+An event of a running subagent, passed on so front ends can show it nested.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `tool_call_id` | string \| null | no | The call of this session the subagent works for. |
+| `child_session_id` | string | yes | The subagent's session. |
+| `envelope` | object | yes | The subagent's event as one wire object (this protocol, with the subagent's `session_id`, `seq` and `ts`). A free JSON field: decode it with the same rules as a line. |
+
+```json
+{"child_session_id":"ses_01JDV5Q8K0000000000000000F","envelope":{"arguments":{"pattern":"retry"},"name":"grep","protocol_version":1,"routed_name":null,"seq":4,"session_id":"ses_01JDV5Q8K0000000000000000F","tool_call_id":"call_1","ts":"2026-11-28T12:00:10.400000Z","turn_id":"turn_01JDV5Q8K0000000000000000G","type":"tool.requested"},"protocol_version":1,"seq":44,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000E","ts":"2026-11-28T12:00:10.750000Z","type":"subagent.event"}
+```
+
+### `subagent.ended`
+
+A subagent finished; its report is about to become the tool call's result (`tool.completed` follows).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `tool_call_id` | string \| null | no | The call of this session the subagent worked for. |
+| `child_session_id` | string | yes | The subagent's session. |
+| `agent` | string | yes | As in `subagent.started`. |
+| `reason` | string | yes | How its work ended: the subagent's `turn.ended` reason (`completed`, `step_limit`, `token_limit`, `time_limit`, `denial_limit`, `context_overflow`, `provider_unavailable`, `error` ...), or `interrupted` when the call was cancelled. |
+| `steps` | integer | no | Model requests it made. |
+| `tool_calls` | integer | no | Tool calls it ran. |
+| `input_tokens` | integer | no | Prompt tokens it used, summed over its requests. |
+| `output_tokens` | integer | no | Output tokens it used, summed over its requests. |
+| `report_tokens` | integer | no | Estimated size of the report handed back; 0 if there is none. |
+| `truncated` | boolean | no | Whether the harness cut the report to `explore.report_max_tokens`. |
+| `duration_ms` | integer | no | How long it worked. |
+
+```json
+{"agent":"explore","child_session_id":"ses_01JDV5Q8K0000000000000000F","duration_ms":64000,"input_tokens":21000,"output_tokens":900,"protocol_version":1,"reason":"completed","report_tokens":310,"seq":45,"session_id":"ses_01JDV5Q8K0000000000000000A","steps":4,"tool_call_id":"call_01JDV5Q8K0000000000000000E","tool_calls":5,"truncated":false,"ts":"2026-11-28T12:00:11.000000Z","type":"subagent.ended"}
+```
+
 ## Events: diagnostics
 
 ### `loop_guard.triggered`
@@ -923,3 +985,4 @@ Further fields of a `"record":"session"` line:
 | 1 | Warning codes of the standard extensions: `memory.unavailable`, `instructions.problem`, `skills.*`, `mcp.*`, `tools.*` and `snapshots.*`; state machines `mcp:<server>`. |
 | 1 | Added the event types `hook.started`, `hook.completed` and `hook.blocked`. `turn.ended`: new `reason` values `hook_blocked` and `hook_stopped`. `tool.approved` / `tool.denied`: new `by` value `hook`. |
 | 1 | Added the event type `session.tainted`. `approval.requested`: the `payload` of a tool call in a tainted session also carries `taint`. Error codes `taint.audit_failed` and `session.taint_not_saved`. `approval.requested`: kind `file_change` (an instruction file changed in a tool step; payload `path`, `change`, `tool`, `diff`, `rule`, `reason`). Warning codes `integrity.restored` and `integrity.changed`; error codes `integrity.unrestorable`, `integrity.audit_failed`, `integrity.check_failed`. The `file_change` payload also carries `diff`. |
+| 1 | Added the event types `subagent.started`, `subagent.event` and `subagent.ended` (the `explore` subagent); `session.started` with `parent_relation: "subagent"`. |

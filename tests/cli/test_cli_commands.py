@@ -84,7 +84,7 @@ def test_sessions_show(tmp_path: Path) -> None:
     shown = cli.out.splitlines()
     assert shown[0] == f"session   {session_id}"
     assert f"workspace {cli.workspace.resolve()}" in shown
-    assert "tools     bash, read, edit, write, grep, glob, todo" in shown
+    assert "tools     bash, read, edit, write, grep, glob, todo, explore" in shown
     assert "turns     1" in shown
     assert any(line.startswith("  1. completed: 2 steps, ") for line in shown)
     assert "messages  4" in shown
@@ -187,11 +187,12 @@ def test_config_show_sources_names_where_each_value_comes_from(tmp_path: Path) -
 
     text = cli.out
     assert tomllib.loads(text)["sandbox"]["backend"] == "docker"
-    by_key = {
-        line.split("=")[0].strip(): line.split("#", 1)[1].strip()
-        for line in text.splitlines()
-        if "=" in line and "#" in line and not line.startswith("#")
-    }
+    by_key: dict[str, str] = {}
+    for line in text.splitlines():
+        if "=" in line and "#" in line and not line.startswith("#"):
+            # The first section with a key of that name (`engine.max_steps`
+            # before `explore.max_steps`).
+            by_key.setdefault(line.split("=")[0].strip(), line.split("#", 1)[1].strip())
     assert by_key["base_url"] == str(user)
     assert by_key["window_tokens"] == str(project)
     assert by_key["max_steps"] == "command line"
