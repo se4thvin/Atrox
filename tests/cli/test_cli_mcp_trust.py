@@ -81,3 +81,14 @@ def test_a_recorded_change_can_be_approved_from_the_cli(tmp_path: Path) -> None:
     assert pins["servers"]["user/t"]["approved"][ECHO] == "b" * 64
     assert pins["servers"]["user/t"]["pending"] == {}
     assert cli("audit", "verify") == 0
+
+
+def test_an_empty_fingerprint_never_approves_a_server(tmp_path: Path) -> None:
+    cli = Cli(tmp_path)
+    cli.env.update(home_env(tmp_path))
+    project_file = cli.workspace / ".mcp.json"
+    project_file.write_text(json.dumps({"mcpServers": {"proj": _server()}}), "utf-8")
+    assert cli("mcp", "trust", "proj", "--fingerprint", "") == 1
+    assert "--fingerprint needs" in cli.err
+    assert cli("mcp", "trust") == 0
+    assert "proj" in cli.out  # still waiting

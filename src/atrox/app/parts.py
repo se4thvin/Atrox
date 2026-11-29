@@ -20,6 +20,7 @@ from atrox.engine import (
     ApprovalGate,
     Compactor,
     HistorySizer,
+    Hooks,
     Masker,
     PromptSlot,
     SessionMemory,
@@ -32,6 +33,7 @@ from atrox.tools import Tool
 __all__ = [
     "Contribution",
     "Extension",
+    "HookReload",
     "McpServerState",
     "Notice",
     "SessionParts",
@@ -202,6 +204,14 @@ class Contribution:
         mcp_status: Reports the live state of the session's MCP servers.
         skills_summary: What the session's skill discovery found.
         tool_approvals: Lists and approves changed MCP tool definitions.
+        hooks: Runs the session's lifecycle hooks (``atrox.extensions.hooks``).
+        reload_hooks: Reads the hooks configuration again (after an approval), so
+            newly approved hooks run from the next event on. It is given a
+            function that it awaits with the scripts of every hook *before* any
+            of them can run (the session protects them in the policy).
+        host_executed_paths: Workspace-relative files the host runs (the scripts
+            hooks run); the policy treats a write to one as host-executed. Added
+            up over the extensions.
         close: Awaited when the session closes (extensions close in reverse order).
     """
 
@@ -219,8 +229,14 @@ class Contribution:
     mcp_status: Callable[[], tuple[McpServerState, ...]] | None = None
     skills_summary: SkillsSummary | None = None
     tool_approvals: ToolApprovals | None = None
+    hooks: Hooks | None = None
+    reload_hooks: "HookReload | None" = None
+    host_executed_paths: tuple[str, ...] = ()
     close: Callable[[], Awaitable[None]] | None = None
 
+
+HookReload = Callable[[Callable[[tuple[str, ...]], Awaitable[None]]], Awaitable[None]]
+"""``reload_hooks(protect)``: reload, ``await protect(script paths)``, then run them."""
 
 Extension = Callable[[SessionParts], Awaitable[Contribution]]
 """An async function that builds one extension's :class:`Contribution`.

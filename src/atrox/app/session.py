@@ -123,6 +123,7 @@ from types import MappingProxyType, TracebackType
 from typing import Any, Final, TypeVar
 
 from atrox.app.frozen import frozen_registry
+from atrox.app.hooksctl import HOOK_APPROVED_ACTION, HookRow, approve_hooks, pending_hooks
 from atrox.app.mcpctl import (
     ServerRow,
     TrustOutcome,
@@ -134,6 +135,7 @@ from atrox.app.memoryctl import MemoryOverview, memory_overview
 from atrox.app.parts import (
     Contribution,
     Extension,
+    HookReload,
     McpServerState,
     Notice,
     SessionParts,
@@ -145,6 +147,7 @@ from atrox.app.paths import AppPaths, workspace_key
 from atrox.app.safetyctl import (
     RewindOutcome,
     SnapshotsOverview,
+    audit_log,
     rewind_workspace,
     snapshots_overview,
 )
@@ -186,11 +189,13 @@ from atrox.engine import (
     AgentDeps,
     AllowAll,
     ApprovalGate,
+    AuditHookRecorder,
     CompactionRequest,
     CompactionResult,
     Compactor,
     ContextHooks,
     HistorySizer,
+    Hooks,
     LoopState,
     Masker,
     PolicyApprovalGate,
@@ -260,6 +265,8 @@ _SINGLE_SLOTS: Final[tuple[str, ...]] = (
     "mcp_status",
     "skills_summary",
     "tool_approvals",
+    "hooks",
+    "reload_hooks",
 )
 """Contributions only one extension may make."""
 
@@ -380,6 +387,7 @@ class _Live:
     mcp_status: Callable[[], tuple[McpServerState, ...]] | None
     skills_summary: SkillsSummary | None
     tool_approvals: ToolApprovals | None
+    reload_hooks: HookReload | None = None
 
 
 @dataclass(slots=True)
@@ -398,6 +406,9 @@ class _Slots:
     mcp_status: Callable[[], tuple[McpServerState, ...]] | None = None
     skills_summary: SkillsSummary | None = None
     tool_approvals: ToolApprovals | None = None
+    hooks: Hooks | None = None
+    reload_hooks: HookReload | None = None
+    host_executed_paths: list[str] = field(default_factory=list)
     wrappers: list[Callable[[ApprovalGate], ApprovalGate]] = field(default_factory=list)
     after_turn: list[Callable[[], None]] = field(default_factory=list)
 
@@ -695,6 +706,43 @@ class Session:
         return await asyncio.to_thread(
             approve_servers, self._config, self.workspace, approvals, env=self._env
         )
+
+    async def pending_hooks(self) -> tuple[HookRow, ...]:
+        """The project hooks waiting for approval (``atrox hooks trust``), for a front end.
+
+        Show each ``command``, ``scripts`` and ``fingerprint``; approve with
+        :meth:`approve_hooks`, passing the fingerprints that were shown.
+        """
+        return await asyncio.to_thread(pending_hooks, self._config, self.workspace, env=self._env)
+
+    async def approve_hooks(self, approvals: Mapping[str, str]) -> TrustOutcome:
+        """Approve project hooks exactly as they were shown.
+
+        The definitions and scripts are read again; a hook whose fingerprint is
+        not the one shown is not approved (``TrustOutcome.mismatched``). In a
+        started session the approved hooks run from the next hook event on.
+
+        Args:
+            approvals: ``{hook id: fingerprint shown}``.
+
+        Raises:
+            OSError: If the approvals file cannot be written.
+        """
+        outcome = await asyncio.to_thread(
+            approve_hooks, self._config, self.workspace, approvals, env=self._env
+        )
+        live = self._live
+        if outcome.changed and live is not None and live.reload_hooks is not None:
+            gate = live.policy
+
+            async def protect(paths: tuple[str, ...]) -> None:
+                # Audited by the gate; a script of a newly approved hook is
+                # always-ask from here on, like those known at the start.
+                if gate is not None:
+                    await gate.add_host_executed_paths(paths, by=HOOK_APPROVED_ACTION)
+
+            await live.reload_hooks(protect)
+        return outcome
 
     def pending_tool_changes(self) -> tuple[ToolChange, ...]:
         """MCP tools whose definition changed and that are disabled until approved.
@@ -1013,7 +1061,9 @@ class Session:
                 workspace, shown_directory=f"{backend.workspace_root}/{DEFAULT_SPILL_DIR}"
             )
         )
-        gate, approval = self._approval(slots.approval, config, backend, bus, session_id)
+        gate, approval = self._approval(
+            slots.approval, config, backend, bus, session_id, tuple(slots.host_executed_paths)
+        )
         approval = _wrapped(approval, slots.wrappers)
         deps = AgentDeps(
             provider=provider,
@@ -1036,6 +1086,12 @@ class Session:
             masker=slots.masker,
             sizer=slots.sizer,
             memory=slots.memory,
+            hooks=slots.hooks,
+            hook_recorder=(
+                AuditHookRecorder(audit_log(config, workspace=workspace, clock=clock), session_id)
+                if slots.hooks is not None
+                else None
+            ),
         )
         if stored is not None:
             # A fork that never ran is a new session with a history, not a resumed one.
@@ -1090,21 +1146,23 @@ class Session:
             mcp_status=slots.mcp_status,
             skills_summary=slots.skills_summary,
             tool_approvals=slots.tool_approvals,
+            reload_hooks=slots.reload_hooks,
         )
 
-    def _approval(
+    def _approval(  # noqa: PLR0913, PLR0917 - the parts of the gate
         self,
         contributed: ApprovalGate | None,
         config: AtroxConfig,
         backend: ExecBackend,
         bus: EventBus,
         session_id: SessionId,
+        host_executed: tuple[str, ...] = (),
     ) -> tuple[PolicyGate | None, ApprovalGate | None]:
         """Return the session's policy gate (if it has one) and the engine's approval gate."""
         if contributed is not None:
             # An extension's own gate. Guardrails off: nothing may deny a call.
             return None, contributed if config.guardrails.enabled else None
-        gate = self._open_policy(config, backend, bus, session_id)
+        gate = self._open_policy(config, backend, bus, session_id, host_executed)
         # `session.started` must stay the first event, so the starting state is
         # published just before the gate's first decision. The session's own
         # notice says "guardrails off" (and more, such as the host backend).
@@ -1112,7 +1170,12 @@ class Session:
         return gate, PolicyApprovalGate(gate)
 
     def _open_policy(
-        self, config: AtroxConfig, backend: ExecBackend, bus: EventBus, session_id: SessionId
+        self,
+        config: AtroxConfig,
+        backend: ExecBackend,
+        bus: EventBus,
+        session_id: SessionId,
+        host_executed: tuple[str, ...] = (),
     ) -> PolicyGate:
         """Build the policy gate: rules, audit log, responder, path resolver.
 
@@ -1122,7 +1185,12 @@ class Session:
         # A backend handed in (tests, embedders) is taken to isolate; the host
         # backend this session builds itself does not.
         on_host = isinstance(backend, HostBackend)
-        policy = Policy(config.permissions, self._project_permissions, sandboxed=not on_host)
+        policy = Policy(
+            config.permissions,
+            self._project_permissions,
+            sandboxed=not on_host,
+            host_executed_paths=host_executed,
+        )
         responder = (
             self._responder
             if self._responder is not None
@@ -1339,6 +1407,7 @@ class Session:
             if contribution.close is not None:
                 stack.push_async_callback(contribution.close)
             slots.tools.extend(contribution.tools)
+            slots.host_executed_paths.extend(contribution.host_executed_paths)
             if contribution.approval_wrapper is not None:
                 slots.wrappers.append(contribution.approval_wrapper)
             if contribution.after_turn is not None:

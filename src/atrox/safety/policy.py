@@ -10,6 +10,9 @@ How one action is decided (:meth:`Policy.evaluate`), first hit wins:
 1. **Guardrails off** - the master switch. Everything is allowed, nothing is asked.
 2. **Deny rules** (user, trusted project).
 3. **Plan mode** - a tool that is not read-only is denied.
+3a. **A PreToolUse hook asks** (``Action.hook_ask``): ask, whatever else would allow
+   the call. A hook can add a denial (the engine denies before asking the policy)
+   or a question; it can never allow what the policy would not.
 4. **An exact session approval** - the user already said "allow for this session"
    to this very call (same tool, same arguments).
 5. **Built-in always-ask rules** (:data:`BUILTIN_RULES`), unless relaxed - see below.
@@ -76,7 +79,7 @@ from atrox.safety.commands import (
     host_is_loopback,
     host_matches,
 )
-from atrox.safety.paths import PathResolver, host_executed
+from atrox.safety.paths import PathResolver, host_executed, path_components, path_suffix_match
 from atrox.safety.rules import (
     DEFAULT_SHELL_TOOLS,
     Action,
@@ -127,6 +130,7 @@ RULE_NETWORK_DOMAIN: Final[str] = "builtin.network-domain"
 RULE_UNLISTED_ACTION: Final[str] = "builtin.unlisted-action"
 RULE_GUARDRAILS_OFF: Final[str] = "guardrails.off"
 RULE_AUDIT_UNAVAILABLE: Final[str] = "audit.unavailable"
+RULE_HOOK_ASK: Final[str] = "hook.ask"
 
 DEFAULT_HARNESS_TOOLS: Final[frozenset[str]] = frozenset({"todo", "memory_write"})
 """Tools that only keep the harness's own notes under ``.agent/``; they run without
@@ -257,7 +261,7 @@ class Policy:
     :meth:`evaluate`, so the same object answers for every state.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - the parts of one session's rules
         self,
         permissions: PermissionsConfig | None = None,
         project: ProjectPermissions | None = None,
@@ -265,6 +269,7 @@ class Policy:
         sandboxed: bool = True,
         shell_tools: frozenset[str] = DEFAULT_SHELL_TOOLS,
         harness_tools: frozenset[str] = DEFAULT_HARNESS_TOOLS,
+        host_executed_paths: Sequence[str] = (),
     ) -> None:
         """Build the policy from configuration.
 
@@ -276,6 +281,10 @@ class Policy:
                 backend (``False``) a shell command asks unless a rule allows it.
             shell_tools: Tools whose ``command`` argument is a shell command line.
             harness_tools: Tools that only keep the harness's own notes.
+            host_executed_paths: Workspace-relative files the host runs besides
+                the built-in list: the scripts configured hooks run
+                (``LoadedHooks.script_paths``). Writing to one, or naming one in a
+                shell command, is ``builtin.host-executed-file``.
 
         Raises:
             ConfigError: If a rule pattern is not valid or a ``relax`` entry names
@@ -286,6 +295,9 @@ class Policy:
         self._sandboxed: Final[bool] = sandboxed
         self._shell_tools: Final[frozenset[str]] = shell_tools
         self._harness_tools: Final[frozenset[str]] = harness_tools
+        self._scripts: Final[tuple[tuple[str, ...], ...]] = tuple(
+            parts for parts in (path_components(path) for path in host_executed_paths) if parts
+        )
         self._trusted_hosts: Final[tuple[str, ...]] = tuple(user.trusted_hosts)
         self.default_mode: Final[PermissionMode] = PermissionMode(user.mode)
 
@@ -339,6 +351,7 @@ class Policy:
         mode: PermissionMode | None = None,
         guardrails: bool = True,
         session: Sequence[SessionRule] = (),
+        host_executed: Sequence[str] = (),
     ) -> PolicyDecision:
         """Decide about ``action``; see the module docstring for the order.
 
@@ -347,6 +360,9 @@ class Policy:
             mode: The permission mode; ``None`` uses the configured one.
             guardrails: ``False`` when the master switch is off.
             session: The approvals given for this session so far.
+            host_executed: Host-executed files added during the session (the
+                scripts of hooks approved since it started), on top of the
+                ``host_executed_paths`` the policy was built with.
         """
         if not guardrails:
             return PolicyDecision(
@@ -377,6 +393,16 @@ class Policy:
                 source="mode",
             )
 
+        if action.hook_ask is not None:
+            # A hook the user configured wants a person to decide. Not even an
+            # approval given earlier for this exact call stands in for that answer.
+            return PolicyDecision(
+                Effect.ASK,
+                RULE_HOOK_ASK,
+                f"a PreToolUse hook asks first: {action.hook_ask}",
+                source="hook",
+            )
+
         digest = action_digest(action)
         pin = next((rule for rule in session if rule.digest == digest), None)
         if pin is not None:
@@ -390,7 +416,7 @@ class Policy:
             (rule for rule in session if rule.digest is None and rule.tool == action.tool), None
         )
 
-        findings = self._findings(subject)
+        findings = self._findings(subject, self._with_scripts(host_executed))
         open_findings = tuple(
             finding for finding in findings if not self._relaxed(finding, subject, tool_rule)
         )
@@ -477,7 +503,15 @@ class Policy:
             scope="tool",
         )
 
-    def _findings(self, subject: Subject) -> tuple[Finding, ...]:
+    def _with_scripts(self, extra: Sequence[str]) -> tuple[tuple[str, ...], ...]:
+        if not extra:
+            return self._scripts
+        added = tuple(parts for parts in (path_components(path) for path in extra) if parts)
+        return self._scripts + added
+
+    def _findings(
+        self, subject: Subject, scripts: tuple[tuple[str, ...], ...]
+    ) -> tuple[Finding, ...]:
         """The built-in always-ask findings for ``subject``."""
         action = subject.action
         if action.kind != "tool_call":
@@ -489,11 +523,13 @@ class Policy:
             rule = _ACTION_KINDS.get(action.kind, RULE_UNLISTED_ACTION)
             return (Finding(rule, f"{action.kind}: {action.tool}"),)
         if subject.shell is not None:
-            return classify_shell(subject.shell, trusted_hosts=self._trusted_hosts)
+            return classify_shell(
+                subject.shell, trusted_hosts=self._trusted_hosts
+            ) + _script_findings(subject.shell.invocations, scripts)
         found: list[Finding] = []
         if not action.read_only:
             for path in subject.all_paths:
-                name = host_executed(path)
+                name = host_executed(path) or _hook_script(path, scripts)
                 if name is not None:
                     found.append(
                         Finding(
@@ -769,6 +805,8 @@ class PolicyGate:
         self._mode: PermissionMode = mode if mode is not None else policy.default_mode
         self._guardrails: Literal["on", "off"] = "on" if guardrails else "off"
         self._session: Final[list[SessionRule]] = []
+        # Host-executed files added during the session (`add_host_executed_paths`).
+        self._host_executed: Final[list[str]] = []
         self._asked: Final[dict[str, PolicyDecision]] = {}
         # The `warn` argument of an announcement still to be made (see
         # `announce_before_first_decision`); empty when none is pending.
@@ -876,6 +914,45 @@ class PolicyGate:
         except SafetyError as exc:
             self._audit_failed(exc)
 
+    @property
+    def host_executed_paths(self) -> tuple[str, ...]:
+        """The host-executed files added during this session."""
+        return tuple(self._host_executed)
+
+    async def add_host_executed_paths(self, paths: Sequence[str], *, by: str) -> tuple[str, ...]:
+        """Treat ``paths`` as host-executed from now on (``builtin.host-executed-file``).
+
+        For files that start running on the host during a session: the scripts of
+        a hook the user approved. Paths can only be added, never removed, and each
+        addition is written to the audit log (``policy.host_executed``).
+
+        Args:
+            paths: Workspace-relative paths.
+            by: What added them (``"hooks.approved"``).
+
+        Returns:
+            The paths that were not protected yet.
+        """
+        added = tuple(
+            dict.fromkeys(path for path in paths if path and path not in self._host_executed)
+        )
+        if not added:
+            return ()
+        self._host_executed.extend(added)
+        try:
+            await asyncio.to_thread(
+                self._audit.append,
+                actor=Actor.USER,
+                action="policy.host_executed",
+                target=", ".join(added),
+                session_id=self._session_id,
+                approver=by,
+                details={"paths": list(added), "by": by},
+            )
+        except SafetyError as exc:
+            self._audit_failed(exc)
+        return added
+
     # --- decisions ------------------------------------------------------------------------
 
     async def check(self, action: Action) -> PolicyDecision:
@@ -905,7 +982,11 @@ class PolicyGate:
         asked = self._asked.pop(self._key(action), None)
         if asked is None:
             asked = self._policy.evaluate(
-                action, mode=self._mode, guardrails=self._guardrails == "on", session=self._session
+                action,
+                mode=self._mode,
+                guardrails=self._guardrails == "on",
+                session=self._session,
+                host_executed=tuple(self._host_executed),
             )
         if asked.effect is not Effect.ASK:
             return asked
@@ -985,9 +1066,15 @@ class PolicyGate:
         check can fire. A session rule added meanwhile is seen by the next call.
         """
         mode, guardrails, session = self._mode, self._guardrails == "on", tuple(self._session)
+        extra = tuple(self._host_executed)
         try:
             return await asyncio.to_thread(
-                self._policy.evaluate, action, mode=mode, guardrails=guardrails, session=session
+                self._policy.evaluate,
+                action,
+                mode=mode,
+                guardrails=guardrails,
+                session=session,
+                host_executed=extra,
             )
         except (AtroxError, RecursionError, ValueError) as exc:
             if not guardrails:
@@ -1022,6 +1109,7 @@ class PolicyGate:
             resolved=tuple(resolved),
             kind=action.kind,
             tool_call_id=action.tool_call_id,
+            hook_ask=action.hook_ask,
         )
 
     def _fields(  # noqa: PLR0913, PLR0917 - one argument per audit field
@@ -1112,6 +1200,33 @@ class PolicyGate:
                 details={"guardrails": self._guardrails, "blocking": blocking},
             )
         )
+
+
+def _hook_script(path: str, scripts: tuple[tuple[str, ...], ...]) -> str | None:
+    found = path_suffix_match(path, scripts)
+    return None if found is None else f"{found}, run by a hook"
+
+
+def _script_findings(
+    invocations: Sequence[Invocation], scripts: tuple[tuple[str, ...], ...]
+) -> tuple[Finding, ...]:
+    """A shell command that names a hook's script asks: it may rewrite it."""
+    if not scripts:
+        return ()
+    for invocation in invocations:
+        words = (*invocation.argv, *(redirect.target for redirect in invocation.redirects))
+        for word in words:
+            for piece in word.split("="):
+                name = _hook_script(piece, scripts)
+                if name is not None:
+                    return (
+                        Finding(
+                            RULE_HOST_EXECUTED_FILE,
+                            f"touches {piece} ({name})",
+                            argv=invocation.argv,
+                        ),
+                    )
+    return ()
 
 
 def _target(action: Action) -> str:

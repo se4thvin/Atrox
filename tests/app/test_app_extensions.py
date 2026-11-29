@@ -67,12 +67,13 @@ def warnings_of(notices: tuple[Notice, ...], code: str) -> list[Notice]:
 # --- the standard set -----------------------------------------------------------------
 
 
-def test_the_standard_set_is_memory_skills_snapshots_then_mcp() -> None:
+def test_the_standard_set_is_memory_skills_snapshots_hooks_then_mcp() -> None:
     names = [extension.__name__ for extension in standard_extensions()]
     assert names == [
         "memory_extension",
         "skills_extension",
         "snapshots_extension",
+        "hooks_extension",
         "mcp_extension",
     ]
 

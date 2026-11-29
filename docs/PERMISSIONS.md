@@ -19,16 +19,19 @@ The **shell classifier** is something else: a best-effort *tripwire*. It reads t
 
 ## How a tool call is decided
 
-First hit wins:
+First, your **`PreToolUse` hooks** run (see [Hooks](#hooks)), with guardrails on or off. A hook that denies the call ends it here: denied. A hook that replaces the arguments (`updatedInput`) has them checked against the tool's schema (a call they do not fit is denied), and everything below decides about the replaced arguments.
+
+Then, first hit wins:
 
 1. **Guardrails off** (the master switch, below): allowed.
 2. A **deny** rule matches: denied.
 3. **Plan mode** and the tool is not read-only: denied.
-4. You already approved **this exact call** for the session: allowed.
-5. A **built-in always-ask** rule applies and you have not relaxed it: ask.
-6. An **ask** rule matches: ask.
-7. An **allow** rule matches: allowed.
-8. **Defaults:** read-only tools run. Shell commands run when the sandbox is a container, and ask when it is the host (`sandbox.backend = "host"`). File edits inside the workspace run in `accept-edits` mode and ask in `default` mode. Anything else asks.
+4. A **`PreToolUse` hook asked** (`permissionDecision: "ask"`): ask (rule `hook.ask`). An earlier "allow for this session" does not answer it.
+5. You already approved **this exact call** for the session: allowed.
+6. A **built-in always-ask** rule applies and you have not relaxed it: ask.
+7. An **ask** rule matches: ask.
+8. An **allow** rule matches: allowed.
+9. **Defaults:** read-only tools run. Shell commands run when the sandbox is a container, and ask when it is the host (`sandbox.backend = "host"`). File edits inside the workspace run in `accept-edits` mode and ask in `default` mode. Anything else asks.
 
 A denial goes back to the model as the result of the call, with the reason. After 3 denied calls in a row, or 20 in one turn, the turn stops (`turn.ended`, reason `denial_limit`). That limit is always on.
 
@@ -110,7 +113,7 @@ These ask with the exact payload, in every mode, even when an `allow` rule match
 | `builtin.email` | `mail`, `sendmail`, `mutt`, `msmtp`, `swaks`, `curl smtp://` |
 | `builtin.package-publish` | `npm publish`, `twine upload`, `uv publish`, `cargo publish`, `gem push`, `docker push`, `mvn deploy` ... |
 | `builtin.deploy` | `kubectl apply`, `terraform apply`, `pulumi up`, `wrangler deploy` ... |
-| `builtin.host-executed-file` | Writes to files the **host** later runs: anything under `.git/`, `.vscode/`, `.idea/`, `.devcontainer/`, `.husky/`, `.circleci/`, `.buildkite/`, `.atrox/`, `.claude/`, `.cursor/`, `.zed/`, `.vs/`, `.github/workflows/`, `.github/actions/`, `.gitea/workflows/`, `.forgejo/workflows/`, and `.envrc`, `.mcp.json`, `.gitconfig`, `.gitmodules`, `.devcontainer.json`, `.gitlab-ci.yml`, `.travis.yml`, `.drone.yml`, `.woodpecker.yml`, `bitbucket-pipelines.yml`, `Jenkinsfile`, `azure-pipelines.yml`, `.pre-commit-config.yaml`, `lefthook.yml`, `mise.toml`; also `git config` / `git remote` changes, and `cd`, `git -C`, `env -C` into such a directory |
+| `builtin.host-executed-file` | Writes to files the **host** later runs: anything under `.git/`, `.vscode/`, `.idea/`, `.devcontainer/`, `.husky/`, `.circleci/`, `.buildkite/`, `.atrox/`, `.claude/`, `.codex/`, `.cursor/`, `.zed/`, `.vs/`, `.github/workflows/`, `.github/actions/`, `.gitea/workflows/`, `.forgejo/workflows/`, and `.envrc`, `.mcp.json`, `.gitconfig`, `.gitmodules`, `.devcontainer.json`, `.gitlab-ci.yml`, `.travis.yml`, `.drone.yml`, `.woodpecker.yml`, `bitbucket-pipelines.yml`, `Jenkinsfile`, `azure-pipelines.yml`, `.pre-commit-config.yaml`, `lefthook.yml`, `mise.toml`; the scripts your configured hooks run (see [Hooks](#hooks)); also `git config` / `git remote` changes, and `cd`, `git -C`, `env -C` into such a directory |
 | `builtin.unparseable-shell` | Anything in a command line the policy does not understand with confidence; see "The shell classifier fails towards asking" below |
 | `builtin.secret-use` | Use of credentials (`gh auth token` ...) |
 | `builtin.outward-tool` | Tools that act outside the sandbox: every MCP tool, web tools |
@@ -159,6 +162,23 @@ With guardrails off the policy allows every action: no prompts, no rules, no alw
 What stays on: the sandbox (unless you separately choose the host backend), snapshots and undo, the audit log (every call is still recorded, with rule `guardrails.off`; if a record cannot be written, an `error` event says so and the call still runs), the loop guard, and the step, token and time caps. The state is announced by a `policy.mode_changed` event with `guardrails: "off"` and a `warning` with code `guardrails.off`; front ends show a persistent "GUARDRAILS OFF" indicator, and every `tool.approved` carries `by: "guardrails_off"`.
 
 A project config cannot turn guardrails off or choose the host backend, whether you trusted the project or not, and the model cannot either.
+
+## Hooks
+
+Hooks are commands you configure that run on your machine at points of a session, with the contract of Claude Code's `hooks` settings, so existing hook scripts work unchanged where the meaning carries over: the same event names, matchers, JSON on standard input, exit 2 to block, and JSON output (`decision`, `reason`, `continue`, `stopReason`, `systemMessage`, `hookSpecificOutput` with `permissionDecision`, `additionalContext`, `updatedInput`).
+
+```json
+{"hooks": {"PreToolUse": [{"matcher": "bash",
+  "hooks": [{"type": "command", "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/no-push.sh", "timeout": 10}]}]}}
+```
+
+- **Where:** your `~/.atrox/hooks.json`, and in a project `.claude/settings.json`, `.claude/settings.local.json`, `.codex/hooks.json` and `.atrox/hooks.json`. Hooks from every file run.
+- **Project hooks need your approval of that exact definition.** It is pinned to a fingerprint of the event, matcher, command, arguments and shell *and of the content of every project file the command names* (the scripts it runs), kept in `~/.atrox/hooks/trust.json` outside every project; any change to the definition or to one of those scripts waits for approval again. See them with `atrox hooks list` and approve with `atrox hooks trust [ID ...]` (the front ends use `Session.pending_hooks()` / `Session.approve_hooks()`; an approval takes effect from the next hook event). A hook (yours too) whose project script changes during a session is not run and counts as a block. The pin covers only the files the command line names directly (`python3 tools/hook.py`, `$CLAUDE_PROJECT_DIR/scripts/check.sh`): a module such a script imports, a file it sources or reads, or a program it finds on `PATH` is not pinned, so keep hook scripts self-contained or outside the project. Scripts of a hook approved during a session are protected from that moment on. Writing to such a script, or naming it in a shell command, is `builtin.host-executed-file` (always asks).
+- **They run on the host,** not in the sandbox: they are your programs. Every program (`bash`, `python3`, ...) is resolved to an absolute path from `PATH` alone; the current directory, relative `PATH` entries and anything inside the project are never searched, so a `bash.bat` planted in a repository never runs. Hooks inherit your environment, as in Claude Code, so a project hook you approve can read the secrets in it; secret-looking values are kept out of hook events. Payload on standard input; environment plus `ATROX_PROJECT_DIR` and `CLAUDE_PROJECT_DIR` (the project root, also the working directory). The shell form runs through bash (Git Bash on Windows, or PowerShell without it; `"shell": "powershell"` chooses it), which expands `$VAR`; the exec form (`"args": [...]`) runs the program directly and ATROX expands `${VAR}` / `${VAR:-default}` per argument. Time limit 60 s by default, at most 600 s; all matching hooks run at once; cancelling (Esc) kills them.
+- **A hook can only add restrictions:** `deny` (or exit 2) denies, `ask` asks, `allow` changes nothing (the policy decides as if the hook had not answered). A hook cannot turn a deny or an ask of the policy into a yes.
+- **With guardrails off hooks still run.** Their denials hold; an `ask` is allowed, because nothing is asked with guardrails off.
+- Other events: `UserPromptSubmit` can block a prompt or add context; `SessionStart` adds context; `PostToolUse` / `PostToolUseFailure` add feedback and context to the result; `Stop` can keep the turn going by blocking with a reason (at most 8 times in a row; context alone does not); `PreCompact` can hold back a compaction; `Notification` fires when an approval is waiting; `SessionEnd` when the session ends. `continue: false` ends the turn. Everything a hook says to the model passes the same output cap as a tool result.
+- Every hook decision is published (`hook.blocked`) and written to the audit log (`hook.decision`, actor `hook`).
 
 ## Audit
 
