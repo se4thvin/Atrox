@@ -1,0 +1,1146 @@
+"""The agent loop: send the history, stream the response, run the tools, repeat.
+
+One :class:`Agent` is one session. :meth:`Agent.run_turn` appends the user's
+message and loops until the model replies without a tool call
+(``docs/DESIGN.md`` section 4)::
+
+    while True:
+        deliver injected messages          # safe point: nothing is half-done
+        stop if a cap is reached           # steps, tokens, wall-clock time
+        response = stream one model request
+        if it has tool calls:  run them, append the results, consult the loop guard
+        elif it is unusable:   nudge the model (bounded) and ask again
+        else:                  done (after at most one "verify your work" reminder)
+
+Rules the loop keeps (``docs/ARCHITECTURE.md`` section 6):
+
+* The history is append-only and every request is ``prefix + history``; nothing
+  that was sent is ever changed, so a local server's prompt cache stays valid.
+* Every tool call gets a result, on every path. A malformed call gets the
+  provider's feedback as its result and never ends the turn.
+* Every tool result passes through the tier-0 output pipeline.
+* The loop never prints; it publishes events.
+
+Everything the harness says to the model on its own (loop-guard nudges, the verify
+reminder, "your response was cut off") is appended as a user message starting
+with ``[system note]``: a system message in the middle of a conversation breaks
+several local chat templates.
+
+Interruption
+------------
+
+There are two ways to stop a running turn, and both leave a valid history:
+
+* :meth:`Agent.interrupt` cancels the model request or tool run in progress. The
+  turn ends with reason ``"interrupted"`` and ``run_turn`` *returns* normally.
+* Cancelling the task that awaits ``run_turn`` does the same clean-up and then
+  lets ``CancelledError`` continue.
+
+Text that had already been streamed when a model request was interrupted is kept
+as a partial assistant message; unfinished tool calls of that response are
+dropped. Tool calls that were interrupted get the result ``Cancelled by user.``
+
+How a turn ends
+---------------
+
+======================== =============== ==========================================
+``reason``               loop state      meaning
+======================== =============== ==========================================
+``completed``            ``DONE``        the model replied without a tool call
+``interrupted``          ``INTERRUPTED`` interrupt or cancellation
+``step_limit``           ``INTERRUPTED`` ``max_steps`` model requests were made
+``token_limit``          ``INTERRUPTED`` ``max_turn_tokens`` were used
+``time_limit``           ``INTERRUPTED`` ``max_turn_seconds`` passed
+``provider_unavailable`` ``INTERRUPTED`` the model server stayed unreachable
+``loop_guard``           ``FAILED``      the model kept repeating itself
+``no_progress``          ``FAILED``      the model kept returning nothing usable
+``context_overflow``     ``FAILED``      the request no longer fits the window
+``error``                ``FAILED``      any other failure
+======================== =============== ==========================================
+
+``INTERRUPTED`` turns can be continued with :meth:`Agent.resume_turn`; a new
+``run_turn`` works from every resting state. The limits are fields of
+``EngineConfig``.
+
+Malformed calls
+---------------
+
+A call the provider could not parse or validate is answered with its feedback (what
+is wrong, the schema, an example) and the loop goes on. After
+``malformed_calls_before_constrained`` unusable calls of one tool in a row, the
+next request carries a ``response_format`` JSON Schema that only admits a valid
+call of that tool, written as ``{"name": ..., "arguments": {...}}``; the provider's
+leaked-call parser turns that answer into a normal tool call. If the server refuses
+such a request, the loop says so once (``engine.constrained_unsupported``) and
+does not try again in this session.
+"""
+
+import asyncio
+from collections import deque
+from collections.abc import Coroutine, Mapping, Sequence
+from contextlib import aclosing
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Any, Final, Literal, TypeVar
+
+from atrox.context import OutputPipeline
+from atrox.core import (
+    AssistantContentPart,
+    AssistantMessage,
+    Clock,
+    ContextConfig,
+    ContextLengthExceeded,
+    EngineConfig,
+    IdGenerator,
+    IllegalTransition,
+    Message,
+    ProviderError,
+    ProviderUnavailable,
+    RateLimited,
+    ReasoningPart,
+    SessionId,
+    StateMachine,
+    TextPart,
+    ToolCallId,
+    ToolMessage,
+    ToolSpec,
+    TurnId,
+    Usage,
+    UserMessage,
+)
+from atrox.engine._async import ChildInterrupted, DeadlineExceeded, run_with_deadline
+from atrox.engine.approval import AllowAll, ApprovalGate
+from atrox.engine.dispatch import DEFAULT_VERBATIM_TOOLS, CallOutcome, ToolDispatcher
+from atrox.engine.guard import (
+    GuardAction,
+    GuardFinding,
+    LoopGuard,
+    RepetitionDetector,
+    VerifyTracker,
+    empty_response_note,
+    loop_guard_note,
+    repetition_note,
+    truncated_response_note,
+    verify_note,
+)
+from atrox.engine.history import History, missing_tool_results
+from atrox.engine.prompt import PromptPrefix
+from atrox.engine.sessions import SessionHeader, SessionLog, TurnRecord
+from atrox.engine.states import LOOP_MACHINE_NAME, LoopState, new_loop_machine
+from atrox.events import (
+    ContextBudgetUpdated,
+    ErrorEvent,
+    Event,
+    EventBus,
+    InterruptRequested,
+    LoopGuardTriggered,
+    ModelReasoningDelta,
+    ModelRequestStarted,
+    ModelResponseComplete,
+    ModelTextDelta,
+    ModelTimings,
+    ModelToolCallComplete,
+    ModelToolCallDelta,
+    SessionEnded,
+    SessionStarted,
+    SteeringDelivered,
+    SteeringQueued,
+    TurnEnded,
+    TurnStarted,
+    WarningEvent,
+)
+from atrox.providers import (
+    CallStatus,
+    Finish,
+    FinishReason,
+    Provider,
+    ReasoningComplete,
+    ReasoningDelta,
+    StreamSettings,
+    TextDelta,
+    ThinkingEffort,
+    Timings,
+    ToolCallComplete,
+    ToolCallDelta,
+    UsageReport,
+    estimate_text_tokens,
+)
+from atrox.tools import ToolContext, ToolRegistry
+
+__all__ = ["Agent", "AgentDeps", "TurnResult"]
+
+T = TypeVar("T")
+
+_MS_PER_S: Final[int] = 1000
+_PARSE_STATUS: Final[Mapping[CallStatus, Literal["ok", "repaired", "failed"]]] = MappingProxyType(
+    {
+        CallStatus.OK: "ok",
+        CallStatus.REPAIRED: "repaired",
+        CallStatus.INVALID: "failed",
+    }
+)
+_RESTING: Final[frozenset[LoopState]] = frozenset(
+    {LoopState.IDLE, LoopState.DONE, LoopState.FAILED, LoopState.INTERRUPTED}
+)
+_DURING: Final[Mapping[LoopState, str]] = MappingProxyType(
+    {
+        LoopState.AWAITING_MODEL: "model",
+        LoopState.RUNNING_TOOLS: "tools",
+        LoopState.AWAITING_APPROVAL: "approval",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class AgentDeps:
+    """Everything an :class:`Agent` works with; built by the composition root.
+
+    Attributes:
+        provider: The model client.
+        registry: The session's tools, in their fixed order.
+        tool_context: What the tools run with (sandbox, clock, limits).
+        pipeline: The tier-0 output pipeline, with the session's spill sink.
+        bus: The session's event bus.
+        clock: Time source for durations, caps and timeouts.
+        ids: Generator of turn, output and approval ids.
+        config: Loop limits and recovery settings.
+        context: The context budget (reported in ``context.budget_updated``).
+        approval: Decides whether tool calls may run; ``None`` allows everything.
+        verify: Tracks edits that were not checked; ``None`` uses the default
+            (after ``edit``/``write``, a ``bash`` call or a ``read`` of the file).
+        verbatim_tools: Tools whose output the pipeline must not clean.
+    """
+
+    provider: Provider
+    registry: ToolRegistry
+    tool_context: ToolContext
+    pipeline: OutputPipeline
+    bus: EventBus
+    clock: Clock
+    ids: IdGenerator
+    config: EngineConfig = field(default_factory=EngineConfig)
+    context: ContextConfig = field(default_factory=ContextConfig)
+    approval: ApprovalGate | None = None
+    verify: VerifyTracker | None = None
+    verbatim_tools: frozenset[str] = DEFAULT_VERBATIM_TOOLS
+
+
+@dataclass(frozen=True, slots=True)
+class TurnResult:
+    """How a turn ended.
+
+    Attributes:
+        turn_id: Id of the turn.
+        reason: Why it ended (see the table in the module docstring).
+        state: The loop state it ended in.
+        steps: Model requests made.
+        text: The model's last answer text in this turn; empty if there was none.
+        detail: Human-readable explanation when ``reason`` is not ``completed``.
+        input_tokens: Prompt tokens used, summed over the requests.
+        output_tokens: Output tokens used, summed over the requests.
+    """
+
+    turn_id: TurnId
+    reason: str
+    state: LoopState
+    steps: int
+    text: str = ""
+    detail: str | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+    @property
+    def completed(self) -> bool:
+        """Whether the model finished the turn on its own."""
+        return self.state is LoopState.DONE
+
+    @property
+    def resumable(self) -> bool:
+        """Whether :meth:`Agent.resume_turn` can carry on from here."""
+        return self.state is LoopState.INTERRUPTED
+
+
+@dataclass(frozen=True, slots=True)
+class _End:
+    """Why and how the loop of one turn stopped."""
+
+    reason: str
+    state: LoopState
+    detail: str | None = None
+
+
+@dataclass(slots=True)
+class _Turn:
+    """Counters of the turn in progress."""
+
+    turn_id: TurnId
+    started: float
+    steps: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    text: str = ""
+    # Unusable responses in a row (empty, cut off, repetition loop).
+    recoveries: int = 0
+    # Unusable calls in a row, per tool name.
+    malformed: dict[str, int] = field(default_factory=dict)
+    # One-request overrides, consumed by the next request.
+    constrain_tool: str | None = None
+    thinking: ThinkingEffort | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Response:
+    """One model response, as the loop needs it."""
+
+    message: AssistantMessage
+    calls: tuple[ToolCallComplete, ...]
+    finish: FinishReason
+    repetition: bool = False
+
+
+class _Parts:
+    """Collects the content parts of a streamed response, merging adjacent deltas."""
+
+    def __init__(self) -> None:
+        self._parts: list[AssistantContentPart] = []
+        # The reasoning collected from deltas since the last finished part, if any.
+        self._open_reasoning: str | None = None
+
+    def add_text(self, text: str) -> None:
+        self._open_reasoning = None
+        last = self._parts[-1] if self._parts else None
+        if isinstance(last, TextPart):
+            self._parts[-1] = TextPart(text=last.text + text)
+        else:
+            self._parts.append(TextPart(text=text))
+
+    def add_reasoning(self, text: str) -> None:
+        if self._open_reasoning is None:
+            self._open_reasoning = text
+            self._parts.append(ReasoningPart(text=text))
+        else:
+            self._open_reasoning += text
+            self._parts[-1] = ReasoningPart(text=self._open_reasoning)
+
+    def add(self, part: AssistantContentPart) -> None:
+        self._open_reasoning = None
+        self._parts.append(part)
+
+    def complete_reasoning(self, part: ReasoningPart) -> None:
+        """Store a finished reasoning block in place of the deltas that built it.
+
+        Providers that sign their reasoning send the block again when it ends,
+        with the signature that must go back to them unchanged. A block that came
+        without deltas (redacted reasoning) is simply added.
+        """
+        if self._open_reasoning is None:
+            self._parts.append(part)
+        else:
+            self._parts[-1] = part
+        self._open_reasoning = None
+
+    def all(self) -> tuple[AssistantContentPart, ...]:
+        return tuple(self._parts)
+
+    def prose(self) -> tuple[AssistantContentPart, ...]:
+        """The reasoning and text parts (no tool calls)."""
+        return tuple(part for part in self._parts if isinstance(part, TextPart | ReasoningPart))
+
+
+class Agent:
+    """One session's agent loop.
+
+    Build it from a :class:`~atrox.engine.sessions.SessionHeader` (which carries the
+    frozen prompt prefix), the history so far and, to persist the session, an open
+    :class:`~atrox.engine.sessions.SessionLog`:
+
+    * new session: ``Agent(deps, header, log=store.create(header))``;
+    * resumed: ``stored, log = store.resume(id)`` then
+      ``Agent(deps, stored.header, history=stored.messages, log=log, resumed=True)``
+      on a bus created with ``first_seq=stored.next_seq``;
+    * fork: ``store.fork(...)``, then as for a resumed session with
+      ``resumed=False``.
+
+    The agent is driven by one task at a time (``run_turn``); ``inject``, ``queue``
+    and ``interrupt`` may be called from other tasks of the same event loop.
+
+    Attributes:
+        session_id: Id of the session.
+        prefix: The frozen prompt prefix.
+    """
+
+    def __init__(
+        self,
+        deps: AgentDeps,
+        header: SessionHeader,
+        *,
+        history: Sequence[Message] = (),
+        log: SessionLog | None = None,
+        resumed: bool = False,
+    ) -> None:
+        """Create the agent in ``IDLE``; nothing is sent or published yet.
+
+        Args:
+            deps: The collaborators.
+            header: Identity of the session and its prompt prefix.
+            history: The messages so far (resume or fork); empty for a new session.
+            log: Where messages and turn records are persisted; ``None`` keeps the
+                session in memory only.
+            resumed: Whether this run continues a stored session under its own id
+                (reported in ``session.started``).
+        """
+        self.session_id: Final[SessionId] = header.session_id
+        self.prefix: Final[PromptPrefix] = header.prefix
+        self._header: Final[SessionHeader] = header
+        self._resumed: Final[bool] = resumed
+        self._deps: Final[AgentDeps] = deps
+        self._provider: Final[Provider] = deps.provider
+        self._bus: Final[EventBus] = deps.bus
+        self._clock: Final[Clock] = deps.clock
+        self._config: Final[EngineConfig] = deps.config
+        self._tools: Final[tuple[ToolSpec, ...]] = deps.registry.specs()
+        self._history: Final[History] = History(history)
+        self._log: Final[SessionLog | None] = log
+        self._machine: Final[StateMachine[LoopState]] = new_loop_machine()
+        self._machine.subscribe(self._bus.state_observer(LOOP_MACHINE_NAME))
+        self._dispatcher: Final[ToolDispatcher] = ToolDispatcher(
+            registry=deps.registry,
+            tool_context=deps.tool_context,
+            pipeline=deps.pipeline,
+            gate=deps.approval if deps.approval is not None else AllowAll(),
+            bus=deps.bus,
+            clock=deps.clock,
+            ids=deps.ids,
+            config=deps.config,
+            loop=self._machine,
+            verbatim_tools=deps.verbatim_tools,
+        )
+        self._guard: Final[LoopGuard] = LoopGuard(
+            deps.config.loop_guard_nudge_after, deps.config.loop_guard_stop_after
+        )
+        self._verify: Final[VerifyTracker] = (
+            deps.verify if deps.verify is not None else VerifyTracker()
+        )
+        self._injected: Final[deque[str]] = deque()
+        self._queued: Final[deque[str]] = deque()
+        # The model request or tool run in progress; what `interrupt` cancels.
+        self._active: asyncio.Task[Any] | None = None
+        self._turn_id: TurnId | None = None
+        self._prefix_tokens: Final[int] = self._provider.count_tokens(
+            (self.prefix.system,), self._tools
+        )
+        # Set to "off" for the session when the server refuses a constrained request.
+        self._constrained_retry: str = deps.config.constrained_retry
+
+    # --- inspection -------------------------------------------------------------------
+
+    @property
+    def state(self) -> LoopState:
+        """The current state of the loop."""
+        return self._machine.state
+
+    @property
+    def machine(self) -> StateMachine[LoopState]:
+        """The loop's state machine (for observers and transition tests)."""
+        return self._machine
+
+    @property
+    def history(self) -> tuple[Message, ...]:
+        """The conversation so far, without the system message."""
+        return self._history.messages
+
+    @property
+    def pending_injected(self) -> tuple[str, ...]:
+        """Injected messages not delivered yet."""
+        return tuple(self._injected)
+
+    @property
+    def pending_queued(self) -> tuple[str, ...]:
+        """Queued messages that have not started their turn yet."""
+        return tuple(self._queued)
+
+    def request_messages(self) -> tuple[Message, ...]:
+        """Return what the next request would send: the system message, then the history."""
+        return self.prefix.request(self._history.messages)
+
+    # --- steering ---------------------------------------------------------------------
+
+    def inject(self, text: str) -> None:
+        """Hand the agent a message to read at the next safe point.
+
+        In a running turn that is before the next model request (after the
+        current tool calls have their results). If the model would otherwise
+        finish, the message keeps the turn going. With no turn running, it is
+        delivered at the start of the next one.
+        """
+        self._injected.append(text)
+        self._bus.publish(SteeringQueued(mode="inject", text=text, pending=len(self._injected)))
+
+    def queue(self, text: str) -> None:
+        """Hold a message until the current turn is over, then start a turn with it.
+
+        Queued messages are run by :meth:`run`, one turn each, in order, as long
+        as each turn completes; :meth:`run_turn` alone leaves them queued.
+        """
+        self._queued.append(text)
+        self._bus.publish(SteeringQueued(mode="queue", text=text, pending=len(self._queued)))
+
+    def interrupt(self, reason: str | None = None) -> bool:
+        """Stop the running turn: cancel the model request or tool run in progress.
+
+        The history stays valid (every tool call has a result) and ``run_turn``
+        returns a result with reason ``"interrupted"``.
+
+        Returns:
+            Whether something was cancelled. ``False`` when no turn is running, or
+            the current step had just finished.
+        """
+        active, turn_id = self._active, self._turn_id
+        if active is None or turn_id is None or not active.cancel():
+            return False
+        self._bus.publish(
+            InterruptRequested(
+                turn_id=turn_id, during=_DURING.get(self._machine.state, "model"), reason=reason
+            )
+        )
+        return True
+
+    # --- turns ------------------------------------------------------------------------
+
+    async def run_turn(self, text: str) -> TurnResult:
+        """Append the user's message and run the loop until the turn ends.
+
+        Raises:
+            IllegalTransition: If a turn is already running or the agent is closed.
+            asyncio.CancelledError: If the calling task is cancelled; the turn has
+                then ended as ``interrupted`` and the history is valid.
+        """
+        return await self._run(UserMessage.from_text(text), queued=False)
+
+    async def resume_turn(self) -> TurnResult:
+        """Carry on without a new user message (after an interrupted turn).
+
+        Raises:
+            IllegalTransition: If a turn is already running or the agent is closed.
+            asyncio.CancelledError: As for :meth:`run_turn`.
+        """
+        return await self._run(None, queued=False)
+
+    async def run(self, text: str) -> tuple[TurnResult, ...]:
+        """Run a turn for ``text``, then one turn per queued message while turns complete.
+
+        Returns:
+            The results, in order. Messages still queued after a turn that did
+            not complete stay queued.
+        """
+        results = [await self.run_turn(text)]
+        while results[-1].completed and self._queued:
+            follow_up = UserMessage.from_text(self._queued.popleft())
+            results.append(await self._run(follow_up, queued=True))
+        return tuple(results)
+
+    def close(self, reason: str = "completed", detail: str | None = None) -> None:
+        """End the session: publish ``session.ended`` and close the session log. Idempotent.
+
+        Raises:
+            IllegalTransition: If a turn is running.
+        """
+        previous = self._machine.state
+        if previous is LoopState.CLOSED:
+            return
+        self._machine.transition(LoopState.CLOSED, reason=reason)
+        try:
+            if previous is not LoopState.IDLE:
+                self._bus.publish(SessionEnded(reason=reason, detail=detail))
+            if self._log is not None:
+                self._log.append_end(reason, self._bus.next_seq)
+        finally:
+            if self._log is not None:
+                self._log.close()
+
+    async def _run(self, first: UserMessage | None, *, queued: bool) -> TurnResult:
+        state = self._machine.state
+        if state not in _RESTING:
+            # RUNNING_TOOLS -> AWAITING_MODEL is a legal move of the loop itself, so
+            # the table alone would not refuse a second turn started in mid-turn.
+            raise IllegalTransition(LOOP_MACHINE_NAME, state, LoopState.AWAITING_MODEL)
+        if state is LoopState.IDLE:
+            self._announce_session()
+        self._machine.transition(
+            LoopState.AWAITING_MODEL, reason="resume" if first is None else "user message"
+        )
+        turn = _Turn(turn_id=self._deps.ids.turn_id(), started=self._clock.monotonic())
+        self._turn_id = turn.turn_id
+        self._guard.reset()
+        self._verify.reset()
+        try:
+            self._bus.publish(TurnStarted(turn_id=turn.turn_id))
+            for lost in missing_tool_results(self._history.messages):
+                self._append(lost)
+            if first is not None:
+                self._append(first)
+                if queued:
+                    self._bus.publish(
+                        SteeringDelivered(mode="queue", turn_id=turn.turn_id, text=first.text)
+                    )
+            end = await self._loop(turn)
+        except asyncio.CancelledError:
+            self._finish(turn, _End("interrupted", LoopState.INTERRUPTED, "the task was cancelled"))
+            raise
+        except Exception as exc:
+            # The boundary of the turn: a bug below must not take the session
+            # down. The history is valid here (the dispatcher closes open calls).
+            self._publish(
+                ErrorEvent(
+                    code="engine.internal",
+                    message=f"{type(exc).__name__}: {exc}",
+                    error_type=type(exc).__name__,
+                )
+            )
+            end = _End("error", LoopState.FAILED, f"internal error: {type(exc).__name__}: {exc}")
+        return self._finish(turn, end)
+
+    def _announce_session(self) -> None:
+        header = self._header
+        self._bus.publish(
+            SessionStarted(
+                model=header.model,
+                profile=header.profile,
+                workspace=header.workspace,
+                parent_session_id=header.parent_session_id,
+                parent_relation=header.parent_relation,
+                resumed=self._resumed,
+            )
+        )
+        if self._tools != header.prefix.tools:
+            self._bus.publish(
+                WarningEvent(
+                    code="session.tools_changed",
+                    message=(
+                        "the tools differ from the ones this session was started with; "
+                        "the model server will re-read the prompt once"
+                    ),
+                    details={
+                        "stored": [spec.name for spec in header.prefix.tools],
+                        "current": [spec.name for spec in self._tools],
+                    },
+                )
+            )
+
+    def _finish(self, turn: _Turn, end: _End) -> TurnResult:
+        """Move to the turn's resting state, publish ``turn.ended``, persist the record."""
+        self._turn_id = None
+        self._machine.transition(end.state, reason=end.reason)
+        self._publish(
+            TurnEnded(turn_id=turn.turn_id, reason=end.reason, steps=turn.steps, detail=end.detail)
+        )
+        if self._log is not None:
+            self._log.append_turn(
+                TurnRecord(
+                    turn_id=turn.turn_id,
+                    reason=end.reason,
+                    state=end.state.value,
+                    steps=turn.steps,
+                    message_count=len(self._history),
+                    input_tokens=turn.input_tokens,
+                    output_tokens=turn.output_tokens,
+                    next_seq=self._bus.next_seq,
+                )
+            )
+            self._log.sync()
+        return TurnResult(
+            turn_id=turn.turn_id,
+            reason=end.reason,
+            state=end.state,
+            steps=turn.steps,
+            text=turn.text,
+            detail=end.detail,
+            input_tokens=turn.input_tokens,
+            output_tokens=turn.output_tokens,
+        )
+
+    # --- the loop ---------------------------------------------------------------------
+
+    async def _loop(self, turn: _Turn) -> _End:  # noqa: PLR0911, PLR0912, PLR0915 - one exit per way a turn ends
+        config = self._config
+        while True:
+            self._deliver_injected(turn)
+            cap = self._cap_reached(turn)
+            if cap is not None:
+                return cap
+            turn.steps += 1
+            try:
+                response = await self._section(turn, self._request(turn))
+            except ChildInterrupted:
+                return _End(
+                    "interrupted", LoopState.INTERRUPTED, "interrupted during the model request"
+                )
+            except DeadlineExceeded:
+                return self._time_limit()
+            except ContextLengthExceeded as exc:
+                return self._on_context_overflow(exc)
+            except (ProviderUnavailable, RateLimited) as exc:
+                self._publish_error("provider.unavailable", exc)
+                return _End("provider_unavailable", LoopState.INTERRUPTED, str(exc))
+            except ProviderError as exc:
+                if turn.constrain_tool is not None:
+                    # The constrained retry was refused; carry on without it.
+                    turn.constrain_tool = None
+                    self._constrained_retry = "off"
+                    self._publish(
+                        WarningEvent(
+                            code="engine.constrained_unsupported",
+                            message=f"the server refused a constrained request: {exc}",
+                        )
+                    )
+                    continue
+                self._publish_error("provider.error", exc)
+                return _End("error", LoopState.FAILED, str(exc))
+            turn.constrain_tool = None
+
+            if response.repetition:
+                turn.recoveries += 1
+                stop = turn.recoveries > config.max_recovery_nudges
+                self._publish(
+                    LoopGuardTriggered(
+                        turn_id=turn.turn_id,
+                        kind="repeated_text",
+                        count=turn.recoveries,
+                        action="stop" if stop else "nudge",
+                    )
+                )
+                if stop:
+                    return _End(
+                        "loop_guard", LoopState.FAILED, "the model kept repeating the same text"
+                    )
+                self._note(repetition_note())
+                continue
+
+            if response.calls:
+                self._append(response.message)
+                turn.recoveries = 0
+                self._machine.transition(LoopState.RUNNING_TOOLS, reason="tool calls")
+                try:
+                    outcomes = await self._section(
+                        turn,
+                        self._dispatcher.run(turn.turn_id, response.calls, self._deliver_result),
+                    )
+                except ChildInterrupted:
+                    return _End(
+                        "interrupted", LoopState.INTERRUPTED, "interrupted during a tool call"
+                    )
+                except DeadlineExceeded:
+                    return self._time_limit()
+                stopped = self._review(turn, outcomes)
+                if stopped is not None:
+                    return stopped
+                continue
+
+            unusable = self._unusable(turn, response)
+            if unusable is not None:
+                turn.recoveries += 1
+                if turn.recoveries > config.max_recovery_nudges:
+                    return _End(
+                        "no_progress",
+                        LoopState.FAILED,
+                        f"the model returned nothing usable {turn.recoveries} times in a row",
+                    )
+                self._publish(
+                    WarningEvent(
+                        code="engine.recovery_nudge",
+                        message="the response had no answer and no tool call; nudging the model",
+                        details={"finish_reason": response.finish.value, "count": turn.recoveries},
+                    )
+                )
+                self._note(unusable)
+                continue
+
+            self._append(response.message)
+            turn.recoveries = 0
+            turn.text = response.message.text
+            if self._injected:
+                continue
+            unverified = self._verify.take_reminder() if config.verify_nudge else ()
+            if unverified:
+                self._publish(
+                    WarningEvent(
+                        code="engine.verify_nudge",
+                        message="the model finished after editing without running a check",
+                        details={"edited": list(unverified)},
+                    )
+                )
+                self._note(verify_note(unverified))
+                continue
+            return _End("completed", LoopState.DONE)
+
+    def _unusable(self, turn: _Turn, response: _Response) -> str | None:
+        """Return the note for a response with no calls that is not a final answer.
+
+        Appends what is worth keeping of the response (cut-off answer text) first.
+        """
+        text = response.message.text.strip()
+        if response.finish is FinishReason.LENGTH:
+            if text:
+                self._append(response.message)
+                return truncated_response_note(reasoning_only=False)
+            # Nothing but thinking came out. Keeping thousands of tokens of it would
+            # only fill the context; ask again with thinking off.
+            turn.thinking = ThinkingEffort.OFF
+            return truncated_response_note(reasoning_only=True)
+        if not text:
+            return empty_response_note()
+        return None
+
+    def _review(self, turn: _Turn, outcomes: Sequence[CallOutcome]) -> _End | None:
+        """After a tool step: loop guard, malformed-call streaks, verify tracking.
+
+        Returns:
+            The end of the turn if the loop guard stops it, else ``None`` (the loop
+            is back in ``AWAITING_MODEL`` and nudges are appended).
+        """
+        config = self._config
+        notes: list[str] = []
+        stop: GuardFinding | None = None
+        for outcome in outcomes:
+            name = outcome.call.name
+            self._verify.record(name, outcome.result)
+            if outcome.malformed:
+                turn.malformed[name] = turn.malformed.get(name, 0) + 1
+            else:
+                turn.malformed.pop(name, None)
+            finding = self._guard.record(outcome.call, outcome.result)
+            if finding is None:
+                continue
+            self._publish(
+                LoopGuardTriggered(
+                    turn_id=turn.turn_id,
+                    kind=finding.kind,
+                    count=finding.count,
+                    action=finding.action.value,
+                )
+            )
+            if finding.action is GuardAction.STOP:
+                stop = stop or finding
+            else:
+                note = loop_guard_note(finding)
+                if note not in notes:
+                    notes.append(note)
+        if stop is not None:
+            what = "error" if stop.kind == "identical_error" else "call"
+            return _End(
+                "loop_guard",
+                LoopState.FAILED,
+                f"stopped: `{stop.tool}` repeated the same {what} {stop.count} times",
+            )
+        self._machine.transition(LoopState.AWAITING_MODEL, reason="tool results")
+        if notes:
+            self._note("\n\n".join(notes))
+        if self._constrained_retry != "off":
+            for name, failures in turn.malformed.items():
+                if failures >= config.malformed_calls_before_constrained:
+                    turn.constrain_tool = name
+                    self._publish(
+                        WarningEvent(
+                            code="engine.constrained_retry",
+                            message=f"{failures} unusable `{name}` calls in a row; "
+                            "constraining the next response",
+                            details={"tool": name, "failures": failures},
+                        )
+                    )
+                    break
+        return None
+
+    def _cap_reached(self, turn: _Turn) -> _End | None:
+        config = self._config
+        if turn.steps >= config.max_steps:
+            return _End(
+                "step_limit",
+                LoopState.INTERRUPTED,
+                f"stopped after {turn.steps} model requests (engine.max_steps)",
+            )
+        used = turn.input_tokens + turn.output_tokens
+        if used >= config.max_turn_tokens:
+            return _End(
+                "token_limit",
+                LoopState.INTERRUPTED,
+                f"stopped after {used} tokens (engine.max_turn_tokens)",
+            )
+        if self._clock.monotonic() - turn.started >= config.max_turn_seconds:
+            return self._time_limit()
+        return None
+
+    def _time_limit(self) -> _End:
+        return _End(
+            "time_limit",
+            LoopState.INTERRUPTED,
+            f"stopped after {self._config.max_turn_seconds:g} s (engine.max_turn_seconds)",
+        )
+
+    def _on_context_overflow(self, exc: ContextLengthExceeded) -> _End:
+        """Handle a request that no longer fits the context window.
+
+        This is where compaction will hook in (issue #13): move to ``COMPACTING``,
+        rebuild the history, return to ``AWAITING_MODEL`` and retry. Until then the
+        turn stops with a clear message.
+        """
+        self._publish_error("context.length_exceeded", exc)
+        return _End(
+            "context_overflow",
+            LoopState.FAILED,
+            "the conversation no longer fits the model's context window "
+            f"({self._deps.context.window_tokens} tokens configured); start a new session "
+            "or fork this one from an earlier message",
+        )
+
+    async def _section(self, turn: _Turn, work: Coroutine[Any, Any, T]) -> T:
+        """Run one interruptible piece of the turn, bounded by the turn's time cap."""
+        remaining = turn.started + self._config.max_turn_seconds - self._clock.monotonic()
+        try:
+            return await run_with_deadline(self._clock, work, remaining, started=self._activate)
+        finally:
+            self._active = None
+
+    def _activate(self, task: "asyncio.Task[Any]") -> None:
+        self._active = task
+
+    # --- one model request ------------------------------------------------------------
+
+    def _settings(self, turn: _Turn) -> StreamSettings:
+        config = self._config
+        thinking = None if config.thinking == "default" else ThinkingEffort(config.thinking)
+        response_format: dict[str, Any] | None = None
+        if turn.thinking is not None:
+            thinking, turn.thinking = turn.thinking, None
+        if turn.constrain_tool is not None:
+            # A constrained answer is the call itself; reasoning has no place in it.
+            thinking = ThinkingEffort.OFF
+            response_format = _call_schema(turn.constrain_tool, self._tools)
+        return StreamSettings(
+            max_output_tokens=config.max_output_tokens,
+            thinking=thinking,
+            response_format=response_format,
+        )
+
+    async def _request(self, turn: _Turn) -> _Response:  # noqa: PLR0912, PLR0915 - one branch per stream item
+        settings = self._settings(turn)
+        messages = self.request_messages()
+        history_tokens = self._provider.count_tokens(self._history.messages, ())
+        context = self._deps.context
+        self._publish(
+            ContextBudgetUpdated(
+                window_tokens=context.window_tokens,
+                prefix_tokens=self._prefix_tokens,
+                history_tokens=history_tokens,
+                history_budget_tokens=max(
+                    0, context.window_tokens - context.output_reserve - self._prefix_tokens
+                ),
+            )
+        )
+        self._publish(
+            ModelRequestStarted(
+                turn_id=turn.turn_id,
+                step=turn.steps,
+                model=self._header.model,
+                message_count=len(messages),
+                tool_count=len(self._tools),
+            )
+        )
+        started = self._clock.monotonic()
+        first_token: float | None = None
+        parts = _Parts()
+        calls: list[ToolCallComplete] = []
+        usage: Usage | None = None
+        timings: Timings | None = None
+        finish = FinishReason.OTHER
+        finish_text = "error"
+        repetition = False
+        text_watch, reasoning_watch = self._detector(), self._detector()
+        try:
+            async with aclosing(
+                self._provider.stream(messages, self._tools, settings=settings)
+            ) as stream:
+                async for item in stream:
+                    if first_token is None and not isinstance(item, UsageReport | Finish):
+                        first_token = self._clock.monotonic()
+                    if isinstance(item, TextDelta):
+                        parts.add_text(item.text)
+                        self._publish(
+                            ModelTextDelta(turn_id=turn.turn_id, step=turn.steps, text=item.text)
+                        )
+                        repetition = text_watch.feed(item.text)
+                    elif isinstance(item, ReasoningDelta):
+                        parts.add_reasoning(item.text)
+                        self._publish(
+                            ModelReasoningDelta(
+                                turn_id=turn.turn_id, step=turn.steps, text=item.text
+                            )
+                        )
+                        repetition = reasoning_watch.feed(item.text)
+                    elif isinstance(item, ReasoningComplete):
+                        parts.complete_reasoning(item.part)
+                    elif isinstance(item, ToolCallDelta):
+                        self._publish(
+                            ModelToolCallDelta(
+                                turn_id=turn.turn_id,
+                                step=turn.steps,
+                                index=item.index,
+                                tool_call_id=None if item.id is None else ToolCallId(item.id),
+                                name=item.name,
+                                arguments_delta=item.arguments,
+                            )
+                        )
+                    elif isinstance(item, ToolCallComplete):
+                        calls.append(item)
+                        parts.add(item.part)
+                        self._publish(
+                            ModelToolCallComplete(
+                                turn_id=turn.turn_id,
+                                step=turn.steps,
+                                index=item.index,
+                                call=item.part,
+                                parse_status=_PARSE_STATUS[item.call.status],
+                                source=item.call.source.value,
+                            )
+                        )
+                    elif isinstance(item, UsageReport):
+                        usage, timings = item.usage, item.timings
+                    else:
+                        finish = item.reason
+                    if repetition:
+                        break
+            finish_text = "repetition" if repetition else finish.value
+        except asyncio.CancelledError:
+            finish_text = "cancelled"
+            # Keep what the user has already read; drop calls that never ran.
+            prose = parts.prose()
+            if any(isinstance(part, TextPart) and part.text.strip() for part in prose):
+                self._append(AssistantMessage(content=prose))
+            raise
+        finally:
+            content = parts.all()
+            self._account(turn, messages, content, usage)
+            self._publish(
+                ModelResponseComplete(
+                    turn_id=turn.turn_id,
+                    step=turn.steps,
+                    finish_reason=finish_text,
+                    content=content,
+                    usage=usage if usage is not None else Usage(),
+                    timings=self._timings(started, first_token, timings),
+                )
+            )
+        return _Response(
+            message=AssistantMessage(content=parts.all()),
+            calls=() if repetition else tuple(calls),
+            finish=finish,
+            repetition=repetition,
+        )
+
+    def _detector(self) -> RepetitionDetector:
+        config = self._config
+        return RepetitionDetector(
+            min_chars=config.repetition_min_chars,
+            min_repeats=config.repetition_min_repeats,
+            max_period=config.repetition_max_period,
+        )
+
+    def _account(
+        self,
+        turn: _Turn,
+        messages: Sequence[Message],
+        content: Sequence[AssistantContentPart],
+        usage: Usage | None,
+    ) -> None:
+        """Add one request's tokens to the turn; estimate what the server did not report."""
+        reported_in = usage.input_tokens if usage is not None else None
+        reported_out = usage.output_tokens if usage is not None else None
+        if reported_in is None:
+            reported_in = self._provider.count_tokens(messages, self._tools)
+        if reported_out is None:
+            produced = "".join(
+                part.text if isinstance(part, TextPart | ReasoningPart) else part.arguments
+                for part in content
+            )
+            reported_out = estimate_text_tokens(produced)
+        turn.input_tokens += reported_in
+        turn.output_tokens += reported_out
+
+    def _timings(
+        self, started: float, first_token: float | None, timings: Timings | None
+    ) -> ModelTimings:
+        return ModelTimings(
+            total_ms=_ms(self._clock.monotonic() - started),
+            first_token_ms=None if first_token is None else _ms(first_token - started),
+            server_prompt_ms=(
+                None
+                if timings is None or timings.prompt_ms is None
+                else _ms(timings.prompt_ms / _MS_PER_S)
+            ),
+            server_generation_ms=(
+                None
+                if timings is None or timings.output_ms is None
+                else _ms(timings.output_ms / _MS_PER_S)
+            ),
+        )
+
+    # --- history and events -----------------------------------------------------------
+
+    def _append(self, message: Message) -> None:
+        """Append to the history and, if the session is persisted, to its log."""
+        self._history.append(message)
+        if self._log is not None:
+            self._log.append_message(message)
+
+    def _note(self, text: str) -> None:
+        """Append a harness note for the model."""
+        self._append(UserMessage.from_text(text))
+
+    def _deliver_result(self, outcome: CallOutcome) -> None:
+        self._append(
+            ToolMessage.from_text(
+                outcome.call.id, outcome.result.content, is_error=outcome.result.is_error
+            )
+        )
+
+    def _deliver_injected(self, turn: _Turn) -> None:
+        while self._injected:
+            text = self._injected.popleft()
+            self._append(UserMessage.from_text(text))
+            self._publish(SteeringDelivered(mode="inject", turn_id=turn.turn_id, text=text))
+
+    def _publish(self, event: Event) -> None:
+        self._bus.publish(event)
+
+    def _publish_error(self, code: str, exc: Exception) -> None:
+        self._publish(ErrorEvent(code=code, message=str(exc), error_type=type(exc).__name__))
+
+
+def _ms(seconds: float) -> int:
+    return max(0, round(seconds * _MS_PER_S))
+
+
+def _call_schema(tool_name: str, tools: Sequence[ToolSpec]) -> dict[str, Any]:
+    """Build the ``response_format`` that makes the next response one valid tool call.
+
+    The answer is the JSON object ``{"name": ..., "arguments": {...}}``, which the
+    provider's leaked-call parser reads as a tool call. For a known tool the
+    schema allows exactly that tool; otherwise any of the session's tools.
+    """
+    chosen = [spec for spec in tools if spec.name == tool_name] or list(tools)
+    variants = [
+        {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "enum": [spec.name]},
+                "arguments": spec.parameters,
+            },
+            "required": ["name", "arguments"],
+            "additionalProperties": False,
+        }
+        for spec in chosen
+    ]
+    schema = variants[0] if len(variants) == 1 else {"anyOf": variants}
+    return {
+        "type": "json_schema",
+        "json_schema": {"name": "tool_call", "strict": True, "schema": schema},
+    }

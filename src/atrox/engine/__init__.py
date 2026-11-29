@@ -1,4 +1,115 @@
 """Layer L4: ``atrox.engine``.
 
-The agent loop state machine, tool dispatch and subagents.
+The agent loop, tool dispatch, loop guards and the session store.
+
+* ``states``: the two state machines (agent loop, tool call) and their tables.
+* ``prompt``: the frozen prompt prefix and the default system prompt.
+* ``history``: the append-only history.
+* ``approval``: the ``ApprovalGate`` protocol and the allow-everything default.
+* ``dispatch``: tool calls through approval, execution and the output pipeline.
+* ``guard``: loop guard, repeated-text detection, verify tracking, model notes.
+* ``sessions``: the append-only JSONL session store (create, resume, fork).
+* ``loop``: :class:`Agent`, which ties them together.
+
+The names below are the public API of the layer; import them from ``atrox.engine``.
 """
+
+from atrox.engine.approval import (
+    AllowAll,
+    ApprovalGate,
+    ApprovalOutcome,
+    ApprovalRequest,
+    ApprovalVerdict,
+)
+from atrox.engine.dispatch import (
+    CANCELLED_TEXT,
+    DEFAULT_VERBATIM_TOOLS,
+    CallOutcome,
+    ToolDispatcher,
+)
+from atrox.engine.guard import (
+    DEFAULT_CHECK_TOOLS,
+    DEFAULT_EDIT_TOOLS,
+    DEFAULT_INSPECT_TOOLS,
+    NOTE_PREFIX,
+    GuardAction,
+    GuardFinding,
+    LoopGuard,
+    RepetitionDetector,
+    VerifyTracker,
+    call_signature,
+)
+from atrox.engine.history import LOST_RESULT_TEXT, History, missing_tool_results
+from atrox.engine.loop import Agent, AgentDeps, TurnResult
+from atrox.engine.prompt import (
+    DEFAULT_SYSTEM_PROMPT,
+    EmptySlot,
+    PromptPrefix,
+    PromptSlot,
+    StaticSlot,
+    build_prefix,
+)
+from atrox.engine.sessions import (
+    SESSION_FORMAT_VERSION,
+    SessionHeader,
+    SessionLog,
+    SessionStore,
+    StoredSession,
+    TurnRecord,
+)
+from atrox.engine.states import (
+    LOOP_MACHINE_NAME,
+    LOOP_TRANSITIONS,
+    TOOL_CALL_TRANSITIONS,
+    LoopState,
+    ToolCallState,
+    new_loop_machine,
+    new_tool_call_machine,
+)
+
+__all__ = [
+    "CANCELLED_TEXT",
+    "DEFAULT_CHECK_TOOLS",
+    "DEFAULT_EDIT_TOOLS",
+    "DEFAULT_INSPECT_TOOLS",
+    "DEFAULT_SYSTEM_PROMPT",
+    "DEFAULT_VERBATIM_TOOLS",
+    "LOOP_MACHINE_NAME",
+    "LOOP_TRANSITIONS",
+    "LOST_RESULT_TEXT",
+    "NOTE_PREFIX",
+    "SESSION_FORMAT_VERSION",
+    "TOOL_CALL_TRANSITIONS",
+    "Agent",
+    "AgentDeps",
+    "AllowAll",
+    "ApprovalGate",
+    "ApprovalOutcome",
+    "ApprovalRequest",
+    "ApprovalVerdict",
+    "CallOutcome",
+    "EmptySlot",
+    "GuardAction",
+    "GuardFinding",
+    "History",
+    "LoopGuard",
+    "LoopState",
+    "PromptPrefix",
+    "PromptSlot",
+    "RepetitionDetector",
+    "SessionHeader",
+    "SessionLog",
+    "SessionStore",
+    "StaticSlot",
+    "StoredSession",
+    "ToolCallState",
+    "ToolDispatcher",
+    "TurnRecord",
+    "TurnResult",
+    "VerifyTracker",
+    "build_prefix",
+    "call_signature",
+    "missing_tool_results",
+    "new_loop_machine",
+    "new_tool_call_machine",
+]

@@ -48,6 +48,15 @@ Whether data survives an *operating-system* crash or power loss depends on
 (``asyncio.to_thread``) and the event loop stays free. The final ``fsync`` on close
 is done inline: it runs when the session is shutting down or the task was cancelled.
 
+One writer
+----------
+
+Two tracers appending to the same session's files would interleave their lines
+and break ``seq`` order. :meth:`Tracer.open` therefore takes an exclusive lock on
+``S.jsonl.lock`` (``atrox.core.FileLock``) and raises ``FileLockedError`` if
+another tracer, in this or another process, holds it. The lock is released on
+close and by the operating system if the process dies.
+
 The tracer is as lossless as its subscription: give it a queue large enough that
 the bus never has to coalesce stream deltas for it (it consumes in batches, so
 that takes a burst of thousands of events without a single await). If it does
@@ -62,7 +71,15 @@ from enum import Enum
 from pathlib import Path
 from typing import BinaryIO, Final
 
-from atrox.core import ProtocolError, SerializationError, SessionId, StateMachine, canonical_json
+from atrox.core import (
+    FileLock,
+    ProtocolError,
+    SerializationError,
+    SessionId,
+    StateMachine,
+    canonical_json,
+    truncate_torn_line,
+)
 from atrox.events import (
     Envelope,
     ErrorEvent,
@@ -87,7 +104,6 @@ __all__ = [
 DEFAULT_MAX_TRACE_BYTES: Final[int] = 256 * 1024 * 1024
 """Default size cap of one session's event file."""
 
-_TAIL_CHUNK: Final[int] = 64 * 1024
 _NEWLINE: Final[bytes] = b"\n"
 # The marker line is short; canonical JSON writes its type tag exactly like this.
 _MARKER_TAIL: Final[int] = 4096
@@ -165,6 +181,9 @@ class Tracer:
         self._machine: Final[StateMachine[TracerState]] = StateMachine(
             TracerState.IDLE, TRACER_TRANSITIONS, name="tracer"
         )
+        self._lock: Final[FileLock] = FileLock(
+            self.events_path.with_name(self.events_path.name + ".lock")
+        )
         self._events_file: BinaryIO | None = None
         self._metrics_file: BinaryIO | None = None
         self._size = 0
@@ -197,15 +216,19 @@ class Tracer:
 
         Raises:
             IllegalTransition: If the tracer was opened or closed before.
+            FileLockedError: If another tracer is writing this session's files.
+                This tracer stays ``IDLE``.
             OSError: If a file cannot be opened.
         """
+        if self._machine.state is TracerState.IDLE:
+            self._lock.acquire()
         self._machine.transition(TracerState.WRITING, reason="opened")
         self.events_path.parent.mkdir(parents=True, exist_ok=True)
-        self._size = _repair_tail(self.events_path)
+        self._size = truncate_torn_line(self.events_path)
         if _ends_with_marker(self.events_path, self._size):
             # An earlier run hit the cap: nothing is ever written after the marker.
             self._machine.transition(TracerState.TRUNCATED, reason="already truncated")
-        _repair_tail(self.metrics_path)
+        truncate_torn_line(self.metrics_path)
         self._events_file = open(self.events_path, "ab")  # noqa: SIM115 - closed in close()
         self._metrics_file = open(self.metrics_path, "ab")  # noqa: SIM115 - closed in close()
 
@@ -271,6 +294,7 @@ class Tracer:
         events_file, metrics_file = self._events_file, self._metrics_file
         self._events_file = self._metrics_file = None
         if events_file is None or metrics_file is None:
+            self._lock.release()
             return
         try:
             lines: list[bytes] = []
@@ -289,6 +313,7 @@ class Tracer:
                 events_file.close()
             with contextlib.suppress(OSError):
                 metrics_file.close()
+            self._lock.release()
 
     async def run(self, subscription: Subscription) -> None:
         """Trace every envelope of ``subscription`` until it ends, then close.
@@ -383,34 +408,6 @@ def _ends_with_marker(path: Path, size: int) -> bool:
         handle.seek(max(0, size - _MARKER_TAIL))
         lines = handle.read().splitlines()
     return bool(lines) and _MARKER_TAG in lines[-1]
-
-
-def _repair_tail(path: Path) -> int:
-    """Cut a torn final line (one without a newline) off ``path``; return the new size."""
-    try:
-        size = path.stat().st_size
-    except FileNotFoundError:
-        return 0
-    if size == 0:
-        return 0
-    with open(path, "rb+") as handle:
-        keep = 0
-        end = size
-        while end > 0:
-            start = max(0, end - _TAIL_CHUNK)
-            handle.seek(start)
-            chunk = handle.read(end - start)
-            if end == size and chunk.endswith(_NEWLINE):
-                return size
-            cut = chunk.rfind(_NEWLINE)
-            if cut >= 0:
-                keep = start + cut + 1
-                break
-            end = start
-        handle.truncate(keep)
-        handle.flush()
-        os.fsync(handle.fileno())
-    return keep
 
 
 async def _in_thread(func: Callable[[], None]) -> None:

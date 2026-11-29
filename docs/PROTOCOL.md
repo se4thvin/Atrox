@@ -54,7 +54,7 @@ Every line has these fields, whatever its type:
 2. A line whose `protocol_version` is higher than the reader's is treated the same way whatever its type, because the meaning of known types may have changed.
 3. Unknown fields of a known type are ignored **at every nesting level**: on the event itself and inside its nested objects (`usage`, `timings`, `call`, each content part).
 4. A content part whose `type` the reader does not know is kept as an opaque part (`UnknownPart`) and encodes back unchanged.
-5. Anything else that does not fit (not JSON, not an object, a missing field, a field of the wrong shape, a missing envelope field) is a protocol error. Scalars are read leniently: `"7"` is accepted where an integer is declared.
+5. Anything else that does not fit (not JSON, not an object, a missing field, a field of the wrong shape, a missing envelope field) is a protocol error. Scalars are read strictly: where an integer or a boolean is declared, `"7"`, `7.0` and `1`-for-`true` are protocol errors.
 
 Free JSON fields (`arguments`, `parsed`, `payload`, `details`) are never inspected. Because of rule 3, decoding and re-encoding a line from a newer writer drops the fields this reader does not know; only unknown event types and unknown content parts are preserved byte for byte. A relay that must not lose anything should pass lines through as text.
 
@@ -104,6 +104,9 @@ So a consumer may see **gaps in `seq`** (deltas merged or dropped for it) but ne
 | [`goal.started`](#goalstarted) | lifecycle | Work on a long-horizon goal began in this session. |
 | [`goal.progress`](#goalprogress) | lifecycle | A goal reported progress or changed status. |
 | [`goal.ended`](#goalended) | lifecycle | Work on a goal ended in this session. |
+| [`steering.queued`](#steeringqueued) | lifecycle | A message for the agent was accepted while it may be busy. |
+| [`steering.delivered`](#steeringdelivered) | lifecycle | A steering message became part of the history. |
+| [`interrupt.requested`](#interruptrequested) | lifecycle | Someone asked the agent to stop what it is doing. |
 | [`loop_guard.triggered`](#loop_guardtriggered) | lifecycle | The loop guard saw the agent repeating itself. |
 | [`warning`](#warning) | lifecycle | Something unexpected happened that the harness handled. |
 | [`error`](#error) | lifecycle | An operation failed. |
@@ -113,17 +116,19 @@ So a consumer may see **gaps in `seq`** (deltas merged or dropped for it) but ne
 
 ### `session.started`
 
-A session began; always the first event of a session.
+A session began; always the first event of a session. A resumed session keeps its id and its `seq` continues, so its log holds one `session.started` per run, the later ones with `resumed: true`.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `model` | string | yes | Name of the model the session talks to. |
 | `profile` | string \| null | no | Name of the model profile in use, if any. |
 | `workspace` | string \| null | no | Workspace directory as the agent sees it, if any. |
-| `parent_session_id` | string \| null | no | The session this one was resumed or forked from. |
+| `parent_session_id` | string \| null | no | The session this one descends from: the session it was forked from, or the session that started it as a subagent. `null` for a session of its own, also when it is resumed. |
+| `parent_relation` | string \| null | no | How it descends: `"fork"` or `"subagent"`; `null` without a parent. |
+| `resumed` | boolean | no | Whether this run continues a stored session (same id, `seq` continues) instead of starting a new one. |
 
 ```json
-{"model":"qwen3.8-27b","parent_session_id":null,"profile":"qwen3","protocol_version":1,"seq":1,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:00.000000Z","type":"session.started","workspace":"/workspace"}
+{"model":"qwen3.8-27b","parent_relation":null,"parent_session_id":null,"profile":"qwen3","protocol_version":1,"resumed":false,"seq":1,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:00.000000Z","type":"session.started","workspace":"/workspace"}
 ```
 
 ### `session.ended`
@@ -136,7 +141,7 @@ A session ended; always the last event of a session.
 | `detail` | string \| null | no | Optional human-readable detail. |
 
 ```json
-{"detail":null,"protocol_version":1,"reason":"completed","seq":32,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:07.750000Z","type":"session.ended"}
+{"detail":null,"protocol_version":1,"reason":"completed","seq":35,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:08.500000Z","type":"session.ended"}
 ```
 
 ### `turn.started`
@@ -158,11 +163,12 @@ A turn ended.
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `turn_id` | string | yes | Id of the turn. |
-| `reason` | string | yes | Why: `"completed"` (the model replied without a tool call), `"interrupted"`, `"error"`, `"step_limit"`, `"token_limit"`, `"time_limit"` or `"loop_guard"`. |
+| `reason` | string | yes | Why: `"completed"` (the model replied without a tool call), `"interrupted"`, `"error"`, `"step_limit"`, `"token_limit"`, `"time_limit"`, `"loop_guard"`, `"no_progress"` (the model kept answering with nothing usable), `"context_overflow"` or `"provider_unavailable"`. |
 | `steps` | integer | yes | Number of model requests made in the turn. |
+| `detail` | string \| null | no | Optional human-readable explanation of `reason`. |
 
 ```json
-{"protocol_version":1,"reason":"completed","seq":30,"session_id":"ses_01JDV5Q8K0000000000000000A","steps":1,"ts":"2026-11-28T12:00:07.250000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"turn.ended"}
+{"detail":null,"protocol_version":1,"reason":"completed","seq":33,"session_id":"ses_01JDV5Q8K0000000000000000A","steps":1,"ts":"2026-11-28T12:00:08.000000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"turn.ended"}
 ```
 
 ## Events: model stream
@@ -250,13 +256,13 @@ The model finished one tool call and the harness parsed it.
 
 A model request ended. Emitted for every `model.request_started`.
 
-A request that failed or was cancelled still gets this event, with `finish_reason` `"error"` or `"cancelled"` and whatever arrived so far.
+A request that failed, was cancelled or was aborted by the harness still gets this event, with `finish_reason` `"error"`, `"cancelled"` or `"repetition"` and whatever arrived so far.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `turn_id` | string | yes | Id of the turn. |
 | `step` | integer | yes | Request number within the turn. |
-| `finish_reason` | string | yes | `"stop"`, `"tool_calls"`, `"length"`, `"content_filter"`, `"error"` or `"cancelled"`. |
+| `finish_reason` | string | yes | `"stop"`, `"tool_calls"`, `"length"`, `"content_filter"`, `"other"`, `"error"`, `"cancelled"` or `"repetition"` (the harness stopped a response that kept repeating the same text). |
 | `content` | array of [content parts](#nested-objects) | no | The complete response: its text, reasoning and tool-call parts in the order the model produced them. |
 | `usage` | [`Usage`](#usage) | yes | Token counts, including tokens served from the prompt cache. |
 | `timings` | [`ModelTimings`](#modeltimings) | yes | Durations of the request. |
@@ -319,7 +325,7 @@ A tool call was refused; the model receives the reason as an error result.
 |---|---|---|---|
 | `turn_id` | string | yes | Id of the turn. |
 | `tool_call_id` | string | yes | Id of the call. |
-| `by` | string | yes | Who refused it: `"policy"` or `"user"`. |
+| `by` | string | yes | Who refused it: `"policy"`, `"user"` or `"timeout"` (nobody answered the approval request). |
 | `rule` | string \| null | no | Identifier of the policy rule that refused it, if any. |
 | `reason` | string | yes | Human-readable reason. |
 
@@ -392,7 +398,7 @@ A state machine moved to a new state.
 | `reason` | string \| null | no | Optional human-readable cause. |
 
 ```json
-{"machine":"agent_loop","new":"requesting","old":"idle","protocol_version":1,"reason":"user message","seq":4,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:00.750000Z","type":"state.changed"}
+{"machine":"agent_loop","new":"awaiting_model","old":"idle","protocol_version":1,"reason":"user message","seq":4,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:00.750000Z","type":"state.changed"}
 ```
 
 ## Events: context
@@ -423,7 +429,7 @@ Old tool results were replaced by one-line stubs (tier 1).
 | `tokens_after` | integer | yes | History tokens after masking. |
 
 ```json
-{"masked_results":14,"protocol_version":1,"seq":22,"session_id":"ses_01JDV5Q8K0000000000000000A","tokens_after":12500,"tokens_before":21000,"ts":"2026-11-28T12:00:05.250000Z","type":"context.mask_applied"}
+{"masked_results":14,"protocol_version":1,"seq":25,"session_id":"ses_01JDV5Q8K0000000000000000A","tokens_after":12500,"tokens_before":21000,"ts":"2026-11-28T12:00:06.000000Z","type":"context.mask_applied"}
 ```
 
 ### `context.compaction_started`
@@ -436,7 +442,7 @@ Compaction of the history began (tier 2).
 | `tokens_before` | integer | yes | History tokens before compaction. |
 
 ```json
-{"protocol_version":1,"seq":23,"session_id":"ses_01JDV5Q8K0000000000000000A","tokens_before":27000,"trigger":"threshold","ts":"2026-11-28T12:00:05.500000Z","type":"context.compaction_started"}
+{"protocol_version":1,"seq":26,"session_id":"ses_01JDV5Q8K0000000000000000A","tokens_before":27000,"trigger":"threshold","ts":"2026-11-28T12:00:06.250000Z","type":"context.compaction_started"}
 ```
 
 ### `context.compaction_completed`
@@ -451,7 +457,7 @@ Compaction finished and the history was rebuilt.
 | `duration_ms` | integer | yes | How long compaction took. |
 
 ```json
-{"duration_ms":41000,"protocol_version":1,"seq":24,"session_id":"ses_01JDV5Q8K0000000000000000A","summary_tokens":1400,"tokens_after":16000,"tokens_before":27000,"ts":"2026-11-28T12:00:05.750000Z","type":"context.compaction_completed"}
+{"duration_ms":41000,"protocol_version":1,"seq":27,"session_id":"ses_01JDV5Q8K0000000000000000A","summary_tokens":1400,"tokens_after":16000,"tokens_before":27000,"ts":"2026-11-28T12:00:06.500000Z","type":"context.compaction_completed"}
 ```
 
 ### `context.compaction_failed`
@@ -464,7 +470,7 @@ Compaction failed; the history is unchanged.
 | `consecutive_failures` | integer | yes | Failed compactions in a row, this one included. |
 
 ```json
-{"consecutive_failures":1,"protocol_version":1,"reason":"summary request timed out","seq":25,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:06.000000Z","type":"context.compaction_failed"}
+{"consecutive_failures":1,"protocol_version":1,"reason":"summary request timed out","seq":28,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:06.750000Z","type":"context.compaction_failed"}
 ```
 
 ## Events: approvals
@@ -493,7 +499,7 @@ An approval request was answered.
 |---|---|---|---|
 | `approval_id` | string | yes | Id of the request. |
 | `decision` | `"approved"` \| `"denied"` | yes | `"approved"` or `"denied"`. |
-| `by` | string | yes | Who decided: `"user"`, `"policy"` or `"timeout"`. |
+| `by` | string | yes | Who decided: `"user"`, `"policy"`, `"timeout"` or `"interrupt"` (the turn was interrupted while waiting). |
 | `reason` | string \| null | no | Optional human-readable reason. |
 
 ```json
@@ -514,7 +520,7 @@ The harness wrote a memory file under `.agent/`.
 | `quarantined` | boolean | no | Whether the write went to the approval inbox because the session is tainted. |
 
 ```json
-{"bytes_written":512,"kind":"progress","path":".agent/progress.md","protocol_version":1,"quarantined":false,"seq":26,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:06.250000Z","type":"memory.written"}
+{"bytes_written":512,"kind":"progress","path":".agent/progress.md","protocol_version":1,"quarantined":false,"seq":29,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:07.000000Z","type":"memory.written"}
 ```
 
 ## Events: goals
@@ -543,7 +549,7 @@ A goal reported progress or changed status. Placeholder until M7.
 | `detail` | string \| null | no | Optional human-readable detail. |
 
 ```json
-{"detail":"running verify.sh","goal_id":"goal_01JDV5Q8K0000000000000000D","protocol_version":1,"seq":27,"session_id":"ses_01JDV5Q8K0000000000000000A","status":"verifying","ts":"2026-11-28T12:00:06.500000Z","type":"goal.progress"}
+{"detail":"running verify.sh","goal_id":"goal_01JDV5Q8K0000000000000000D","protocol_version":1,"seq":30,"session_id":"ses_01JDV5Q8K0000000000000000A","status":"verifying","ts":"2026-11-28T12:00:07.250000Z","type":"goal.progress"}
 ```
 
 ### `goal.ended`
@@ -557,7 +563,53 @@ Work on a goal ended in this session. Placeholder until M7.
 | `detail` | string \| null | no | Optional human-readable detail. |
 
 ```json
-{"detail":null,"goal_id":"goal_01JDV5Q8K0000000000000000D","outcome":"completed","protocol_version":1,"seq":31,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:07.500000Z","type":"goal.ended"}
+{"detail":null,"goal_id":"goal_01JDV5Q8K0000000000000000D","outcome":"completed","protocol_version":1,"seq":34,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:08.250000Z","type":"goal.ended"}
+```
+
+## Events: steering
+
+A person can talk to the agent while it works. *Inject* delivers a message at the next safe point of the running turn (before the next model request, never between a tool call and its result). *Queue* holds a message until the current turn is over and then starts a new turn with it. *Interrupt* cancels the running model request or tool call; every tool call that was open gets a result (`"Cancelled by user."` for the ones that did not finish), so the history stays valid, and the turn ends with reason `"interrupted"`.
+
+### `steering.queued`
+
+A message for the agent was accepted while it may be busy.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `mode` | `"inject"` \| `"queue"` | yes | `"inject"` (deliver at the next safe point of the running turn) or `"queue"` (start a new turn with it after the current one). |
+| `text` | string | yes | The message. |
+| `pending` | integer | yes | Messages of this mode waiting to be delivered, this one included. |
+
+```json
+{"mode":"inject","pending":1,"protocol_version":1,"seq":22,"session_id":"ses_01JDV5Q8K0000000000000000A","text":"Use pytest -x.","ts":"2026-11-28T12:00:05.250000Z","type":"steering.queued"}
+```
+
+### `steering.delivered`
+
+A steering message reached the conversation: it is now part of the history.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `mode` | `"inject"` \| `"queue"` | yes | `"inject"` or `"queue"`, as in `steering.queued`. |
+| `turn_id` | string | yes | The turn the message became part of (for `"queue"`: the turn it started). |
+| `text` | string | yes | The message. |
+
+```json
+{"mode":"inject","protocol_version":1,"seq":23,"session_id":"ses_01JDV5Q8K0000000000000000A","text":"Use pytest -x.","ts":"2026-11-28T12:00:05.500000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"steering.delivered"}
+```
+
+### `interrupt.requested`
+
+Someone asked the agent to stop what it is doing (Esc in the TUI).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `turn_id` | string | yes | Id of the turn that is interrupted. |
+| `during` | string | yes | What was running: `"model"`, `"tools"` or `"approval"`. |
+| `reason` | string \| null | no | Optional human-readable cause. |
+
+```json
+{"during":"tools","protocol_version":1,"reason":"user pressed Esc","seq":24,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:05.750000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"interrupt.requested"}
 ```
 
 ## Events: diagnostics
@@ -581,6 +633,8 @@ The loop guard saw the agent repeating itself.
 
 Something unexpected happened that the harness handled.
 
+Codes published by the agent loop: `engine.recovery_nudge` (a response had no answer and no tool call; the model was asked again), `engine.verify_nudge` (the model finished after editing files without checking them and was reminded once), `engine.constrained_retry` (repeated unusable calls of one tool; the next response is constrained to a valid call), `engine.constrained_unsupported` (the server refused such a request; not tried again in this session) and `session.tools_changed` (a resumed session runs with other tools than it was started with).
+
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `code` | string | yes | Stable machine-readable code, e.g. `"provider.retry"`. |
@@ -588,12 +642,14 @@ Something unexpected happened that the harness handled.
 | `details` | object | no | Extra JSON data. |
 
 ```json
-{"code":"provider.retry","details":{"attempt":2},"message":"model server returned 503, retrying","protocol_version":1,"seq":28,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:06.750000Z","type":"warning"}
+{"code":"provider.retry","details":{"attempt":2},"message":"model server returned 503, retrying","protocol_version":1,"seq":31,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:07.500000Z","type":"warning"}
 ```
 
 ### `error`
 
 An operation failed.
+
+Codes published by the agent loop: `provider.unavailable`, `provider.error`, `context.length_exceeded`, `tool.crashed` (a tool raised instead of returning an error result; the model got an error result and the turn went on) and `engine.internal` (a bug below the loop; the turn ended with reason `"error"`).
 
 | Field | Type | Required | Description |
 |---|---|---|---|
@@ -604,7 +660,7 @@ An operation failed.
 | `details` | object | no | Extra JSON data. |
 
 ```json
-{"code":"provider.unavailable","details":{},"error_type":"ProviderUnavailable","fatal":true,"message":"model server is not reachable","protocol_version":1,"seq":29,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:07.000000Z","type":"error"}
+{"code":"provider.unavailable","details":{},"error_type":"ProviderUnavailable","fatal":true,"message":"model server is not reachable","protocol_version":1,"seq":32,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:07.750000Z","type":"error"}
 ```
 
 ## Events: trace marker
@@ -620,7 +676,7 @@ Written by the tracer as the last line of a trace file. It is never published on
 | `limit_bytes` | integer | yes | The size cap that was reached. |
 
 ```json
-{"limit_bytes":268435456,"protocol_version":1,"seq":33,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:08.000000Z","type":"trace.truncated"}
+{"limit_bytes":268435456,"protocol_version":1,"seq":36,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:08.750000Z","type":"trace.truncated"}
 ```
 
 ## Nested objects
@@ -731,5 +787,8 @@ Further fields of a `"record":"session"` line:
 
 | Version | Change |
 |---|---|
-| 1 | First version: the envelope and the 33 event types above. |
+| 1 | First version: the envelope and the first 33 event types. |
 | 1 | Added the optional fields `redacted_data` (reasoning content part) and `cache_creation_input_tokens` (`Usage`). |
+| 1 | Added the event types `steering.queued`, `steering.delivered` and `interrupt.requested`. |
+| 1 | `session.started`: added the optional fields `parent_relation` and `resumed`; `parent_session_id` now names the parent of a fork or a subagent only (a resumed session has no parent). `turn.ended`: added the optional field `detail` and new values of `reason`. |
+| 1 | Readers are stricter: a declared integer or boolean must have exactly that JSON type. Writers always wrote them that way. |

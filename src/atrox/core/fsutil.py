@@ -11,6 +11,11 @@ while another process holds the target open, and always for a read-only target;
 the old content stays intact in both cases. A symlink target is replaced by a
 regular file.
 
+Append-only logs (traces, session logs) are not replaced but grown line by line. Two
+helpers serve them: :func:`truncate_torn_line` removes the half-written last line a
+crash can leave behind, and :class:`FileLock` keeps a second writer away from a log
+that only one process may append to.
+
 These functions block (they call ``fsync``). From async code, call them through
 ``asyncio.to_thread``.
 """
@@ -19,11 +24,15 @@ import contextlib
 import os
 import secrets
 import stat
+import sys
 import time
 from pathlib import Path
-from typing import Final
+from types import TracebackType
+from typing import BinaryIO, Final
 
-__all__ = ["atomic_write_bytes", "atomic_write_text"]
+from atrox.core.errors import FileLockedError
+
+__all__ = ["FileLock", "atomic_write_bytes", "atomic_write_text", "truncate_torn_line"]
 
 _IS_WINDOWS: Final[bool] = os.name == "nt"
 # On Windows a rename fails with PermissionError while another process (an indexer,
@@ -33,6 +42,8 @@ _REPLACE_ATTEMPTS: Final[int] = 6
 _REPLACE_FIRST_DELAY_S: Final[float] = 0.01
 # O_BINARY exists only on Windows, where it stops newline translation.
 _OPEN_FLAGS: Final[int] = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+_TAIL_CHUNK: Final[int] = 64 * 1024
+_NEWLINE: Final[bytes] = b"\n"
 
 
 def atomic_write_bytes(path: str | os.PathLike[str], data: bytes) -> None:
@@ -118,3 +129,141 @@ def _fsync_directory(directory: Path) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
+
+
+def truncate_torn_line(path: str | os.PathLike[str]) -> int:
+    """Cut a torn final line (one without a newline) off the file at ``path``.
+
+    An append-only JSONL file whose writer crashed in mid-write ends with part of a
+    line. This removes that part, so the next append starts on a line of its own.
+
+    Returns:
+        The size of the file afterwards; 0 if it does not exist.
+
+    Raises:
+        OSError: If the file cannot be read or changed.
+    """
+    target = Path(path)
+    try:
+        size = target.stat().st_size
+    except FileNotFoundError:
+        return 0
+    if size == 0:
+        return 0
+    with open(target, "rb+") as handle:
+        keep = 0
+        end = size
+        while end > 0:
+            start = max(0, end - _TAIL_CHUNK)
+            handle.seek(start)
+            chunk = handle.read(end - start)
+            if end == size and chunk.endswith(_NEWLINE):
+                return size
+            cut = chunk.rfind(_NEWLINE)
+            if cut >= 0:
+                keep = start + cut + 1
+                break
+            end = start
+        handle.truncate(keep)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return keep
+
+
+class FileLock:
+    """An exclusive lock on a lock file, to keep two writers off one log.
+
+    The lock is taken on a separate file (``<name>.lock`` by convention), never on
+    the data file itself, so readers of the data are not affected. It is an
+    operating-system lock (``msvcrt.locking`` on Windows, ``flock`` elsewhere): it
+    is released when the holder closes the file or its process ends, however that
+    happens, so a crash never leaves a stale lock. The lock file itself stays; it
+    is empty and harmless. Two ``FileLock`` objects on the same path exclude each
+    other, also inside one process.
+
+    Example::
+
+        with FileLock(trace_path.with_name(trace_path.name + ".lock")):
+            ...  # the only writer
+
+    Attributes:
+        path: The lock file.
+    """
+
+    def __init__(self, path: str | os.PathLike[str]) -> None:
+        """Create the lock object; nothing is locked until :meth:`acquire`."""
+        self.path: Final[Path] = Path(path)
+        self._handle: BinaryIO | None = None
+
+    @property
+    def held(self) -> bool:
+        """Whether this object holds the lock."""
+        return self._handle is not None
+
+    def acquire(self) -> None:
+        """Take the lock without waiting.
+
+        Missing parent directories are created.
+
+        Raises:
+            FileLockedError: If another holder has the lock, or this object
+                already holds it.
+            OSError: If the lock file cannot be opened.
+        """
+        if self._handle is not None:
+            raise FileLockedError(str(self.path))
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(self.path, "ab")  # noqa: SIM115 - closed in release()
+        try:
+            _lock(handle)
+        except OSError as exc:
+            handle.close()
+            raise FileLockedError(str(self.path)) from exc
+        self._handle = handle
+
+    def release(self) -> None:
+        """Give the lock back. Harmless if it is not held."""
+        handle, self._handle = self._handle, None
+        if handle is None:
+            return
+        try:
+            _unlock(handle)
+        finally:
+            handle.close()
+
+    def __enter__(self) -> "FileLock":
+        """Acquire the lock."""
+        self.acquire()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Release the lock."""
+        self.release()
+
+
+if sys.platform == "win32":
+    import msvcrt
+
+    def _lock(handle: BinaryIO) -> None:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+
+    def _unlock(handle: BinaryIO) -> None:
+        handle.seek(0)
+        with contextlib.suppress(OSError):
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _lock(handle: BinaryIO) -> None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _unlock(handle: BinaryIO) -> None:
+        with contextlib.suppress(OSError):
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)

@@ -72,6 +72,7 @@ __all__ = [
     "PROJECT_RESTRICTED_KEYS",
     "AtroxConfig",
     "ContextConfig",
+    "EngineConfig",
     "GuardrailsConfig",
     "IgnoredSetting",
     "LoadedConfig",
@@ -284,6 +285,69 @@ class ContextConfig(_Section):
         return self
 
 
+class EngineConfig(_Section):
+    """Limits and recovery behaviour of the agent loop.
+
+    Attributes:
+        max_steps: Most model requests in one turn.
+        max_turn_tokens: Most tokens (prompt plus output, summed over the
+            requests) one turn may use.
+        max_turn_seconds: Longest wall-clock time of one turn.
+        tool_timeout_s: Longest one tool call may run before the engine gives up
+            on it. A backstop above the tools' own timeouts.
+        approval_timeout_s: Longest the engine waits for a person to answer an
+            approval request; after that the call is denied.
+        parallel_read_only_tools: Whether a response made only of read-only tool
+            calls runs them at the same time. Everything else runs one by one.
+        loop_guard_nudge_after: Identical tool calls (or identical errors) after
+            which the model is told to try something else.
+        loop_guard_stop_after: Identical tool calls (or identical errors) after
+            which the turn is stopped. Must be greater than
+            ``loop_guard_nudge_after``.
+        max_recovery_nudges: Most times in a row the engine nudges the model
+            after a response that is empty, reasoning-only, cut off by the output
+            limit or aborted for repeating itself, before it stops the turn.
+        verify_nudge: Whether the model is reminded once to check its work when
+            it finishes after editing files without running anything.
+        malformed_calls_before_constrained: Unusable calls of the same tool in a
+            row after which the next request constrains the output.
+        constrained_retry: How that request is constrained: ``response_format``
+            sends a JSON Schema of the tool call; ``off`` never constrains.
+        thinking: Reasoning effort of loop requests; ``default`` leaves it to the
+            model profile.
+        max_output_tokens: Output limit per request, reasoning included; ``None``
+            leaves it to the model profile.
+        repetition_min_chars: Length of repeated text at the end of a streamed
+            response from which it counts as a degenerate loop and is aborted.
+        repetition_min_repeats: Fewest repetitions of a unit that count as a loop.
+        repetition_max_period: Longest repeating unit, in characters, looked for.
+    """
+
+    max_steps: int = Field(default=100, gt=0)
+    max_turn_tokens: int = Field(default=4_000_000, gt=0)
+    max_turn_seconds: float = Field(default=3600.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    tool_timeout_s: float = Field(default=900.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    approval_timeout_s: float = Field(default=3600.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    parallel_read_only_tools: bool = True
+    loop_guard_nudge_after: int = Field(default=3, ge=2)
+    loop_guard_stop_after: int = Field(default=5, ge=3)
+    max_recovery_nudges: int = Field(default=3, ge=0)
+    verify_nudge: bool = True
+    malformed_calls_before_constrained: int = Field(default=2, ge=1)
+    constrained_retry: Literal["off", "response_format"] = "response_format"
+    thinking: Literal["default", "off", "low", "medium", "high"] = "low"
+    max_output_tokens: int | None = Field(default=None, gt=0)
+    repetition_min_chars: int = Field(default=800, ge=16)
+    repetition_min_repeats: int = Field(default=6, ge=3)
+    repetition_max_period: int = Field(default=400, ge=1)
+
+    @model_validator(mode="after")
+    def _check_guard(self) -> "EngineConfig":
+        if self.loop_guard_nudge_after >= self.loop_guard_stop_after:
+            raise ValueError("loop_guard_nudge_after must be smaller than loop_guard_stop_after")
+        return self
+
+
 class GuardrailsConfig(_Section):
     """The guardrails master switch.
 
@@ -324,6 +388,7 @@ class AtroxConfig(_Section):
         provider: Model server settings.
         sandbox: Execution sandbox settings.
         context: Context budget settings.
+        engine: Agent loop limits.
         guardrails: The guardrails master switch.
         paths: File locations.
     """
@@ -331,6 +396,7 @@ class AtroxConfig(_Section):
     provider: ProviderConfig = ProviderConfig()
     sandbox: SandboxConfig = SandboxConfig()
     context: ContextConfig = ContextConfig()
+    engine: EngineConfig = EngineConfig()
     guardrails: GuardrailsConfig = GuardrailsConfig()
     paths: PathsConfig = Field(default_factory=PathsConfig)
 

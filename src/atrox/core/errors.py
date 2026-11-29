@@ -16,6 +16,8 @@ failures the *harness* has to handle.
     ├── ObserverError
     ├── BusClosedError
     ├── SubscriberOverflowError
+    ├── FileLockedError
+    ├── SessionError
     ├── ProviderError
     │   ├── ContextLengthExceeded
     │   ├── RateLimited
@@ -33,6 +35,7 @@ __all__ = [
     "BusClosedError",
     "ConfigError",
     "ContextLengthExceeded",
+    "FileLockedError",
     "IllegalTransition",
     "ObserverError",
     "PolicyDenied",
@@ -42,6 +45,7 @@ __all__ = [
     "RateLimited",
     "SandboxError",
     "SerializationError",
+    "SessionError",
     "SubscriberOverflowError",
     "ToolError",
 ]
@@ -123,6 +127,23 @@ class SubscriberOverflowError(AtroxError):
         )
         self.subscriber = subscriber
         self.limit = limit
+
+
+class FileLockedError(AtroxError):
+    """A file that allows one writer is already locked by another writer.
+
+    Attributes:
+        path: The lock file that is held.
+    """
+
+    def __init__(self, path: str) -> None:
+        """Build the error for the lock file at ``path``."""
+        super().__init__(f"{path} is locked by another writer")
+        self.path = path
+
+
+class SessionError(AtroxError):
+    """A stored session is missing, unreadable or cannot be used as requested."""
 
 
 class ProviderError(AtroxError):

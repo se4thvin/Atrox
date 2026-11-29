@@ -22,6 +22,9 @@ Design notes:
   events embed (``Usage``, ``ToolCallPart``, ``AssistantMessage``).
 * **Durations are whole milliseconds** (``*_ms`` integers) and counts are integers,
   so an event never contains a float.
+* **Scalars are strict.** A declared integer must be an integer and a declared
+  boolean a boolean: ``"7"``, ``7.0`` and ``true``-for-1 are rejected, so a
+  writer bug shows up at the first reader instead of being papered over.
 * **Open vocabularies are strings.** Fields such as ``finish_reason`` or ``reason``
   list their known values in the docstring but accept any string, so a newer writer
   can add a value without breaking an older reader. ``Literal`` is used only where
@@ -44,6 +47,8 @@ from pydantic import (
     Discriminator,
     Field,
     SerializeAsAny,
+    StrictBool,
+    StrictInt,
     Tag,
     field_validator,
     model_serializer,
@@ -79,6 +84,7 @@ __all__ = [
     "GoalEnded",
     "GoalProgress",
     "GoalStarted",
+    "InterruptRequested",
     "KnownEvent",
     "LoopGuardTriggered",
     "MemoryWritten",
@@ -92,6 +98,8 @@ __all__ = [
     "SessionEnded",
     "SessionStarted",
     "StateChanged",
+    "SteeringDelivered",
+    "SteeringQueued",
     "ToolCallApproved",
     "ToolCallAwaitingApproval",
     "ToolCallCompleted",
@@ -166,7 +174,13 @@ class SessionStarted(Event):
         model: Name of the model the session talks to.
         profile: Name of the model profile in use, if any.
         workspace: Workspace directory as the agent sees it, if any.
-        parent_session_id: The session this one was resumed or forked from.
+        parent_session_id: The session this one descends from: the session it
+            was forked from, or the session that started it as a subagent.
+            ``None`` for a session of its own, also when it is resumed.
+        parent_relation: How it descends: ``"fork"`` or ``"subagent"``; ``None``
+            without a parent.
+        resumed: Whether this run continues a stored session (same id, ``seq``
+            continues) instead of starting a new one.
     """
 
     type: Literal["session.started"] = "session.started"
@@ -174,6 +188,8 @@ class SessionStarted(Event):
     profile: str | None = None
     workspace: str | None = None
     parent_session_id: SessionId | None = None
+    parent_relation: str | None = None
+    resumed: StrictBool = False
 
 
 class SessionEnded(Event):
@@ -210,14 +226,18 @@ class TurnEnded(Event):
         turn_id: Id of the turn.
         reason: Why: ``"completed"`` (the model replied without a tool call),
             ``"interrupted"``, ``"error"``, ``"step_limit"``, ``"token_limit"``,
-            ``"time_limit"`` or ``"loop_guard"``.
+            ``"time_limit"``, ``"loop_guard"``, ``"no_progress"`` (the model kept
+            answering with nothing usable), ``"context_overflow"`` or
+            ``"provider_unavailable"``.
+        detail: Optional human-readable explanation of ``reason``.
         steps: Number of model requests made in the turn.
     """
 
     type: Literal["turn.ended"] = "turn.ended"
     turn_id: TurnId
     reason: str
-    steps: int = Field(ge=0)
+    steps: StrictInt = Field(ge=0)
+    detail: str | None = None
 
 
 # --- model stream -------------------------------------------------------------------
@@ -238,11 +258,11 @@ class ModelRequestStarted(Event):
 
     type: Literal["model.request_started"] = "model.request_started"
     turn_id: TurnId
-    step: int = Field(ge=1)
-    attempt: int = Field(default=1, ge=1)
+    step: StrictInt = Field(ge=1)
+    attempt: StrictInt = Field(default=1, ge=1)
     model: str
-    message_count: int = Field(ge=0)
-    tool_count: int = Field(ge=0)
+    message_count: StrictInt = Field(ge=0)
+    tool_count: StrictInt = Field(ge=0)
 
 
 class ModelTextDelta(Event):
@@ -259,7 +279,7 @@ class ModelTextDelta(Event):
 
     type: Literal["model.text_delta"] = "model.text_delta"
     turn_id: TurnId
-    step: int = Field(ge=1)
+    step: StrictInt = Field(ge=1)
     text: str
 
     def stream_key(self) -> tuple[object, ...] | None:
@@ -291,7 +311,7 @@ class ModelReasoningDelta(Event):
 
     type: Literal["model.reasoning_delta"] = "model.reasoning_delta"
     turn_id: TurnId
-    step: int = Field(ge=1)
+    step: StrictInt = Field(ge=1)
     text: str
 
     def stream_key(self) -> tuple[object, ...] | None:
@@ -326,8 +346,8 @@ class ModelToolCallDelta(Event):
 
     type: Literal["model.tool_call_delta"] = "model.tool_call_delta"
     turn_id: TurnId
-    step: int = Field(ge=1)
-    index: int = Field(ge=0)
+    step: StrictInt = Field(ge=1)
+    index: StrictInt = Field(ge=0)
     tool_call_id: ToolCallId | None = None
     name: str | None = None
     arguments_delta: str = ""
@@ -372,8 +392,8 @@ class ModelToolCallComplete(Event):
 
     type: Literal["model.tool_call_complete"] = "model.tool_call_complete"
     turn_id: TurnId
-    step: int = Field(ge=1)
-    index: int = Field(ge=0)
+    step: StrictInt = Field(ge=1)
+    index: StrictInt = Field(ge=0)
     call: ToolCallPart
     parse_status: Literal["ok", "repaired", "failed"] = "ok"
     source: str = "native"
@@ -389,10 +409,10 @@ class ModelTimings(_Model):
         server_generation_ms: Generation time reported by the model server.
     """
 
-    total_ms: int = Field(ge=0)
-    first_token_ms: int | None = Field(default=None, ge=0)
-    server_prompt_ms: int | None = Field(default=None, ge=0)
-    server_generation_ms: int | None = Field(default=None, ge=0)
+    total_ms: StrictInt = Field(ge=0)
+    first_token_ms: StrictInt | None = Field(default=None, ge=0)
+    server_prompt_ms: StrictInt | None = Field(default=None, ge=0)
+    server_generation_ms: StrictInt | None = Field(default=None, ge=0)
 
 
 class UnknownPart(_Model):
@@ -433,15 +453,18 @@ ContentPart: TypeAlias = Annotated[
 class ModelResponseComplete(Event):
     """A model request ended. Emitted for every ``model.request_started``.
 
-    A request that failed or was cancelled still gets this event, with
-    ``finish_reason`` ``"error"`` or ``"cancelled"`` and whatever arrived so far.
+    A request that failed, was cancelled or was aborted by the harness still gets
+    this event, with ``finish_reason`` ``"error"``, ``"cancelled"`` or
+    ``"repetition"`` and whatever arrived so far.
 
     Attributes:
         type: ``"model.response_complete"``.
         turn_id: Id of the turn.
         step: Request number within the turn.
         finish_reason: ``"stop"``, ``"tool_calls"``, ``"length"``,
-            ``"content_filter"``, ``"error"`` or ``"cancelled"``.
+            ``"content_filter"``, ``"other"``, ``"error"``, ``"cancelled"`` or
+            ``"repetition"`` (the harness stopped a response that kept repeating
+            the same text).
         content: The complete response: its text, reasoning and tool-call parts in
             the order the model produced them.
         usage: Token counts, including tokens served from the prompt cache.
@@ -450,7 +473,7 @@ class ModelResponseComplete(Event):
 
     type: Literal["model.response_complete"] = "model.response_complete"
     turn_id: TurnId
-    step: int = Field(ge=1)
+    step: StrictInt = Field(ge=1)
     finish_reason: str
     content: tuple[ContentPart, ...] = ()
     usage: Usage
@@ -526,7 +549,8 @@ class ToolCallDenied(Event):
         type: ``"tool.denied"``.
         turn_id: Id of the turn.
         tool_call_id: Id of the call.
-        by: Who refused it: ``"policy"`` or ``"user"``.
+        by: Who refused it: ``"policy"``, ``"user"`` or ``"timeout"`` (nobody
+            answered the approval request).
         rule: Identifier of the policy rule that refused it, if any.
         reason: Human-readable reason.
     """
@@ -612,12 +636,12 @@ class ToolCallCompleted(Event):
     turn_id: TurnId
     tool_call_id: ToolCallId
     name: str
-    is_error: bool
+    is_error: StrictBool
     content: str
-    capped: bool = False
+    capped: StrictBool = False
     raw_output_path: str | None = None
-    exit_code: int | None = None
-    duration_ms: int = Field(ge=0)
+    exit_code: StrictInt | None = None
+    duration_ms: StrictInt = Field(ge=0)
 
 
 # --- state --------------------------------------------------------------------------
@@ -656,10 +680,10 @@ class ContextBudgetUpdated(Event):
     """
 
     type: Literal["context.budget_updated"] = "context.budget_updated"
-    window_tokens: int = Field(ge=0)
-    prefix_tokens: int = Field(ge=0)
-    history_tokens: int = Field(ge=0)
-    history_budget_tokens: int = Field(ge=0)
+    window_tokens: StrictInt = Field(ge=0)
+    prefix_tokens: StrictInt = Field(ge=0)
+    history_tokens: StrictInt = Field(ge=0)
+    history_budget_tokens: StrictInt = Field(ge=0)
 
 
 class ContextMaskApplied(Event):
@@ -673,9 +697,9 @@ class ContextMaskApplied(Event):
     """
 
     type: Literal["context.mask_applied"] = "context.mask_applied"
-    masked_results: int = Field(ge=0)
-    tokens_before: int = Field(ge=0)
-    tokens_after: int = Field(ge=0)
+    masked_results: StrictInt = Field(ge=0)
+    tokens_before: StrictInt = Field(ge=0)
+    tokens_after: StrictInt = Field(ge=0)
 
 
 class CompactionStarted(Event):
@@ -689,7 +713,7 @@ class CompactionStarted(Event):
 
     type: Literal["context.compaction_started"] = "context.compaction_started"
     trigger: str
-    tokens_before: int = Field(ge=0)
+    tokens_before: StrictInt = Field(ge=0)
 
 
 class CompactionCompleted(Event):
@@ -704,10 +728,10 @@ class CompactionCompleted(Event):
     """
 
     type: Literal["context.compaction_completed"] = "context.compaction_completed"
-    tokens_before: int = Field(ge=0)
-    tokens_after: int = Field(ge=0)
-    summary_tokens: int = Field(ge=0)
-    duration_ms: int = Field(ge=0)
+    tokens_before: StrictInt = Field(ge=0)
+    tokens_after: StrictInt = Field(ge=0)
+    summary_tokens: StrictInt = Field(ge=0)
+    duration_ms: StrictInt = Field(ge=0)
 
 
 class CompactionFailed(Event):
@@ -721,7 +745,7 @@ class CompactionFailed(Event):
 
     type: Literal["context.compaction_failed"] = "context.compaction_failed"
     reason: str
-    consecutive_failures: int = Field(ge=1)
+    consecutive_failures: StrictInt = Field(ge=1)
 
 
 # --- approvals, memory, goals -------------------------------------------------------
@@ -755,7 +779,8 @@ class ApprovalResolved(Event):
         type: ``"approval.resolved"``.
         approval_id: Id of the request.
         decision: ``"approved"`` or ``"denied"``.
-        by: Who decided: ``"user"``, ``"policy"`` or ``"timeout"``.
+        by: Who decided: ``"user"``, ``"policy"``, ``"timeout"`` or
+            ``"interrupt"`` (the turn was interrupted while waiting).
         reason: Optional human-readable reason.
     """
 
@@ -781,8 +806,8 @@ class MemoryWritten(Event):
     type: Literal["memory.written"] = "memory.written"
     path: str
     kind: str
-    bytes_written: int = Field(ge=0)
-    quarantined: bool = False
+    bytes_written: StrictInt = Field(ge=0)
+    quarantined: StrictBool = False
 
 
 class GoalStarted(Event):
@@ -831,6 +856,63 @@ class GoalEnded(Event):
     detail: str | None = None
 
 
+# --- steering -----------------------------------------------------------------------
+
+
+class InterruptRequested(Event):
+    """Someone asked the agent to stop what it is doing (Esc in the TUI).
+
+    The request is carried out at once: the running model request or tool call is
+    cancelled, every open tool call gets a result, and the turn ends with reason
+    ``"interrupted"``.
+
+    Attributes:
+        type: ``"interrupt.requested"``.
+        turn_id: Id of the turn that is interrupted.
+        during: What was running: ``"model"``, ``"tools"`` or ``"approval"``.
+        reason: Optional human-readable cause.
+    """
+
+    type: Literal["interrupt.requested"] = "interrupt.requested"
+    turn_id: TurnId
+    during: str
+    reason: str | None = None
+
+
+class SteeringQueued(Event):
+    """A message for the agent was accepted while it may be busy.
+
+    Attributes:
+        type: ``"steering.queued"``.
+        mode: ``"inject"`` (deliver at the next safe point of the running turn) or
+            ``"queue"`` (start a new turn with it after the current one).
+        text: The message.
+        pending: Messages of this mode waiting to be delivered, this one included.
+    """
+
+    type: Literal["steering.queued"] = "steering.queued"
+    mode: Literal["inject", "queue"]
+    text: str
+    pending: StrictInt = Field(ge=1)
+
+
+class SteeringDelivered(Event):
+    """A steering message reached the conversation: it is now part of the history.
+
+    Attributes:
+        type: ``"steering.delivered"``.
+        mode: ``"inject"`` or ``"queue"``, as in ``steering.queued``.
+        turn_id: The turn the message became part of (for ``"queue"``: the turn
+            it started).
+        text: The message.
+    """
+
+    type: Literal["steering.delivered"] = "steering.delivered"
+    mode: Literal["inject", "queue"]
+    turn_id: TurnId
+    text: str
+
+
 # --- diagnostics --------------------------------------------------------------------
 
 
@@ -850,7 +932,7 @@ class LoopGuardTriggered(Event):
     type: Literal["loop_guard.triggered"] = "loop_guard.triggered"
     turn_id: TurnId
     kind: str
-    count: int = Field(ge=1)
+    count: StrictInt = Field(ge=1)
     action: str
 
 
@@ -886,7 +968,7 @@ class ErrorEvent(Event):
     code: str
     message: str
     error_type: str | None = None
-    fatal: bool = False
+    fatal: StrictBool = False
     details: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -902,7 +984,7 @@ class TraceTruncated(Event):
     """
 
     type: Literal["trace.truncated"] = "trace.truncated"
-    limit_bytes: int = Field(ge=0)
+    limit_bytes: StrictInt = Field(ge=0)
 
 
 class UnknownEvent(Event):
@@ -950,6 +1032,9 @@ KnownEvent: TypeAlias = Annotated[
     | GoalStarted
     | GoalProgress
     | GoalEnded
+    | InterruptRequested
+    | SteeringQueued
+    | SteeringDelivered
     | LoopGuardTriggered
     | WarningEvent
     | ErrorEvent
@@ -983,9 +1068,9 @@ class Envelope(_Model):
     """
 
     session_id: SessionId
-    seq: int = Field(ge=1)
+    seq: StrictInt = Field(ge=1)
     ts: AwareDatetime
-    protocol_version: int = Field(default=PROTOCOL_VERSION, ge=1)
+    protocol_version: StrictInt = Field(default=PROTOCOL_VERSION, ge=1)
     event: SerializeAsAny[Event]
 
     @field_validator("ts")
