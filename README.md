@@ -15,7 +15,7 @@ A local-first agent harness for the terminal. ATROX drives a model on your own G
 
 ## Docs
 
-- [Design](docs/DESIGN.md) · [Architecture](docs/ARCHITECTURE.md) · [Research](docs/research/) · [Contributing](CONTRIBUTING.md)
+- [Design](docs/DESIGN.md) · [Architecture](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md)
 
 ## License
 

@@ -1,7 +1,7 @@
 # ATROX — Design v0.2
 
 Status: accepted · 2026-11-28 · decisions in §13
-Sources: the six research reports in `research/` (01 architecture, 02 context, 03 memory, 04 extensibility, 05 safety, 06 local models & evals). Each design decision below names the report it comes from; the reports carry the citations.
+This design is based on a 2025–2026 review of agent harnesses, context-management and memory research, the MCP/Agent Skills/plugin standards, agent-security literature and local-model benchmarks. Bracketed numbers such as (02) refer to the project's research notes by topic: 01 architecture, 02 context, 03 memory, 04 extensibility, 05 safety, 06 local models & evals.
 
 ---
 
