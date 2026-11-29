@@ -1158,7 +1158,7 @@ class PolicyGate:
             self._asked[self._key(action)] = decision
         recorded = await self._record(action, decision, Actor.RULE)
         final = decision if recorded is None else recorded
-        self._note_host_write(action, final)
+        self._note_host_write(action, final, human=False)
         return final
 
     def approved_host_write(self, tool_call_id: str | None) -> bool:
@@ -1167,17 +1167,21 @@ class PolicyGate:
         True when the gate allowed it although ``builtin.host-executed-file``
         applied: a person approved it (or "allow for this session" earlier), or the
         user's own configuration lifted the rule (``relax``, ``permissions.unattended
-        = "allow"``). ``atrox.safety.integrity`` then takes what the call changed in
-        those files as approved. Each answer is given once: the record is removed.
+        = "allow"``). In a tainted session only a person's answer counts (as for
+        the always-ask rules themselves). ``atrox.safety.integrity`` then takes what
+        the call changed in those files as approved. Each answer is given once: the
+        record is removed.
         """
         if tool_call_id is None or tool_call_id not in self._host_writes:
             return False
         del self._host_writes[tool_call_id]
         return True
 
-    def _note_host_write(self, action: Action, decision: PolicyDecision) -> None:
+    def _note_host_write(self, action: Action, decision: PolicyDecision, *, human: bool) -> None:
         if decision.effect is not Effect.ALLOW or action.tool_call_id is None:
             return
+        if (decision.taint is not None or self.taint is not None) and not human:
+            return  # tainted: nothing but a person's answer approves a host write
         if not any(f.rule_id == RULE_HOST_EXECUTED_FILE for f in decision.lifted):
             return
         self._host_writes[action.tool_call_id] = None
@@ -1295,7 +1299,7 @@ class PolicyGate:
         actor = Actor.USER if response.origin is ApprovalOrigin.HUMAN else Actor.RULE
         recorded = await self._record(action, decision, actor, response.approver, extra)
         final = decision if recorded is None else recorded
-        self._note_host_write(action, final)
+        self._note_host_write(action, final, human=response.origin is ApprovalOrigin.HUMAN)
         return final
 
     # --- helpers --------------------------------------------------------------------------

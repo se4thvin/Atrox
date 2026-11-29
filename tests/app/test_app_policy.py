@@ -278,3 +278,25 @@ async def test_host_executed_files_edited_between_sessions_are_named_at_the_star
     )
     assert "integrity.restored" not in [n.code for n in notices]
     assert (workspace / ".vscode" / "settings.json").read_text(encoding="utf-8") == '{"a": 1}\n'
+
+
+async def test_a_session_lists_and_restores_rejected_versions(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    workspace = make_workspace(tmp_path)
+    (workspace / ".envrc").write_text("export A=1\n", encoding="utf-8")
+    session = build_session(config, workspace=workspace, wiring=fake_wiring(response("Hi.")).wiring)
+    async with session:
+        assert session.quarantined().files == ()
+        # A job rewrote .envrc during the session; the check undid it and kept it.
+        (workspace / ".envrc").write_text("export MINE=1\n", encoding="utf-8")
+        await session.run("go")
+        (kept,) = session.quarantined().files
+        assert (workspace / ".envrc").read_text(encoding="utf-8") == "export A=1\n"
+        record = await session.restore_quarantined(kept.id)
+        assert record.path == ".envrc"
+        assert (workspace / ".envrc").read_text(encoding="utf-8") == "export MINE=1\n"
+        await session.run("again")  # the check keeps the restored version now
+        assert (workspace / ".envrc").read_text(encoding="utf-8") == "export MINE=1\n"
+    log = AuditLog(config.paths.home / "audit", clock=FakeClock())
+    restored = [r for r in log.records() if r.action == "integrity.quarantine_restored"]
+    assert [(r.target, r.session_id) for r in restored] == [(".envrc", session.session_id)]

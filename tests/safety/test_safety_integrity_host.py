@@ -14,6 +14,7 @@ from atrox.core.config import RelaxRule
 from atrox.events import ErrorEvent, EventBus, WarningEvent
 from atrox.safety import (
     Action,
+    Actor,
     ApprovalChoice,
     ApprovalOrigin,
     ApprovalPrompt,
@@ -24,13 +25,17 @@ from atrox.safety import (
     IntegrityManifest,
     Policy,
     PolicyGate,
+    Quarantine,
+    SafetyError,
     TaintKind,
     TaintSources,
     TaintTracker,
     check_at_start,
+    restore_quarantined,
 )
 from atrox.safety import _hostexec as hostexec
 from atrox.safety import integrity as integrity_module
+from atrox.safety import quarantine as quarantine_module
 
 SESSION = SessionId("ses_host65")
 FILES: dict[str, str] = {
@@ -184,7 +189,8 @@ def test_a_foreign_change_is_undone_reported_audited_quarantined_and_taints(
     (record,) = rig.records("integrity.restored")
     assert record.details["files"] == "host-executed"
     (kept,) = record.details["quarantined"].values()
-    assert Path(kept).read_bytes() == b"planted by a script\n"
+    assert rig.manifest.quarantine.data(kept)[1] == b"planted by a script\n"
+    assert kept in warning.message  # and `atrox integrity list` is named
     assert_tampering(rig)
 
 
@@ -791,3 +797,123 @@ def test_git_directories_are_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyP
         write(root, f".git/modules/m{index}/config", "[core]\n")
     found = hostexec.find_targets(root)
     assert list(found.git_dirs) == [".git", ".git/modules/m0", ".git/modules/m1"]
+
+
+# --- the quarantine ---------------------------------------------------------------------------
+
+
+def test_quarantine_keeps_records_drops_the_oldest_and_never_reuses_ids(tmp_path: Path) -> None:
+    store = Quarantine(tmp_path / "q", limit=2, now=lambda: 1.5)
+    first, gone = store.keep(".envrc", b"one", session_id="ses_1", tool="bash", reason="r")
+    assert (first.id, first.kept_at_ms, gone) == ("q0001", 1500, 0)
+    store.keep(".envrc", b"two")
+    third, gone = store.keep(".vscode/x.json", b"three")
+    assert (third.id, gone) == ("q0003", 1)
+    listing = store.listing()
+    assert [f.id for f in listing.files] == ["q0002", "q0003"]
+    assert (listing.dropped, listing.limit) == (1, 2)
+    assert len(list((tmp_path / "q" / "blobs").iterdir())) == 2  # the dropped bytes went
+    assert store.data("q0003")[1] == b"three"
+    with pytest.raises(SafetyError, match="no quarantined version 'q0001'"):
+        store.get("q0001")
+
+
+def test_quarantine_detects_damaged_bytes(tmp_path: Path) -> None:
+    store = Quarantine(tmp_path / "q")
+    record, _ = store.keep(".envrc", b"one")
+    (tmp_path / "q" / "blobs" / record.sha256).write_bytes(b"two")
+    with pytest.raises(SafetyError, match="damaged"):
+        store.data(record.id)
+
+
+def test_a_full_quarantine_says_so_in_the_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(quarantine_module, "MAX_QUARANTINED", 1)
+    rig = Rig(tmp_path)
+    rig.write(".envrc", "one\n")
+    rig.durable.after_call("bash")
+    rig.warnings()
+    rig.write(".envrc", "two\n")
+    rig.durable.after_call("bash")
+    (warning,) = rig.warnings()
+    assert "oldest kept versions were dropped" in warning.message
+    assert warning.details["quarantine_dropped"] == 1
+
+
+def test_restoring_a_kept_version_is_audited_and_taken_as_approved(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    rig.write(".vscode/settings.json", '{"mine": true}\n')
+    rig.durable.after_call("bash")  # undone: nobody approved it
+    (file_id,) = rig.records("integrity.restored")[0].details["quarantined"].values()
+    record = restore_quarantined(rig.manifest, file_id, audit=rig.audit, session_id=SESSION)
+    assert record.path == ".vscode/settings.json"
+    assert rig.text(".vscode/settings.json") == '{"mine": true}\n'
+    (audited,) = rig.records("integrity.quarantine_restored")
+    assert (audited.actor, audited.target, audited.details["id"]) == (
+        Actor.USER,
+        ".vscode/settings.json",
+        file_id,
+    )
+    rig.durable.after_call("bash")  # the check keeps it now
+    assert rig.text(".vscode/settings.json") == '{"mine": true}\n'
+    assert rig.manifest.quarantine.listing().files[0].id == file_id  # still kept
+
+
+def test_restoring_refuses_a_link_in_the_way(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    record, _ = rig.manifest.quarantine.keep(".vscode/settings.json", b"{}")
+    shutil.rmtree(rig.root / ".vscode")
+    try:
+        os.symlink(tmp_path / "outside", rig.root / ".vscode", target_is_directory=True)
+    except OSError:
+        pytest.skip("cannot create symbolic links here")
+    (tmp_path / "outside").mkdir()
+    with pytest.raises(SafetyError, match="link"):
+        restore_quarantined(rig.manifest, record.id, audit=rig.audit)
+    assert not (tmp_path / "outside" / "settings.json").exists()
+
+
+# --- tainted sessions --------------------------------------------------------------------------
+
+
+async def test_in_a_tainted_session_only_a_persons_answer_approves_a_host_write(
+    tmp_path: Path,
+) -> None:
+    rig = Rig(tmp_path, permissions=PermissionsConfig(unattended="allow"))
+    rig.taint.taint(TaintSources.workspace("/w"))
+    action = Action(
+        tool="bash", arguments={"command": "git config core.editor vim"}, tool_call_id="c_t1"
+    )
+    decision = await rig.gate.check(action)
+    assert decision.effect is Effect.ASK
+    decision = await rig.gate.resolve(action, "apr_t1")  # the unattended "allow"
+    assert decision.effect is Effect.DENY
+    assert not rig.gate.approved_host_write("c_t1")
+
+    person = Rig(tmp_path / "person", responder=Person())
+    person.taint.taint(TaintSources.workspace("/w"))
+    await person.approve(
+        Action(
+            tool="bash", arguments={"command": "git config core.editor vim"}, tool_call_id="c_t2"
+        )
+    )
+    assert person.gate.approved_host_write("c_t2")
+
+
+async def test_a_relax_entry_does_not_approve_a_host_write_in_a_tainted_session(
+    tmp_path: Path,
+) -> None:
+    permissions = PermissionsConfig(
+        mode="accept-edits", relax=(RelaxRule(rule="builtin.host-executed-file"),)
+    )
+    rig = Rig(tmp_path, permissions=permissions)
+    rig.taint.taint(TaintSources.workspace("/w"))
+    action = Action(
+        tool="write",
+        arguments={"path": ".envrc", "content": "x\n"},
+        paths=(".envrc",),
+        tool_call_id="c_t3",
+    )
+    assert (await rig.gate.check(action)).effect is Effect.ASK
+    assert not rig.gate.approved_host_write("c_t3")

@@ -225,6 +225,9 @@ from atrox.safety import (
     IntegrityManifest,
     Policy,
     PolicyGate,
+    QuarantinedFile,
+    QuarantineListing,
+    SafetyError,
     SandboxPathResolver,
     TaintSource,
     TaintSources,
@@ -232,6 +235,7 @@ from atrox.safety import (
     UnattendedResponder,
     check_at_start,
     inbox_occupied,
+    restore_quarantined,
     workspace_id_for,
 )
 from atrox.sandbox import (
@@ -415,6 +419,7 @@ class _Live:
     tool_approvals: ToolApprovals | None
     reload_hooks: HookReload | None = None
     plugins_summary: PluginsSummary | None = None
+    manifest: IntegrityManifest | None = None
 
 
 @dataclass(slots=True)
@@ -679,6 +684,45 @@ class Session:
                 session_id=self.session_id,
             )
         return RewindOutcome(result=result, restored=restored, audit_problem=problem)
+
+    def quarantined(self) -> QuarantineListing:
+        """The rejected versions of protected files kept for this workspace, oldest first.
+
+        Raises:
+            IllegalTransition: If the session is not started.
+            SafetyError: If the quarantine index is damaged.
+        """
+        manifest = self._started().manifest
+        if manifest is None:  # pragma: no cover - every started session has one
+            raise SafetyError("this session keeps no integrity manifest")
+        return manifest.quarantine.listing()
+
+    async def restore_quarantined(self, file_id: str) -> QuarantinedFile:
+        r"""Put the rejected version ``file_id`` back at its path: the user's act.
+
+        Recorded in the audit log first (``integrity.quarantine_restored``), then
+        written in place and taken into the session's manifest as approved, so the
+        integrity check keeps it. Tell the model if it should know.
+
+        Raises:
+            IllegalTransition: If the session is not started.
+            AtroxError: If a turn is running (interrupt it first).
+            SafetyError: If there is no such version or it cannot be restored.
+        """
+        live = self._started()
+        if self._turn_lock.locked():
+            raise AtroxError("a turn is running: interrupt it before restoring a file")
+        manifest = live.manifest
+        if manifest is None:  # pragma: no cover - every started session has one
+            raise SafetyError("this session keeps no integrity manifest")
+        async with self._turn_lock:
+            return await asyncio.to_thread(
+                restore_quarantined,
+                manifest,
+                file_id,
+                audit=self._audit_log(),
+                session_id=self.session_id,
+            )
 
     async def snapshots(self) -> SnapshotsOverview:
         """List the workspace's snapshots and which ones undo would restore.
@@ -1268,6 +1312,7 @@ class Session:
             tool_approvals=slots.tool_approvals,
             reload_hooks=slots.reload_hooks,
             plugins_summary=slots.plugins_summary,
+            manifest=manifest,
         )
 
     @staticmethod

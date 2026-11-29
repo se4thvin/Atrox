@@ -98,6 +98,7 @@ from atrox.safety._hostexec import (
 from atrox.safety._lock import FileLock
 from atrox.safety.audit import Actor, AuditLog
 from atrox.safety.policy import PolicyGate
+from atrox.safety.quarantine import MAX_QUARANTINED, Quarantine, QuarantinedFile
 from atrox.safety.rules import DEFAULT_SHELL_TOOLS, Action, Effect
 from atrox.safety.taint import TaintKind, TaintSource, TaintTracker
 
@@ -114,6 +115,7 @@ __all__ = [
     "IntegrityManifest",
     "StartReport",
     "check_at_start",
+    "restore_quarantined",
 ]
 
 MEMORY_PATHS: Final[tuple[str, ...]] = (
@@ -145,9 +147,6 @@ a change, a change inside a capped tree is not seen."""
 MAX_HASHED_BYTES: Final[int] = 32 * 1024 * 1024
 """Largest host-executed file that is hashed; a bigger one is tracked by size and
 modification time."""
-
-MAX_QUARANTINED: Final[int] = 256
-"""How many rejected versions of host-executed files are kept for the user."""
 
 _FORMAT: Final[int] = 1
 _NESTED_DEPTH: Final[int] = 5
@@ -593,25 +592,23 @@ class IntegrityManifest:
 
     # --- quarantine ---------------------------------------------------------------------
 
-    def quarantine(self, entry: _Entry) -> str | None:
-        """Keep a rejected version of a file for the user; return where it is.
+    @property
+    def quarantine(self) -> Quarantine:
+        """The rejected versions of this workspace's files (``<directory>/quarantine``)."""
+        return Quarantine(self._dir / "quarantine")
 
-        ``<directory>/quarantine/<sha256>``; at most :data:`MAX_QUARANTINED` are
-        kept (the oldest go first).
-        """
-        if entry.kind != "file" or entry.data is None:
-            return None
-        folder = self._dir / "quarantine"
-        path = folder / entry.digest.removesuffix(_EXECUTABLE)
+    def session_running(self) -> bool:
+        """Whether a session (this object's or another) holds the workspace right now."""
+        if self._lease is not None:
+            return True
+        lock = FileLock(self._dir / "session.lock")
         try:
-            if not path.exists():
-                atomic_write_bytes(path, entry.data)
-            kept = sorted(folder.iterdir(), key=lambda item: item.stat().st_mtime_ns)
-            for old in kept[: max(0, len(kept) - MAX_QUARANTINED)]:
-                old.unlink(missing_ok=True)
+            if not lock.try_acquire():
+                return True
         except OSError:
-            return None
-        return str(path)
+            return False
+        lock.release()
+        return False
 
     def take(self, rel: str, entry: _Entry | None) -> None:
         """Record ``entry`` (``None``: absent) as what ``rel`` must hold, and save."""
@@ -849,7 +846,7 @@ class StartReport:
             restored), for the one-line notice at session start.
         unsettled: Why changes could not be taken as the user's
             (:attr:`IntegrityManifest.unsettled`); empty when they were.
-        quarantined: Where the rejected versions of restored files were kept.
+        quarantined: The quarantine ids of the rejected versions of restored files.
     """
 
     restored: tuple[str, ...] = ()
@@ -908,7 +905,9 @@ def check_at_start(
             elif not verdict:
                 foreign.append(rel)
     kept = [p for p in changed if p not in foreign and p not in left]
-    quarantined = _quarantine(manifest, current, [p for p in foreign if not _is_memory(p)])
+    quarantined, _ = _quarantine(
+        manifest, current, [p for p in foreign if not _is_memory(p)], session_id=session_id
+    )
     failed = _undo(root, expected, current, foreign) if foreign else []
     after = _scan(root, manifest.tracked, expected)
     for rel in kept:
@@ -942,16 +941,87 @@ def check_at_start(
 
 
 def _quarantine(
-    manifest: IntegrityManifest, current: Snapshot, paths: Sequence[str]
-) -> dict[str, str]:
-    """Keep the rejected versions of ``paths`` for the user: path -> where it is kept."""
+    manifest: IntegrityManifest,
+    current: Snapshot,
+    paths: Sequence[str],
+    *,
+    session_id: str | None = None,
+    tool: str = "",
+) -> tuple[dict[str, str], int]:
+    """Keep the rejected versions of ``paths`` for the user.
+
+    Returns:
+        Path -> quarantine id, and how many older versions were dropped to make
+        room. A version that cannot be kept is left out (the undo goes on).
+    """
     kept: dict[str, str] = {}
+    dropped = 0
+    store = manifest.quarantine
     for rel in paths:
         entry = current.get(rel)
-        where = manifest.quarantine(entry) if entry is not None else None
-        if where is not None:
-            kept[rel] = where
-    return kept
+        if entry is None or entry.kind != "file" or entry.data is None:
+            continue
+        try:
+            record, gone = store.keep(
+                rel,
+                entry.data,
+                session_id=session_id,
+                tool=tool,
+                reason="changed without a person's approval",
+            )
+        except SafetyError:
+            continue
+        kept[rel] = record.id
+        dropped += gone
+    return kept, dropped
+
+
+def restore_quarantined(
+    manifest: IntegrityManifest,
+    file_id: str,
+    *,
+    audit: AuditLog,
+    by: str = "user",
+    session_id: str | None = None,
+) -> QuarantinedFile:
+    """Put a rejected version back at its path: the user's explicit act.
+
+    The act is recorded in the audit log first (``integrity.quarantine_restored``,
+    actor ``user``); then the bytes are written in place, never through a link,
+    and taken into the manifest as approved, so the integrity check keeps them.
+
+    Raises:
+        SafetyError: If there is no such version, the audit log cannot be
+            written, or the path cannot be written (a link or a file in the way).
+    """
+    record, data = manifest.quarantine.data(file_id)
+    root = manifest.workspace
+    rel = record.path
+    if ".." in rel.split("/") or rel.startswith("/"):
+        raise SafetyError(f"{file_id} names a path outside the workspace: {rel!r}")
+    audit.append(
+        actor=Actor.USER,
+        action="integrity.quarantine_restored",
+        target=rel,
+        session_id=session_id,
+        approver=by,
+        details={"id": record.id, "sha256": record.sha256, "size": record.size},
+    )
+    parent = "/".join(rel.split("/")[:-1])
+    for end in range(1, len(rel.split("/"))):
+        part = root / "/".join(rel.split("/")[:end])
+        if _is_reparse(part) or (part.exists() and not part.is_dir()):
+            raise SafetyError(f"cannot restore {rel}: {part} is a link or a file")
+    try:
+        if parent:
+            (root / parent).mkdir(parents=True, exist_ok=True)
+        if _is_reparse(root / rel):
+            (root / rel).unlink()
+        _write_back(root / rel, data)
+    except OSError as exc:
+        raise SafetyError(f"cannot restore {rel}: {exc}") from exc
+    manifest.take(rel, _scan_one(root, rel, host=_group(rel) == "host"))
+    return record
 
 
 # --- the guard of one session --------------------------------------------------------------
@@ -1253,19 +1323,38 @@ class DurableFiles:
 
     def _restore(self, paths: Sequence[str], current: Snapshot, tool: str, what: str) -> None:
         expected = self._manifest.expected()
-        quarantined = _quarantine(self._manifest, current, paths) if what != "memory" else {}
+        quarantined: dict[str, str] = {}
+        dropped = 0
+        if what != "memory":
+            quarantined, dropped = _quarantine(
+                self._manifest, current, paths, session_id=self._session_id, tool=tool
+            )
         failed = _undo(self._root, expected, current, paths)
         restored = sorted(p for p in paths if p not in failed)
         details: dict[str, Any] = {"paths": list(paths), "tool": tool, "files": what}
         if quarantined:
             details["quarantined"] = quarantined
+        if dropped:
+            details["quarantine_dropped"] = dropped
         if restored:
+            kept = (
+                f"; the rejected version is kept ({', '.join(sorted(quarantined.values()))}, "
+                "see `atrox integrity list`)"
+                if quarantined
+                else ""
+            )
+            full = (
+                f"; the {dropped} oldest kept versions were dropped (only the newest "
+                f"{MAX_QUARANTINED} are kept)"
+                if dropped
+                else ""
+            )
             self._bus.publish(
                 WarningEvent(
                     code="integrity.restored",
                     message=(
                         f"{', '.join(restored)} changed outside the tools allowed to change "
-                        f"it ({tool}); the change was undone"
+                        f"it ({tool}); the change was undone{kept}{full}"
                     ),
                     details=details,
                 )

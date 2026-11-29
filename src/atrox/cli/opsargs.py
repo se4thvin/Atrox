@@ -1,6 +1,7 @@
 """The parser of the subcommands that look after a workspace's extensions and safety net.
 
 ``atrox mcp``, ``hooks``, ``plugin``, ``undo``, ``rewind``, ``snapshots``, ``audit``,
+``integrity``,
 ``memory`` and ``skills``. Kept apart from :mod:`atrox.cli.args` so that module stays the grammar
 of running a task; like it, this module imports nothing from ATROX's lower layers.
 
@@ -25,6 +26,9 @@ The grammar::
     atrox snapshots list [--json]
     atrox snapshots diff SNAPSHOT [OTHER]
     atrox audit verify [--json]
+    atrox integrity list [--json]
+    atrox integrity show ID
+    atrox integrity restore ID
     atrox memory show
     atrox memory garden [--apply]
     atrox skills list [--json]
@@ -58,6 +62,9 @@ OPS_COMMANDS: Final[frozenset[str]] = frozenset(
         "snapshots.list",
         "snapshots.diff",
         "audit.verify",
+        "integrity.list",
+        "integrity.show",
+        "integrity.restore",
         "memory.show",
         "memory.garden",
         "skills.list",
@@ -141,6 +148,7 @@ def add_ops_commands(commands: Any, add_config_options: AddOptions) -> None:
     )
     _json_flag(verify)
     add_config_options(verify)
+    _add_integrity(commands, add_config_options)
 
     memory = commands.add_parser(
         "memory", help="show and clean up the workspace's memory (.agent/)", allow_abbrev=False
@@ -311,6 +319,31 @@ def _add_plugin(commands: Any, add_config_options: AddOptions) -> None:
     market_remove = market_sub.add_parser("remove", help="forget a marketplace", allow_abbrev=False)
     market_remove.add_argument("names", metavar="NAME", nargs=1, help="the marketplace")
     add_config_options(market_remove)
+
+
+def _add_integrity(commands: Any, add_config_options: AddOptions) -> None:
+    integrity = commands.add_parser(
+        "integrity",
+        help="the versions of protected files the integrity check rejected",
+        description="When ATROX undoes a change to a host-executed or instruction file "
+        "(git hooks and config, .vscode, AGENTS.md ...) that nobody approved, it keeps the "
+        "rejected version. The newest 256 are kept; older ones are dropped.",
+        allow_abbrev=False,
+    )
+    sub = integrity.add_subparsers(dest="action", metavar="ACTION", required=True)
+    listing = sub.add_parser("list", help="every kept version, oldest first")
+    _json_flag(listing)
+    add_config_options(listing)
+    show = sub.add_parser("show", help="print a kept version", allow_abbrev=False)
+    show.add_argument("names", metavar="ID", nargs=1, help="the version (q0001 ...)")
+    add_config_options(show)
+    restore = sub.add_parser(
+        "restore",
+        help="put a kept version back at its path (recorded in the audit log)",
+        allow_abbrev=False,
+    )
+    restore.add_argument("names", metavar="ID", nargs=1, help="the version (q0001 ...)")
+    add_config_options(restore)
 
 
 def ops_command(group: str, action: str | None, sub_action: str | None = None) -> str | None:
