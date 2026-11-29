@@ -430,10 +430,11 @@ class GoalStore:
         path = self.workspace_file(goal_id, name)
         if path.is_symlink():
             raise GoalFileError(f"{path} is a link; refusing to write through it")
-        atomic_write_bytes(path, data)
         witness = self._witness()
-        if witness is not None:
-            witness.wrote(path, data)
+        if witness is None:
+            atomic_write_bytes(path, data)
+        else:
+            witness.write(path, data, lambda: atomic_write_bytes(path, data))
 
     # --- events, control, verifier logs -----------------------------------------------
 

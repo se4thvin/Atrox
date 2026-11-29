@@ -239,14 +239,17 @@ class ActionLog:
                     chunks.append(f"\n## session {self._session}\n")
                 chunks.append(line + "\n")
                 data = "".join(chunks).encode("utf-8", errors="replace")
-                fd = os.open(target, _APPEND_FLAGS, 0o666)
-                try:
-                    os.write(fd, data)
-                finally:
-                    os.close(fd)
+
+                def act() -> None:
+                    fd = os.open(target, _APPEND_FLAGS, 0o666)
+                    try:
+                        os.write(fd, data)
+                    finally:
+                        os.close(fd)
+
+                self._dir.append(target, data, act)
             except OSError as exc:
                 raise MemoryStoreError(f"cannot write {AGENT_DIR}/{name}: {exc}") from exc
-            self._dir.appended(target, data)
         self._announced.add(day)
 
 

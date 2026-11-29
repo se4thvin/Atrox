@@ -26,6 +26,7 @@ its name says.
 
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -150,28 +151,34 @@ class AgentDir:
 
         Args:
             workspace: The workspace root on the host.
-            witness: Told the exact bytes of every write made through
-                :meth:`wrote`, :meth:`appended` and :meth:`removed`
-                (``atrox.safety.integrity``); ``None`` tells nobody.
+            witness: Runs every write made through :meth:`write`, :meth:`append`
+                and :meth:`remove` and records its exact bytes, as one unit
+                (``atrox.safety.integrity``); ``None``: the writes just run.
         """
         self.workspace: Final[Path] = Path(workspace)
         self.root: Final[Path] = self.workspace / AGENT_DIR
         self._witness: Final[FileWitness | None] = witness
 
-    def wrote(self, path: Path, data: bytes) -> None:
-        """Report that the memory layer replaced ``path`` with ``data``."""
-        if self._witness is not None:
-            self._witness.wrote(path, data)
+    def write(self, path: Path, data: bytes, act: Callable[[], None]) -> None:
+        """Run ``act``, the memory layer replacing ``path`` with ``data``, witnessed."""
+        if self._witness is None:
+            act()
+        else:
+            self._witness.write(path, data, act)
 
-    def appended(self, path: Path, data: bytes) -> None:
-        """Report that the memory layer appended ``data`` to ``path``."""
-        if self._witness is not None:
-            self._witness.appended(path, data)
+    def append(self, path: Path, data: bytes, act: Callable[[], None]) -> None:
+        """Run ``act``, the memory layer appending ``data`` to ``path``, witnessed."""
+        if self._witness is None:
+            act()
+        else:
+            self._witness.append(path, data, act)
 
-    def removed(self, path: Path) -> None:
-        """Report that the memory layer deleted ``path``."""
-        if self._witness is not None:
-            self._witness.removed(path)
+    def remove(self, path: Path, act: Callable[[], None]) -> None:
+        """Run ``act``, the memory layer deleting ``path``, witnessed."""
+        if self._witness is None:
+            act()
+        else:
+            self._witness.remove(path, act)
 
     def ensure(self) -> None:
         """Create ``.agent/`` and its sub-directories if they are missing.
