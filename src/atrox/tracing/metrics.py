@@ -53,12 +53,14 @@ class Totals(BaseModel):
         output_tokens: Generated tokens, reasoning included.
         cached_input_tokens: Prompt tokens served from the model server's cache.
         reasoning_tokens: Generated tokens spent on reasoning.
-        cache_hit_ratio: ``cached_input_tokens / input_tokens``, or ``None`` when no
-            input tokens were reported. A sudden drop means the prompt prefix changed.
-        generation_ms: Time spent generating: the server-reported generation time
-            where there is one, else total time minus time to first token.
-        tokens_per_second: ``output_tokens`` per second of ``generation_ms``, or
-            ``None`` when either is zero.
+        cache_hit_ratio: Cached over input tokens, counting only requests that
+            reported both; ``None`` when none did. A sudden drop means the prompt
+            prefix changed.
+        generation_ms: Time spent generating: per request the server-reported
+            generation time, else total time minus time to first token; a request
+            that reported neither adds nothing.
+        tokens_per_second: Output tokens per second of generation time, counting
+            only requests that reported both; ``None`` when none did.
         tool_calls: Tool calls requested by the model.
         tool_errors: Tool calls that completed with ``is_error``.
         tool_denials: Tool calls refused by policy or the user.
@@ -119,6 +121,9 @@ class TurnMetrics(Totals):
 class SessionMetrics(Totals):
     """Metrics of a whole session, including events outside any turn.
 
+    A resumed session gets one record per tracer run; each covers only the events
+    of that run.
+
     Attributes:
         session_id: Id of the session.
         turns: Turns started.
@@ -158,6 +163,11 @@ class _Tally:
     warnings: int = 0
     errors: int = 0
     first_token_ms: int | None = None
+    # Only requests that reported both numbers of a ratio count towards it.
+    cache_basis_tokens: int = 0
+    cache_hit_tokens: int = 0
+    timed_output_tokens: int = 0
+    timed_generation_ms: int = 0
 
     def add(self, envelope: Envelope) -> None:  # noqa: PLR0912 - one branch per event type
         """Count one event."""
@@ -170,10 +180,17 @@ class _Tally:
             self.output_tokens += usage.output_tokens or 0
             self.cached_input_tokens += usage.cached_input_tokens or 0
             self.reasoning_tokens += usage.reasoning_tokens or 0
-            if timings.server_generation_ms is not None:
-                self.generation_ms += timings.server_generation_ms
-            else:
-                self.generation_ms += max(0, timings.total_ms - (timings.first_token_ms or 0))
+            if usage.input_tokens is not None and usage.cached_input_tokens is not None:
+                self.cache_basis_tokens += usage.input_tokens
+                self.cache_hit_tokens += usage.cached_input_tokens
+            generation = timings.server_generation_ms
+            if generation is None and timings.first_token_ms is not None:
+                generation = max(0, timings.total_ms - timings.first_token_ms)
+            if generation is not None:
+                self.generation_ms += generation
+                if usage.output_tokens is not None:
+                    self.timed_output_tokens += usage.output_tokens
+                    self.timed_generation_ms += generation
             if self.first_token_ms is None:
                 self.first_token_ms = timings.first_token_ms
         elif isinstance(event, ModelToolCallComplete):
@@ -203,13 +220,16 @@ class _Tally:
     def totals(self) -> dict[str, int | float | None]:
         """Return the fields of :class:`Totals`."""
         ratio = (
-            round(self.cached_input_tokens / self.input_tokens, _RATIO_DIGITS)
-            if self.input_tokens
+            round(self.cache_hit_tokens / self.cache_basis_tokens, _RATIO_DIGITS)
+            if self.cache_basis_tokens
             else None
         )
         speed = (
-            round(self.output_tokens * _MS_PER_SECOND / self.generation_ms, _SPEED_DIGITS)
-            if self.output_tokens and self.generation_ms
+            round(
+                self.timed_output_tokens * _MS_PER_SECOND / self.timed_generation_ms,
+                _SPEED_DIGITS,
+            )
+            if self.timed_output_tokens and self.timed_generation_ms
             else None
         )
         return {

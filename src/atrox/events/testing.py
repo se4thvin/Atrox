@@ -7,7 +7,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Final
 
 from atrox.core import (
-    AssistantMessage,
     GoalId,
     ReasoningPart,
     SessionId,
@@ -107,12 +106,10 @@ def sample_events() -> tuple[Event, ...]:
             turn_id=_TURN,
             step=1,
             finish_reason="tool_calls",
-            message=AssistantMessage(
-                content=(
-                    ReasoningPart(text="Run the tests first."),
-                    TextPart(text="Running the tests."),
-                    call,
-                )
+            content=(
+                ReasoningPart(text="Run the tests first."),
+                TextPart(text="Running the tests."),
+                call,
             ),
             usage=Usage(
                 input_tokens=6000, output_tokens=40, cached_input_tokens=4800, reasoning_tokens=6

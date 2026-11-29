@@ -11,7 +11,7 @@ The Python types live in `atrox.events`. The examples below are the events retur
 - **JSON Lines.** One event is one JSON object on one line. Lines end with a single `\n` (LF) and never contain one. Text may contain other Unicode line separators (U+2028, U+0085) unescaped, so split a stream on `\n` only.
 - **UTF-8**, non-ASCII text written as itself.
 - **Canonical JSON.** Keys are sorted by code point, there is no insignificant whitespace, and every field is written, defaults included. The same event always serialises to the same bytes.
-- **No floats.** Durations are whole milliseconds (`*_ms`), sizes and counts are integers.
+- **No floats in declared fields.** Durations are whole milliseconds (`*_ms`), sizes and counts are integers. Free JSON fields (`arguments`, `parsed`, `payload`, `details`) hold whatever the model or tool produced, floats included; they still serialise deterministically.
 - **Flat.** The envelope fields and the event's own fields sit side by side in the same object.
 
 ### Envelope
@@ -42,7 +42,8 @@ Every line has these fields, whatever its type:
 **Compatible changes do not change the version:**
 
 - adding an event type;
-- adding an optional field (one with a default) to an existing type;
+- adding an optional field (one with a default) to an existing type or to one of its nested objects;
+- adding a kind of content part;
 - adding a value to an open vocabulary.
 
 **Incompatible changes increase the version by one:** removing or renaming a type or a field, changing a field's type or meaning, making an optional field required, or changing the envelope.
@@ -51,8 +52,11 @@ Every line has these fields, whatever its type:
 
 1. A `type` the reader does not know is not an error. `decode` returns an `UnknownEvent` that keeps the type and all fields, and encodes back to the same line.
 2. A line whose `protocol_version` is higher than the reader's is treated the same way whatever its type, because the meaning of known types may have changed.
-3. Unknown fields of a known type are ignored.
-4. Anything else that does not fit (not JSON, not an object, a missing or mistyped field, a missing envelope field) is a protocol error.
+3. Unknown fields of a known type are ignored **at every nesting level**: on the event itself and inside its nested objects (`usage`, `timings`, `call`, each content part).
+4. A content part whose `type` the reader does not know is kept as an opaque part (`UnknownPart`) and encodes back unchanged.
+5. Anything else that does not fit (not JSON, not an object, a missing field, a field of the wrong shape, a missing envelope field) is a protocol error. Scalars are read leniently: `"7"` is accepted where an integer is declared.
+
+Free JSON fields (`arguments`, `parsed`, `payload`, `details`) are never inspected. Because of rule 3, decoding and re-encoding a line from a newer writer drops the fields this reader does not know; only unknown event types and unknown content parts are preserved byte for byte. A relay that must not lose anything should pass lines through as text.
 
 Every change to this protocol is listed under [Changes](#changes).
 
@@ -61,7 +65,9 @@ Every change to this protocol is listed under [Changes](#changes).
 Inside the process, events travel on one event bus per session (`atrox.events.EventBus`). Publishing never blocks the engine. Each subscriber has its own bounded queue, and what a slow subscriber receives depends on the kind of event (the **Kind** column below):
 
 - **Lifecycle** events are never dropped. A subscriber that falls so far behind that its queue reaches the hard limit is disconnected with an error instead of silently missing one.
-- **Delta** events (`model.text_delta`, `model.reasoning_delta`, `model.tool_call_delta`, `tool.output_chunk`) are a live preview. For a subscriber whose queue is full, consecutive deltas of the same stream are merged into one event (texts joined, `seq` and `ts` of the last one), and deltas that cannot be merged are dropped. No content is lost by that: `model.response_complete` carries the whole message and `tool.completed` the result.
+- **Delta** events (`model.text_delta`, `model.reasoning_delta`, `model.tool_call_delta`, `tool.output_chunk`) are a live preview. For a subscriber whose queue is full, consecutive deltas of the same stream are merged into one event (texts joined, `seq` and `ts` of the last one merged in, at most 65 536 characters by default), and deltas that cannot be merged are dropped. Only adjacent deltas are merged: after a drop, nothing more is joined to the delta before the hole, so a delta's text is always a contiguous piece of its stream. No content is lost by any of that: `model.response_complete` carries the whole response and `tool.completed` the result.
+
+Treat deltas as a preview only. If the first `model.tool_call_delta` of a call was dropped, later ones may lack `tool_call_id` and `name` until `model.tool_call_complete` arrives.
 
 So a consumer may see **gaps in `seq`** (deltas merged or dropped for it) but never a reordering, and a consumer that only needs final results can ignore delta events altogether.
 
@@ -251,12 +257,12 @@ A request that failed or was cancelled still gets this event, with `finish_reaso
 | `turn_id` | string | yes | Id of the turn. |
 | `step` | integer | yes | Request number within the turn. |
 | `finish_reason` | string | yes | `"stop"`, `"tool_calls"`, `"length"`, `"content_filter"`, `"error"` or `"cancelled"`. |
-| `message` | [assistant message](#nested-objects) | yes | The complete assistant message (text, reasoning, tool calls). |
+| `content` | array of [content parts](#nested-objects) | no | The complete response: its text, reasoning and tool-call parts in the order the model produced them. |
 | `usage` | [`Usage`](#usage) | yes | Token counts, including tokens served from the prompt cache. |
 | `timings` | [`ModelTimings`](#modeltimings) | yes | Durations of the request. |
 
 ```json
-{"finish_reason":"tool_calls","message":{"content":[{"signature":null,"text":"Run the tests first.","type":"reasoning"},{"text":"Running the tests.","type":"text"},{"arguments":"{\"command\":\"pytest -q\"}","id":"call_01JDV5Q8K0000000000000000C","name":"bash","parsed":{"command":"pytest -q"},"type":"tool_call"}],"role":"assistant"},"protocol_version":1,"seq":11,"session_id":"ses_01JDV5Q8K0000000000000000A","step":1,"timings":{"first_token_ms":950,"server_generation_ms":1200,"server_prompt_ms":900,"total_ms":2150},"ts":"2026-11-28T12:00:02.500000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"model.response_complete","usage":{"cached_input_tokens":4800,"input_tokens":6000,"output_tokens":40,"reasoning_tokens":6}}
+{"content":[{"signature":null,"text":"Run the tests first.","type":"reasoning"},{"text":"Running the tests.","type":"text"},{"arguments":"{\"command\":\"pytest -q\"}","id":"call_01JDV5Q8K0000000000000000C","name":"bash","parsed":{"command":"pytest -q"},"type":"tool_call"}],"finish_reason":"tool_calls","protocol_version":1,"seq":11,"session_id":"ses_01JDV5Q8K0000000000000000A","step":1,"timings":{"first_token_ms":950,"server_generation_ms":1200,"server_prompt_ms":900,"total_ms":2150},"ts":"2026-11-28T12:00:02.500000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"model.response_complete","usage":{"cached_input_tokens":4800,"input_tokens":6000,"output_tokens":40,"reasoning_tokens":6}}
 ```
 
 ## Events: tool call lifecycle
@@ -619,7 +625,7 @@ Written by the tracer as the last line of a trace file. It is never published on
 
 ## Nested objects
 
-`message` in `model.response_complete` is an assistant message as stored in the session log: `{"role":"assistant","content":[…]}`, where each content part is `{"type":"text","text":…}`, `{"type":"reasoning","text":…,"signature":…}` or a [`ToolCallPart`](#toolcallpart).
+`content` in `model.response_complete` is an array of content parts, in the order the model produced them. Each part is an object with a `type`: `{"type":"text","text":…}`, `{"type":"reasoning","text":…,"signature":…}` or a [`ToolCallPart`](#toolcallpart) (`"type":"tool_call"`). A part of any other type is passed through unchanged.
 
 ### `ToolCallPart`
 
@@ -666,7 +672,7 @@ Rules for the event file:
 
 - It is append-only. A resumed session appends to the same file.
 - A reader must ignore a final line that does not end in `\n`: it was torn by a crash in mid-write. The tracer removes such a line before it appends to an existing file.
-- It has a size cap (256 MiB by default). The first event that does not fit is replaced by a [`trace.truncated`](#tracetruncated) line and nothing is written after it. Metrics keep being written.
+- It has a size cap (256 MiB by default). The first event that does not fit is replaced by a [`trace.truncated`](#tracetruncated) line and nothing is ever written after it, also not when the session is resumed. The file is therefore at most the cap plus one marker line. Metrics keep being written.
 - If the bus had to merge or drop deltas for the tracer, the file has gaps in `seq` and the session record says how many events are missing (`missed_events`).
 - An event that cannot be serialised (for example text holding a lone surrogate) is replaced, under the same `seq`, by an [`error`](#error) line with code `trace.unencodable_event`.
 
@@ -674,7 +680,7 @@ Durability: complete lines are handed to the operating system after every batch,
 
 ### Metrics records
 
-A line with `"record":"turn"` is written when a turn ends (or, with `"complete":false`, when the tracer stops while a turn is open). One line with `"record":"session"` is written when the tracer closes. Both also carry `session_id`. Metrics are computed from lifecycle events only, so merged or dropped deltas do not change them. Ratios and rates are the only floats (`cache_hit_ratio` rounded to 4 digits, `tokens_per_second` to 2).
+A line with `"record":"turn"` is written when a turn ends (or, with `"complete":false`, when the tracer stops while a turn is open). One line with `"record":"session"` is written when the tracer closes; a resumed session gets one per run, each covering that run only. Both also carry `session_id`. Metrics are computed from lifecycle events only, so merged or dropped deltas do not change them. Ratios and rates are the only floats (`cache_hit_ratio` rounded to 4 digits, `tokens_per_second` to 2).
 
 Fields of both kinds of line:
 
@@ -685,9 +691,9 @@ Fields of both kinds of line:
 | `output_tokens` | integer | yes | Generated tokens, reasoning included. |
 | `cached_input_tokens` | integer | yes | Prompt tokens served from the model server's cache. |
 | `reasoning_tokens` | integer | yes | Generated tokens spent on reasoning. |
-| `cache_hit_ratio` | number \| null | yes | `cached_input_tokens / input_tokens`, or `null` when no input tokens were reported. A sudden drop means the prompt prefix changed. |
-| `generation_ms` | integer | yes | Time spent generating: the server-reported generation time where there is one, else total time minus time to first token. |
-| `tokens_per_second` | number \| null | yes | `output_tokens` per second of `generation_ms`, or `null` when either is zero. |
+| `cache_hit_ratio` | number \| null | yes | Cached over input tokens, counting only requests that reported both; `null` when none did. A sudden drop means the prompt prefix changed. |
+| `generation_ms` | integer | yes | Time spent generating: per request the server-reported generation time, else total time minus time to first token; a request that reported neither adds nothing. |
+| `tokens_per_second` | number \| null | yes | Output tokens per second of generation time, counting only requests that reported both; `null` when none did. |
 | `tool_calls` | integer | yes | Tool calls requested by the model. |
 | `tool_errors` | integer | yes | Tool calls that completed with `is_error`. |
 | `tool_denials` | integer | yes | Tool calls refused by policy or the user. |

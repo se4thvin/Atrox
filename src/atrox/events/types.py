@@ -27,7 +27,7 @@ Design notes:
   can add a value without breaking an older reader. ``Literal`` is used only where
   the set is closed by construction.
 * **Stream deltas are redundant by design.** Everything a delta carries is repeated
-  in a later lifecycle event (``model.response_complete`` has the whole message,
+  in a later lifecycle event (``model.response_complete`` has the whole response,
   ``tool.completed`` the result), so the bus may merge or drop deltas for a slow
   subscriber without losing information.
 """
@@ -37,9 +37,29 @@ from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Annotated, Any, ClassVar, Final, Literal, TypeAlias, get_args
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SerializeAsAny, field_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Discriminator,
+    Field,
+    SerializeAsAny,
+    Tag,
+    field_validator,
+    model_serializer,
+)
 
-from atrox.core import AssistantMessage, GoalId, SessionId, ToolCallId, ToolCallPart, TurnId, Usage
+from atrox.core import (
+    AssistantMessage,
+    GoalId,
+    ReasoningPart,
+    SessionId,
+    TextPart,
+    ToolCallId,
+    ToolCallPart,
+    TurnId,
+    Usage,
+)
 
 __all__ = [
     "ENVELOPE_FIELDS",
@@ -50,6 +70,7 @@ __all__ = [
     "CompactionCompleted",
     "CompactionFailed",
     "CompactionStarted",
+    "ContentPart",
     "ContextBudgetUpdated",
     "ContextMaskApplied",
     "Envelope",
@@ -82,6 +103,7 @@ __all__ = [
     "TurnEnded",
     "TurnStarted",
     "UnknownEvent",
+    "UnknownPart",
     "WarningEvent",
 ]
 
@@ -110,6 +132,13 @@ class Event(_Model):
     event, so the bus may merge or drop it for a subscriber that has fallen behind."""
 
     type: str
+
+    def stream_key(self) -> tuple[object, ...] | None:
+        """Return the identity of the stream a delta belongs to; ``None`` otherwise.
+
+        Two deltas with equal keys are pieces of the same text, in ``seq`` order.
+        """
+        return None
 
     def merged_with(self, later: "Event", *, max_chars: int) -> "Event | None":
         """Return this event and ``later`` as one event, or ``None`` if they do not merge.
@@ -233,6 +262,10 @@ class ModelTextDelta(Event):
     step: int = Field(ge=1)
     text: str
 
+    def stream_key(self) -> tuple[object, ...] | None:
+        """Return the identity of the stream this delta belongs to."""
+        return (self.type, self.turn_id, self.step)
+
     def merged_with(self, later: Event, *, max_chars: int) -> Event | None:
         """Append the text of the next delta of the same request."""
         if (
@@ -260,6 +293,10 @@ class ModelReasoningDelta(Event):
     turn_id: TurnId
     step: int = Field(ge=1)
     text: str
+
+    def stream_key(self) -> tuple[object, ...] | None:
+        """Return the identity of the stream this delta belongs to."""
+        return (self.type, self.turn_id, self.step)
 
     def merged_with(self, later: Event, *, max_chars: int) -> Event | None:
         """Append the text of the next reasoning delta of the same request."""
@@ -294,6 +331,10 @@ class ModelToolCallDelta(Event):
     tool_call_id: ToolCallId | None = None
     name: str | None = None
     arguments_delta: str = ""
+
+    def stream_key(self) -> tuple[object, ...] | None:
+        """Return the identity of the stream this delta belongs to."""
+        return (self.type, self.turn_id, self.step, self.index)
 
     def merged_with(self, later: Event, *, max_chars: int) -> Event | None:
         """Append the arguments of the next delta of the same tool call."""
@@ -354,6 +395,41 @@ class ModelTimings(_Model):
     server_generation_ms: int | None = Field(default=None, ge=0)
 
 
+class UnknownPart(_Model):
+    """A content part of a kind this version does not know.
+
+    The decoder returns it instead of failing, so that a reader keeps working when a
+    newer writer adds content-part kinds (images, for example). On the wire it is
+    the original flat object: ``type`` next to the other fields.
+
+    Attributes:
+        type: The part's type tag as received.
+        fields: Every other field of the part, as JSON data.
+    """
+
+    type: str
+    fields: dict[str, Any] = Field(default_factory=dict)
+
+    @model_serializer(mode="plain")
+    def _flat(self) -> dict[str, Any]:
+        return {**self.fields, "type": self.type}
+
+
+def _part_tag(value: object) -> str:
+    tag = value.get("type") if isinstance(value, dict) else getattr(value, "type", None)
+    return tag if tag in ("text", "reasoning", "tool_call") else "unknown"
+
+
+ContentPart: TypeAlias = Annotated[
+    Annotated[TextPart, Tag("text")]
+    | Annotated[ReasoningPart, Tag("reasoning")]
+    | Annotated[ToolCallPart, Tag("tool_call")]
+    | Annotated[UnknownPart, Tag("unknown")],
+    Discriminator(_part_tag),
+]
+"""One part of a model response: text, reasoning, a tool call, or an unknown kind."""
+
+
 class ModelResponseComplete(Event):
     """A model request ended. Emitted for every ``model.request_started``.
 
@@ -366,7 +442,8 @@ class ModelResponseComplete(Event):
         step: Request number within the turn.
         finish_reason: ``"stop"``, ``"tool_calls"``, ``"length"``,
             ``"content_filter"``, ``"error"`` or ``"cancelled"``.
-        message: The complete assistant message (text, reasoning, tool calls).
+        content: The complete response: its text, reasoning and tool-call parts in
+            the order the model produced them.
         usage: Token counts, including tokens served from the prompt cache.
         timings: Durations of the request.
     """
@@ -375,9 +452,16 @@ class ModelResponseComplete(Event):
     turn_id: TurnId
     step: int = Field(ge=1)
     finish_reason: str
-    message: AssistantMessage
+    content: tuple[ContentPart, ...] = ()
     usage: Usage
     timings: ModelTimings
+
+    @property
+    def message(self) -> AssistantMessage:
+        """The response as an ``AssistantMessage`` (parts of unknown kinds left out)."""
+        return AssistantMessage(
+            content=tuple(part for part in self.content if not isinstance(part, UnknownPart))
+        )
 
 
 # --- tool call lifecycle ------------------------------------------------------------
@@ -492,6 +576,10 @@ class ToolOutputChunk(Event):
     tool_call_id: ToolCallId
     stream: Literal["stdout", "stderr"] = "stdout"
     text: str
+
+    def stream_key(self) -> tuple[object, ...] | None:
+        """Return the identity of the stream this delta belongs to."""
+        return (self.type, self.turn_id, self.tool_call_id, self.stream)
 
     def merged_with(self, later: Event, *, max_chars: int) -> Event | None:
         """Append the text of the next chunk of the same call and stream."""

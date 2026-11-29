@@ -7,7 +7,6 @@ from typing import Any, Literal
 import pytest
 
 from atrox.core import (
-    AssistantMessage,
     FakeClock,
     IllegalTransition,
     ProtocolError,
@@ -75,7 +74,6 @@ def response(
         turn_id=turn,
         step=step,
         finish_reason="stop",
-        message=AssistantMessage(),
         usage=usage,
         timings=timings,
     )
@@ -241,7 +239,7 @@ async def test_per_turn_metrics(tmp_path: Path) -> None:
     assert second.cache_hit_ratio is None
     assert second.tokens_per_second is None
     assert second.time_to_first_token_ms is None
-    assert second.generation_ms == 100
+    assert second.generation_ms == 0  # neither server time nor first token reported
 
 
 async def test_metrics_file_has_one_line_per_turn_and_a_session_summary(tmp_path: Path) -> None:
@@ -268,8 +266,8 @@ async def test_metrics_file_has_one_line_per_turn_and_a_session_summary(tmp_path
         cached_input_tokens=1750,
         reasoning_tokens=10,
         cache_hit_ratio=0.875,
-        generation_ms=4100,
-        tokens_per_second=48.78,
+        generation_ms=4000,
+        tokens_per_second=50.0,
         tool_calls=2,
         tool_errors=1,
         tool_denials=1,
@@ -365,6 +363,8 @@ async def test_cancelling_the_tracer_closes_the_files_and_keeps_what_was_written
         await task
 
     assert tracer.state is TracerState.CLOSED
+    # The tracer unsubscribed: the bus no longer queues events for it.
+    assert bus.subscriber_count == 0
     assert list(read_trace(tracer.events_path)) == published
     turn, summary = metrics_records(tracer.metrics_path)
     assert (turn["record"], turn["turn_id"], turn["complete"]) == ("turn", T1, False)
@@ -441,6 +441,17 @@ def test_cap_counts_what_is_already_in_a_resumed_file(tmp_path: Path) -> None:
     written = list(read_trace(second.events_path))
     assert written[:3] == list(envelopes[:3])
     assert [env.type for env in written[3:]] == ["trace.truncated"]
+    capped = second.events_path.read_bytes()
+
+    # Further resumes, with or without a cap, never write after the marker.
+    for cap in (size + 5, None, 10**9):
+        again = Tracer(tmp_path, SAMPLE_SESSION_ID, max_bytes=cap)
+        again.open()
+        again.record(envelopes[6:9])
+        assert again.session_metrics().truncated
+        again.close()
+        assert again.events_path.read_bytes() == capped
+    assert metrics_records(second.metrics_path)[-1]["truncated"] is True
 
 
 # --- crash safety -------------------------------------------------------------------
@@ -573,3 +584,37 @@ def test_tracer_transition_table(tmp_path: Path) -> None:
         lambda: StateMachine(TracerState.IDLE, TRACER_TRANSITIONS, name="tracer"),
         TRACER_TRANSITIONS,
     )
+
+
+def test_ratios_only_count_requests_that_report_both_numbers() -> None:
+    collector = MetricsCollector(SES)
+    responses = [
+        # Reports everything: 800/1000 cached, 100 tokens in 2 s.
+        response(
+            T1,
+            1,
+            usage=Usage(input_tokens=1000, output_tokens=100, cached_input_tokens=800),
+            timings=ModelTimings(total_ms=2500, first_token_ms=500),
+        ),
+        # No cached-token count and no usable timing: must not dilute either ratio.
+        response(
+            T1,
+            2,
+            usage=Usage(input_tokens=3000, output_tokens=900),
+            timings=ModelTimings(total_ms=60_000),
+        ),
+        # Timing but no output-token count (a cancelled request).
+        response(
+            T1,
+            3,
+            usage=Usage(),
+            timings=ModelTimings(total_ms=9000, first_token_ms=1000),
+        ),
+    ]
+    for seq, event in enumerate(responses, start=1):
+        collector.observe(Envelope(session_id=SES, seq=seq, ts=START, event=event))
+    summary = collector.session()
+    assert (summary.input_tokens, summary.output_tokens) == (4000, 1000)
+    assert summary.cache_hit_ratio == 0.8
+    assert summary.generation_ms == 10_000
+    assert summary.tokens_per_second == 50.0

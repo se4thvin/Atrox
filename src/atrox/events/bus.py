@@ -27,7 +27,9 @@ when a subscriber falls behind depends on the kind of event:
    **coalesced** into the newest queued event if that is the previous delta of the
    same stream (the texts are joined; the merged envelope keeps the later ``seq``
    and ``ts``), up to ``max_coalesced_chars`` characters per merged event.
-   Otherwise the delta is **dropped** for this subscriber.
+   Otherwise the delta is **dropped** for this subscriber. Only *adjacent* deltas
+   are ever joined: once a delta of a stream has been dropped, nothing more is
+   merged into the queued delta before it, so a merged text never has a hole.
 3. **Lifecycle events** (everything else) are **never dropped**: they are queued
    even above ``maxsize``. Only if the queue reaches ``hard_limit`` is the
    subscriber disconnected: it still receives everything queued so far, and then
@@ -67,6 +69,7 @@ from typing import Final
 from atrox.core import (
     BusClosedError,
     Clock,
+    ObserverError,
     SessionId,
     StateMachine,
     SubscriberOverflowError,
@@ -176,6 +179,8 @@ class Subscription:
             SubscriptionState.ACTIVE, SUBSCRIPTION_TRANSITIONS, name=f"subscription:{name}"
         )
         self._dropped = 0
+        # seq of the queued tail delta that must not be merged into any more.
+        self._sealed_seq: int | None = None
         self._coalesced = 0
 
     @property
@@ -206,15 +211,28 @@ class Subscription:
     def offer(self, envelope: Envelope) -> None:
         """Queue ``envelope`` according to the back-pressure policy. Called by the bus.
 
-        Never blocks and never raises. Ignored unless the subscription is active.
+        Never blocks. Ignored unless the subscription is active.
+
+        Raises:
+            ObserverError: If an observer of this subscription's state machine
+                raised when the subscription overflowed.
         """
         if self._machine.state is not SubscriptionState.ACTIVE:
             return
         queue = self._queue
         if len(queue) >= self.maxsize and envelope.event.STREAM_DELTA:
-            merged = queue[-1].event.merged_with(envelope.event, max_chars=self.max_coalesced_chars)
+            tail = queue[-1]
+            merged = (
+                None
+                if tail.seq == self._sealed_seq
+                else tail.event.merged_with(envelope.event, max_chars=self.max_coalesced_chars)
+            )
             if merged is None:
                 self._dropped += 1
+                if tail.event.stream_key() == envelope.event.stream_key():
+                    # A piece of the tail's stream is now missing right after it:
+                    # merging a later piece into it would hide the hole.
+                    self._sealed_seq = tail.seq
             else:
                 queue[-1] = envelope.model_copy(update={"event": merged})
                 self._coalesced += 1
@@ -339,6 +357,7 @@ class EventBus:
         self._clock: Final[Clock] = clock
         self._next_seq = first_seq
         self._subscriptions: dict[int, Subscription] = {}
+        self._undelivered: Final[deque[Envelope]] = deque()
         self._next_token = 0
         self._machine: Final[StateMachine[BusState]] = StateMachine(
             BusState.OPEN, BUS_TRANSITIONS, name="event_bus"
@@ -371,8 +390,14 @@ class EventBus:
         Returns:
             The envelope that was delivered.
 
+        Re-entrant: an event published while another is being delivered (by a
+        state-machine observer, for example) gets the next ``seq`` and is
+        delivered after the current one has reached every subscriber.
+
         Raises:
             BusClosedError: If the bus is closed.
+            ObserverError: If an observer of a subscription's state machine
+                raised. The event has still been offered to every subscriber.
         """
         if self._machine.state is not BusState.OPEN:
             raise BusClosedError(f"cannot publish {event.type}: the event bus is closed")
@@ -384,8 +409,27 @@ class EventBus:
             event=event,
         )
         self._next_seq += 1
-        for subscription in tuple(self._subscriptions.values()):
-            subscription.offer(envelope)
+        self._undelivered.append(envelope)
+        if len(self._undelivered) > 1:
+            # Called from inside a delivery (an observer published): the loop
+            # below, further up the stack, delivers this event after the one it
+            # is working on, so every subscriber sees events in seq order.
+            return envelope
+        errors: list[ObserverError] = []
+        try:
+            while self._undelivered:
+                current = self._undelivered[0]
+                for subscription in tuple(self._subscriptions.values()):
+                    try:
+                        subscription.offer(current)
+                    except ObserverError as exc:
+                        errors.append(exc)
+                self._undelivered.popleft()
+        finally:
+            # Only non-empty if a BaseException cut delivery short.
+            self._undelivered.clear()
+        if errors:
+            raise errors[0]
         return envelope
 
     def subscribe(

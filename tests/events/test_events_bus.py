@@ -4,7 +4,15 @@ from enum import Enum
 
 import pytest
 
-from atrox.core import AtroxError, FakeClock, SessionId, StateMachine, ToolCallId, TurnId
+from atrox.core import (
+    AtroxError,
+    FakeClock,
+    ObserverError,
+    SessionId,
+    StateMachine,
+    ToolCallId,
+    TurnId,
+)
 from atrox.core.testing import assert_transition_table
 from atrox.events import (
     BUS_TRANSITIONS,
@@ -19,6 +27,7 @@ from atrox.events import (
     EventBus,
     ModelReasoningDelta,
     ModelTextDelta,
+    ModelToolCallDelta,
     StateChanged,
     SubscriberOverflowError,
     Subscription,
@@ -434,3 +443,107 @@ async def test_bus_sizes_are_constructor_parameters() -> None:
             EventBus(SES, FakeClock(START), **kwargs)
     with pytest.raises(ValueError, match="max_coalesced_chars"):
         Subscription(name="s", maxsize=1, hard_limit=1, max_coalesced_chars=-1)
+
+
+# --- review regressions -------------------------------------------------------------
+
+
+async def test_coalescing_never_splices_across_a_dropped_delta() -> None:
+    bus = EventBus(SES, FakeClock(START), max_coalesced_chars=10)
+    sub = bus.subscribe(maxsize=1)
+    bus.publish(delta("AAAAAAAA"))
+    bus.publish(delta("BBBBBB"))  # would exceed the cap: dropped
+    bus.publish(delta("CC"))  # would fit, but "BBBBBB" is missing in between
+    bus.publish(delta("D"))
+    (only,) = sub.drain()
+    assert only.event == delta("AAAAAAAA")
+    assert only.seq == 1
+    assert (sub.coalesced, sub.dropped) == (0, 3)
+
+    # Once the subscriber has caught up, merging starts afresh.
+    bus.publish(delta("E"))
+    bus.publish(delta("F"))
+    assert [env.event for env in sub.drain()] == [delta("EF")]
+
+
+async def test_a_dropped_delta_of_another_stream_does_not_seal_the_tail() -> None:
+    bus = new_bus()
+    sub = bus.subscribe(maxsize=1)
+    bus.publish(delta("a"))
+    bus.publish(ModelReasoningDelta(turn_id=TURN, step=1, text="thinking"))  # dropped
+    bus.publish(delta("b"))  # the text stream itself has no hole
+    assert [env.event for env in sub.drain()] == [delta("ab")]
+    assert (sub.coalesced, sub.dropped) == (1, 1)
+
+
+async def test_sealing_is_per_tail_for_every_delta_kind() -> None:
+    bus = EventBus(SES, FakeClock(START), max_coalesced_chars=4)
+    sub = bus.subscribe(maxsize=1)
+    call = ModelToolCallDelta(turn_id=TURN, step=1, index=0, arguments_delta="abc")
+    chunk = ToolOutputChunk(turn_id=TURN, tool_call_id=ToolCallId("c"), text="abc")
+    for event in (call, chunk):
+        bus.publish(event)
+        bus.publish(event)  # too long to merge: dropped, tail sealed
+        bus.publish(event.model_copy(update={"arguments_delta": "d", "text": "d"}))
+        assert [env.event for env in sub.drain()] == [event]
+
+
+async def test_event_published_during_fan_out_is_delivered_after_the_current_one() -> None:
+    bus = new_bus()
+    first = bus.subscribe(name="first")
+    slow = bus.subscribe(name="slow", maxsize=1, hard_limit=1)
+    last = bus.subscribe(name="last")
+    # The documented way to turn a machine into events: publishes from inside publish().
+    slow.machine.subscribe(bus.state_observer("subscription:slow"))
+
+    for i in range(4):
+        bus.publish(lifecycle(i))
+
+    assert slow.state is SubscriptionState.OVERFLOWED
+    expected = [1, 2, 3, 4, 5]  # seq 3 is the state.changed published during seq 2
+    for sub in (first, last):
+        envelopes = sub.drain()
+        assert [env.seq for env in envelopes] == expected
+        assert [env.type for env in envelopes] == [
+            "warning",
+            "warning",
+            "state.changed",
+            "warning",
+            "warning",
+        ]
+    assert bus.next_seq == 6
+
+
+async def test_nested_publishes_keep_seq_strictly_increasing_for_everyone() -> None:
+    bus = new_bus()
+    subs = [bus.subscribe(name=f"s{i}", maxsize=2, hard_limit=3 + i) for i in range(4)]
+    watcher = bus.subscribe(name="watcher", maxsize=10_000)
+    for sub in subs:
+        sub.machine.subscribe(bus.state_observer(f"subscription:{sub.name}"))
+    for i in range(20):
+        bus.publish(lifecycle(i))
+
+    seen = [env.seq for env in watcher.drain()]
+    assert seen == list(range(1, bus.next_seq))
+    assert len(seen) == 24  # 20 warnings and one state.changed per overflowed subscriber
+    for sub in subs:
+        seqs = [env.seq for env in sub.drain()]
+        assert seqs == sorted(set(seqs))
+
+
+async def test_failing_subscription_observer_does_not_stop_delivery() -> None:
+    bus = new_bus()
+    slow = bus.subscribe(name="slow", maxsize=1, hard_limit=1)
+    last = bus.subscribe(name="last")
+
+    def boom(old: SubscriptionState, new: SubscriptionState, reason: str | None) -> None:
+        raise RuntimeError("observer failed")
+
+    slow.machine.subscribe(boom)
+    bus.publish(lifecycle(0))
+    with pytest.raises(ObserverError):
+        bus.publish(lifecycle(1))
+    # The event still reached the subscriber after the failing one, and the bus works.
+    assert [env.seq for env in last.drain()] == [1, 2]
+    assert bus.publish(lifecycle(2)).seq == 3
+    assert [env.seq for env in last.drain()] == [3]

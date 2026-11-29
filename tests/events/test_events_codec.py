@@ -5,7 +5,17 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from atrox.core import ProtocolError, SerializationError, SessionId, ToolCallId, TurnId
+from atrox.core import (
+    AssistantMessage,
+    ProtocolError,
+    SerializationError,
+    SessionId,
+    TextPart,
+    ToolCallId,
+    ToolCallPart,
+    TurnId,
+    canonical_json,
+)
 from atrox.events import (
     ENVELOPE_FIELDS,
     EVENT_TYPES,
@@ -13,11 +23,14 @@ from atrox.events import (
     Envelope,
     Event,
     ModelReasoningDelta,
+    ModelResponseComplete,
     ModelTextDelta,
+    ModelToolCallComplete,
     ModelToolCallDelta,
     ToolOutputChunk,
     TurnStarted,
     UnknownEvent,
+    UnknownPart,
     WarningEvent,
     decode,
     decode_lines,
@@ -321,3 +334,111 @@ def test_lifecycle_events_never_merge() -> None:
         "model.tool_call_delta",
         "tool.output_chunk",
     }
+
+
+# --- nested forward compatibility ---------------------------------------------------
+
+
+def sample_wire(tag: str) -> dict[str, Any]:
+    (env,) = (env for env in sample_envelopes() if env.type == tag)
+    return to_wire(env)
+
+
+def sample_of(tag: str) -> Envelope:
+    (env,) = (env for env in sample_envelopes() if env.type == tag)
+    return env
+
+
+def test_unknown_fields_of_nested_objects_are_ignored() -> None:
+    wire = sample_wire("model.response_complete")
+    wire["usage"]["cache_write_tokens"] = 12
+    wire["timings"]["queue_ms"] = 3
+    for part in wire["content"]:
+        part["added_later"] = {"x": 1}
+    wire["content"][2]["thought_signature"] = "abc"
+    assert decode(json.dumps(wire)) == sample_of("model.response_complete")
+
+
+def test_unknown_fields_of_a_nested_tool_call_are_ignored() -> None:
+    wire = sample_wire("model.tool_call_complete")
+    wire["call"]["thought_signature"] = "abc"
+    wire["call"]["parsed"]["free_json_is_kept"] = True
+    env = decode(json.dumps(wire))
+    assert isinstance(env.event, ModelToolCallComplete)
+    assert env.event.call.parsed == {"command": "pytest -q", "free_json_is_kept": True}
+    assert "thought_signature" not in encode(env)
+
+
+def test_free_json_fields_are_never_pruned() -> None:
+    wire = sample_wire("approval.requested")
+    wire["payload"] = {"type": "text", "anything": [{"role": "assistant", "x": 1}]}
+    env = decode(json.dumps(wire))
+    assert to_wire(env)["payload"] == wire["payload"]
+
+
+def test_unknown_content_part_decodes_to_unknown_part_and_round_trips() -> None:
+    wire = sample_wire("model.response_complete")
+    image = {"type": "image", "media_type": "image/png", "data": {"ref": "blob_1"}}
+    wire["content"].insert(1, image)
+    text = canonical_json(wire)
+    env = decode(text)
+    event = env.event
+    assert isinstance(event, ModelResponseComplete)
+    assert event.content[1] == UnknownPart(
+        type="image", fields={"media_type": "image/png", "data": {"ref": "blob_1"}}
+    )
+    assert [type(part).__name__ for part in event.content] == [
+        "ReasoningPart",
+        "UnknownPart",
+        "TextPart",
+        "ToolCallPart",
+    ]
+    assert encode(env) == text
+    # The AssistantMessage view leaves the unknown part out.
+    assert event.message == sample_of("model.response_complete").event.message  # type: ignore[attr-defined]
+    assert len(event.message.content) == 3
+
+
+def test_response_content_accepts_parts_built_in_code() -> None:
+    call = ToolCallPart(id=ToolCallId("c"), name="bash", arguments="{}", parsed={})
+    event = ModelResponseComplete(
+        turn_id=TURN,
+        step=1,
+        finish_reason="stop",
+        content=(TextPart(text="hi"), call, UnknownPart(type="audio", fields={"ms": 5})),
+        usage=sample_of("model.response_complete").event.usage,  # type: ignore[attr-defined]
+        timings=sample_of("model.response_complete").event.timings,  # type: ignore[attr-defined]
+    )
+    env = envelope(event)
+    assert to_wire(env)["content"][2] == {"type": "audio", "ms": 5}
+    assert decode(encode(env)) == env
+    assert event.message == AssistantMessage(content=(TextPart(text="hi"), call))
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        {"text": "no type"},
+        {"type": 5},
+        {"type": "text"},
+        {"type": "tool_call", "id": "c"},
+        "text",
+        None,
+    ],
+)
+def test_malformed_content_parts_are_protocol_errors(part: object) -> None:
+    wire = sample_wire("model.response_complete")
+    wire["content"] = [part]
+    with pytest.raises(ProtocolError, match=r"model\.response_complete"):
+        decode(json.dumps(wire))
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("usage", [1]), ("usage", "x"), ("timings", None), ("content", {"type": "text"})],
+)
+def test_nested_objects_of_the_wrong_shape_are_protocol_errors(field: str, value: object) -> None:
+    wire = sample_wire("model.response_complete")
+    wire[field] = value
+    with pytest.raises(ProtocolError):
+        decode(json.dumps(wire))

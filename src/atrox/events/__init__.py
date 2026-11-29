@@ -31,6 +31,7 @@ from atrox.events.types import (
     CompactionCompleted,
     CompactionFailed,
     CompactionStarted,
+    ContentPart,
     ContextBudgetUpdated,
     ContextMaskApplied,
     Envelope,
@@ -63,6 +64,7 @@ from atrox.events.types import (
     TurnEnded,
     TurnStarted,
     UnknownEvent,
+    UnknownPart,
     WarningEvent,
 )
 
@@ -82,6 +84,7 @@ __all__ = [
     "CompactionCompleted",
     "CompactionFailed",
     "CompactionStarted",
+    "ContentPart",
     "ContextBudgetUpdated",
     "ContextMaskApplied",
     "Envelope",
@@ -118,6 +121,7 @@ __all__ = [
     "TurnEnded",
     "TurnStarted",
     "UnknownEvent",
+    "UnknownPart",
     "WarningEvent",
     "decode",
     "decode_lines",

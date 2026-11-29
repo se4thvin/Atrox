@@ -89,6 +89,9 @@ DEFAULT_MAX_TRACE_BYTES: Final[int] = 256 * 1024 * 1024
 
 _TAIL_CHUNK: Final[int] = 64 * 1024
 _NEWLINE: Final[bytes] = b"\n"
+# The marker line is short; canonical JSON writes its type tag exactly like this.
+_MARKER_TAIL: Final[int] = 4096
+_MARKER_TAG: Final[bytes] = b'"type":"trace.truncated"'
 
 
 class FsyncPolicy(Enum):
@@ -188,7 +191,9 @@ class Tracer:
     def open(self) -> None:
         """Open both files for appending and start writing.
 
-        A torn final line left by an earlier crash is removed first.
+        A torn final line left by an earlier crash is removed first. If the event
+        file already ends with a ``trace.truncated`` line, the tracer starts in
+        ``TRUNCATED`` and writes metrics only.
 
         Raises:
             IllegalTransition: If the tracer was opened or closed before.
@@ -197,6 +202,9 @@ class Tracer:
         self._machine.transition(TracerState.WRITING, reason="opened")
         self.events_path.parent.mkdir(parents=True, exist_ok=True)
         self._size = _repair_tail(self.events_path)
+        if _ends_with_marker(self.events_path, self._size):
+            # An earlier run hit the cap: nothing is ever written after the marker.
+            self._machine.transition(TracerState.TRUNCATED, reason="already truncated")
         _repair_tail(self.metrics_path)
         self._events_file = open(self.events_path, "ab")  # noqa: SIM115 - closed in close()
         self._metrics_file = open(self.metrics_path, "ab")  # noqa: SIM115 - closed in close()
@@ -285,6 +293,11 @@ class Tracer:
     async def run(self, subscription: Subscription) -> None:
         """Trace every envelope of ``subscription`` until it ends, then close.
 
+        If this coroutine ends with an error (the disk is full, the bus
+        disconnected it), nothing announces that on the bus: whoever created the
+        task must watch it, e.g. with a done-callback that publishes an ``error``
+        event.
+
         Opens the files, writes envelopes in batches (everything queued is written
         together) and closes the files when the subscription ends, when the task is
         cancelled, or when an error occurs. Cancellation is safe at every await
@@ -301,6 +314,8 @@ class Tracer:
                 if self.record([first, *subscription.drain()]):
                     await _in_thread(self.sync)
         finally:
+            # Unsubscribe first, so the bus stops queueing for a tracer that is gone.
+            subscription.close()
             self.close()
 
     def _truncated(self) -> bool:
@@ -358,6 +373,16 @@ def _metrics_line(
 ) -> bytes:
     data = {"record": record, "session_id": session_id, **metrics.model_dump(mode="json")}
     return canonical_json(data).encode("utf-8") + _NEWLINE
+
+
+def _ends_with_marker(path: Path, size: int) -> bool:
+    """Return whether the last line of ``path`` is a ``trace.truncated`` line."""
+    if size == 0:
+        return False
+    with open(path, "rb") as handle:
+        handle.seek(max(0, size - _MARKER_TAIL))
+        lines = handle.read().splitlines()
+    return bool(lines) and _MARKER_TAG in lines[-1]
 
 
 def _repair_tail(path: Path) -> int:
