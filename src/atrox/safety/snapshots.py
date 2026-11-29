@@ -13,12 +13,13 @@ and ``GIT_INDEX_FILE`` pointing there: the user's ``.git`` (if the workspace is 
 repository) and its index are never opened. The workspace is a host directory (the
 container only bind-mounts it), so all of this runs on the host.
 
-**What a snapshot is.** ``git ls-files`` lists what changed (one walk of the tree
-against the shadow index's stat cache), ``git update-index`` stages exactly those
-paths, then ``write-tree`` and ``commit-tree``. Each snapshot is a parentless commit
-under its own ref, ``refs/atrox/snapshots/<id>``, with its metadata (session, turn,
-tool call, reason) as canonical JSON in the commit message. Unchanged files cost a
-``stat`` and no I/O; identical content is stored once.
+**What a snapshot is.** ``git diff-files`` and ``git ls-files --others`` list what
+changed (a ``stat`` per tracked file against the shadow index, and one walk of the
+tree for new files), ``git update-index`` stages exactly those paths, then
+``write-tree`` and ``commit-tree``. Each snapshot is a parentless commit under its
+own ref, ``refs/atrox/snapshots/<id>``, with its metadata (session, turn, tool call,
+reason) as canonical JSON in the commit message. Unchanged files cost a ``stat`` and
+no I/O; identical content is stored once.
 
 **What is captured.** Every file in the workspace except what the *store's own*
 exclude list names (``node_modules/``, ``.venv/``, ``__pycache__/`` and
@@ -336,7 +337,7 @@ class SnapshotOptions:
 
 @dataclass(frozen=True, slots=True)
 class _Change:
-    """One line of ``git ls-files -t``: ``?`` untracked, ``C`` changed, ``R`` removed."""
+    """One path that differs from the index: ``?`` untracked, ``C`` changed, ``R`` removed."""
 
     tag: str
     path: str
@@ -788,24 +789,26 @@ class SnapshotStore:
     # --- taking a snapshot -----------------------------------------------------------
 
     async def _changes(self) -> tuple[_Change, ...]:
-        """List untracked, changed and removed paths, by the store's excludes only."""
-        result = await self._git.run(
-            "ls-files",
-            "-z",
-            "-t",
-            "--others",
-            "--modified",
-            "--deleted",
-            f"--exclude-from={self._store / 'excludes'}",
+        """List changed, removed and untracked paths, by the store's excludes only.
+
+        Two read-only git calls, run side by side: ``diff-files`` compares the index
+        with the work tree (multi-threaded ``lstat``; much faster than ``ls-files
+        --modified`` on large trees), and ``ls-files --others`` walks the tree for
+        untracked files, with the store's exclude file as its only ignore source.
+        """
+        tracked, others = await asyncio.gather(
+            self._git.run("diff-files", "-z", "--name-status", "--no-renames"),
+            self._git.run(
+                "ls-files", "-z", "--others", f"--exclude-from={self._store / 'excludes'}"
+            ),
         )
-        seen: set[str] = set()
-        changes: list[_Change] = []
-        for item in result.stdout.split(b"\0"):
-            tag, _, raw = item.partition(b" ")
-            name = decode_path(raw)
-            if raw and name not in seen:
-                seen.add(name)
-                changes.append(_Change(tag.decode("ascii", "replace"), name))
+        fields = tracked.stdout.split(b"\0")
+        changes = [
+            _Change("R" if status == b"D" else "C", decode_path(raw))
+            for status, raw in zip(fields[0::2], fields[1::2], strict=False)
+            if raw
+        ]
+        changes += [_Change("?", decode_path(raw)) for raw in others.stdout.split(b"\0") if raw]
         return tuple(changes)
 
     async def _take(
@@ -816,12 +819,21 @@ class SnapshotStore:
         restored_to: SnapshotId | None,
     ) -> _Taken:
         """Snapshot the work tree; the caller holds the lock."""
-        links = await asyncio.to_thread(
-            _find_links, self._workspace, _prunable_names(self._options.excludes)
-        )
+        # The search for links and git's listing run side by side. The listing uses
+        # the links known from the last snapshot; if the search finds a different
+        # set (and links are excluded on this platform), it is listed once more.
+        known_links = self._read_list("links.json")
         oversize = frozenset(self._read_list("oversize.json"))
-        self._sync_excludes(oversize, links)
-        changes = await self._seed_nested_repositories(await self._changes())
+        self._sync_excludes(oversize, known_links)
+        links, changes = await asyncio.gather(
+            asyncio.to_thread(
+                _find_links, self._workspace, _prunable_names(self._options.excludes)
+            ),
+            self._changes(),
+        )
+        if self._sync_excludes(oversize, links):
+            changes = await self._changes()
+        changes = await self._seed_nested_repositories(changes)
         now_oversize = await self._oversize(changes, oversize)
         if now_oversize != oversize:
             self._write_list("oversize.json", now_oversize)
@@ -830,7 +842,6 @@ class SnapshotStore:
                 changes = await self._changes()
 
         link_set = frozenset(links)
-        known_links = self._read_list("links.json")
         beneath = [change.path for change in changes if _beneath_link(change.path, link_set)]
         dropped = [c.path for c in changes if c.tag != "?" and c.path in now_oversize]
         if links and (beneath or tuple(links) != known_links):
@@ -1177,6 +1188,21 @@ def _is_link(info: os.stat_result) -> bool:
         return False
 
 
+def _entry_kind(entry: "os.DirEntry[str]") -> tuple[bool, bool]:
+    """Return ``(is a link, is a real directory)`` for a directory entry.
+
+    Answered from what the directory listing already returned, without a system
+    call per file: the entry type on POSIX, the file attributes on Windows.
+    """
+    if sys.platform == "win32":
+        info = entry.stat(follow_symlinks=False)
+        return _is_link(info), stat.S_ISDIR(info.st_mode)
+    else:
+        if entry.is_symlink():
+            return True, False
+        return False, entry.is_dir(follow_symlinks=False)
+
+
 def _find_links(workspace: Path, prune: frozenset[str]) -> list[str]:
     """Return every link in the workspace, sorted, without ever entering one.
 
@@ -1193,17 +1219,14 @@ def _find_links(workspace: Path, prune: frozenset[str]) -> list[str]:
             continue
         with entries:
             for entry in entries:
-                name = f"{parent}/{entry.name}" if parent else entry.name
                 try:
-                    info = entry.stat(follow_symlinks=False)
+                    linked, directory = _entry_kind(entry)
                 except OSError:
                     continue
-                if _is_link(info):
-                    links.append(name)
-                elif (
-                    stat.S_ISDIR(info.st_mode) and entry.name != ".git" and entry.name not in prune
-                ):
-                    pending.append(name)
+                if linked:
+                    links.append(f"{parent}/{entry.name}" if parent else entry.name)
+                elif directory and entry.name != ".git" and entry.name not in prune:
+                    pending.append(f"{parent}/{entry.name}" if parent else entry.name)
     return sorted(links)
 
 

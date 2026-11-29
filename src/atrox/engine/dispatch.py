@@ -1,0 +1,519 @@
+"""Tool dispatch: take the tool calls of one model response and get a result for each.
+
+For every call the dispatcher walks the tool-call state machine
+(``atrox.engine.states``) and publishes the matching ``tool.*`` events:
+
+1. ``tool.requested``. A call the provider marked invalid, or one that names no
+   registered tool, fails here: its result is the feedback for the model.
+2. The :class:`~atrox.engine.approval.ApprovalGate` decides. If it wants a person,
+   the loop moves to ``AWAITING_APPROVAL`` until the answer (or a timeout, which
+   denies). A denied call's result tells the model why.
+3. ``tool.started``, the tool runs under ``EngineConfig.tool_timeout_s``, and its
+   output goes through the tier-0 output pipeline. ``tool.completed``.
+
+Order: calls run one after another, each approved just before it runs, so a
+decision can depend on what the earlier calls did. The one exception: when
+``EngineConfig.parallel_read_only_tools`` is on and *every* call of the response
+is valid and read-only, they are all approved first and then run at the same time.
+
+Whatever happens once the dispatcher runs, **every call gets exactly one result**,
+delivered to the ``deliver`` callback in call order: when it is cancelled, the
+calls that did not finish get the text of the ``cancel_text`` callback (the loop
+knows whether the user or the time cap stopped the turn); if the dispatcher
+itself fails, they get an error text. A dispatcher that is cancelled before its
+first step never runs at all, so the loop closes whatever is still open when the
+turn ends (``Agent._close_open_calls``); between the two, the history is valid
+(each tool call answered) on every path.
+
+A ``state.changed`` event is not published per tool call: the ``tool.*`` events
+carry the same information, with the call id.
+"""
+
+import asyncio
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Final
+
+from atrox.context import OutputPipeline
+from atrox.core import (
+    Clock,
+    EngineConfig,
+    IdGenerator,
+    StateMachine,
+    ToolCallPart,
+    ToolResult,
+    TurnId,
+)
+from atrox.engine._async import DeadlineExceeded, run_with_deadline, settle
+from atrox.engine.approval import (
+    ApprovalGate,
+    ApprovalOutcome,
+    ApprovalRequest,
+    ApprovalVerdict,
+)
+from atrox.engine.states import LoopState, ToolCallState, new_tool_call_machine
+from atrox.events import (
+    ApprovalRequested,
+    ApprovalResolved,
+    ErrorEvent,
+    EventBus,
+    ToolCallApproved,
+    ToolCallAwaitingApproval,
+    ToolCallCompleted,
+    ToolCallDenied,
+    ToolCallRequested,
+    ToolCallStarted,
+)
+from atrox.providers import ToolCallComplete
+from atrox.tools import ERROR_INVALID_ARGUMENTS, Tool, ToolContext, ToolRegistry
+
+__all__ = [
+    "CANCELLED_TEXT",
+    "DEFAULT_VERBATIM_TOOLS",
+    "ERROR_CANCELLED",
+    "ERROR_DENIED",
+    "ERROR_INTERNAL",
+    "ERROR_INVALID_CALL",
+    "ERROR_TIMEOUT",
+    "TIME_LIMIT_TEXT",
+    "CallOutcome",
+    "ToolDispatcher",
+]
+
+CANCELLED_TEXT: Final[str] = "Cancelled by user."
+"""Result of a tool call that an interrupt stopped (or kept from starting)."""
+
+TIME_LIMIT_TEXT: Final[str] = "Stopped: the turn reached its time limit."
+"""Result of a tool call that the turn's wall-clock cap stopped."""
+
+DEFAULT_VERBATIM_TOOLS: Final[frozenset[str]] = frozenset({"read"})
+"""Tools whose output is file content: capped, but never cleaned or collapsed."""
+
+ERROR_INVALID_CALL: Final[str] = "invalid_tool_call"
+ERROR_DENIED: Final[str] = "denied"
+ERROR_CANCELLED: Final[str] = "cancelled"
+ERROR_TIMEOUT: Final[str] = "timeout"
+ERROR_INTERNAL: Final[str] = "internal"
+
+_MS_PER_S: Final[int] = 1000
+_EMPTY_OUTPUT: Final[str] = "[no output]"
+
+
+@dataclass(frozen=True, slots=True)
+class CallOutcome:
+    """One tool call and what became of it.
+
+    Attributes:
+        call: The call as it stands in the history.
+        result: The result as the model sees it (after the output pipeline).
+        state: The final state of the call's state machine.
+        malformed: Whether the call could not be run because of how the model
+            wrote it (unparseable, unknown tool, arguments that do not fit).
+    """
+
+    call: ToolCallPart
+    result: ToolResult
+    state: ToolCallState
+    malformed: bool = False
+
+
+class _Record:
+    """A tool call on its way through the lifecycle."""
+
+    def __init__(self, item: ToolCallComplete) -> None:
+        self.item: Final[ToolCallComplete] = item
+        self.call: Final[ToolCallPart] = item.part
+        self.machine: Final[StateMachine[ToolCallState]] = new_tool_call_machine()
+        self.tool: Tool | None = None
+        self.outcome: CallOutcome | None = None
+
+    @property
+    def arguments(self) -> Mapping[str, Any]:
+        return self.call.parsed if self.call.parsed is not None else {}
+
+
+class ToolDispatcher:
+    """Runs tool calls through approval, execution and the output pipeline.
+
+    Args:
+        registry: The session's tools.
+        tool_context: What the tools run with (sandbox, clock, limits).
+        pipeline: The tier-0 output pipeline.
+        gate: Decides whether a call may run.
+        bus: Where the ``tool.*`` and ``approval.*`` events go.
+        clock: Measures durations and timeouts.
+        ids: Makes output ids and approval ids.
+        config: Timeouts and the parallel switch.
+        loop: The agent loop's machine, moved to ``AWAITING_APPROVAL`` and back
+            while a person decides.
+        verbatim_tools: Names of the tools whose output is not cleaned.
+    """
+
+    def __init__(  # noqa: PLR0913 - the dispatcher's collaborators
+        self,
+        *,
+        registry: ToolRegistry,
+        tool_context: ToolContext,
+        pipeline: OutputPipeline,
+        gate: ApprovalGate,
+        bus: EventBus,
+        clock: Clock,
+        ids: IdGenerator,
+        config: EngineConfig,
+        loop: StateMachine[LoopState],
+        verbatim_tools: frozenset[str] = DEFAULT_VERBATIM_TOOLS,
+    ) -> None:
+        """Create a dispatcher; see the class docstring for the arguments."""
+        self._registry: Final[ToolRegistry] = registry
+        self._context: Final[ToolContext] = tool_context
+        self._pipeline: Final[OutputPipeline] = pipeline
+        self._gate: Final[ApprovalGate] = gate
+        self._bus: Final[EventBus] = bus
+        self._clock: Final[Clock] = clock
+        self._ids: Final[IdGenerator] = ids
+        self._config: Final[EngineConfig] = config
+        self._loop: Final[StateMachine[LoopState]] = loop
+        self._verbatim: Final[frozenset[str]] = verbatim_tools
+
+    async def run(
+        self,
+        turn_id: TurnId,
+        calls: Sequence[ToolCallComplete],
+        deliver: Callable[[CallOutcome], None],
+        cancel_text: Callable[[], str] | None = None,
+    ) -> tuple[CallOutcome, ...]:
+        """Run ``calls`` and hand each outcome to ``deliver``, in call order.
+
+        ``deliver`` is called exactly once per call, also when this coroutine is
+        cancelled or fails (the unfinished calls then get a cancelled or error
+        outcome before the exception continues).
+
+        Args:
+            turn_id: The turn the calls belong to.
+            calls: The calls of one model response, in order.
+            deliver: Receives each outcome.
+            cancel_text: Asked, at the moment of a cancellation, for the result
+                text of the calls it stops; ``None`` uses :data:`CANCELLED_TEXT`.
+
+        Returns:
+            The outcomes, in call order.
+
+        Raises:
+            asyncio.CancelledError: On cancellation, after every call was delivered.
+        """
+        records = [_Record(item) for item in calls]
+        delivered = 0
+
+        def flush() -> None:
+            nonlocal delivered
+            while delivered < len(records):
+                outcome = records[delivered].outcome
+                if outcome is None:
+                    return
+                delivered += 1
+                deliver(outcome)
+
+        try:
+            if self._all_parallel(records):
+                for record in records:
+                    await self._admit(turn_id, record)
+                await self._execute_together(turn_id, records)
+                flush()
+            else:
+                for record in records:
+                    await self._admit(turn_id, record)
+                    if record.machine.state is ToolCallState.APPROVED:
+                        await self._execute(turn_id, record)
+                    flush()
+        except asyncio.CancelledError:
+            text = CANCELLED_TEXT if cancel_text is None else cancel_text()
+            self._abandon(turn_id, records, text, ERROR_CANCELLED)
+            flush()
+            raise
+        except Exception as exc:
+            self._abandon(
+                turn_id,
+                records,
+                f"Not run: the harness failed while handling this response ({type(exc).__name__}).",
+                ERROR_INTERNAL,
+            )
+            flush()
+            raise
+        return tuple(record.outcome for record in records if record.outcome is not None)
+
+    # --- admission: requested -> approved / denied / failed ---------------------------
+
+    def _all_parallel(self, records: Sequence[_Record]) -> bool:
+        if not self._config.parallel_read_only_tools or len(records) < 2:  # noqa: PLR2004
+            return False
+        return all(
+            record.item.valid
+            and record.call.name in self._registry
+            and self._registry.get(record.call.name).read_only
+            for record in records
+        )
+
+    async def _admit(self, turn_id: TurnId, record: _Record) -> None:
+        """Take one call from ``REQUESTED`` to ``APPROVED``, ``DENIED`` or ``FAILED``."""
+        call = record.call
+        self._bus.publish(
+            ToolCallRequested(
+                turn_id=turn_id, tool_call_id=call.id, name=call.name, arguments=call.parsed
+            )
+        )
+        if not record.item.valid or call.parsed is None:
+            feedback = (
+                record.item.call.error or "Invalid tool call: the arguments could not be read."
+            )
+            await self._reject(turn_id, record, feedback, ERROR_INVALID_CALL)
+            return
+        if call.name not in self._registry:
+            known = ", ".join(self._registry.names)
+            await self._reject(
+                turn_id,
+                record,
+                f"Invalid tool call: there is no tool named `{call.name}`. "
+                f"Available tools: {known}.",
+                ERROR_INVALID_CALL,
+            )
+            return
+        tool = self._registry.get(call.name)
+        record.tool = tool
+        request = ApprovalRequest(
+            turn_id=turn_id,
+            call=call,
+            tool=tool,
+            arguments=call.parsed,
+            touched_paths=tuple(tool.touches_paths(call.parsed, self._context.workspace_root)),
+        )
+        verdict = await self._check(request)
+        if verdict.outcome is ApprovalOutcome.ASK:
+            verdict = await self._ask(request, record)
+        if verdict.outcome is ApprovalOutcome.ALLOW:
+            record.machine.transition(ToolCallState.APPROVED, reason=verdict.by)
+            self._bus.publish(
+                ToolCallApproved(
+                    turn_id=turn_id, tool_call_id=call.id, by=verdict.by, rule=verdict.rule
+                )
+            )
+            return
+        reason = verdict.reason or "not allowed"
+        record.machine.transition(ToolCallState.DENIED, reason=reason)
+        self._bus.publish(
+            ToolCallDenied(
+                turn_id=turn_id,
+                tool_call_id=call.id,
+                by=verdict.by,
+                rule=verdict.rule,
+                reason=reason,
+            )
+        )
+        text = (
+            f"Denied: {reason}. This call was not run. Do not repeat it unchanged; "
+            "continue another way, or explain to the user what you need."
+        )
+        result = await self._processed(ToolResult.error(text, error_kind=ERROR_DENIED), call.name)
+        self._finish(turn_id, record, result, started=None)
+
+    async def _check(self, request: ApprovalRequest) -> ApprovalVerdict:
+        """Ask the gate, bounded like every external call (a policy may run hooks)."""
+        timeout_s = self._config.approval_timeout_s
+        try:
+            return await run_with_deadline(self._clock, self._gate.check(request), timeout_s)
+        except DeadlineExceeded:
+            return ApprovalVerdict.deny(
+                f"the approval check did not answer within {timeout_s:g} s", by="timeout"
+            )
+
+    async def _ask(self, request: ApprovalRequest, record: _Record) -> ApprovalVerdict:
+        """Wait for a person's decision, with the loop in ``AWAITING_APPROVAL``."""
+        call = request.call
+        approval_id = f"apr_{self._ids.ulid()}"
+        record.machine.transition(ToolCallState.AWAITING_APPROVAL, reason="policy asks")
+        self._loop.transition(LoopState.AWAITING_APPROVAL, reason=f"{call.name} needs approval")
+        self._bus.publish(
+            ToolCallAwaitingApproval(
+                turn_id=request.turn_id, tool_call_id=call.id, approval_id=approval_id
+            )
+        )
+        self._bus.publish(
+            ApprovalRequested(
+                approval_id=approval_id,
+                kind="tool_call",
+                summary=request.summary,
+                payload={"name": call.name, "arguments": dict(request.arguments)},
+                tool_call_id=call.id,
+            )
+        )
+        timeout_s = self._config.approval_timeout_s
+        try:
+            verdict = await run_with_deadline(
+                self._clock, self._gate.wait(request, approval_id), timeout_s
+            )
+        except DeadlineExceeded:
+            verdict = ApprovalVerdict.deny(
+                f"nobody answered the approval request within {timeout_s:g} s", by="timeout"
+            )
+        except asyncio.CancelledError:
+            self._bus.publish(
+                ApprovalResolved(
+                    approval_id=approval_id, decision="denied", by="interrupt", reason="interrupted"
+                )
+            )
+            raise
+        except Exception as exc:
+            # The request must not stay open in a front end when the gate breaks.
+            self._bus.publish(
+                ApprovalResolved(
+                    approval_id=approval_id,
+                    decision="denied",
+                    by="error",
+                    reason=f"{type(exc).__name__}: {exc}",
+                )
+            )
+            raise
+        if verdict.outcome is ApprovalOutcome.ASK:
+            verdict = ApprovalVerdict.deny("the approval gate gave no decision", by=verdict.by)
+        self._bus.publish(
+            ApprovalResolved(
+                approval_id=approval_id,
+                decision="approved" if verdict.outcome is ApprovalOutcome.ALLOW else "denied",
+                by=verdict.by,
+                reason=verdict.reason,
+            )
+        )
+        self._loop.transition(LoopState.RUNNING_TOOLS, reason="approval resolved")
+        return verdict
+
+    async def _reject(self, turn_id: TurnId, record: _Record, text: str, kind: str) -> None:
+        """Fail a call that cannot run at all; ``text`` is the feedback for the model."""
+        result = await self._processed(ToolResult.error(text, error_kind=kind), record.call.name)
+        record.machine.transition(ToolCallState.FAILED, reason=kind)
+        self._finish(turn_id, record, result, started=None, malformed=True)
+
+    # --- execution: approved -> running -> completed / failed -------------------------
+
+    async def _execute_together(self, turn_id: TurnId, records: Sequence[_Record]) -> None:
+        """Run the approved calls of an all-read-only response at the same time."""
+        tasks = [
+            asyncio.ensure_future(self._execute(turn_id, record))
+            for record in records
+            if record.machine.state is ToolCallState.APPROVED
+        ]
+        if not tasks:
+            return
+        try:
+            await asyncio.wait(tasks)
+        except asyncio.CancelledError:
+            for task in tasks:
+                task.cancel()
+            for task in tasks:
+                await settle(task)
+            raise
+        for task in tasks:
+            task.result()  # _execute handles its own failures; this surfaces bugs
+
+    async def _execute(self, turn_id: TurnId, record: _Record) -> None:
+        """Run one approved call and record its outcome."""
+        call, tool = record.call, record.tool
+        if tool is None:  # pragma: no cover - _admit sets the tool before approving
+            raise AssertionError("approved call without a tool")
+        record.machine.transition(ToolCallState.RUNNING)
+        self._bus.publish(ToolCallStarted(turn_id=turn_id, tool_call_id=call.id, name=call.name))
+        started = self._clock.monotonic()
+        timeout_s = self._config.tool_timeout_s
+        try:
+            raw = await run_with_deadline(
+                self._clock, tool.run(record.arguments, self._context), timeout_s
+            )
+        except DeadlineExceeded:
+            raw = ToolResult.error(
+                f"[{call.name} did not finish within {timeout_s:g} s and was stopped]",
+                error_kind=ERROR_TIMEOUT,
+            )
+        except Exception as exc:
+            # A tool must return its failures as results; one that raises is broken.
+            # This is the boundary that keeps a broken tool from ending the turn.
+            self._bus.publish(
+                ErrorEvent(
+                    code="tool.crashed",
+                    message=f"{call.name} raised {type(exc).__name__}: {exc}",
+                    error_type=type(exc).__name__,
+                    details={"tool": call.name, "tool_call_id": call.id},
+                )
+            )
+            raw = ToolResult.error(
+                f"The tool `{call.name}` failed internally ({type(exc).__name__}: {exc}). "
+                "This is a bug in the tool, not in your call; try another way.",
+                error_kind=ERROR_INTERNAL,
+            )
+        result = await self._processed(raw, call.name)
+        record.machine.transition(
+            ToolCallState.FAILED if result.is_error else ToolCallState.COMPLETED
+        )
+        malformed = result.metadata.get("error_kind") == ERROR_INVALID_ARGUMENTS
+        self._finish(turn_id, record, result, started=started, malformed=malformed)
+
+    async def _processed(self, raw: ToolResult, tool_name: str) -> ToolResult:
+        """Pass a raw result through the tier-0 pipeline (ARCHITECTURE 6.4)."""
+        exit_code = raw.metadata.get("exit_code")
+        processed = await asyncio.to_thread(
+            self._pipeline.process,
+            self._ids.tool_call_id(),
+            raw.content,
+            exit_code=exit_code if isinstance(exit_code, int) else None,
+            clean=tool_name not in self._verbatim,
+        )
+        result = processed.to_tool_result(is_error=raw.is_error, **raw.metadata)
+        if result.content:
+            return result
+        return result.model_copy(update={"content": _EMPTY_OUTPUT})
+
+    # --- outcomes ---------------------------------------------------------------------
+
+    def _finish(
+        self,
+        turn_id: TurnId,
+        record: _Record,
+        result: ToolResult,
+        *,
+        started: float | None,
+        malformed: bool = False,
+    ) -> None:
+        """Record the outcome of ``record`` and publish ``tool.completed``."""
+        call = record.call
+        record.outcome = CallOutcome(
+            call=call, result=result, state=record.machine.state, malformed=malformed
+        )
+        elapsed = 0.0 if started is None else max(0.0, self._clock.monotonic() - started)
+        path = result.metadata.get("raw_output_path")
+        exit_code = result.metadata.get("exit_code")
+        self._bus.publish(
+            ToolCallCompleted(
+                turn_id=turn_id,
+                tool_call_id=call.id,
+                name=call.name,
+                is_error=result.is_error,
+                content=result.content,
+                capped=result.metadata.get("capped") is True,
+                raw_output_path=path if isinstance(path, str) else None,
+                exit_code=(
+                    exit_code
+                    if isinstance(exit_code, int) and not isinstance(exit_code, bool)
+                    else None
+                ),
+                duration_ms=round(elapsed * _MS_PER_S),
+            )
+        )
+
+    def _abandon(self, turn_id: TurnId, records: Sequence[_Record], text: str, kind: str) -> None:
+        """Give every call without an outcome the result ``text`` (no awaiting)."""
+        for record in records:
+            if record.outcome is not None:
+                continue
+            note = text
+            if record.machine.state is ToolCallState.RUNNING:
+                note += " It had already started and may have had some effect."
+            if record.machine.can(ToolCallState.CANCELLED):
+                record.machine.transition(ToolCallState.CANCELLED, reason=kind)
+            self._finish(turn_id, record, ToolResult.error(note, error_kind=kind), started=None)

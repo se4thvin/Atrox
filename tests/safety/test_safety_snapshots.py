@@ -657,9 +657,15 @@ async def test_every_git_call_is_isolated_and_has_a_timeout(
     await store.diff(first, first)
     await store.gc()
 
-    assert {"ls-files", "update-index", "write-tree", "commit-tree", "read-tree", "gc"} <= set(
-        runner.commands()
-    )
+    assert {
+        "diff-files",
+        "ls-files",
+        "update-index",
+        "write-tree",
+        "commit-tree",
+        "read-tree",
+        "gc",
+    } <= set(runner.commands())
     for argv, timeout_s, env in runner.calls:
         assert 0 < timeout_s <= 900, argv
         assert Path(env["GIT_DIR"]) == store.store_dir / "git"
@@ -790,7 +796,13 @@ async def test_unchanged_tree_takes_the_fast_path(workspace: Path, home: Path) -
 
     second = await step(store)
 
-    assert runner.commands() == ["ls-files", "write-tree", "commit-tree", "update-ref"]
+    assert runner.commands() == [
+        "diff-files",
+        "ls-files",
+        "write-tree",
+        "commit-tree",
+        "update-ref",
+    ]
     listed = await store.list()
     assert [(s.id, s.changes) for s in listed] == [(first, 1), (second, 0)]
     assert listed[0].tree == listed[1].tree

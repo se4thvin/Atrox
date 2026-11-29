@@ -1,83 +1,48 @@
-"""A cross-process exclusive lock on a file.
+"""Waiting for the cross-process lock of a store.
 
-Used by the snapshot store and the audit log so that two ATROX processes working on
-the same workspace (or sharing one ATROX home) cannot interleave their writes. The
-lock is advisory and held on an open file handle: ``flock`` on POSIX, a one-byte
-``msvcrt.locking`` region on Windows. The operating system releases it when the
-handle is closed, including when the process dies, so a crash never leaves a stale
-lock behind. Two handles in the *same* process also exclude each other, so the lock
-serialises concurrent tasks as well as processes.
-
-The lock file only carries the lock; nothing is ever written to it.
+The lock itself is :class:`atrox.core.fsutil.FileLock`: an operating-system lock on
+a lock file, released when its holder closes the file or dies, so a crash never
+leaves a stale lock, and exclusive between two objects in one process as well. That
+class fails at once when the lock is taken. The snapshot store and the audit log
+want to *wait* a bounded time for another ATROX process instead, which is what this
+module adds.
 """
 
 import contextlib
-import os
-import sys
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Final
 
-from atrox.core.errors import LockTimeout
+from atrox.core.errors import FileLockedError, LockTimeout
+from atrox.core.fsutil import FileLock as _CoreFileLock
 
 __all__ = ["LOCK_POLL_S", "FileLock", "locked"]
 
 LOCK_POLL_S: Final[float] = 0.02
 """Seconds between two attempts to take a lock that is held elsewhere."""
 
-_OPEN_FLAGS: Final[int] = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
 
-
-class FileLock:
-    """One acquisition of the lock at ``path``.
-
-    A ``FileLock`` object is used once: :meth:`try_acquire` until it returns true,
-    then :meth:`release`. Whether it holds the lock is exactly whether it holds an
-    open handle.
-    """
-
-    def __init__(self, path: Path) -> None:
-        """Prepare a lock on ``path``; the file is created when first acquired."""
-        self._path: Final[Path] = path
-        self._fd: int | None = None
-
-    @property
-    def held(self) -> bool:
-        """True while this object holds the lock."""
-        return self._fd is not None
+class FileLock(_CoreFileLock):
+    """A :class:`atrox.core.fsutil.FileLock` that can be polled."""
 
     def try_acquire(self) -> bool:
         """Take the lock if it is free; never waits.
 
         Returns:
-            True if the lock is now held by this object, false if another handle
-            holds it.
+            True if this object holds the lock now (also if it already did), false
+            if another holder has it.
 
         Raises:
             OSError: If the lock file cannot be created or opened.
         """
-        if self._fd is not None:
+        if self.held:
             return True
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self._path, _OPEN_FLAGS, 0o600)
         try:
-            _lock_fd(fd)
-        except OSError:
-            os.close(fd)
+            self.acquire()
+        except FileLockedError:
             return False
-        self._fd = fd
         return True
-
-    def release(self) -> None:
-        """Release the lock; does nothing if it is not held."""
-        fd, self._fd = self._fd, None
-        if fd is None:
-            return
-        try:
-            _unlock_fd(fd)
-        finally:
-            os.close(fd)
 
 
 @contextlib.contextmanager
@@ -113,26 +78,3 @@ def locked(
         yield
     finally:
         lock.release()
-
-
-if sys.platform == "win32":
-    import msvcrt
-
-    def _lock_fd(fd: int) -> None:
-        os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-
-    def _unlock_fd(fd: int) -> None:
-        os.lseek(fd, 0, os.SEEK_SET)
-        with contextlib.suppress(OSError):
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-
-else:
-    import fcntl
-
-    def _lock_fd(fd: int) -> None:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-    def _unlock_fd(fd: int) -> None:
-        with contextlib.suppress(OSError):
-            fcntl.flock(fd, fcntl.LOCK_UN)

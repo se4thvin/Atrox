@@ -12,6 +12,7 @@ from atrox.core.clock import Clock, FakeClock, SystemClock
 from atrox.core.config import (
     AtroxConfig,
     ContextConfig,
+    EngineConfig,
     GuardrailsConfig,
     IgnoredSetting,
     LoadedConfig,
@@ -27,6 +28,7 @@ from atrox.core.errors import (
     BusClosedError,
     ConfigError,
     ContextLengthExceeded,
+    FileLockedError,
     IllegalTransition,
     LockTimeout,
     NothingToUndo,
@@ -39,12 +41,18 @@ from atrox.core.errors import (
     SafetyError,
     SandboxError,
     SerializationError,
+    SessionError,
     SnapshotError,
     SnapshotNotFound,
     SubscriberOverflowError,
     ToolError,
 )
-from atrox.core.fsutil import atomic_write_bytes, atomic_write_text
+from atrox.core.fsutil import (
+    FileLock,
+    atomic_write_bytes,
+    atomic_write_text,
+    truncate_torn_line,
+)
 from atrox.core.ids import GoalId, IdGenerator, MessageId, SessionId, ToolCallId, TurnId, ulid
 from atrox.core.messages import (
     AssistantContentPart,
@@ -82,7 +90,10 @@ __all__ = [
     "ConfigError",
     "ContextConfig",
     "ContextLengthExceeded",
+    "EngineConfig",
     "FakeClock",
+    "FileLock",
+    "FileLockedError",
     "GoalId",
     "GuardrailsConfig",
     "IdGenerator",
@@ -106,6 +117,7 @@ __all__ = [
     "SandboxConfig",
     "SandboxError",
     "SerializationError",
+    "SessionError",
     "SessionId",
     "SnapshotError",
     "SnapshotNotFound",
@@ -136,5 +148,6 @@ __all__ = [
     "load_config",
     "load_message",
     "load_messages",
+    "truncate_torn_line",
     "ulid",
 ]
