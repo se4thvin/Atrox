@@ -528,12 +528,13 @@ class ProgressFile:
             merged = merge_entry(previous, entry, self._limits)
             others = [item for item in existing if item.session != entry.session]
             keep = max(self._limits.progress_sessions - 1, 0)
+            target = self._dir.path(PROGRESS_FILE)
+            text = render_progress((merged, *others[:keep]))
             try:
                 # In place, not renamed: the sandbox may bind-mount this file on its
                 # own, and such a mount follows the inode.
-                write_in_place_text(
-                    self._dir.path(PROGRESS_FILE), render_progress((merged, *others[:keep]))
-                )
+                write_in_place_text(target, text)
             except OSError as exc:
                 raise MemoryStoreError(f"cannot write {AGENT_DIR}/{PROGRESS_FILE}: {exc}") from exc
+            self._dir.wrote(target, text.encode("utf-8"))
         return merged, tuple(others[keep:])

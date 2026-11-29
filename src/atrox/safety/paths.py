@@ -17,6 +17,8 @@ one of them is a way out of the sandbox, so it always needs a person
   ``.woodpecker.yml``, ``bitbucket-pipelines.yml``, ``Jenkinsfile``,
   ``azure-pipelines.yml``, ``.pre-commit-config.yaml``, ``lefthook.yml``,
   ``.lefthook.yml``, ``mise.toml``, ``.mise.toml``;
+* the instruction files a later session loads: ``AGENTS.md``, ``CLAUDE.md``,
+  ``GEMINI.md`` and ``.agents/skills/`` (``.claude/`` and ``.atrox/`` are above);
 
 at any depth (a nested repository counts). Names are compared the way a
 case-insensitive host file system would: ignoring case, trailing dots and spaces,
@@ -27,6 +29,15 @@ known. Git configuration outside the workspace form counts as well (``git/config
 under any directory, ``gitconfig``), as do ``.curlrc`` and ``.wgetrc``. The list
 covers what runs *implicitly*; a ``Makefile`` or
 ``package.json`` script the user runs on purpose is not on it.
+
+**Memory files.** The harness's memory under ``.agent/`` (``atrox.memory``) is
+written only by the memory tools and the harness itself, because what is written
+there reaches later sessions' prompts. :func:`memory_file` recognises the protected
+parts: ``.agent/notes/``, ``.agent/inbox/``, ``.agent/log/``, ``.agent/MEMORY.md``
+and ``.agent/progress.md`` (``.agent/tasks/`` and ``.agent/logs/`` are not).
+:func:`memory_inbox` recognises the inbox, which holds notes of tainted sessions
+nobody has approved yet. Both compare names like :func:`host_executed` does and
+match at any depth.
 
 **Real locations.** ``Tool.touches_paths`` is textual and does not see symbolic
 links (``ln -s .git/hooks x`` then ``write x/pre-commit``). :class:`SandboxPathResolver`
@@ -39,8 +50,9 @@ its shell does not already give it; with the host backend the shell itself asks.
 
 import fnmatch
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import PurePosixPath
+from types import MappingProxyType
 from typing import Final, Protocol
 
 from atrox.core.errors import SandboxError
@@ -53,6 +65,10 @@ __all__ = [
     "glob_matches",
     "host_executed",
     "host_executed_in_text",
+    "memory_file",
+    "memory_file_in_text",
+    "memory_inbox",
+    "memory_inbox_in_text",
     "path_components",
     "path_suffix_match",
 ]
@@ -77,6 +93,7 @@ _PROTECTED_DIRS: Final[frozenset[str]] = frozenset(
 _PROTECTED_PAIRS: Final[frozenset[tuple[str, str]]] = frozenset(
     {
         ("git", "config"),
+        (".agents", "skills"),
         (".github", "workflows"),
         (".github", "actions"),
         (".gitea", "workflows"),
@@ -105,6 +122,11 @@ _PROTECTED_FILES: Final[frozenset[str]] = frozenset(
         "gitconfig",
         ".curlrc",
         ".wgetrc",
+        # Instructions a later session loads as the project's words
+        # (atrox.extensions.instructions); the agent only proposes changes to them.
+        "agents.md",
+        "claude.md",
+        "gemini.md",
     }
 )
 # Sorted, so the name reported for a glob that fits several is always the same.
@@ -118,6 +140,22 @@ _IGNORABLE: Final[re.Pattern[str]] = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2
 _SHORT_NAME: Final[re.Pattern[str]] = re.compile(r"^git~[0-9]+$")
 _ANY_SHORT_NAME: Final[re.Pattern[str]] = re.compile(r"~[0-9]")
 SHORT_NAME: Final[str] = "a Windows short name"
+_MEMORY_DIR: Final[str] = ".agent"
+_MEMORY_INBOX: Final[str] = "inbox"
+_MEMORY_SHORT_NAMES: Final[Mapping[str, re.Pattern[str]]] = MappingProxyType(
+    {
+        ".agent": re.compile(r"^agent~[0-9]+$"),
+        "progress.md": re.compile(r"^progre~[0-9]+\.md$"),
+    }
+)
+# (normalised name, name as the memory layout spells it), in a fixed order.
+_MEMORY_PROTECTED: Final[tuple[tuple[str, str], ...]] = (
+    ("inbox", "inbox"),
+    ("log", "log"),
+    ("memory.md", "MEMORY.md"),
+    ("notes", "notes"),
+    ("progress.md", "progress.md"),
+)
 """What :func:`host_executed` reports for a component such as ``VSCODE~1``: on a
 host file system with 8.3 names it may open ``.vscode``, and which name it stands
 for cannot be known from the text."""
@@ -228,6 +266,79 @@ def host_executed_in_text(text: str, *, short_names: bool = False) -> str | None
             if found is not None:
                 return found
     return None
+
+
+def _memory_component(component: str, name: str, *, parent: bool) -> bool:
+    """Whether ``component`` can name ``name`` inside (or, for ``parent``, as) ``.agent``.
+
+    A glob counts when it matches; for the directory itself only a glob with a
+    literal leading dot does (as for host-executed names). The Windows short names
+    of ``.agent`` and ``progress.md`` (``AGENT~1``, ``PROGRE~1.MD``) count too.
+    """
+    short = _MEMORY_SHORT_NAMES.get(name)
+    if component == name or (short is not None and short.match(component) is not None):
+        return True
+    if parent:
+        return _could_be(component, name)
+    return bool(_GLOB_CHARS.intersection(component)) and fnmatch.fnmatchcase(name, component)
+
+
+def memory_file(path: str, *, directories: bool = False) -> str | None:
+    """Return which protected memory file or directory ``path`` lies in, or ``None``.
+
+    Args:
+        path: A path, relative or absolute; it may contain shell glob characters.
+        directories: Also match ``.agent`` itself: moving, deleting or linking the
+            directory reaches the protected files.
+
+    Returns:
+        The matched name as the layout spells it (``".agent/notes"``,
+        ``".agent/MEMORY.md"``; compared case-insensitively), or ``".agent"``.
+    """
+    parts = path_components(path)
+    for index, part in enumerate(parts):
+        if not _memory_component(part, _MEMORY_DIR, parent=True):
+            continue
+        if index + 1 == len(parts):
+            if directories:
+                return _MEMORY_DIR
+            continue
+        for name, shown in _MEMORY_PROTECTED:
+            if _memory_component(parts[index + 1], name, parent=False):
+                return f"{_MEMORY_DIR}/{shown}"
+    return None
+
+
+def memory_inbox(path: str, *, directories: bool = False) -> bool:
+    """Whether ``path`` lies in ``.agent/inbox`` (or, with ``directories``, is ``.agent``).
+
+    A read of ``.agent`` itself (a recursive search started there) reaches the inbox.
+    """
+    return memory_file(path, directories=directories) in (
+        f"{_MEMORY_DIR}/{_MEMORY_INBOX}",
+        *((_MEMORY_DIR,) if directories else ()),
+    )
+
+
+def memory_file_in_text(text: str) -> str | None:
+    """Return the first protected memory path (or ``.agent`` itself) mentioned in ``text``."""
+    for piece in _pieces(text):
+        found = memory_file(piece, directories=True)
+        if found is not None:
+            return found
+    return None
+
+
+def memory_inbox_in_text(text: str, *, directories: bool = True) -> bool:
+    """Whether ``text`` mentions ``.agent/inbox`` (or, with ``directories``, ``.agent``)."""
+    return any(memory_inbox(piece, directories=directories) for piece in _pieces(text))
+
+
+def _pieces(text: str) -> Iterator[str]:
+    for expanded in _expand_braces(text):
+        for piece in _TEXT_SPLIT.split(expanded):
+            if piece:
+                yield piece
 
 
 def _expand_braces(text: str) -> Iterator[str]:

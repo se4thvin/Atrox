@@ -67,6 +67,7 @@ def run_interactive(invocation: Invocation, runtime: Runtime, console: Console) 
             status=lambda message: console.err(f"atrox: {message}"),
             resume=session_to_resume(invocation, settings),
             wiring=runtime.wiring,
+            project_trusted=settings.workspace_trusted,
         )
         return launcher(request)
     except (AtroxError, OSError) as exc:

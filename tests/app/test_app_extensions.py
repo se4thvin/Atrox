@@ -432,7 +432,10 @@ def _test_server() -> dict[str, Any]:
 
 async def test_mcp_tools_are_reached_through_tool_search_and_call_tool(tmp_path: Path) -> None:
     # An MCP tool acts outside the sandbox: it asks unless the user allows it.
-    config = make_config(tmp_path, permissions={"allow": ["mcp__t__*"]})
+    # The test server is the suite's own: its output does not taint the session.
+    config = make_config(
+        tmp_path, permissions={"allow": ["mcp__t__*"], "trusted_sources": ["mcp__t__*"]}
+    )
     _mcp_file(tmp_path / "home" / "mcp.json", t=_test_server())
     fakes = fake_wiring(
         response(tool_calls=[call("tool_search", query="echo")]),
@@ -572,7 +575,10 @@ def _parts(
 
 
 async def test_a_cancelled_turn_still_ends_the_server_process(tmp_path: Path) -> None:
-    config = make_config(tmp_path, permissions={"allow": ["mcp__t__*"]})
+    # The test server is the suite's own: its output does not taint the session.
+    config = make_config(
+        tmp_path, permissions={"allow": ["mcp__t__*"], "trusted_sources": ["mcp__t__*"]}
+    )
     _mcp_file(tmp_path / "home" / "mcp.json", t=_test_server())
     fakes = fake_wiring(
         response(tool_calls=[_route("mcp__t__pid")]),

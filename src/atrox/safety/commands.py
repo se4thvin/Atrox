@@ -87,7 +87,12 @@ from types import MappingProxyType
 from typing import Final
 from urllib.parse import urlsplit
 
-from atrox.safety.paths import host_executed, host_executed_in_text
+from atrox.safety.paths import (
+    host_executed,
+    host_executed_in_text,
+    memory_file_in_text,
+    memory_inbox_in_text,
+)
 from atrox.safety.shell import (
     SHELLS,
     TOO_MANY_COMMANDS,
@@ -106,15 +111,21 @@ __all__ = [
     "RULE_GIT_REMOTE_WRITE",
     "RULE_HOST_EXECUTED_FILE",
     "RULE_HTTP_WRITE",
+    "RULE_MEMORY_FILE",
+    "RULE_MEMORY_INBOX_READ",
     "RULE_PACKAGE_PUBLISH",
     "RULE_REMOTE_SHELL",
     "RULE_SECRET_USE",
     "RULE_UNPARSEABLE_SHELL",
     "Finding",
+    "MemoryAccess",
+    "broad_read",
     "classify_command",
     "classify_shell",
     "host_is_loopback",
     "host_matches",
+    "memory_access",
+    "network_fetch",
     "url_host",
 ]
 
@@ -126,6 +137,10 @@ RULE_REMOTE_SHELL: Final[str] = "builtin.remote-shell"
 RULE_EMAIL: Final[str] = "builtin.email"
 RULE_PACKAGE_PUBLISH: Final[str] = "builtin.package-publish"
 RULE_DEPLOY: Final[str] = "builtin.deploy"
+RULE_MEMORY_FILE: Final[str] = "builtin.memory-file"
+"""A write to the memory files by anything but the memory tools: always denied."""
+RULE_MEMORY_INBOX_READ: Final[str] = "builtin.memory-inbox-read"
+"""A read of ``.agent/inbox`` (notes of tainted sessions nobody approved): asks."""
 RULE_HOST_EXECUTED_FILE: Final[str] = "builtin.host-executed-file"
 RULE_UNPARSEABLE_SHELL: Final[str] = "builtin.unparseable-shell"
 
@@ -1486,3 +1501,275 @@ def _chdir_findings(name: str, args: tuple[str, ...]) -> list[Finding]:
                 Finding(RULE_HOST_EXECUTED_FILE, f"{name} {option} enters {value} ({protected})")
             ]
     return []
+
+
+# --- memory files ----------------------------------------------------------------------
+
+_LISTING_COMMANDS: Final[frozenset[str]] = frozenset(
+    {"ls", "stat", "test", "[", "[[", "du", "pwd", "echo", "printf", "tree", "file"}
+)
+"""Read-only commands that show names, not content: naming ``.agent`` itself is no read
+of the inbox (naming the inbox still is)."""
+_GIT_MEMORY_READERS: Final[frozenset[str]] = frozenset(
+    {
+        "add",
+        "annotate",
+        "blame",
+        "cat-file",
+        "check-ignore",
+        "diff",
+        "grep",
+        "log",
+        "ls-files",
+        "ls-tree",
+        "shortlog",
+        "show",
+        "status",
+    }
+)
+"""git subcommands that only read the paths they are given. Any other (``checkout``,
+``restore``, ``stash``, ``mv``, ``rm``, ``reset`` ...) may write them."""
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryAccess:
+    """What a command line does to the memory files under ``.agent/``.
+
+    Attributes:
+        writes: One line per write (or possible write) of a protected memory file
+            or of ``.agent`` itself; the policy denies the command.
+        reads: One line per read of ``.agent/inbox`` (or a recursive read of
+            ``.agent``, or a ``cd`` into it); the policy asks.
+    """
+
+    writes: tuple[str, ...] = ()
+    reads: tuple[str, ...] = ()
+
+
+def memory_access(analysis: ShellAnalysis) -> MemoryAccess:
+    """Find the writes and inbox reads of the memory files in a command line.
+
+    Only the memory tools and the harness write ``.agent/notes``, ``.agent/inbox``,
+    ``.agent/log``, ``.agent/MEMORY.md`` and ``.agent/progress.md``. A command
+    counts as writing one when a redirection or ``tee`` targets it, or when any
+    command not known to be read-only names it (``cp``, ``mv``, ``sed -i``, ``rm``,
+    ``ln``, ``git checkout``, ``python -c "open(...)"``). A read-only command that
+    names the inbox (``cat``, ``grep -r``, ``git show``) reads it.
+
+    Like the rest of this module, a tripwire for the usual forms, not a boundary: a
+    script file is not followed, and a ``cd`` into ``.agent`` counts as a write
+    (what follows it uses relative paths).
+    """
+    writes: list[str] = []
+    reads: list[str] = []
+    for inv in analysis.invocations:
+        _memory_redirects(inv, writes, reads)
+        if not inv.argv:
+            continue
+        name, args = inv.name, inv.args
+        if name in SHELLS or name in WRAPPERS or name in ("eval", "su"):
+            # What they run is reported as invocations of its own.
+            continue
+        texts = [form for arg in args for form in _path_forms(arg)]
+        if is_interpreter(name):
+            texts.extend(r.body for r in inv.redirects if r.body is not None)
+        if name in ("cd", "pushd"):
+            # What runs there writes with relative paths this reader does not follow.
+            writes.extend(
+                f"enters {text}, after which writes to the memory files are not seen"
+                for text in texts
+                if memory_file_in_text(text)
+            )
+        elif _memory_reader(name, args):
+            directories = name not in _LISTING_COMMANDS
+            reads.extend(
+                f"{name} reads {text}"
+                for text in texts
+                if memory_inbox_in_text(text, directories=directories)
+            )
+        else:
+            for text in texts:
+                found = memory_file_in_text(text)
+                if found is not None:
+                    writes.append(f"{name} touches {text} ({found})")
+    return MemoryAccess(tuple(dict.fromkeys(writes)), tuple(dict.fromkeys(reads)))
+
+
+def _memory_redirects(inv: Invocation, writes: list[str], reads: list[str]) -> None:
+    """Add the memory writes and inbox reads of ``inv``'s redirections."""
+    for redirect in inv.redirects:
+        found = memory_file_in_text(redirect.target)
+        if found is None:
+            continue
+        if redirect.writes:
+            writes.append(f"writes {redirect.target} ({found})")
+        elif memory_inbox_in_text(redirect.target, directories=False):
+            reads.append(f"reads {redirect.target}")
+
+
+def _memory_reader(name: str, args: tuple[str, ...]) -> bool:
+    """Whether ``name args`` only reads the paths it names."""
+    if name in _READ_ONLY_COMMANDS or _reads_only(name, args):
+        return True
+    if name == "git":
+        rest = _git_subcommand(args)
+        return bool(rest) and rest[0] in _GIT_MEMORY_READERS
+    return False
+
+
+# --- network content -------------------------------------------------------------------
+
+_NETWORK_READERS: Final[frozenset[str]] = frozenset(
+    {
+        "curl",
+        "wget",
+        "wget2",
+        "aria2c",
+        "axel",
+        "lynx",
+        "w3m",
+        "links",
+        "elinks",
+        "gh",
+        "glab",
+        "hub",
+        "rclone",
+        *_HTTPIE,
+        *_REMOTE_ALWAYS,
+        *_NETCAT,
+    }
+)
+"""Programs whose output (or the files they write) is content from another machine."""
+_GIT_NETWORK: Final[frozenset[str]] = frozenset(
+    {"clone", "fetch", "pull", "ls-remote", "submodule", "remote", "archive", "request-pull"}
+)
+
+
+def network_fetch(analysis: ShellAnalysis) -> str | None:
+    """Return why a command line may bring content from the network, or ``None``.
+
+    For taint tracking (:mod:`atrox.safety.taint`): what such a command prints or
+    leaves on disk was written by someone else. Conservative: a line that cannot be
+    read with confidence counts, because what it runs is unknown. Code in another
+    language (``python -c "urllib..."``), a script file and package managers are not
+    seen.
+    """
+    if not analysis.readable:
+        return "the command line could not be read with confidence"
+    for inv in analysis.invocations:
+        for redirect in inv.redirects:
+            if redirect.target.startswith(_NETWORK_DEVICES):
+                return f"reads from {redirect.target}"
+        if not inv.argv:
+            continue
+        name, args = inv.name, inv.args
+        if name in _NETWORK_READERS:
+            return f"{name} fetches content from another machine"
+        if name == "rsync" and any(_REMOTE_SPEC.match(a) or "rsync://" in a for a in args):
+            return "rsync copies from a remote machine"
+        if name == "git" or name.startswith("git-"):
+            rest = _git_subcommand(args) if name == "git" else [name[4:], *args]
+            if rest and rest[0] in _GIT_NETWORK:
+                return f"git {rest[0]} fetches content from a remote"
+    return None
+
+
+# --- reads that may reach the inbox ------------------------------------------------------
+
+_CONTENT_READERS: Final[frozenset[str]] = frozenset(
+    {
+        "cat",
+        "tac",
+        "nl",
+        "head",
+        "tail",
+        "less",
+        "more",
+        "bat",
+        "grep",
+        "egrep",
+        "fgrep",
+        "zgrep",
+        "sed",
+        "awk",
+        "gawk",
+        "sort",
+        "uniq",
+        "cut",
+        "strings",
+        "od",
+        "xxd",
+        "hexdump",
+        "base64",
+        "diff",
+        "cmp",
+        "comm",
+        "paste",
+        "jq",
+        "yq",
+    }
+)
+"""Programs that print the content of the files they are given."""
+_ALWAYS_RECURSIVE: Final[frozenset[str]] = frozenset(
+    {"rg", "ag", "ack", "find", "tar", "zip", "7z", "rsync", "rclone", "fd", "fdfind"}
+)
+"""Programs that walk a directory tree (or archive one) when given one, or by default."""
+_RECURSIVE_FLAGS: Final[frozenset[str]] = frozenset(
+    {"-r", "-R", "--recursive", "--dereference-recursive", "-a", "--archive"}
+)
+_RECURSIVE_COPIERS: Final[frozenset[str]] = frozenset({"cp", "scp", "diff", "zip"})
+_GREPS: Final[frozenset[str]] = frozenset({"grep", "egrep", "fgrep", "zgrep"})
+
+
+def broad_read(analysis: ShellAnalysis) -> str | None:  # noqa: PLR0911 - one exit per form
+    """Return why a command line may read files it does not name, or ``None``.
+
+    For taint tracking while the memory inbox holds notes: a recursive search or
+    copy (``grep -r``, ``rg``, ``find``, ``tar``, ``cp -r``), a content reader given a
+    glob (``cat *``) or a value only known at run time (``cat $F``), and inline
+    code of an interpreter (``python -c``) may read ``.agent/inbox`` without
+    naming it. Conservative: whether the inbox is really among what is read is not
+    worked out. A line that cannot be read with confidence counts too.
+    """
+    if not analysis.readable:
+        return "the command line could not be read with confidence"
+    for inv in analysis.invocations:
+        if not inv.argv:
+            continue
+        name, args = inv.name, inv.args
+        dynamic = inv.dynamic[1:] if len(inv.dynamic) == len(inv.argv) else (False,) * len(args)
+        if name in _ALWAYS_RECURSIVE:
+            return f"{name} may read a whole directory tree"
+        if (name in _RECURSIVE_COPIERS or name in _GREPS) and any(
+            _recursive_flag(arg, name) for arg in args
+        ):
+            return f"{name} reads directories recursively"
+        if name == "git" and _git_subcommand(args)[:1] == ["grep"]:
+            return "git grep searches the whole tree"
+        if (
+            name not in SHELLS
+            and is_interpreter(name)
+            and (
+                any(arg in ("-c", "-e", "-") for arg in args)
+                or any(r.body is not None for r in inv.redirects)
+            )
+        ):
+            return f"{name} runs inline code, which may read any file"
+        if name in _CONTENT_READERS:
+            for arg, unknown in zip(args, dynamic, strict=False):
+                if unknown or _unknown(arg, False):
+                    return f"{name} reads {arg}, which is only known at run time"
+    return None
+
+
+def _recursive_flag(arg: str, name: str) -> bool:
+    if arg in _RECURSIVE_FLAGS or arg.startswith("--directories=recurse") or arg == "-drecurse":
+        return True
+    if name in _GREPS and arg.startswith("-") and not arg.startswith("--"):
+        return "r" in arg or "R" in arg
+    return (
+        name in ("cp", "scp")
+        and arg.startswith("-")
+        and not arg.startswith("--")
+        and ("r" in arg or "R" in arg or "a" in arg)
+    )

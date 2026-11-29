@@ -9,7 +9,12 @@ the other L3 packages.
 * :mod:`~atrox.safety.rules` - the permission rule language and its matcher.
 * :mod:`~atrox.safety.commands` - which shell commands always need a person.
 * :mod:`~atrox.safety.shell` - the conservative shell reader behind both.
-* :mod:`~atrox.safety.paths` - files the host later runs, and real path locations.
+* :mod:`~atrox.safety.paths` - files the host later runs, the memory files, and
+  real path locations.
+* :mod:`~atrox.safety.taint` - ``TaintTracker``: whether the session has read
+  untrusted content (web, MCP servers, network fetches, an untrusted workspace).
+* :mod:`~atrox.safety.integrity` - ``DurableFiles``: the memory and instruction
+  files, verified after every tool call and restored when changed without leave.
 * :mod:`~atrox.safety.snapshots` - ``SnapshotStore``: shadow-git snapshots of the
   workspace, restore, undo/rewind, retention.
 * :mod:`~atrox.safety.audit` - ``AuditLog``: the append-only, hash-chained audit log.
@@ -47,10 +52,22 @@ from atrox.safety.audit import (
     VerifyReport,
 )
 from atrox.safety.commands import Finding, classify_command
+from atrox.safety.integrity import (
+    FILE_CHANGE_KIND,
+    INSTRUCTION_NAMES,
+    INSTRUCTION_PATHS,
+    MEMORY_PATHS,
+    DurableFiles,
+    IntegrityManifest,
+    StartReport,
+    check_at_start,
+)
 from atrox.safety.paths import PathResolver, SandboxPathResolver, host_executed
 from atrox.safety.policy import (
     BUILTIN_RULES,
+    DEFAULT_MEMORY_TOOLS,
     ApprovalChoice,
+    ApprovalOrigin,
     ApprovalPrompt,
     ApprovalResponder,
     ApprovalResponse,
@@ -84,16 +101,32 @@ from atrox.safety.snapshots import (
     undo_targets,
     workspace_id_for,
 )
+from atrox.safety.taint import (
+    DEFAULT_TRUSTED_TOOLS,
+    TaintKind,
+    TaintSource,
+    TaintSources,
+    TaintState,
+    TaintTracker,
+    inbox_occupied,
+)
 
 __all__ = [
     "ARCHIVE_ACTION",
     "BUILTIN_RULES",
     "DEFAULT_EXCLUDES",
+    "DEFAULT_MEMORY_TOOLS",
+    "DEFAULT_TRUSTED_TOOLS",
+    "FILE_CHANGE_KIND",
     "GENESIS_HASH",
+    "INSTRUCTION_NAMES",
+    "INSTRUCTION_PATHS",
+    "MEMORY_PATHS",
     "RECOVERY_ACTION",
     "Action",
     "Actor",
     "ApprovalChoice",
+    "ApprovalOrigin",
     "ApprovalPrompt",
     "ApprovalResponder",
     "ApprovalResponse",
@@ -109,10 +142,12 @@ __all__ = [
     "Decision",
     "DenialLimits",
     "DenialTracker",
+    "DurableFiles",
     "Effect",
     "FileChange",
     "Finding",
     "GcReport",
+    "IntegrityManifest",
     "IssueKind",
     "Json",
     "LockTimeout",
@@ -140,11 +175,19 @@ __all__ = [
     "SnapshotNotFound",
     "SnapshotOptions",
     "SnapshotStore",
+    "StartReport",
     "StoreSize",
+    "TaintKind",
+    "TaintSource",
+    "TaintSources",
+    "TaintState",
+    "TaintTracker",
     "UnattendedResponder",
     "VerifyReport",
+    "check_at_start",
     "classify_command",
     "host_executed",
+    "inbox_occupied",
     "parse_pattern",
     "store_dir_for",
     "undo_targets",

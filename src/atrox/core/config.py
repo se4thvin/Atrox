@@ -757,13 +757,23 @@ class PermissionsConfig(ProjectPermissions):
         trusted_hosts: Hosts (``api.example.com``, ``*.example.com``) that
             mutating HTTP requests may go to without asking.
         unattended: What is answered when a call needs approval and nobody can be
-            asked (headless runs): ``deny`` (default) or ``allow``.
+            asked (headless runs): ``deny`` (default) or ``allow``. A tainted
+            session denies whatever this says.
+        trusted_sources: Tool-name patterns (``mcp__docs__*``, ``web_fetch``)
+            whose output does not taint the session (``atrox.safety.taint``).
+        workspace: Whether sessions in the workspace start tainted
+            (``atrox.safety.taint``). ``auto`` (default) follows project trust:
+            a workspace the user has not trusted (``atrox trust``,
+            ``--trust-project``) starts tainted. ``trusted`` and ``untrusted``
+            override that.
     """
 
     mode: Literal["default", "accept-edits", "plan"] = "default"
     relax: tuple[RelaxRule, ...] = ()
     trusted_hosts: tuple[str, ...] = ()
     unattended: Literal["deny", "allow"] = "deny"
+    trusted_sources: tuple[str, ...] = ()
+    workspace: Literal["auto", "trusted", "untrusted"] = "auto"
 
 
 class PathsConfig(_Section):

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from atrox.app.paths import AppPaths
-from atrox.core import AtroxConfig, Clock, IdGenerator, SessionId
+from atrox.core import AtroxConfig, Clock, FileWitness, IdGenerator, SessionId
 from atrox.engine import (
     ApprovalGate,
     Compactor,
@@ -160,6 +160,8 @@ class SessionParts:
         tool_names: Names of the tools registered so far: the built-in ones and
             those of the extensions that ran earlier.
         warn: Tells the user something that stops nothing; see :data:`Warn`.
+        witness: Told the exact bytes of every memory write (the integrity
+            manifest, ``atrox.safety.integrity``); ``None`` tells nobody.
     """
 
     config: AtroxConfig
@@ -177,6 +179,7 @@ class SessionParts:
     resumed: bool = False
     tool_names: tuple[str, ...] = ()
     warn: Warn = _unheard
+    witness: FileWitness | None = None
 
 
 @dataclass(frozen=True, slots=True)

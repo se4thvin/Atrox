@@ -215,10 +215,16 @@ from atrox.providers.health import ServerProbe, probe_server, start_hint
 from atrox.safety import (
     ApprovalResponder,
     AuditLog,
+    DurableFiles,
+    IntegrityManifest,
     Policy,
     PolicyGate,
     SandboxPathResolver,
+    TaintSources,
+    TaintTracker,
     UnattendedResponder,
+    check_at_start,
+    inbox_occupied,
     workspace_id_for,
 )
 from atrox.sandbox import (
@@ -1022,6 +1028,10 @@ class Session:
         bus = EventBus(session_id, clock, first_seq=first_seq)
         trace_path = await self._open_tracer(stack, bus, session_id)
 
+        # The protected files are checked against their manifest before any
+        # extension reads them into the prompt (memory index, AGENTS.md, skills).
+        manifest = self._check_durable_files(config, session_id)
+
         # 4. and 5. The sandbox container and, meanwhile, the extensions.
         parts = SessionParts(
             config=config,
@@ -1038,6 +1048,7 @@ class Session:
             project_trusted=self._project_trusted,
             resumed=stored is not None,
             warn=lambda code, message, details: self._warn(bus, code, message, details),
+            witness=manifest,
         )
         registry: ToolRegistry = default_registry()
         loading = self._load_extensions(stack, parts, registry.names)
@@ -1061,8 +1072,15 @@ class Session:
                 workspace, shown_directory=f"{backend.workspace_root}/{DEFAULT_SPILL_DIR}"
             )
         )
+        taint = self._taint(config, bus, session_id, stored)
         gate, approval = self._approval(
-            slots.approval, config, backend, bus, session_id, tuple(slots.host_executed_paths)
+            slots.approval,
+            config,
+            backend,
+            bus,
+            session_id,
+            tuple(slots.host_executed_paths),
+            taint=taint,
         )
         approval = _wrapped(approval, slots.wrappers)
         deps = AgentDeps(
@@ -1091,6 +1109,21 @@ class Session:
                 AuditHookRecorder(audit_log(config, workspace=workspace, clock=clock), session_id)
                 if slots.hooks is not None
                 else None
+            ),
+            taint=taint,
+            durable=DurableFiles(
+                manifest,
+                bus=bus,
+                session_id=session_id,
+                ids=self._ids,
+                guardrails=(
+                    (lambda: gate.status.guardrails)
+                    if gate is not None
+                    else (lambda: config.guardrails.enabled)
+                ),
+                audit=self._audit_log(),
+                taint=taint,
+                gate=gate,
             ),
         )
         if stored is not None:
@@ -1157,25 +1190,109 @@ class Session:
         bus: EventBus,
         session_id: SessionId,
         host_executed: tuple[str, ...] = (),
+        taint: TaintTracker | None = None,
     ) -> tuple[PolicyGate | None, ApprovalGate | None]:
         """Return the session's policy gate (if it has one) and the engine's approval gate."""
         if contributed is not None:
             # An extension's own gate. Guardrails off: nothing may deny a call.
+            if taint is not None:
+                taint.set_gating(config.guardrails.enabled)
             return None, contributed if config.guardrails.enabled else None
-        gate = self._open_policy(config, backend, bus, session_id, host_executed)
+        gate = self._open_policy(config, backend, bus, session_id, host_executed, taint)
         # `session.started` must stay the first event, so the starting state is
         # published just before the gate's first decision. The session's own
         # notice says "guardrails off" (and more, such as the host backend).
         gate.announce_before_first_decision(warn=False)
         return gate, PolicyApprovalGate(gate)
 
-    def _open_policy(
+    def _taint(
+        self,
+        config: AtroxConfig,
+        bus: EventBus,
+        session_id: SessionId,
+        stored: StoredSession | None,
+    ) -> TaintTracker:
+        """Build the session's taint tracker (``atrox.safety.taint``).
+
+        A stored session that was tainted stays tainted. A session in a workspace
+        the user has not trusted starts tainted (``permissions.workspace`` =
+        ``auto``), or as ``permissions.workspace`` says.
+        """
+        sources = TaintSources(config.permissions.trusted_sources)
+        initial = stored.taint.source if stored is not None and stored.taint else None
+        inherited = initial is not None
+        if initial is None and self._workspace_untrusted(config):
+            initial = TaintSources.workspace(str(self.workspace))
+        return TaintTracker(
+            sources,
+            bus=bus,
+            session_id=session_id,
+            audit=self._audit_log(),
+            initial=initial,
+            inherited=inherited,
+            inbox_occupied=inbox_occupied(self.workspace),
+        )
+
+    def _workspace_untrusted(self, config: AtroxConfig) -> bool:
+        setting = config.permissions.workspace
+        if setting == "auto":
+            return not self._project_trusted
+        return setting == "untrusted"
+
+    def _check_durable_files(self, config: AtroxConfig, session_id: SessionId) -> IntegrityManifest:
+        """Open the workspace's integrity manifest and verify the files against it.
+
+        What changed since the last session is reported as notices (published with
+        the first turn); see ``atrox.safety.integrity.check_at_start``.
+
+        Raises:
+            SafetyError: If the stored manifest is damaged.
+        """
+        manifest = IntegrityManifest(
+            self.paths.integrity / workspace_id_for(self.workspace), self.workspace
+        )
+        report = check_at_start(
+            manifest,
+            guardrails=config.guardrails.enabled,
+            audit=self._audit_log(),
+            session_id=session_id,
+        )
+        if report.restored:
+            self._note(
+                "integrity.restored",
+                f"{', '.join(report.restored)} changed outside ATROX since the last session "
+                "(a background job or another program); the change was undone before "
+                "anything was loaded",
+                paths=list(report.restored),
+            )
+        if report.kept:
+            self._note(
+                "integrity.changed",
+                f"{', '.join(report.kept)} changed since the last session; taken as your edit",
+                paths=list(report.kept),
+            )
+        if report.failed:
+            self._note(
+                "integrity.unrestorable",
+                f"{', '.join(report.failed)} changed since the last session and could not "
+                "be restored",
+                paths=list(report.failed),
+            )
+        return manifest
+
+    def _audit_log(self) -> AuditLog:
+        return AuditLog(
+            self.paths.audit, clock=self._clock, workspace_id=workspace_id_for(self.workspace)
+        )
+
+    def _open_policy(  # noqa: PLR0913, PLR0917 - the parts of the gate
         self,
         config: AtroxConfig,
         backend: ExecBackend,
         bus: EventBus,
         session_id: SessionId,
         host_executed: tuple[str, ...] = (),
+        taint: TaintTracker | None = None,
     ) -> PolicyGate:
         """Build the policy gate: rules, audit log, responder, path resolver.
 
@@ -1198,14 +1315,13 @@ class Session:
         )
         return PolicyGate(
             policy,
-            audit=AuditLog(
-                self.paths.audit, clock=self._clock, workspace_id=workspace_id_for(self.workspace)
-            ),
+            audit=self._audit_log(),
             bus=bus,
             session_id=session_id,
             responder=responder,
             resolver=SandboxPathResolver(backend),
             guardrails=config.guardrails.enabled,
+            taint=taint,
         )
 
     def _note_configuration(self) -> None:
@@ -1218,6 +1334,19 @@ class Session:
                 key=setting.key,
                 source=setting.source,
                 reason=setting.reason,
+            )
+        if (
+            config.guardrails.enabled
+            and config.permissions.workspace == "auto"
+            and not self._project_trusted
+        ):
+            self._note(
+                "taint.untrusted_workspace",
+                "this workspace is not trusted, so the session starts tainted: every "
+                "outward-facing or host-executed action needs your approval each time "
+                "(denied in a headless run) and memory writes go to .agent/inbox/. "
+                f"If you trust this project, run `atrox trust {self.workspace}`.",
+                workspace=str(self.workspace),
             )
         host = config.sandbox.backend == "host" and self._wiring.backend is None
         if not config.guardrails.enabled:

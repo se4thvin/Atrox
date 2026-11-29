@@ -237,3 +237,27 @@ def test_a_bad_permission_rule_fails_the_start_with_its_reason(tmp_path: Path) -
 
     assert cli("-p", "hello", "--format", "text") != EXIT_OK
     assert "permission rule 'bash(a && b)'" in cli.err
+
+
+def test_an_untrusted_workspace_starts_tainted_until_the_user_trusts_it(tmp_path: Path) -> None:
+    cli = Cli(tmp_path, wiring=push_then_done().wiring)
+    cli.env["ATROX_PERMISSIONS__WORKSPACE"] = "auto"
+    cli.write_user_config('[permissions]\nunattended = "allow"\n')
+
+    assert cli("-p", "ship it") == EXIT_OK
+    assert "atrox trust" in cli.err
+    (tainted,) = of_type(cli, "session.tainted")
+    assert tainted["source_kind"] == "workspace"
+    warnings = [e["code"] for e in of_type(cli, "warning")]
+    assert "taint.untrusted_workspace" in warnings
+    # unattended = "allow" does not answer for a person in a tainted session.
+    (denied,) = of_type(cli, "tool.denied")
+    assert "untrusted content" in denied["reason"]
+
+    # `atrox trust` works for a project without a config file too.
+    assert cli("trust") == 0
+    cli.wiring = push_then_done().wiring
+    assert cli("-p", "ship it") == EXIT_OK
+    assert "atrox trust" not in cli.err
+    assert of_type(cli, "session.tainted") == []
+    assert of_type(cli, "tool.denied") == []

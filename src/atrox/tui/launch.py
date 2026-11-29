@@ -67,6 +67,7 @@ async def run_tui(
             wiring=request.wiring,
             project_permissions=request.loaded.project_permissions,
             responder=responder,
+            project_trusted=request.project_trusted,
         )
         await session.start(request.status)
         try:

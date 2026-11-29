@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Final, Literal
 
 from atrox.core.clock import Clock
-from atrox.core.fsutil import atomic_write_text, write_in_place_text
+from atrox.core.fsutil import FileWitness, atomic_write_text, write_in_place_text
 from atrox.memory.errors import (
     MemoryConflictError,
     MemoryNotFoundError,
@@ -146,9 +146,14 @@ class MemoryStore:
         *,
         clock: Clock,
         limits: MemoryLimits | None = None,
+        witness: FileWitness | None = None,
     ) -> None:
-        """Create a store for ``workspace`` (a host directory); nothing is touched yet."""
-        self.agent_dir: Final[AgentDir] = AgentDir(workspace)
+        """Create a store for ``workspace`` (a host directory); nothing is touched yet.
+
+        ``witness`` is told the exact bytes of every memory file the store, the
+        progress file and the action log write (``atrox.safety.integrity``).
+        """
+        self.agent_dir: Final[AgentDir] = AgentDir(workspace, witness=witness)
         self.limits: Final[MemoryLimits] = limits if limits is not None else MemoryLimits()
         self._clock: Final[Clock] = clock
         self._lock: Final[threading.Lock] = threading.Lock()
@@ -458,12 +463,15 @@ class MemoryStore:
                 atomic_write_text(target, text)
         except OSError as exc:
             raise MemoryStoreError(f"cannot write {AGENT_DIR}/{name}: {exc}") from exc
+        self.agent_dir.wrote(target, text.encode("utf-8"))
 
     def _remove(self, name: str) -> None:
+        target = self.agent_dir.path(name)
         try:
-            self.agent_dir.path(name).unlink(missing_ok=True)
+            target.unlink(missing_ok=True)
         except OSError as exc:
             raise MemoryStoreError(f"cannot remove {AGENT_DIR}/{name}: {exc}") from exc
+        self.agent_dir.removed(target)
 
     def _write_index(self, notes: Sequence[Note]) -> str:
         text = render_index(notes, self.limits)

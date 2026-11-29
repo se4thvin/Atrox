@@ -49,6 +49,9 @@ class InteractiveRequest:
             resume it afterwards.
         resume: Id of a stored session to open; ``None`` starts a new one.
         wiring: Replacements for what the composition root would construct (tests).
+        project_trusted: Whether the user trusts the project (``atrox trust``,
+            ``--trust-project``): project skills load and sessions start untainted
+            only then.
     """
 
     loaded: LoadedConfig
@@ -57,6 +60,7 @@ class InteractiveRequest:
     status: StatusCallback
     resume: SessionId | None = None
     wiring: Wiring | None = None
+    project_trusted: bool = False
 
 
 InteractiveLauncher = Callable[[InteractiveRequest], int]

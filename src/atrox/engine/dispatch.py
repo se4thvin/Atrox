@@ -198,6 +198,8 @@ class CallOutcome:
             wrote it (unparseable, unknown tool, arguments that do not fit).
         routed_name: For a call made through a :class:`CallRouter`: the name of
             the tool it stood for.
+        ran: Whether the tool was started, so its result holds what it produced
+            (``False`` for a call that was denied, refused or cancelled first).
         hook_stop: Why a hook ended the turn (``continue: false``), if one did.
     """
 
@@ -206,6 +208,7 @@ class CallOutcome:
     state: ToolCallState
     malformed: bool = False
     routed_name: str | None = None
+    ran: bool = False
     hook_stop: str | None = None
 
     @property
@@ -255,6 +258,8 @@ class ToolDispatcher:
         loop: The agent loop's machine, moved to ``AWAITING_APPROVAL`` and back
             while a person decides.
         verbatim_tools: Names of the tools whose output is not cleaned.
+        before_run: Called with the tool's name right before it runs (the
+            durable-file check of ``atrox.engine.taint``); ``None`` calls nothing.
         hooks: The session's lifecycle hooks; ``None`` runs none.
     """
 
@@ -271,6 +276,7 @@ class ToolDispatcher:
         config: EngineConfig,
         loop: StateMachine[LoopState],
         verbatim_tools: frozenset[str] = DEFAULT_VERBATIM_TOOLS,
+        before_run: Callable[[str], None] | None = None,
         hooks: HookPoints | None = None,
     ) -> None:
         """Create a dispatcher; see the class docstring for the arguments."""
@@ -284,6 +290,7 @@ class ToolDispatcher:
         self._config: Final[EngineConfig] = config
         self._loop: Final[StateMachine[LoopState]] = loop
         self._verbatim: Final[frozenset[str]] = verbatim_tools
+        self._before_run: Final[Callable[[str], None] | None] = before_run
         self._hooks: Final[HookPoints | None] = hooks
 
     async def run(
@@ -614,6 +621,7 @@ class ToolDispatcher:
                     "arguments": dict(request.arguments),
                     "rule": asked.rule,
                     "reason": asked.reason,
+                    **({} if asked.taint is None else {"taint": dict(asked.taint)}),
                 },
                 tool_call_id=call.id,
             )
@@ -715,6 +723,8 @@ class ToolDispatcher:
         if stale is not None:
             await self._reject(turn_id, record, stale, ERROR_UNAVAILABLE, malformed=False)
             return
+        if self._before_run is not None:
+            self._before_run(name)
         record.machine.transition(ToolCallState.RUNNING)
         self._bus.publish(
             ToolCallStarted(
@@ -813,6 +823,7 @@ class ToolDispatcher:
             state=record.machine.state,
             malformed=malformed,
             routed_name=record.routed_name,
+            ran=started is not None,
             hook_stop=record.hook_stop,
         )
         elapsed = 0.0 if started is None else max(0.0, self._clock.monotonic() - started)

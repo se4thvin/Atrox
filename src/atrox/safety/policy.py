@@ -8,11 +8,17 @@ front of it later, and then only to add denials.
 How one action is decided (:meth:`Policy.evaluate`), first hit wins:
 
 1. **Guardrails off** - the master switch. Everything is allowed, nothing is asked.
-2. **Deny rules** (user, trusted project).
+2. **Deny rules** (user, trusted project), and the memory files: a write to
+   ``.agent/notes``, ``.agent/inbox``, ``.agent/log``, ``.agent/MEMORY.md`` or
+   ``.agent/progress.md`` by anything but the memory tools is denied
+   (``builtin.memory-file``).
 3. **Plan mode** - a tool that is not read-only is denied.
 3a. **A PreToolUse hook asks** (``Action.hook_ask``): ask, whatever else would allow
    the call. A hook can add a denial (the engine denies before asking the policy)
    or a question; it can never allow what the policy would not.
+3b. **A tainted session** (:mod:`atrox.safety.taint`): if a built-in always-ask
+   rule applies, ask, and nothing below stands in for a person's answer - no
+   session approval, ``relax`` entry or allow rule, and no unattended responder.
 4. **An exact session approval** - the user already said "allow for this session"
    to this very call (same tool, same arguments).
 5. **Built-in always-ask rules** (:data:`BUILTIN_RULES`), unless relaxed - see below.
@@ -34,7 +40,11 @@ plugin installs, new network domains. They can be lifted only by
 * an exact session approval (step 4).
 
 No rule from a project file relaxes them, trusted or not, and no rule at all
-overrides a deny.
+overrides a deny. In a tainted session none of these lift them either (except the
+master switch): every such action is put before a person, "allow for this
+session" counts for that one call only, and a run where nobody can be asked denies
+it. A read of ``.agent/inbox`` (``builtin.memory-inbox-read``) is one of these
+rules too: the inbox holds notes of tainted sessions nobody has approved yet.
 
 :class:`PolicyGate` is the stateful part around the pure function: it resolves the
 real location of touched paths, keeps the permission mode and the session
@@ -54,8 +64,8 @@ limits are not part of the policy at all.
 import asyncio
 import fnmatch
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from enum import StrEnum
+from dataclasses import dataclass, replace
+from enum import Enum, StrEnum
 from types import MappingProxyType
 from typing import Any, Final, Literal, Protocol
 
@@ -70,6 +80,8 @@ from atrox.safety.commands import (
     RULE_GIT_REMOTE_WRITE,
     RULE_HOST_EXECUTED_FILE,
     RULE_HTTP_WRITE,
+    RULE_MEMORY_FILE,
+    RULE_MEMORY_INBOX_READ,
     RULE_PACKAGE_PUBLISH,
     RULE_REMOTE_SHELL,
     RULE_SECRET_USE,
@@ -78,8 +90,16 @@ from atrox.safety.commands import (
     classify_shell,
     host_is_loopback,
     host_matches,
+    memory_access,
 )
-from atrox.safety.paths import PathResolver, host_executed, path_components, path_suffix_match
+from atrox.safety.paths import (
+    PathResolver,
+    host_executed,
+    memory_file,
+    memory_inbox,
+    path_components,
+    path_suffix_match,
+)
 from atrox.safety.rules import (
     DEFAULT_SHELL_TOOLS,
     Action,
@@ -97,10 +117,12 @@ from atrox.safety.rules import (
     pattern_matches,
 )
 from atrox.safety.shell import Invocation
+from atrox.safety.taint import TaintSource, TaintTracker
 
 __all__ = [
     "BUILTIN_RULES",
     "DEFAULT_HARNESS_TOOLS",
+    "DEFAULT_MEMORY_TOOLS",
     "RULE_GUARDRAILS_OFF",
     "RULE_NETWORK_DOMAIN",
     "RULE_OUTWARD_TOOL",
@@ -108,6 +130,7 @@ __all__ = [
     "RULE_UNLISTED_ACTION",
     "RULE_UNRESOLVED_PATH",
     "ApprovalChoice",
+    "ApprovalOrigin",
     "ApprovalPrompt",
     "ApprovalResponder",
     "ApprovalResponse",
@@ -136,12 +159,19 @@ DEFAULT_HARNESS_TOOLS: Final[frozenset[str]] = frozenset({"todo", "memory_write"
 """Tools that only keep the harness's own notes under ``.agent/``; they run without
 asking. (The memory layer decides itself where a write from a tainted session goes.)"""
 
+DEFAULT_MEMORY_TOOLS: Final[frozenset[str]] = frozenset(
+    {"memory_write", "memory_read", "memory_search"}
+)
+"""The memory tools: the only tools that may touch the protected memory files."""
+
 _TARGET_CHARS: Final[int] = 300
 _ACTION_KINDS: Final[Mapping[str, str]] = MappingProxyType(
     {
         "plugin_install": RULE_PLUGIN_INSTALL,
         "secret_use": RULE_SECRET_USE,
         "network_domain": RULE_NETWORK_DOMAIN,
+        # A change to an instruction file seen after a tool step (atrox.safety.integrity).
+        "file_change": RULE_HOST_EXECUTED_FILE,
     }
 )
 GUARDRAILS_OFF_INDICATOR: Final[str] = "GUARDRAILS OFF"
@@ -200,6 +230,7 @@ BUILTIN_RULES: Final[Mapping[str, BuiltinRule]] = _builtin(
     BuiltinRule(RULE_PLUGIN_INSTALL, "plugin installs"),
     BuiltinRule(RULE_NETWORK_DOMAIN, "network domains not yet allowed"),
     BuiltinRule(RULE_UNLISTED_ACTION, "actions of a kind the policy does not know"),
+    BuiltinRule(RULE_MEMORY_INBOX_READ, "reads of the memory inbox (.agent/inbox)"),
 )
 """Every built-in always-ask rule by id; the ids valid in ``[[permissions.relax]]``."""
 
@@ -236,6 +267,9 @@ class PolicyDecision:
         scope: What "allow for this session" would cover if this is an ask:
             ``"exact"`` (this call only) or ``"tool"`` (every call of the tool that
             would otherwise ask for the same default reason).
+        taint: Set when the session is tainted and a person must decide: what
+            tainted it. Only a person's answer settles such a question, and it
+            counts for this one call.
     """
 
     effect: Effect
@@ -245,6 +279,7 @@ class PolicyDecision:
     source: str = "default"
     findings: tuple[Finding, ...] = ()
     scope: Literal["exact", "tool"] = "exact"
+    taint: TaintSource | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,6 +304,7 @@ class Policy:
         sandboxed: bool = True,
         shell_tools: frozenset[str] = DEFAULT_SHELL_TOOLS,
         harness_tools: frozenset[str] = DEFAULT_HARNESS_TOOLS,
+        memory_tools: frozenset[str] = DEFAULT_MEMORY_TOOLS,
         host_executed_paths: Sequence[str] = (),
     ) -> None:
         """Build the policy from configuration.
@@ -281,6 +317,7 @@ class Policy:
                 backend (``False``) a shell command asks unless a rule allows it.
             shell_tools: Tools whose ``command`` argument is a shell command line.
             harness_tools: Tools that only keep the harness's own notes.
+            memory_tools: Tools that may touch the protected memory files.
             host_executed_paths: Workspace-relative files the host runs besides
                 the built-in list: the scripts configured hooks run
                 (``LoadedHooks.script_paths``). Writing to one, or naming one in a
@@ -295,6 +332,7 @@ class Policy:
         self._sandboxed: Final[bool] = sandboxed
         self._shell_tools: Final[frozenset[str]] = shell_tools
         self._harness_tools: Final[frozenset[str]] = harness_tools
+        self._memory_tools: Final[frozenset[str]] = memory_tools
         self._scripts: Final[tuple[tuple[str, ...], ...]] = tuple(
             parts for parts in (path_components(path) for path in host_executed_paths) if parts
         )
@@ -344,13 +382,14 @@ class Policy:
         """Work out the facts rules match on for ``action``."""
         return Subject.of(action, self._shell_tools, host=not self._sandboxed)
 
-    def evaluate(  # noqa: PLR0911 - the decision ladder, one exit per step
+    def evaluate(  # noqa: PLR0911, PLR0912, PLR0913 - the decision ladder, one exit per step
         self,
         action: Action,
         *,
         mode: PermissionMode | None = None,
         guardrails: bool = True,
         session: Sequence[SessionRule] = (),
+        taint: TaintSource | None = None,
         host_executed: Sequence[str] = (),
     ) -> PolicyDecision:
         """Decide about ``action``; see the module docstring for the order.
@@ -360,6 +399,7 @@ class Policy:
             mode: The permission mode; ``None`` uses the configured one.
             guardrails: ``False`` when the master switch is off.
             session: The approvals given for this session so far.
+            taint: What tainted the session; ``None`` while it is clean.
             host_executed: Host-executed files added during the session (the
                 scripts of hooks approved since it started), on top of the
                 ``host_executed_paths`` the policy was built with.
@@ -384,6 +424,14 @@ class Policy:
                 f"blocked by the permission rule `{denied.pattern.text}`",
                 source=denied.source.value,
             )
+        memory = self._memory_write(subject)
+        if memory is not None:
+            return PolicyDecision(
+                Effect.DENY,
+                RULE_MEMORY_FILE,
+                f"{memory}. Only the memory tools write there: use memory_write",
+                source=RuleSource.BUILTIN.value,
+            )
         if mode is PermissionMode.PLAN and not (is_tool and action.read_only):
             return PolicyDecision(
                 Effect.DENY,
@@ -402,6 +450,23 @@ class Policy:
                 f"a PreToolUse hook asks first: {action.hook_ask}",
                 source="hook",
             )
+
+        if taint is not None:
+            # Untrusted content is in the context: whatever the model asks for now
+            # may be what that content told it to ask for. No earlier approval, no
+            # relax entry and no allow rule stands in for a person's answer.
+            findings = self._findings(subject, self._with_scripts(host_executed))
+            if findings:
+                details = "; ".join(dict.fromkeys(finding.detail for finding in findings))
+                return PolicyDecision(
+                    Effect.ASK,
+                    findings[0].rule_id,
+                    f"{details} (the session is tainted by {taint.describe()}, so a "
+                    "person must decide)",
+                    source=RuleSource.BUILTIN.value,
+                    findings=findings,
+                    taint=taint,
+                )
 
         digest = action_digest(action)
         pin = next((rule for rule in session if rule.digest == digest), None)
@@ -523,10 +588,29 @@ class Policy:
             rule = _ACTION_KINDS.get(action.kind, RULE_UNLISTED_ACTION)
             return (Finding(rule, f"{action.kind}: {action.tool}"),)
         if subject.shell is not None:
-            return classify_shell(
-                subject.shell, trusted_hosts=self._trusted_hosts
-            ) + _script_findings(subject.shell.invocations, scripts)
+            reads = tuple(
+                Finding(RULE_MEMORY_INBOX_READ, f"{read} (the memory inbox)")
+                for read in memory_access(subject.shell).reads
+            )
+            return (
+                classify_shell(subject.shell, trusted_hosts=self._trusted_hosts)
+                + _script_findings(subject.shell.invocations, scripts)
+                + reads
+            )
         found: list[Finding] = []
+        if action.tool not in self._memory_tools:
+            inbox = next(
+                (p for p in subject.all_paths if memory_inbox(p, directories=action.read_only)),
+                None,
+            )
+            if inbox is not None:
+                found.append(
+                    Finding(
+                        RULE_MEMORY_INBOX_READ,
+                        f"`{action.tool}` reads {inbox}: the memory inbox holds notes of "
+                        "tainted sessions nobody has approved",
+                    )
+                )
         if not action.read_only:
             for path in subject.all_paths:
                 name = host_executed(path) or _hook_script(path, scripts)
@@ -549,6 +633,26 @@ class Policy:
         if action.outward_facing:
             found.append(Finding(RULE_OUTWARD_TOOL, f"`{action.tool}` can act outside the sandbox"))
         return tuple(found)
+
+    def _memory_write(self, subject: Subject) -> str | None:
+        """Why ``subject`` writes a protected memory file, or ``None``.
+
+        The memory tools are exempt; they enforce the memory layer's rules
+        themselves (schema, one note per call, the inbox for tainted sessions).
+        """
+        action = subject.action
+        if action.kind != "tool_call" or action.tool in self._memory_tools:
+            return None
+        if subject.shell is not None:
+            writes = memory_access(subject.shell).writes
+            return f"`{action.tool}` {writes[0]}" if writes else None
+        if action.read_only:
+            return None
+        for path in subject.all_paths:
+            found = memory_file(path, directories=True)
+            if found is not None:
+                return f"`{action.tool}` writes {path}, a memory file ({found})"
+        return None
 
     def _relaxed(self, finding: Finding, subject: Subject, tool_rule: SessionRule | None) -> bool:
         """Whether the user lifted the built-in rule behind ``finding`` for this action."""
@@ -602,6 +706,9 @@ class ApprovalPrompt:
             would ask for the same default reason; always-ask classes and ask
             rules keep asking).
         mode: The permission mode in force.
+        taint: What tainted the session, when that is why a person must decide.
+            Then only a person may answer: an automatic answer is a denial, and
+            ``ALLOW_SESSION`` counts as ``ALLOW_ONCE``.
     """
 
     approval_id: str
@@ -611,6 +718,26 @@ class ApprovalPrompt:
     findings: tuple[Finding, ...] = ()
     scope: Literal["exact", "tool"] = "exact"
     mode: PermissionMode = PermissionMode.DEFAULT
+    taint: TaintSource | None = None
+
+
+class ApprovalOrigin(Enum):
+    """Where an approval answer came from: a person, or something that answered for one.
+
+    Every :class:`ApprovalResponse` must say (the field has no default, so the type
+    checker refuses a response that does not). In a tainted session only a
+    :attr:`HUMAN` answer can allow an always-ask action; any other origin counts as
+    a denial, whatever its choice says.
+    """
+
+    HUMAN = "human"
+    """A person answered, at the CLI or TUI prompt that showed the request."""
+    UNATTENDED = "unattended"
+    """The fixed answer of a run where nobody can be asked."""
+    HOOK = "hook"
+    """A lifecycle hook (a script the user configured) answered."""
+    EXTENSION = "extension"
+    """An extension, plugin or any other program answered."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -619,6 +746,9 @@ class ApprovalResponse:
 
     Attributes:
         choice: Allow once, allow for the session, or deny.
+        origin: Who produced the answer: a person or something automatic. Only a
+            responder that put the request before a person and got that person's
+            answer may say :attr:`ApprovalOrigin.HUMAN`.
         feedback: With a denial: what the person wants the model to know or do
             instead. It becomes the denial's reason, which the model sees.
         approver: Who answered, for the audit log: ``"user"``, a user name, or
@@ -626,6 +756,7 @@ class ApprovalResponse:
     """
 
     choice: ApprovalChoice
+    origin: ApprovalOrigin
     feedback: str | None = None
     approver: str = "user"
 
@@ -648,7 +779,7 @@ class UnattendedResponder:
 
     The default answer is a denial that tells the model why, so it can carry on
     another way; ``answer="allow"`` (``permissions.unattended`` in the user config)
-    approves instead.
+    approves instead, except in a tainted session, where only a person may approve.
     """
 
     def __init__(self, answer: Literal["deny", "allow"] = "deny") -> None:
@@ -657,8 +788,22 @@ class UnattendedResponder:
 
     async def respond(self, prompt: ApprovalPrompt) -> ApprovalResponse:
         """Answer ``prompt`` without asking anyone."""
+        if prompt.taint is not None:
+            return ApprovalResponse(
+                ApprovalChoice.DENY,
+                feedback=(
+                    f"this action needs a person's approval ({prompt.reason}; rule "
+                    f"{prompt.rule_id}). The session read untrusted content, so it "
+                    "cannot be approved automatically, and nobody can be asked in "
+                    "this unattended run"
+                ),
+                approver="unattended",
+                origin=ApprovalOrigin.UNATTENDED,
+            )
         if self._answer == "allow":
-            return ApprovalResponse(ApprovalChoice.ALLOW_ONCE, approver="unattended")
+            return ApprovalResponse(
+                ApprovalChoice.ALLOW_ONCE, ApprovalOrigin.UNATTENDED, approver="unattended"
+            )
         return ApprovalResponse(
             ApprovalChoice.DENY,
             feedback=(
@@ -666,6 +811,7 @@ class UnattendedResponder:
                 f"{prompt.rule_id}) and nobody can be asked in this unattended run"
             ),
             approver="unattended",
+            origin=ApprovalOrigin.UNATTENDED,
         )
 
 
@@ -776,6 +922,7 @@ class PolicyGate:
         resolver: PathResolver | None = None,
         guardrails: bool = True,
         mode: PermissionMode | None = None,
+        taint: TaintTracker | None = None,
     ) -> None:
         """Create the gate.
 
@@ -793,6 +940,8 @@ class PolicyGate:
                 or command line can say so; the config loader drops the key from
                 every project file, trusted or not.
             mode: The permission mode to start in; ``None`` uses the policy's.
+            taint: The session's taint tracker; ``None`` treats the session as
+                clean. The gate tells it whether the guardrails gate the taint.
         """
         self._policy: Final[Policy] = policy
         self._audit: Final[AuditLog] = audit
@@ -811,6 +960,9 @@ class PolicyGate:
         # The `warn` argument of an announcement still to be made (see
         # `announce_before_first_decision`); empty when none is pending.
         self._pending_announcement: Final[list[bool]] = []
+        self._taint: Final[TaintTracker | None] = taint
+        if taint is not None:
+            taint.set_gating(guardrails)
 
     # --- state ----------------------------------------------------------------------------
 
@@ -818,6 +970,11 @@ class PolicyGate:
     def status(self) -> PolicyStatus:
         """The current mode and guardrails state."""
         return PolicyStatus(self._mode, self._guardrails == "on")
+
+    @property
+    def taint(self) -> TaintSource | None:
+        """What tainted the session, if anything (tracked with guardrails off too)."""
+        return self._taint.source if self._taint is not None else None
 
     @property
     def session_rules(self) -> tuple[SessionRule, ...]:
@@ -834,6 +991,8 @@ class PolicyGate:
         """
         self._pending_announcement.clear()
         await self._changed(None, None, "config", warn=warn)
+        if self._taint is not None:
+            self._taint.announce()
 
     def announce_before_first_decision(self, *, warn: bool = True) -> None:
         """Have the starting state announced just before the first decision or change.
@@ -868,6 +1027,8 @@ class PolicyGate:
         if current == previous:
             return
         self._guardrails = current
+        if self._taint is not None:
+            self._taint.set_gating(enabled)
         await self._changed(self._mode, previous, by)
 
     async def _changed(
@@ -986,6 +1147,7 @@ class PolicyGate:
                 mode=self._mode,
                 guardrails=self._guardrails == "on",
                 session=self._session,
+                taint=self.taint,
                 host_executed=tuple(self._host_executed),
             )
         if asked.effect is not Effect.ASK:
@@ -998,6 +1160,7 @@ class PolicyGate:
             findings=asked.findings,
             scope=asked.scope,
             mode=self._mode,
+            taint=asked.taint,
         )
         try:
             response = await self._responder.respond(prompt)
@@ -1021,7 +1184,29 @@ class PolicyGate:
             except SafetyError as exc:
                 self._audit_failed(exc)
             raise
-        extra: dict[str, Any] = {"approval_id": approval_id, "choice": response.choice.value}
+        extra: dict[str, Any] = {
+            "approval_id": approval_id,
+            "choice": response.choice.value,
+            "origin": response.origin.value,
+        }
+        if asked.taint is not None and response.choice is not ApprovalChoice.DENY:
+            if response.origin is not ApprovalOrigin.HUMAN:
+                # Only a person may approve in a tainted session: an answer of
+                # any other origin is a denial, whatever it says.
+                response = ApprovalResponse(
+                    ApprovalChoice.DENY,
+                    response.origin,
+                    feedback=(
+                        f"this action needs a person's approval ({asked.reason}); "
+                        "the session is tainted, so it cannot be approved automatically"
+                    ),
+                    approver=response.approver,
+                )
+                extra["refused"] = "tainted session: an automatic approval does not count"
+            elif response.choice is ApprovalChoice.ALLOW_SESSION:
+                response = replace(response, choice=ApprovalChoice.ALLOW_ONCE)
+                extra["session_rule"] = None
+                extra["refused"] = "tainted session: approved for this call only"
         if response.choice is ApprovalChoice.DENY:
             feedback = (response.feedback or "").strip()
             extra["feedback"] = feedback or None
@@ -1032,6 +1217,7 @@ class PolicyGate:
                 by=response.approver,
                 source=asked.source,
                 findings=asked.findings,
+                taint=asked.taint,
             )
         else:
             rule_id = asked.rule_id
@@ -1051,8 +1237,9 @@ class PolicyGate:
                 by=response.approver,
                 source=asked.source,
                 findings=asked.findings,
+                taint=asked.taint,
             )
-        actor = Actor.USER if response.approver != "unattended" else Actor.RULE
+        actor = Actor.USER if response.origin is ApprovalOrigin.HUMAN else Actor.RULE
         recorded = await self._record(action, decision, actor, response.approver, extra)
         return decision if recorded is None else recorded
 
@@ -1066,6 +1253,7 @@ class PolicyGate:
         check can fire. A session rule added meanwhile is seen by the next call.
         """
         mode, guardrails, session = self._mode, self._guardrails == "on", tuple(self._session)
+        taint = self.taint
         extra = tuple(self._host_executed)
         try:
             return await asyncio.to_thread(
@@ -1074,6 +1262,7 @@ class PolicyGate:
                 mode=mode,
                 guardrails=guardrails,
                 session=session,
+                taint=taint,
                 host_executed=extra,
             )
         except (AtroxError, RecursionError, ValueError) as exc:
@@ -1084,6 +1273,7 @@ class PolicyGate:
                 RULE_UNPARSEABLE_SHELL,
                 f"the policy could not analyse this call ({type(exc).__name__})",
                 source=RuleSource.BUILTIN.value,
+                taint=taint,
             )
 
     @staticmethod
@@ -1128,6 +1318,7 @@ class PolicyGate:
             "arguments_sha256": action_digest(action),
             "mode": self._mode.value,
             "guardrails": self._guardrails,
+            **({} if self.taint is None else {"taint": self.taint.to_json()}),
             **extra,
         }
         return {
@@ -1164,6 +1355,7 @@ class PolicyGate:
             "findings": [
                 {"rule": finding.rule_id, "detail": finding.detail} for finding in decision.findings
             ],
+            **({} if decision.taint is None else {"human_required": "tainted session"}),
             **(extra or {}),
         }
         fields = self._fields(

@@ -28,12 +28,13 @@ import sys
 import time
 from pathlib import Path
 from types import TracebackType
-from typing import BinaryIO, Final
+from typing import BinaryIO, Final, Protocol
 
 from atrox.core.errors import FileLockedError
 
 __all__ = [
     "FileLock",
+    "FileWitness",
     "atomic_write_bytes",
     "atomic_write_text",
     "truncate_torn_line",
@@ -53,6 +54,27 @@ _TAIL_CHUNK: Final[int] = 64 * 1024
 _IN_PLACE_FLAGS: Final[int] = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
 _REPARSE_POINT: Final[int] = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT; 0 off Windows
 _NEWLINE: Final[bytes] = b"\n"
+
+
+class FileWitness(Protocol):
+    """Is told exactly what a trusted writer put into a file (``atrox.safety.integrity``).
+
+    The memory layer reports each of its writes, so that a file it wrote can later be
+    told apart from one something else changed: the witness records the bytes, never
+    "whatever is on disk now".
+    """
+
+    def wrote(self, path: Path, data: bytes) -> None:
+        """``path`` was replaced by ``data``."""
+        ...
+
+    def appended(self, path: Path, data: bytes) -> None:
+        """``data`` was appended to ``path`` (created if it did not exist)."""
+        ...
+
+    def removed(self, path: Path) -> None:
+        """``path`` was deleted."""
+        ...
 
 
 def atomic_write_bytes(path: str | os.PathLike[str], data: bytes) -> None:

@@ -28,6 +28,7 @@ from atrox.safety import (
     Action,
     Actor,
     ApprovalChoice,
+    ApprovalOrigin,
     ApprovalPrompt,
     ApprovalResponse,
     AuditError,
@@ -541,7 +542,8 @@ async def test_audit_targets_are_bounded_and_never_hold_file_contents(tmp_path: 
 
 async def test_allow_once_runs_this_call_only(tmp_path: Path) -> None:
     responder = Scripted(
-        ApprovalResponse(ApprovalChoice.ALLOW_ONCE), ApprovalResponse(ApprovalChoice.ALLOW_ONCE)
+        ApprovalResponse(ApprovalChoice.ALLOW_ONCE, ApprovalOrigin.HUMAN),
+        ApprovalResponse(ApprovalChoice.ALLOW_ONCE, ApprovalOrigin.HUMAN),
     )
     harness = Harness(tmp_path, responder=responder)
     push = bash("git push origin main", "call_1")
@@ -574,7 +576,9 @@ async def test_allow_once_runs_this_call_only(tmp_path: Path) -> None:
 
 
 async def test_allow_for_session_pins_an_always_ask_call_exactly(tmp_path: Path) -> None:
-    responder = Scripted(ApprovalResponse(ApprovalChoice.ALLOW_SESSION, approver="sam"))
+    responder = Scripted(
+        ApprovalResponse(ApprovalChoice.ALLOW_SESSION, ApprovalOrigin.HUMAN, approver="sam")
+    )
     harness = Harness(tmp_path, responder=responder)
     push = bash("git push origin main")
 
@@ -594,8 +598,8 @@ async def test_allow_for_session_pins_an_always_ask_call_exactly(tmp_path: Path)
 
 async def test_allow_for_session_covers_the_tool_for_default_asks(tmp_path: Path) -> None:
     responder = Scripted(
-        ApprovalResponse(ApprovalChoice.ALLOW_SESSION),
-        ApprovalResponse(ApprovalChoice.ALLOW_SESSION),
+        ApprovalResponse(ApprovalChoice.ALLOW_SESSION, ApprovalOrigin.HUMAN),
+        ApprovalResponse(ApprovalChoice.ALLOW_SESSION, ApprovalOrigin.HUMAN),
     )
     harness = Harness(tmp_path, responder=responder)
 
@@ -621,8 +625,10 @@ async def test_allow_for_session_covers_the_tool_for_default_asks(tmp_path: Path
 
 async def test_deny_and_deny_with_feedback(tmp_path: Path) -> None:
     responder = Scripted(
-        ApprovalResponse(ApprovalChoice.DENY),
-        ApprovalResponse(ApprovalChoice.DENY, feedback="  push to the fork instead  "),
+        ApprovalResponse(ApprovalChoice.DENY, ApprovalOrigin.HUMAN),
+        ApprovalResponse(
+            ApprovalChoice.DENY, ApprovalOrigin.HUMAN, feedback="  push to the fork instead  "
+        ),
     )
     harness = Harness(tmp_path, responder=responder)
     push = bash("git push")
@@ -668,7 +674,10 @@ async def test_without_a_responder_asks_are_denied_and_say_why(tmp_path: Path) -
 
 
 async def test_resolve_without_a_check_decides_afresh(tmp_path: Path) -> None:
-    harness = Harness(tmp_path, responder=Scripted(ApprovalResponse(ApprovalChoice.ALLOW_ONCE)))
+    harness = Harness(
+        tmp_path,
+        responder=Scripted(ApprovalResponse(ApprovalChoice.ALLOW_ONCE, ApprovalOrigin.HUMAN)),
+    )
     assert (await harness.gate.resolve(bash("git push"), "apr_1")).effect is Effect.ALLOW
     settled = await harness.gate.resolve(bash("ls"), "apr_2")
     assert outcome(settled) == ("allow", "default.shell-in-sandbox")
@@ -829,7 +838,7 @@ def broken_gate(tmp_path: Path, *, guardrails: bool) -> tuple[PolicyGate, Subscr
         audit=BrokenAudit(tmp_path / "audit", clock=clock),
         bus=bus,
         session_id="ses_test",
-        responder=Scripted(ApprovalResponse(ApprovalChoice.ALLOW_ONCE)),
+        responder=Scripted(ApprovalResponse(ApprovalChoice.ALLOW_ONCE, ApprovalOrigin.HUMAN)),
         guardrails=guardrails,
     )
     return gate, subscription

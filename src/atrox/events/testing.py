@@ -47,6 +47,7 @@ from atrox.events.types import (
     PolicyModeChanged,
     SessionEnded,
     SessionStarted,
+    SessionTainted,
     StateChanged,
     SteeringDelivered,
     SteeringQueued,
@@ -210,6 +211,12 @@ def sample_events() -> tuple[Event, ...]:
             decision="deny",
             reason="pushing is not allowed from this machine",
             hook_ids=("user:PreToolUse[0][0]",),
+            tool_call_id=_CALL,
+        ),
+        SessionTainted(
+            source_kind="mcp",
+            source="mcp__github__get_issue",
+            detail="output of the MCP server 'github', which is not marked trusted",
             tool_call_id=_CALL,
         ),
     )

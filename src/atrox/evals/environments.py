@@ -112,7 +112,7 @@ class SandboxEnvironment:
         """Return the session ``atrox -p`` would build for ``workspace``."""
         del task
         env = isolated_env(self._env if self._env is not None else os.environ, config)
-        return build_session(config, workspace=workspace, env=env, wiring=self._wiring)
+        return build_session(own_fixture(config), workspace=workspace, env=env, wiring=self._wiring)
 
     async def dispose(self, workspace: Path, config: AtroxConfig) -> None:
         """Remove the workspace's sandbox container and its package volume."""
@@ -161,6 +161,17 @@ USER_HOME_DIR: Final[str] = "user"
 """The directory under the eval home that sessions see as the user's home."""
 
 _HOME_VARIABLES: Final[tuple[str, ...]] = ("USERPROFILE", "HOME")
+
+
+def own_fixture(config: AtroxConfig) -> AtroxConfig:
+    """Return ``config`` for a workspace copied from the suite's own fixture.
+
+    The fixture is the harness's own, not someone else's repository: it does not
+    start the session tainted (``permissions.workspace``), while project skills and
+    the trust store stay out of an evaluation.
+    """
+    permissions = config.permissions.model_copy(update={"workspace": "trusted"})
+    return config.model_copy(update={"permissions": permissions})
 
 
 def isolated_env(env: Mapping[str, str], config: AtroxConfig) -> dict[str, str]:
@@ -215,7 +226,7 @@ class ReplayEnvironment:
         fakes = fake_wiring(*scripts, files=_fixture_files(task.fixture), shell=shell)
         shell.files = fakes.sandbox.backend.files
         env = isolated_env({}, config)
-        return build_session(config, workspace=workspace, env=env, wiring=fakes.wiring)
+        return build_session(own_fixture(config), workspace=workspace, env=env, wiring=fakes.wiring)
 
     async def dispose(self, workspace: Path, config: AtroxConfig) -> None:
         """Nothing lives outside the process."""

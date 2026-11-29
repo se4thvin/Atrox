@@ -79,12 +79,15 @@ class ApprovalVerdict:
             ``"timeout"``.
         rule: Identifier of the rule that decided, if any.
         reason: Human-readable reason; shown to the model when the call is denied.
+        taint: For an ask in a tainted session: what tainted it, as JSON data
+            (``atrox.safety.TaintSource.to_json``). The approval request shows it.
     """
 
     outcome: ApprovalOutcome
     by: str = "policy"
     rule: str | None = None
     reason: str | None = None
+    taint: Mapping[str, Any] | None = None
 
     @classmethod
     def allow(cls, *, by: str = "policy", rule: str | None = None) -> "ApprovalVerdict":
@@ -97,9 +100,15 @@ class ApprovalVerdict:
         return cls(ApprovalOutcome.DENY, by=by, rule=rule, reason=reason)
 
     @classmethod
-    def ask(cls, *, rule: str | None = None, reason: str | None = None) -> "ApprovalVerdict":
+    def ask(
+        cls,
+        *,
+        rule: str | None = None,
+        reason: str | None = None,
+        taint: Mapping[str, Any] | None = None,
+    ) -> "ApprovalVerdict":
         """Build a verdict that hands the decision to a person."""
-        return cls(ApprovalOutcome.ASK, rule=rule, reason=reason)
+        return cls(ApprovalOutcome.ASK, rule=rule, reason=reason, taint=taint)
 
 
 class ApprovalGate(Protocol):

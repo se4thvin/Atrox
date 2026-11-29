@@ -61,7 +61,7 @@ async def memory_extension(parts: SessionParts) -> Contribution:
     """The extension that gives a session its memory."""
     if not parts.config.memory.enabled:
         return Contribution()
-    store = MemoryStore(parts.workspace, clock=parts.clock)
+    store = MemoryStore(parts.workspace, clock=parts.clock, witness=parts.witness)
     try:
         # Reads (and on first use creates) the files under `.agent/`.
         session = await asyncio.to_thread(

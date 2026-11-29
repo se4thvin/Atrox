@@ -57,7 +57,7 @@ from textual.containers import Vertical, VerticalScroll
 from textual.message import Message
 from textual.widgets import Input, Static
 
-from atrox.safety import ApprovalChoice, ApprovalPrompt, ApprovalResponse
+from atrox.safety import ApprovalChoice, ApprovalOrigin, ApprovalPrompt, ApprovalResponse
 from atrox.tui.diff import EDIT_TOOLS, WRITE_TOOLS, lexer_for, render_exact
 from atrox.tui.exact import ExactText, diff_of, exact_lines, visible, visible_parts
 from atrox.tui.theme import GLYPH, Palette, palette_named
@@ -437,14 +437,18 @@ class ApprovalCard(Vertical, can_focus=True):
             self.pending = answer
             self.paint()
             return
-        self.answer.set_result(ApprovalResponse(answer.choice, approver="user"))
+        self.answer.set_result(
+            ApprovalResponse(answer.choice, ApprovalOrigin.HUMAN, approver="user")
+        )
 
     def confirm(self) -> None:
         """Give the answer waiting for its confirmation, if there is one."""
         pending = self.pending
         if pending is None or not pending.confirm or self.answer.done():
             return
-        self.answer.set_result(ApprovalResponse(pending.choice, approver="user"))
+        self.answer.set_result(
+            ApprovalResponse(pending.choice, ApprovalOrigin.HUMAN, approver="user")
+        )
 
     def deny_with(self, feedback: str) -> None:
         """Deny, telling the model ``feedback`` (a plain denial if it is empty)."""
@@ -452,7 +456,9 @@ class ApprovalCard(Vertical, can_focus=True):
             return
         text = feedback.strip()
         self.answer.set_result(
-            ApprovalResponse(ApprovalChoice.DENY, feedback=text or None, approver="user")
+            ApprovalResponse(
+                ApprovalChoice.DENY, ApprovalOrigin.HUMAN, feedback=text or None, approver="user"
+            )
         )
 
     def scroll(self, key: str) -> None:

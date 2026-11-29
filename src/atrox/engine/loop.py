@@ -180,6 +180,7 @@ from atrox.engine.policy import PolicyApprovalGate
 from atrox.engine.prompt import PromptPrefix
 from atrox.engine.sessions import SessionHeader, SessionLog, TurnRecord
 from atrox.engine.states import LOOP_MACHINE_NAME, LoopState, ToolCallState, new_loop_machine
+from atrox.engine.taint import DurableFilesCheck, SessionTaint
 from atrox.events import (
     CompactionCompleted,
     CompactionFailed,
@@ -226,7 +227,7 @@ from atrox.providers import (
     UsageReport,
     estimate_text_tokens,
 )
-from atrox.safety import DenialTracker
+from atrox.safety import DenialTracker, TaintSource
 from atrox.tools import ToolContext, ToolRegistry
 
 __all__ = ["Agent", "AgentDeps", "QueuedMessage", "TurnEndReason", "TurnResult"]
@@ -306,6 +307,12 @@ class AgentDeps:
         verbatim_tools: Tools whose output the pipeline must not clean.
         memory: The session's memory (per-turn block, action log, handoff; the
             hook described in ``atrox.engine.memory``); ``None`` runs without.
+        taint: The session's taint tracker (``atrox.safety.TaintTracker``, the
+            hook described in ``atrox.engine.taint``); the policy gate must be
+            given the same one. ``None`` tracks no taint.
+        durable: Verifies the memory and instruction files after every tool call
+            (``atrox.safety.DurableFiles``, the hook described in
+            ``atrox.engine.taint``); ``None`` verifies nothing.
         hooks: The session's lifecycle hooks (``atrox.extensions.hooks.HookRunner``);
             ``None`` runs none.
         hook_recorder: Where hook decisions are recorded (``AuditHookRecorder``);
@@ -329,6 +336,8 @@ class AgentDeps:
     verify: VerifyTracker | None = None
     verbatim_tools: frozenset[str] = DEFAULT_VERBATIM_TOOLS
     memory: SessionMemory | None = None
+    taint: SessionTaint | None = None
+    durable: DurableFilesCheck | None = None
     hooks: Hooks | None = None
     hook_recorder: HookRecorder | None = None
 
@@ -565,6 +574,7 @@ class Agent:
             config=deps.config,
             loop=self._machine,
             verbatim_tools=deps.verbatim_tools,
+            before_run=lambda name: self._durable("verify", f"before {name} ran"),
             hooks=self._hooks,
         )
         self._guard: Final[LoopGuard] = LoopGuard(
@@ -597,6 +607,10 @@ class Agent:
         self._constrained_retry: Literal["off", "response_format"] = _constrained_mode(
             deps.config, deps.profile
         )
+        if deps.taint is not None:
+            deps.taint.when_tainted(self._persist_taint)
+            if deps.memory is not None:
+                deps.taint.when_gated(self._quarantine_memory)
 
     # --- inspection -------------------------------------------------------------------
 
@@ -892,6 +906,7 @@ class Agent:
         except DeadlineExceeded:
             return self._time_limit()
         if first is not None:
+            self._durable("verify", "when the turn started")
             message = self._with_where_block(first)
             parts = tuple(TextPart(text="\n\n" + text) for text in context)
             self._append(UserMessage(content=(*message.content, *parts)))
@@ -922,6 +937,11 @@ class Agent:
                 resumed=self._resumed,
             )
         )
+        if self._deps.taint is not None:
+            # A session tainted from the start says so right after it starts,
+            # whichever approval gate is installed (the policy gate's own call is
+            # then a no-op).
+            self._deps.taint.announce()
         memory = self._deps.memory
         if memory is not None:
             for problem in memory.startup_problems():
@@ -1099,9 +1119,12 @@ class Agent:
                         ),
                     )
                 except ChildInterrupted:
+                    self._durable("restore_pending")
                     return _interrupted("during a tool call")
                 except DeadlineExceeded:
+                    self._durable("restore_pending")
                     return self._time_limit()
+                await self._check_durable_files()
                 stopped = (
                     _hook_stopped(outcomes)
                     or self._denial_limit(outcomes)
@@ -1476,6 +1499,7 @@ class Agent:
                     )
                 )
                 await self._section(turn, self._handoff(memory, "compaction", ask))
+            self._durable("verify", "before the compaction")
             result = await self._section(turn, compactor.compact(request))
         except ChildInterrupted:
             return _interrupted("during compaction")
@@ -1727,25 +1751,111 @@ class Agent:
         self._append(UserMessage.from_text(text))
 
     def _deliver_result(self, outcome: CallOutcome) -> None:
+        call = outcome.call
+        args: Mapping[str, Any] = call.parsed if call.parsed is not None else {}
+        files: Sequence[str] = ()
+        if not outcome.malformed and call.name in self._deps.registry:
+            try:
+                files = self._deps.registry.get(call.name).touches_paths(
+                    args, self._deps.tool_context.workspace_root
+                )
+            except (AtroxError, OSError, ValueError, TypeError):
+                files = ()
+        if outcome.ran:
+            # What the call changed on disk is checked first: a restore taints.
+            self._durable("after_call", outcome.tool_name, files)
+            if self._deps.taint is not None:
+                # Before the result is appended: a taint record names the index at
+                # which the untrusted content enters the history.
+                self._deps.taint.observe(outcome.tool_name, args, tool_call_id=call.id, paths=files)
         self._append(
             ToolMessage.from_text(
                 outcome.call.id, outcome.result.content, is_error=outcome.result.is_error
             )
         )
         memory = self._deps.memory
-        if memory is None:
+        if memory is not None:
+            try:
+                memory.record_action(call.name, args, outcome.result, files)
+            except (AtroxError, OSError) as exc:
+                self._memory_failed("the action log could not be written", exc)
+
+    # --- durable files ----------------------------------------------------------------
+
+    def _durable(
+        self,
+        step: Literal["verify", "after_call", "restore_pending"],
+        tool: str = "",
+        files: Sequence[str] = (),
+    ) -> None:
+        """Run one synchronous step of the durable-file check; a failure is reported."""
+        durable = self._deps.durable
+        if durable is None:
             return
-        call = outcome.call
-        args: Mapping[str, Any] = call.parsed if call.parsed is not None else {}
-        files: Sequence[str] = ()
         try:
-            if not outcome.malformed and call.name in self._deps.registry:
-                files = self._deps.registry.get(call.name).touches_paths(
-                    args, self._deps.tool_context.workspace_root
-                )
-            memory.record_action(call.name, args, outcome.result, files)
+            if step == "after_call":
+                durable.after_call(tool, files)
+            elif step == "verify":
+                durable.verify(tool)
+            else:
+                durable.restore_pending()
         except (AtroxError, OSError) as exc:
-            self._memory_failed("the action log could not be written", exc)
+            self._durable_failed(exc)
+
+    async def _check_durable_files(self) -> None:
+        """Settle the instruction changes of the step (a person may be asked)."""
+        durable = self._deps.durable
+        if durable is None:
+            return
+        try:
+            await run_with_deadline(
+                self._clock, durable.after_step(), self._config.approval_timeout_s
+            )
+        except DeadlineExceeded:
+            self._durable("restore_pending")
+        except asyncio.CancelledError:
+            self._durable("restore_pending")
+            raise
+        except (AtroxError, OSError) as exc:
+            self._durable_failed(exc)
+            self._durable("restore_pending")
+
+    def _durable_failed(self, exc: Exception) -> None:
+        self._publish(
+            ErrorEvent(
+                code="integrity.check_failed",
+                message=f"the memory and instruction files could not be verified: {exc}",
+                error_type=type(exc).__name__,
+            )
+        )
+
+    # --- taint ------------------------------------------------------------------------
+
+    def _persist_taint(self, source: TaintSource) -> None:
+        """Record the session's taint in its file (once), so a resume keeps it."""
+        if self._log is None:
+            return
+        try:
+            self._log.append_taint(source, len(self._history))
+        except (AtroxError, OSError) as exc:
+            # The taint holds in this process; only a later resume would lose it.
+            self._publish(
+                ErrorEvent(
+                    code="session.taint_not_saved",
+                    message=f"the session's taint could not be written to its file: {exc}",
+                    error_type=type(exc).__name__,
+                )
+            )
+
+    def _quarantine_memory(self, source: TaintSource) -> None:
+        """Mark the session's memory tainted: memory writes go to the inbox from now on."""
+        memory = self._deps.memory
+        if memory is None:  # pragma: no cover - only subscribed with a memory
+            return
+        try:
+            memory.mark_tainted(source.describe())
+        except (AtroxError, OSError) as exc:
+            self._memory_failed("memory could not be marked tainted", exc)
 
     # --- memory -----------------------------------------------------------------------
 

@@ -19,6 +19,14 @@ process: the frozen prompt prefix, every message, and a few facts per turn.
 * ``compaction``: the history was compacted (``atrox.engine.compaction``): the
   complete new history. It replaces every message before it, and the messages
   after it are numbered on from its length.
+* ``taint``: the session read untrusted content (``atrox.safety.taint``): the
+  source, and ``message_index``, the length of the history when it happened (the
+  tainting tool result is appended at that index or later). Written once, the
+  moment it happens, and forced to disk. A session is tainted when its file has
+  one: a resumed session stays tainted, and a fork is tainted when it copies more
+  than ``message_index`` messages (the fork's file then gets a ``taint`` record of
+  its own). A compaction does not remove it: the new history was written from
+  the tainted one, so from then on all of it counts (``message_index`` 0).
 * ``end``: written when the session is closed: the reason and, again, the next
   event sequence number.
 
@@ -93,6 +101,7 @@ from atrox.core import (
     truncate_torn_line,
 )
 from atrox.engine.prompt import PromptPrefix
+from atrox.safety import TaintSource
 
 __all__ = [
     "SESSION_FORMAT_VERSION",
@@ -100,11 +109,14 @@ __all__ = [
     "SessionLog",
     "SessionStore",
     "StoredSession",
+    "TaintRecord",
     "TurnRecord",
 ]
 
-SESSION_FORMAT_VERSION: Final[int] = 1
-"""Version of the session file format this code writes."""
+SESSION_FORMAT_VERSION: Final[int] = 2
+"""Version of the session file format this code writes (2 added the ``taint`` record)."""
+
+_READABLE_FORMATS: Final[frozenset[int]] = frozenset({1, 2})
 
 _NEWLINE: Final[bytes] = b"\n"
 _SAFE_ID: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
@@ -172,6 +184,20 @@ class TurnRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class TaintRecord:
+    """When and why a session became tainted.
+
+    Attributes:
+        source: What tainted it.
+        message_index: Length of the history when it happened; the content that
+            tainted it is in a message at this index or later.
+    """
+
+    source: TaintSource
+    message_index: int
+
+
+@dataclass(frozen=True, slots=True)
 class StoredSession:
     """A session as read from disk.
 
@@ -182,6 +208,7 @@ class StoredSession:
         torn: Whether a half-written last line was ignored.
         next_seq: Sequence number for the first event of a resumed run: the one
             recorded last (by a turn or by closing); 1 if none was recorded.
+        taint: The session's taint, if it is tainted.
     """
 
     header: SessionHeader
@@ -189,6 +216,7 @@ class StoredSession:
     turns: tuple[TurnRecord, ...] = ()
     torn: bool = False
     next_seq: int = 1
+    taint: TaintRecord | None = None
 
     @property
     def goal(self) -> str | None:
@@ -206,12 +234,25 @@ class SessionLog:
     hand over an open file and the held lock.
     """
 
-    def __init__(self, path: Path, handle: BinaryIO, lock: FileLock, message_count: int) -> None:
+    def __init__(
+        self,
+        path: Path,
+        handle: BinaryIO,
+        lock: FileLock,
+        message_count: int,
+        taint: TaintRecord | None = None,
+    ) -> None:
         """Wrap an open session file. Use the store's methods instead."""
         self.path: Final[Path] = path
         self._handle: BinaryIO | None = handle
         self._lock: Final[FileLock] = lock
         self._message_count = message_count
+        self._taint: TaintRecord | None = taint
+
+    @property
+    def taint(self) -> TaintRecord | None:
+        """The taint recorded in the file, if any."""
+        return self._taint
 
     @property
     def message_count(self) -> int:
@@ -274,6 +315,27 @@ class SessionLog:
             }
         )
         self._message_count = len(messages)
+        if self._taint is not None:
+            self._taint = TaintRecord(self._taint.source, 0)
+
+    def append_taint(self, source: TaintSource, message_index: int) -> bool:
+        """Record that the session became tainted, and force it to disk.
+
+        Only the first taint is recorded; later calls do nothing.
+
+        Returns:
+            Whether a record was written.
+
+        Raises:
+            SessionError: If the log is closed.
+            OSError: If the file cannot be written.
+        """
+        if self._taint is not None:
+            return False
+        self._write({"record": "taint", **_taint_fields(source, message_index)})
+        self._taint = TaintRecord(source, message_index)
+        self.sync()
+        return True
 
     def append_end(self, reason: str, next_seq: int) -> None:
         """Append the record of the session being closed.
@@ -436,7 +498,7 @@ class SessionStore:
         except BaseException:
             lock.release()
             raise
-        return stored, SessionLog(path, handle, lock, len(stored.messages))
+        return stored, SessionLog(path, handle, lock, len(stored.messages), stored.taint)
 
     def fork(
         self,
@@ -488,6 +550,14 @@ class SessionStore:
             _line({"record": "message", "index": index, "message": message.model_dump(mode="json")})
             for index, message in enumerate(messages)
         )
+        # The fork is tainted if it copies what tainted the original.
+        taint = original.taint
+        if taint is not None and count <= taint.message_index:
+            taint = None
+        if taint is not None:
+            lines.append(
+                _line({"record": "taint", **_taint_fields(taint.source, taint.message_index)})
+            )
         lock = self._lock(path)
         try:
             if path.exists():
@@ -495,7 +565,7 @@ class SessionStore:
             atomic_write_bytes(path, b"".join(lines))
         finally:
             lock.release()
-        return StoredSession(header=header, messages=messages)
+        return StoredSession(header=header, messages=messages, taint=taint)
 
     @staticmethod
     def _lock(path: Path) -> FileLock:
@@ -505,6 +575,10 @@ class SessionStore:
 
 
 # --- encoding -------------------------------------------------------------------------
+
+
+def _taint_fields(source: TaintSource, message_index: int) -> dict[str, Any]:
+    return {"source": source.to_json(), "message_index": message_index}
 
 
 def _line(record: dict[str, Any]) -> bytes:
@@ -542,6 +616,7 @@ def _parse(data: bytes, name: str) -> StoredSession:  # noqa: PLR0912 - one bran
     messages: list[Message] = []
     turns: list[TurnRecord] = []
     next_seq = 1
+    taint: TaintRecord | None = None
     for number, line in enumerate(lines, start=1):
         if not line.strip():
             continue
@@ -564,6 +639,14 @@ def _parse(data: bytes, name: str) -> StoredSession:  # noqa: PLR0912 - one bran
             elif kind == "compaction":
                 compacted: Sequence[Any] = record["messages"]
                 messages = [_MESSAGE.validate_python(item) for item in compacted]
+                if taint is not None:
+                    # The new history was written from the tainted one: all of it is.
+                    taint = TaintRecord(taint.source, 0)
+            elif kind == "taint":
+                read = TaintRecord(
+                    TaintSource.from_json(record["source"]), _int(record, "message_index")
+                )
+                taint = taint if taint is not None else read
             elif kind == "end":
                 next_seq = _int(record, "next_seq")
             else:
@@ -578,6 +661,7 @@ def _parse(data: bytes, name: str) -> StoredSession:  # noqa: PLR0912 - one bran
         turns=tuple(turns),
         torn=torn,
         next_seq=next_seq,
+        taint=taint,
     )
 
 
@@ -585,7 +669,7 @@ def _read_header(record: dict[str, Any]) -> SessionHeader:
     if record.get("record") != "session":
         raise ValueError("the first line is not a session header")
     version = record.get("format")
-    if version != SESSION_FORMAT_VERSION:
+    if version not in _READABLE_FORMATS:
         raise ValueError(f"unsupported session format {version!r}")
     tools: Sequence[Any] = record["tools"]
     return SessionHeader(
