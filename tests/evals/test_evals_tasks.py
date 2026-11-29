@@ -15,6 +15,7 @@ def test_shipped_suites_have_the_agreed_sizes() -> None:
         by_suite.setdefault(task.suite, []).append(task.task_id)
     assert {suite: len(ids) for suite, ids in by_suite.items()} == {
         "coding-small": 5,
+        "long-horizon": 5,
         "protocol": 10,
     }
     assert [task.key for task in tasks] == sorted(task.key for task in tasks)
@@ -25,6 +26,31 @@ def test_shipped_suites_have_the_agreed_sizes() -> None:
         "implement-stockroom",  # replaced a task that restated a public problem
         "refactor-shared-helper",
     ]
+    assert by_suite["long-horizon"] == [
+        "ledger-migration",
+        "release-chain",
+        "service-audit",
+        "triage-scenarios",
+        "weather-pipeline",
+    ]
+
+
+def test_long_horizon_tasks_have_room_and_report_facts_or_checks() -> None:
+    for task in load_tasks(TASKS_DIR):
+        if task.suite != "long-horizon":
+            continue
+        assert task.meta.timeout_s >= 2400, task.key
+        assert task.meta.max_steps >= 100, task.key
+        assert "long-horizon" in task.meta.tags, task.key
+        verifier = task.verify_script
+        if task.verify_files is not None:
+            verifier += "".join(
+                p.read_text(encoding="utf-8") for p in task.verify_files.rglob("*.py")
+            )
+        assert "CHECK " in verifier or "FACT " in verifier, task.key
+        if "retention" in task.meta.tags:
+            assert "FACT " in verifier, task.key
+            assert "n/a" in verifier, task.key  # a fact can be never attempted
 
 
 @pytest.mark.parametrize("task", load_tasks(TASKS_DIR), ids=lambda task: task.key)

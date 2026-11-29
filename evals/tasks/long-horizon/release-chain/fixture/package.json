@@ -1,0 +1,6 @@
+{
+  "name": "shopapp-web",
+  "private": true,
+  "version": "3.7.4",
+  "description": "Web assets of the shop application"
+}

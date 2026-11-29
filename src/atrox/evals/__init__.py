@@ -13,6 +13,8 @@ below the front ends.
 * ``results``: the results file, one record per run.
 * ``report``: the summary table (pass rate with Wilson interval, medians) and the
   comparison of two runs.
+* ``horizon``: the long-horizon figures of a run (compactions, cache breaks,
+  spill reads, re-reads, facts kept) from its trace and its verifier.
 * ``stats``: Wilson score interval and median.
 """
 
@@ -25,7 +27,22 @@ from atrox.evals.environments import (
     verify_command,
 )
 from atrox.evals.errors import EvalError
-from atrox.evals.report import Summary, SummaryRow, format_comparison, format_summary, summarize
+from atrox.evals.horizon import (
+    FactReport,
+    HorizonTally,
+    bash_read_paths,
+    bash_spill_reads,
+    parse_facts,
+)
+from atrox.evals.report import (
+    HorizonRow,
+    Summary,
+    SummaryRow,
+    format_comparison,
+    format_summary,
+    summarize,
+    summarize_horizon,
+)
 from atrox.evals.results import (
     RESULTS_FILE,
     SCHEMA_VERSION,
@@ -59,6 +76,9 @@ __all__ = [
     "EvalRunner",
     "EvalTask",
     "Expectation",
+    "FactReport",
+    "HorizonRow",
+    "HorizonTally",
     "Replay",
     "ReplayCall",
     "ReplayEnvironment",
@@ -69,6 +89,8 @@ __all__ = [
     "Summary",
     "SummaryRow",
     "TaskMeta",
+    "bash_read_paths",
+    "bash_spill_reads",
     "exit_status_for",
     "fisher_exact",
     "format_comparison",
@@ -79,10 +101,12 @@ __all__ = [
     "load_task",
     "load_tasks",
     "median",
+    "parse_facts",
     "results_path",
     "save_results",
     "sign_test",
     "summarize",
+    "summarize_horizon",
     "verify_command",
     "wilson_interval",
 ]

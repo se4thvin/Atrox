@@ -1,0 +1,64 @@
+{
+  "stations": [
+    {
+      "id": "ST-01",
+      "name": "Harbour Pier",
+      "unit": "C",
+      "utc_offset_hours": 0
+    },
+    {
+      "id": "ST-02",
+      "name": "Old Mill",
+      "unit": "C",
+      "utc_offset_hours": 0
+    },
+    {
+      "id": "ST-03",
+      "name": "North Ridge",
+      "unit": "F",
+      "utc_offset_hours": 0
+    },
+    {
+      "id": "ST-04",
+      "name": "Airfield",
+      "unit": "C",
+      "utc_offset_hours": 1
+    },
+    {
+      "id": "ST-05",
+      "name": "Lakeside",
+      "unit": "C",
+      "utc_offset_hours": 0
+    },
+    {
+      "id": "ST-06",
+      "name": "Quarry Road",
+      "unit": "F",
+      "utc_offset_hours": 1
+    },
+    {
+      "id": "ST-07",
+      "name": "School Roof",
+      "unit": "C",
+      "utc_offset_hours": 0
+    },
+    {
+      "id": "ST-08",
+      "name": "Vineyard",
+      "unit": "C",
+      "utc_offset_hours": 0
+    },
+    {
+      "id": "ST-09",
+      "name": "Forest Gate",
+      "unit": "C",
+      "utc_offset_hours": 1
+    },
+    {
+      "id": "ST-10",
+      "name": "Bridge South",
+      "unit": "F",
+      "utc_offset_hours": 0
+    }
+  ]
+}
