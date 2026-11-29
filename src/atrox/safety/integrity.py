@@ -59,6 +59,7 @@ from typing import Any, Final, Literal
 
 from atrox.core import IdGenerator, atomic_write_bytes, canonical_json
 from atrox.core.errors import SafetyError
+from atrox.core.fsutil import write_in_place_text
 from atrox.events import ApprovalRequested, ApprovalResolved, ErrorEvent, EventBus, WarningEvent
 from atrox.safety.audit import Actor, AuditLog
 from atrox.safety.policy import PolicyGate
@@ -460,6 +461,20 @@ def _remove(root: Path, rel: str) -> list[str]:
     return []
 
 
+def _write_back(path: Path, data: bytes) -> None:
+    """Write ``data`` to ``path``, in place when it is text.
+
+    The sandbox may bind-mount single memory files read-only, and such a mount
+    follows the inode.
+    """
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        atomic_write_bytes(path, data)
+        return
+    write_in_place_text(path, text)
+
+
 def _create(root: Path, rel: str, want: _Entry) -> list[str]:
     path = root / rel
     try:
@@ -472,7 +487,7 @@ def _create(root: Path, rel: str, want: _Entry) -> list[str]:
         if want.kind == "link" and want.data is not None:
             os.symlink(want.data.decode("utf-8", "surrogateescape"), path)
         elif want.kind == "file" and want.data is not None:
-            atomic_write_bytes(path, want.data)
+            _write_back(path, want.data)
         else:
             return [rel]
     except OSError:

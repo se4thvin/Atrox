@@ -10,7 +10,7 @@ The **boundary** is, in this order:
 
 1. the sandbox container (no root, no capabilities, only the workspace mounted);
 2. no credentials inside it (secrets stay with the harness);
-3. read-only mounts for the files your host later runs (planned, issue #23);
+3. read-only mounts for the files your host later runs, while guardrails are on (`docs/SECURITY.md`);
 4. the optional egress proxy (allowlist, logged).
 
 The **rules, modes and approvals** on this page are deterministic and hold for the tools the harness runs itself: `write`, `edit`, MCP tools, web tools. A deny rule on a tool is a wall.

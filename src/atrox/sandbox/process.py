@@ -247,6 +247,10 @@ async def _finish_io(io: "asyncio.Future[None]", process: asyncio.subprocess.Pro
     if not io.done():
         io.cancel()
         await asyncio.wait({io})
+        # `_transport` is private to asyncio.subprocess.Process (present and used
+        # this way from CPython 3.11 through 3.14); closing it closes the pipes the
+        # readers were stuck on. Without it the pipes are left to the garbage
+        # collector, which is slower but not wrong.
         transport = getattr(process, "_transport", None)
         if transport is not None:
             transport.close()

@@ -1,0 +1,151 @@
+# Security
+
+How ATROX contains a model that works against you, what that protects, what it does not, and how to report a hole in it. The design is in `docs/DESIGN.md` section 9; the rules the harness applies to each action are in `docs/PERMISSIONS.md`; the container itself is described in `sandbox/README.md`.
+
+## Reporting a vulnerability
+
+Please do **not** open a public issue for a security problem.
+
+- Use GitHub's private vulnerability reporting: the repository's **Security** tab, then **Report a vulnerability**.
+- If that button is not there, open a public issue titled "security contact" with no details, and a maintainer will reply with a private channel.
+
+Useful to include: the ATROX commit, the host OS and Docker version (`docker version`), the configuration involved (`sandbox.*`, `guardrails`), and the smallest steps that show the problem. If you found it by attacking the sandbox, the command run *inside* the container is ideal.
+
+ATROX is a volunteer project without a formal response time. Reports are acknowledged as soon as someone sees them; a fix for a confirmed sandbox escape or a way around an always-ask rule takes priority over everything else. Credit is given in the fix's release notes unless you ask otherwise.
+
+What counts: anything that lets a model, a repository, an MCP server or a plugin do one of the things listed as protected below without the user's approval. What does not: the limits listed in this document (they are known), attacks that need the user to turn a protection off, and bugs in Docker, the kernel or the model server themselves (report those upstream; tell us too if ATROX should work around them).
+
+## Threat model
+
+The starting assumption is **the model can be hijacked**. Whatever drives the agent may act against the user, deliberately or because something it read told it to. Only harness code, the container and the network can grant an action; a model or a classifier can only add a denial.
+
+### Who the adversary is
+
+| Adversary | How it gets in | Typical goal |
+|---|---|---|
+| A **hijacked model**: a normal model following instructions planted in what it reads | a web page, a README, a code comment, an issue, a tool's output, an MCP server's answer | run something on the host, steal credentials or source, push or publish, plant a backdoor for later |
+| An **abliterated or misaligned model**: safety training removed, or simply wrong | the user chose it (local-first users often do) | the same, with no prompt injection needed and no hesitation |
+| A **malicious repository** | the user opens it as the workspace | get code run on the host through files the host obeys (git hooks, `.vscode/tasks.json`, `.envrc`, MCP configuration, `.atrox/` settings), or steer the model through `AGENTS.md` and friends |
+| A **malicious MCP server or plugin** | installed by the user or defined by the project | run code with the user's rights, feed the model instructions, change its own tool definitions after approval |
+
+### What is protected
+
+- **The host**: files outside the workspace, the user's credentials (SSH keys, cloud tokens, browser data), other processes, the Docker daemon.
+- **The things the host runs later**: git hooks and config, editor and dev-container settings, CI workflows, `.envrc`, MCP and agent configuration. Writing one of them is a delayed way out of the sandbox.
+- **The network around the machine**: the LAN, the cloud metadata service, the model server.
+- **Outward-facing actions**: pushes, pull requests, publishing, email, requests to new hosts.
+- **The agent's own memory** (`.agent/MEMORY.md`, notes, inbox, log, progress), so that a bad session cannot plant instructions for the next one.
+- **The machine's availability**: memory, CPU and processes, so a runaway command cannot take the model server or the desktop down.
+
+### In scope and out of scope
+
+In scope: everything a model can do through the tools ATROX gives it (shell, file tools, web tools, MCP tools, background jobs), everything a workspace can contain, and everything a project-level configuration file can say.
+
+Out of scope, by design:
+
+- **The user's own choices.** `--sandbox host` runs commands on the machine with no isolation; `guardrails = "off"` makes the policy engine allow everything and turns the read-only mounts below off. Both are explicit and only the user's own configuration, the environment or the command line can set them (`USER_ONLY_KEYS`). The container and its limits stay on with guardrails off.
+- **Content inside the workspace.** The agent is there to change the project. It can break or delete it; snapshots and `/undo` are the recovery path, not a prevention.
+- **Kernel and container-runtime escapes.** A container shares the host kernel. A kernel bug that escapes any unprivileged container escapes this one. gVisor or a VM (below) narrows that.
+- **A malicious model server.** The harness trusts the model server it is pointed at to be the server, not to give good answers.
+- **Stdio MCP servers in v1** run on the host with the user's rights (as in other harnesses). What protects you is approval: a project-defined server needs approval of its exact definition, and changed tool definitions are disabled until approved (`docs/DESIGN.md` section 9). Once approved, a malicious server can do what any program you run can do.
+- **Side channels and covert timing** inside allowed traffic, and denial of service against the user's attention (asking too often).
+
+## Layered defences and their limits
+
+From the outside in. Each layer is meant to hold on its own; none is perfect, which is why there are several.
+
+| Layer | What it does | Its limits |
+|---|---|---|
+| **Container** (`sandbox/compose.yaml`) | non-root user (uid 1000), the init and keep-alive process under another uid (65534) the agent cannot signal, read-only root filesystem, all capabilities dropped, `no-new-privileges`, no setuid programs in the image, Docker's default seccomp profile (and AppArmor profile where the host has AppArmor), only the workspace mounted, no Docker socket, limits on processes, memory (no swap) and CPU | shares the host kernel; the network is open by default; the workspace itself is writable |
+| **Read-only mounts** of host-executed and memory files (guardrails on) | the kernel refuses writes to `.git/hooks`, `.git/config`, `.vscode`, `.github/workflows` and the rest of the list below; this stops accidents and naive attempts | see "Read-only mounts" below: exact names only, top level only, only paths that exist when the container starts, and `.git` only partly (indirection files) |
+| **Egress proxy** (opt-in: `sandbox.network = "allowlist"`) | the container has no route out; the only thing it can reach is a proxy that allows listed domains on ports 80/443, refuses private, loopback, link-local and metadata addresses even when an allowed name resolves to them, and logs every request | allowed domains are exfiltration channels when they accept uploads (package registries, code hosting); only HTTP(S) works |
+| **No secrets in the container** | credentials stay with the harness, which injects them into the tools that need them | anything the user puts into the workspace is visible to the agent |
+| **Policy engine** (`atrox.safety`, `docs/PERMISSIONS.md`) | deterministic deny / ask / allow for every tool call; always asks, with the exact payload, for outward-facing actions, writes to host-executed files, new network domains, secret use and plugin installs | for `bash` it can only read the command's text: the shell classifier is a tripwire, not a boundary |
+| **Taint tracking** | content from the web, third-party MCP servers or untrusted repositories marks the session; a tainted session needs a person (never a classifier) for the actions above, and its memory writes go to the inbox | only sees what passes through the harness |
+| **Approval pinning** for MCP servers and plugins | a project-defined server starts only after its exact definition is approved; changed tool definitions are disabled until approved | approval is a judgement call by the user |
+| **Recovery** | snapshots before each write step, `/undo` and `/rewind`, a hash-chained audit log outside the workspace, loop and denial limits | recovery, not prevention |
+
+### Read-only mounts for files the host runs
+
+While guardrails are on, `DockerBackend` mounts these paths read-only on top of the writable workspace (`atrox.sandbox.protected`):
+
+| Group | Paths |
+|---|---|
+| git | `.git/hooks`, `.git/config`, `.husky`, `.pre-commit-config.yaml` |
+| CI | `.github/workflows`, `.github/actions` |
+| editors, dev containers, direnv | `.vscode`, `.idea`, `.devcontainer`, `.devcontainer.json`, `.envrc` |
+| agent and MCP configuration | `.atrox`, `.mcp.json`, `.claude`, `.cursor` |
+| the agent's memory (written by ATROX on the host) | `.agent/MEMORY.md`, `.agent/notes`, `.agent/inbox`, `.agent/log`, `.agent/progress.md` |
+
+The directories that hold protected paths (`.git`, `.github`, `.agent`) are mounted onto themselves, writable, so they cannot be renamed or replaced (`mv .git .old`, `mv -T copy .git` fail with "Device or resource busy"): renaming a parent would otherwise carry the read-only mounts away with it. A `.git` that is a *file* (a worktree or submodule checkout) is mounted read-only itself. The memory directories (`.agent/notes`, `.agent/inbox`, `.agent/log`) are created on the host before the scan, so they are protected in a fresh project too. The rest of `.git` (objects, refs, the index) and of `.agent` (background jobs, the skill cache) stays writable, so `git commit` and jobs work; see limit 5 for what that leaves open. The policy engine's list of host-executed files (`atrox.safety.paths`) is longer (nested repositories, more CI systems); the mounts are a fixed subset of it.
+
+How it behaves:
+
+- **Approved writes.** When a person approves a write to one of these files, the file tools call the backend's `put_file`, which writes it *from the host*, refusing to pass through a link at any level, and rewrites a single-file mount (such as `.git/config`) in place. Commands in the container cannot write them: `git config`, `git remote add` or an editor's save fail with "Read-only file system" or "Device or resource busy". That is the intent; a change the user wants is made through an approved file write or on the host.
+- **Paths that do not exist yet** are not mounted: a mount needs an existing source, and ATROX does not create empty placeholders in your project (an empty `.git/config` would turn a directory into a broken repository, an empty `.envrc` would trigger direnv's prompt). Something created later, a new `.envrc` or a fresh `.vscode/`, is writable in the container until the container is recreated. The policy engine still asks before the file tools write it, but a shell command can.
+- **Recreation.** The container carries a digest of its configuration (`atrox.config` label), including the guardrails mode and the set of protected paths found. When that changes, the container is stopped, the workspace is scanned again with nothing running in it, and the container is recreated. Background jobs and `/tmp` are lost then. A session started after a protected path appeared therefore gets it mounted.
+- **Links are never mounted.** A protected path that is, or lies below, a symbolic link, junction or other reparse point on the host is skipped, because Docker would mount whatever the link points at (`.vscode -> ~/.ssh` would put your SSH keys into the container).
+- **Guardrails off**: no read-only mounts; the files are writable like the rest of the workspace.
+- **Host backend**: no container, no mounts.
+
+Known limits:
+
+1. **Case-insensitive host file systems** (Windows and macOS by default). Inside the container `.VSCODE`, `.Git/hooks` or a short name such as `VSCODE~1` is a different path from `.vscode`, not covered by the mount, but it reaches the same directory on the host. On these hosts the mounts stop accidents and naive attempts, not a model searching for a way around them. Verified on Docker Desktop for Windows (the test suite reports it as an expected failure). Linux hosts are not affected. The policy engine's own checks are not fooled: `atrox.safety.paths` compares names the way a case-insensitive file system does (case, trailing dots and spaces, NTFS stream suffixes, short names such as `GIT~1`), so a file tool's write or a shell command that names `.VSCODE/tasks.json` still asks. What gets past both is a write whose path the classifier cannot see (a script, `python -c`). A post-step integrity check of the host-executed paths (as for the memory and instruction files) is planned to close this.
+2. **Only the top level.** A nested repository's `.git/hooks`, or a `.vscode` in a subdirectory, is writable.
+3. **Single-file mounts on Linux pin the file.** A bind mount of one file follows its inode. When the host replaces such a file by rename (`git config` on the host, an editor's safe save), a container on native Linux keeps seeing the old content until it is recreated. Docker Desktop (Windows, macOS) shares files by path and sees the new content. Directory mounts are not affected. ATROX's own writers avoid this: the memory store rewrites `.agent/MEMORY.md` and `.agent/progress.md` in place under their locks (`core.fsutil.write_in_place_text`: a temporary copy is flushed first, then the existing file is overwritten and truncated), and the backend's host-side `put_file` does the same for single-file mounts.
+4. **Links planted by the agent.** On Linux, a symbolic link the agent creates in the workspace is a real link on the host and may point anywhere (`ln -s ~/.ssh x` is only a string inside the container, but host programs follow it). ATROX's host-side writers do not follow links: the backend's write path for protected files walks with `O_NOFOLLOW`, and the in-place rewrite of the memory files opens with `O_NOFOLLOW` and checks with `fstat` that it still has the same regular file (else it renames, which replaces the link). Other host programs (your editor, scripts) may follow them. On Docker Desktop for Windows, links created in the container currently arrive as WSL-style (LX) reparse points, which Windows programs do not follow and ATROX's checks refuse; that relies on how drvfs creates links, which can change with Developer Mode or WSL settings.
+5. **`.git` is only partly protected.** Git follows indirection files that a mount cannot stop, because they do not exist in advance: `.git/commondir` (and a `.git/gitdir`) redirect git to another directory, whose `config` and `hooks` then apply; `.git/modules/*/config` and `.git/modules/*/hooks` serve submodules; and an `include` / `includeIf` in a config file can pull in a file elsewhere in the workspace. Any of these lets a shell command change what host git runs. The policy engine asks for the commands it recognises (`git config`, writes under `.git/`), but a script gets past it. A post-step integrity check on the host (issue #65) is the fix: it covers these files the way it covers the memory and instruction files. Until then, treat `git` on the host in a workspace the agent has written to with the same care as running a script from it. The test suite records this as an expected failure.
+
+## Sandbox verification
+
+`tests/sandbox/test_docker_hardening.py` checks every promise above from inside a real container, as the agent would see it, and `tests/sandbox/test_docker_integration.py` covers the backend's behaviour (timeouts, jobs, recovery from fork bombs and memory exhaustion). Both are opt-in: `uv run pytest --run-docker`.
+
+| Promise | Test |
+|---|---|
+| non-root exec user, all capability sets 0, `NoNewPrivs`, no sudo, no setuid/setgid file | `test_commands_run_as_an_unprivileged_user` |
+| PID 1 not killable by the exec user (`kill -9 1`, `kill -9 -1`, `pkill -u atrox`) | `test_pid_1_belongs_to_another_user_and_survives_the_agent` |
+| read-only root, `/proc/sys` and `sysrq-trigger` not writable | `test_root_filesystem_is_read_only` |
+| no Docker socket, no Docker CLI, no mounts beyond the expected set | `test_no_docker_socket_and_no_unexpected_mounts` |
+| seccomp filter active; namespaces and mounts refused | `test_seccomp_filter_is_active` |
+| AppArmor `docker-default` in enforce mode (skipped where the host has no AppArmor, such as Docker Desktop) | `test_apparmor_profile_is_applied_where_the_host_has_apparmor` |
+| pids, memory (no swap) and CPU limits set and enforced | `test_pids_memory_and_cpu_limits_are_enforced` |
+| host-executed and memory paths read-only with guardrails on; nothing reaches the host | `test_host_executed_and_memory_paths_are_read_only` |
+| approved writes go through the host and are visible in the container | `test_approved_writes_to_protected_paths_go_through_the_host` |
+| memory writes on the host reach the single-file mounts (same inode) | `test_memory_writes_on_the_host_reach_the_single_file_mounts` |
+| guardrails off: writable; switching recreates; planted links not mounted | `test_guardrails_off_leaves_them_writable_and_switching_recreates` |
+| known limit 1 (case-insensitive hosts) | `test_a_different_spelling_on_a_case_insensitive_host` (expected failure there) |
+| file transfers do not follow links out of the workspace | `test_file_transfers_do_not_follow_links_out_of_the_workspace` |
+| no GPU without the override; GPU with it | `test_no_gpu_without_the_override`, `test_gpu_is_visible_only_with_the_gpu_override` |
+| egress: allowlist works; other names, RFC 1918, CGNAT, loopback, link-local, `169.254.169.254` (also in decimal, hex, octal and IPv4-mapped IPv6 form), metadata names, IPv6 ULA and link-local, other ports refused | `test_egress_allows_the_allowlist`, `test_egress_refuses_other_names_lan_link_local_and_metadata` |
+| egress: allowed names that resolve to forbidden addresses refused (rebinding) | same test (`localhost`, `host.docker.internal`, `*.nip.io` on the test allowlist) |
+| egress: no bypass by unsetting proxy variables, `--noproxy`, direct IPs, raw TCP, the bridge gateway, the Docker host | `test_egress_cannot_be_bypassed` |
+| egress: no DNS answers from any resolver, no global IPv6 address or route | `test_egress_has_no_dns_or_ipv6_route_out` |
+| egress: every request logged | `test_egress_logs_every_request` |
+| parents of protected paths cannot be renamed away (`mv .git`, `mv .github`, `mv .agent`, `mv -T copy .git`) | `test_host_executed_and_memory_paths_are_read_only` |
+| a `.git` file (worktree) is read-only; missing memory directories are created and protected | `test_a_git_file_and_missing_memory_dirs_are_protected` |
+| the in-place memory rewrite never follows a link the agent planted | `test_in_place_memory_writes_never_follow_a_planted_link` |
+| known limit 5 (`.git/commondir`) | `test_git_indirection_files_are_not_covered_by_mounts` (expected failure) |
+| fork bomb and memory exhaustion recovered from; forged docker errors stay command output | `test_fork_bomb_is_recovered_from`, `test_container_wedged_by_memory_is_restarted`, `test_forged_docker_errors_are_ordinary_command_results` |
+
+## Stronger isolation: gVisor or a VM
+
+A container shares the host kernel. [gVisor](https://gvisor.dev) runs the container on a user-space kernel (`runsc`) and removes most of the host kernel from what the agent can reach. ATROX does not ship it as a mode, because it is not available on Docker Desktop for Windows or macOS without modifying Docker Desktop's VM, and it has not been verified with this image. On a Linux host with `runsc` installed and registered with Docker, you can opt in by hand with an extra compose file next to the shipped ones:
+
+```yaml
+# compose.gvisor.yaml (not shipped; use at your own risk)
+services:
+  sandbox:
+    runtime: runsc
+```
+
+and `docker compose -p <name> -f compose.yaml -f compose.gvisor.yaml up -d`. The hardening of `compose.yaml` stays in effect. GPU access under gVisor needs its own setup (`nvproxy`).
+
+Running Docker inside a dedicated VM (or using Docker Desktop, which already does) also keeps a kernel escape away from your desktop session, though not from the VM's other containers.
+
+## Other limits worth knowing
+
+- **Open network by default** (`docs/DESIGN.md` section 13). The container can reach the internet and your LAN unless you choose allowlist mode. Use allowlist mode when the agent reads untrusted content.
+- **Allowlisted domains can receive data.** Package registries accept uploads with the uploader's own account. GitHub is not on the default allowlist for that reason (pushes, gists, issues); add it back in `sandbox/egress/allowlist.txt` if your work needs it. Allowed names served by a shared CDN (PyPI and npm sit behind Fastly and Cloudflare) can also be used for domain fronting: the proxy checks the name in the request, not which customer of the CDN finally answers.
+- **Timeout clean-up can be evaded.** A process that both leaves its process group and clears its environment (`env -i setsid ...`) outlives the command's timeout. It stays inside the container and its limits and ends when the container stops.
+- **The workspace is shared.** Anything the user keeps in the workspace (a `.env` with real keys, a database dump) is readable by the agent and, with an open network, can leave the machine.
+- **Approvals are only as good as the reading.** The policy engine shows the exact payload; a person who approves without reading approves whatever it says.

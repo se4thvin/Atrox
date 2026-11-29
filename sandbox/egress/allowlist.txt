@@ -10,6 +10,9 @@
 .npmjs.org
 .nodejs.org
 
-# Source hosting
-.github.com
-.githubusercontent.com
+# Source hosting: off by default. GitHub accepts writes (pushes, gists, issues,
+# comments), so allowing it gives a hijacked agent a place to send data to. Remove
+# the `#` in front of both lines if your work needs it (git over HTTPS, packages
+# installed from GitHub URLs).
+#.github.com
+#.githubusercontent.com
