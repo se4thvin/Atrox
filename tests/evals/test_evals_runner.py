@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import tarfile
+import threading
 from collections.abc import Callable
 from pathlib import Path
 
@@ -28,6 +29,7 @@ from atrox.evals import (
     load_task,
     load_tasks,
 )
+from atrox.evals import runner as runner_module
 from atrox.evals.runner import RUN_REPORT_FILE
 from atrox.providers.fake import Delay, Fail, RawToolCall, ScriptStep, response
 from atrox.sandbox import ExecResult
@@ -474,6 +476,73 @@ async def test_failing_callback_is_raised_as_itself_not_as_a_group(tmp_path: Pat
     assert type(caught.value) is OSError  # not wrapped in an exception group
     assert seen == ["demo/t1"]
     assert leftovers(tmp_path) == []
+
+
+async def test_cancelling_a_run_while_its_workspace_is_made_leaves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Issue #67: the workspace is made in a worker thread. Cancelling the run there
+    # (a sibling run's callback failed) used to return at once while the thread
+    # went on and created the directory, which nobody removed.
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    prepare = EvalRunner._prepare
+
+    def slow_prepare(runner: EvalRunner, task: EvalTask) -> Path:
+        entered.set()
+        release.wait(10)
+        try:
+            return prepare(runner, task)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(EvalRunner, "_prepare", slow_prepare)
+    task = load_task(write_task(tmp_path / "tasks", "demo/t1"))
+    run = asyncio.create_task(runner_for(tmp_path, ScriptedEnvironment()).run_one(task))
+    assert await asyncio.to_thread(entered.wait, 10)
+    run.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    assert await asyncio.to_thread(finished.wait, 10)
+    assert leftovers(tmp_path) == []
+
+
+async def test_a_second_cancellation_stops_waiting_and_reports_the_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The first Ctrl+C waits for the workspace removal; a second one must not.
+    entered, release = threading.Event(), threading.Event()
+    remove = runner_module._remove_tree
+
+    def stuck_remove(path: Path) -> bool:
+        entered.set()
+        release.wait(10)
+        return remove(path)
+
+    monkeypatch.setattr(runner_module, "_remove_tree", stuck_remove)
+    left: list[Path] = []
+    runner = EvalRunner(
+        make_config(tmp_path),
+        ScriptedEnvironment(*finishing_scripts()),
+        work_dir=tmp_path / "work",
+        on_leftover=left.append,
+    )
+    task = load_task(write_task(tmp_path / "tasks", "demo/t1"))
+    run = asyncio.create_task(runner.run_one(task))
+    try:
+        assert await asyncio.to_thread(entered.wait, 10)
+        run.cancel()
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert not run.done()  # the first cancellation waits for the thread
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(run), 5)
+        assert left == leftovers(tmp_path)
+        assert len(left) == 1
+    finally:
+        release.set()
 
 
 async def test_evaluation_stops_after_consecutive_infra_errors(tmp_path: Path) -> None:

@@ -4,6 +4,7 @@ Each test starts a session over ``ScriptedProvider`` and the in-memory sandbox a
 runs the app headless; nothing needs a model, Docker or a network.
 """
 
+import asyncio
 import io
 from pathlib import Path
 
@@ -13,7 +14,7 @@ from textual.widgets import Markdown
 from tui_fixtures import call, running
 
 from atrox.providers import TextDelta
-from atrox.providers.fake import Delay, response
+from atrox.providers.fake import Delay, Hold, response
 from atrox.sandbox import ExecResult
 from atrox.sandbox.fake import FakeCall
 from atrox.tui.blocks import AssistantBlock, Notice, ReasoningBlock, ToolCard, ToolStatus, UserBlock
@@ -183,13 +184,17 @@ async def test_esc_during_an_approval_interrupts_the_turn(tmp_path: Path) -> Non
 
 
 async def test_enter_while_running_steers_the_agent(tmp_path: Path) -> None:
+    # The first response is held open until the steer is in: a timed delay is a
+    # window that a slow runner can miss (issue #67).
+    release = asyncio.Event()
     async with running(
-        tmp_path, (TextDelta("working"), Delay(2.0)), response("Steered: using tabs.")
+        tmp_path, (TextDelta("working"), Hold(release)), response("Steered: using tabs.")
     ) as ui:
         await ui.send("format the file")
         await ui.wait_for(lambda: ui.app.busy)
         await ui.send("use tabs")
         await ui.wait_for(lambda: "steer" in ui.screen_text())
+        release.set()
         await ui.settle()
         tags = [(block.text, block.tag) for block in ui.app.query(UserBlock)]
         assert tags == [("format the file", None), ("use tabs", "steered")]
@@ -198,13 +203,17 @@ async def test_enter_while_running_steers_the_agent(tmp_path: Path) -> None:
 
 
 async def test_tab_while_running_queues_for_the_next_turn(tmp_path: Path) -> None:
-    async with running(tmp_path, (TextDelta("first"), Delay(2.0)), response("second answer")) as ui:
+    release = asyncio.Event()
+    async with running(
+        tmp_path, (TextDelta("first"), Hold(release)), response("second answer")
+    ) as ui:
         await ui.send("first task")
         await ui.wait_for(lambda: ui.app.busy)
         await ui.type("second task")
         await ui.pilot.press("tab")
         await ui.wait_for(lambda: "queued 1" in ui.screen_text())
         assert ui.app.statusbar.queued == 1
+        release.set()
         await ui.settle()
         tags = [(block.text, block.tag) for block in ui.app.query(UserBlock)]
         assert tags == [("first task", None), ("second task", "queued")]
@@ -328,10 +337,13 @@ async def test_finished_answers_are_frozen_into_one_widget(tmp_path: Path) -> No
 
 
 async def test_clear_while_streaming_keeps_drawing(tmp_path: Path) -> None:
-    script = (TextDelta("one "), Delay(0.3), TextDelta("two"))
+    release = asyncio.Event()
+    script = (TextDelta("one "), Hold(release), TextDelta("two"))
     async with running(tmp_path, script) as ui:
         await ui.send("talk")
         await ui.wait_for(lambda: bool(list(ui.app.query(AssistantBlock))))
         await ui.send("/clear")
+        await ui.pilot.pause()
+        release.set()
         await ui.settle()
         assert ui.app.render_errors == []

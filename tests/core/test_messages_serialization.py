@@ -1,8 +1,11 @@
+import gc
 import json
 import math
 import random
+import sys
 from enum import Enum, IntEnum
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 import pytest
@@ -28,6 +31,7 @@ from atrox.core import (
     load_message,
     load_messages,
 )
+from atrox.core.serialization import MAX_JSON_DEPTH, nested_deeper_than
 
 CALL_ID = ToolCallId("call_1")
 
@@ -219,6 +223,101 @@ def test_cycles_are_rejected() -> None:
     loop["self"] = loop
     with pytest.raises(SerializationError, match="cycle"):
         canonical_json(loop)
+
+
+def _nested(levels: int) -> dict[str, Any]:
+    value: dict[str, Any] = {"type": "string"}
+    for _ in range(levels):
+        value = {"type": "object", "properties": {"x": value}}
+    return value  # 2 * levels + 1 objects deep
+
+
+def _stack_depth() -> int:
+    frame: FrameType | None = sys._getframe()
+    depth = 0
+    while frame is not None:
+        frame, depth = frame.f_back, depth + 1
+    return depth
+
+
+def test_nesting_is_bounded_by_a_check_not_by_the_recursion_limit() -> None:
+    # The walk must stop at MAX_JSON_DEPTH with stack to spare, so give it only a
+    # little more than that: reaching the interpreter's limit would raise
+    # RecursionError here instead of SerializationError.
+    saved = sys.getrecursionlimit()
+    sys.setrecursionlimit(_stack_depth() + MAX_JSON_DEPTH + 60)
+    try:
+        assert json.loads(canonical_json(_nested((MAX_JSON_DEPTH - 1) // 2)))
+        with pytest.raises(SerializationError, match=f"deeper than {MAX_JSON_DEPTH}") as caught:
+            canonical_json(_nested(5_000))
+        with pytest.raises(SerializationError, match="deeper than"):
+            canonical_json([[[[{"x": _nested(MAX_JSON_DEPTH)}]]]])
+    finally:
+        sys.setrecursionlimit(saved)
+    assert caught.value.__cause__ is None
+
+
+def test_nested_deeper_than_walks_without_recursion() -> None:
+    assert not nested_deeper_than("x", 0)
+    assert not nested_deeper_than({"a": [1]}, 2)
+    assert nested_deeper_than({"a": [1]}, 1)
+    assert nested_deeper_than([[], [[[]]]], 3)
+    saved = sys.getrecursionlimit()
+    sys.setrecursionlimit(_stack_depth() + 30)
+    try:
+        assert nested_deeper_than(_nested(50_000), 64)
+        assert not nested_deeper_than(_nested(31), 64)
+    finally:
+        sys.setrecursionlimit(saved)
+    loop: dict[str, Any] = {}
+    loop["self"] = loop
+    assert nested_deeper_than(loop, 1_000)
+
+
+class _Finalized:
+    """Cyclic garbage whose finalizer needs a few frames, like a transport's close."""
+
+    def __init__(self, depths: list[int]) -> None:
+        self.cycle = self
+        self.depths = depths
+
+    def __del__(self) -> None:
+        def nest(n: int) -> int:
+            return nest(n - 1) if n else 0
+
+        nest(20)
+        self.depths.append(_stack_depth())
+
+
+def test_finalizers_have_stack_left_while_a_hostile_value_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Issue #67: rejecting a 5000-level MCP schema used to recurse until
+    # RecursionError. A garbage collection that happened to start at that depth
+    # (when depends on what ran before) ran finalizers with no stack left; they
+    # failed as "unraisable" exceptions and their clean-up was lost. Sweep the
+    # collection point across the whole walk.
+    unraisable: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda u: unraisable.append(repr(u.exc_value)))
+    depths: list[int] = []
+    hostile = _nested(5_000)
+    saved = gc.get_threshold()
+    try:
+        for threshold in range(1, 4_000, 4):
+            gc.collect(0)
+            gc.disable()
+            for _ in range(3):
+                _Finalized(depths)
+            gc.set_threshold(threshold)
+            gc.enable()
+            with pytest.raises(SerializationError):
+                canonical_json(hostile)
+    finally:
+        gc.set_threshold(*saved)
+        gc.enable()
+        gc.collect()
+    assert unraisable == []
+    assert depths  # the finalizers did run during the walks
 
 
 def test_output_is_valid_json_that_round_trips() -> None:

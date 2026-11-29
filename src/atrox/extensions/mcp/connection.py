@@ -55,6 +55,7 @@ from atrox.extensions.mcp.model import (
     RemoteTool,
     ResourceContent,
     ServerIdentity,
+    screen_tool,
 )
 from atrox.extensions.mcp.userinput import UserInputHandler, UserInputRequest, UserInputResponse
 
@@ -702,11 +703,9 @@ class McpConnection:
         return None
 
     def _set_tools(self, tools: tuple[RemoteTool, ...]) -> None:
-        try:
-            changed = tools != self._tools
-        except RecursionError:
-            changed = True  # a definition nested too deeply to compare; the manager drops it
-        if changed:
+        # Over-deep definitions become stubs here, once, so comparing lists stays shallow.
+        tools = tuple(screen_tool(tool) for tool in tools)
+        if tools != self._tools:
             self._tools = tools
             self._tools_revision += 1
 
