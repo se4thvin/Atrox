@@ -4,7 +4,8 @@ Kept apart from :mod:`atrox.cli.args` like :mod:`atrox.cli.opsargs`; it imports
 nothing from ATROX's lower layers. The grammar::
 
     atrox goal new [--objective TEXT] [--title TEXT] [--criterion TEXT ...]
-                   [--verify PATH | --no-verify] [--notes TEXT]
+                   [--verify PATH | --no-verify] [--verify-network] [--pin PATH ...]
+                   [--notes TEXT]
                    [--wall-clock DUR] [--tokens N] [--max-sessions N]
                    [--session-steps N] [--no-progress N] [--verify-timeout DUR]
                    [--start]
@@ -59,6 +60,8 @@ class GoalOptions:
         criteria: ``new --criterion`` (repeatable).
         verify: ``new --verify``: the script to copy in as ``verify.sh``.
         no_verify: ``new --no-verify``: a goal a person confirms.
+        verify_network: ``new --verify-network``: the verifier may use the network.
+        pins: ``new --pin``: workspace files whose hashes ``verify.sh`` checks.
         notes: ``new --notes``.
         wall_clock: ``new --wall-clock``.
         tokens: ``new --tokens``.
@@ -78,6 +81,8 @@ class GoalOptions:
     criteria: tuple[str, ...] = ()
     verify: Path | None = None
     no_verify: bool = False
+    verify_network: bool = False
+    pins: tuple[str, ...] = ()
     notes: str | None = None
     wall_clock: str | None = None
     tokens: str | None = None
@@ -148,6 +153,20 @@ def add_goal_commands(commands: Any, add_config_options: AddOptions) -> None:
         "--no-verify",
         action="store_true",
         help="no verifier: you confirm completion yourself (`atrox goal confirm`)",
+    )
+    new.add_argument(
+        "--pin",
+        dest="pins",
+        metavar="PATH",
+        action="append",
+        default=[],
+        help="a workspace file the agent must not change (its hash is checked first by "
+        "verify.sh; repeat for several, e.g. the tests)",
+    )
+    new.add_argument(
+        "--verify-network",
+        action="store_true",
+        help="give the verifier's container a network (it has none by default)",
     )
     new.add_argument("--notes", metavar="TEXT", help="free text for the agent")
     budgets = new.add_argument_group("budgets (over all sessions together)")
@@ -231,6 +250,8 @@ def goal_options(values: Mapping[str, Any]) -> GoalOptions | None:
         criteria=tuple(values.get("criteria") or ()),
         verify=values.get("verify"),
         no_verify=bool(values.get("no_verify")),
+        verify_network=bool(values.get("verify_network")),
+        pins=tuple(values.get("pins") or ()),
         notes=values.get("notes"),
         wall_clock=values.get("wall_clock"),
         tokens=values.get("tokens"),

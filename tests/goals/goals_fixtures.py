@@ -16,7 +16,13 @@ from atrox.goals import (
     GoalSupervisor,
     SupervisorSettings,
 )
-from atrox.goals.testing import FakeVerifier, RecordingAudit, ScriptedSession, ScriptedWorkRunner
+from atrox.goals.testing import (
+    FakeVerifier,
+    RecordingAudit,
+    ScriptedHealth,
+    ScriptedSession,
+    ScriptedWorkRunner,
+)
 
 T = TypeVar("T")
 
@@ -56,13 +62,15 @@ class Rig:
         self,
         runner: ScriptedWorkRunner,
         verifier: FakeVerifier | None = None,
+        health: ScriptedHealth | None = None,
         **settings: Any,
     ) -> GoalSupervisor:
         return GoalSupervisor(
             self.goal_id,
             store=self.store,
             runner=runner,
-            sandbox=verifier if verifier is not None else FakeVerifier(),
+            verifier=verifier if verifier is not None else FakeVerifier(),
+            health=health,
             clock=self.clock,
             audit=self.audit,
             probe=runner,

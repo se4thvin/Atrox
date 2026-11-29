@@ -346,17 +346,29 @@ class GoalStore:
         document = {"request": request, "reason": reason}
         atomic_write_bytes(self.home(goal_id) / _CONTROL, canonical_json(document).encode("utf-8"))
 
+    def clear_request(self, goal_id: GoalId) -> None:
+        """Drop a waiting request (a stale one, left for a supervisor that has gone)."""
+        with contextlib.suppress(FileNotFoundError):
+            (self.home(goal_id) / _CONTROL).unlink()
+
     def take_request(self, goal_id: GoalId) -> tuple[str, str] | None:
-        """Remove and return the waiting request, if there is a valid one."""
+        """Remove and return the waiting request, if there is a valid one.
+
+        The file is moved aside before it is read, so a request written meanwhile
+        is a new file and is not lost.
+        """
         path = self.home(goal_id) / _CONTROL
+        taken = path.with_name(_CONTROL + ".taken")
         try:
-            data = json.loads(path.read_bytes())
+            os.replace(path, taken)
         except FileNotFoundError:
             return None
+        try:
+            data = json.loads(taken.read_bytes())
         except (OSError, ValueError):
             data = None
         with contextlib.suppress(FileNotFoundError):
-            path.unlink()
+            taken.unlink()
         if not isinstance(data, dict) or data.get("request") not in _CONTROL_REQUESTS:
             return None
         return str(data["request"]), str(data.get("reason") or "")

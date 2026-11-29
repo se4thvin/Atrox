@@ -40,10 +40,14 @@ def verifier_shell(files: Callable[[], dict[str, bytes]]) -> Callable[[FakeCall]
 
     def shell(call: FakeCall) -> ExecResult:
         command = call.cmd if isinstance(call.cmd, str) else " ".join(call.cmd)
-        if command.startswith("mkdir -m 700 /tmp/atrox-goal-"):
+        if command.startswith("mkdir -m 700 /tmp/atrox-goal-") and call.stdin is not None:
             assert call.stdin == SCRIPT  # the pristine copy is what gets installed
             return ExecResult(exit_code=0)
-        if command.startswith("bash /tmp/atrox-goal-"):
+        if "/bin/bash /tmp/atrox-goal-" in command:
+            # A clean environment, and bash by absolute path.
+            assert "exec /usr/bin/env -i " in command
+            assert "'PYTHONNOUSERSITE=1'" in command
+            assert ".local" not in command
             ok = b"return a + b" in files().get("/workspace/calc.py", b"")
             return ExecResult(exit_code=0 if ok else 1, stdout=b"" if ok else b"add is wrong\n")
         return ExecResult(exit_code=0)

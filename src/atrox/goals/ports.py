@@ -7,7 +7,11 @@ It receives them through these protocols:
 * :class:`WorkRunner` runs one work session (``atrox.app.goalctl`` builds a full
   session through ``build_session``, with the goal tools, the per-session caps, the
   inherited taint and the same guardrails as an interactive session);
-* :class:`SandboxOpener` gives the workspace's sandbox, for ``verify.sh``;
+* :class:`VerifierHost` runs the pristine ``verify.sh`` in isolation (``atrox.app``
+  uses a fresh container per run; :class:`~atrox.goals.verify.BackendVerifier` runs it
+  in a given sandbox, for the host backend and for tests);
+* :class:`HealthCheck` says whether the model server and the sandbox are back
+  after an outage;
 * :class:`GoalAudit` writes audit records (the hash-chained log of ``atrox.safety``);
 * :class:`ProgressProbe` fingerprints the workspace, to tell sessions that changed
   something from those that did not.
@@ -19,17 +23,22 @@ import asyncio
 from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Final, Protocol
 
 from atrox.core import GoalId
+from atrox.goals.record import VerifierRun
 from atrox.goals.tools import GoalReport
 from atrox.sandbox import ExecBackend
 
 __all__ = [
     "GoalAudit",
+    "HealthCheck",
     "ProgressProbe",
     "SandboxOpener",
     "SessionControls",
+    "VerifierHost",
+    "VerifyRequest",
     "WorkOutcome",
     "WorkRequest",
     "WorkRunner",
@@ -75,6 +84,9 @@ class WorkOutcome:
         tokens: Tokens used (prompt plus output).
         taint: The session's taint at the end (``TaintSource.to_json``), if any.
         error: What went wrong, when the session could not run or raised.
+        infrastructure: Whether it failed because the model server or the sandbox
+            was not there (an outage: no session is used up, nothing counts as a
+            lack of progress, the supervisor waits for it to come back).
     """
 
     session_id: str
@@ -84,6 +96,7 @@ class WorkOutcome:
     tokens: int = 0
     taint: Mapping[str, Any] | None = None
     error: str | None = None
+    infrastructure: bool = False
 
     @property
     def completed(self) -> bool:
@@ -99,14 +112,23 @@ class SessionControls:
     come before the turn runs; the runner keeps trying until the turn has ended).
     """
 
-    def __init__(self, *, on_started: Callable[[str], None] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        on_started: Callable[[str], None] | None = None,
+        on_usage: Callable[[int], None] | None = None,
+    ) -> None:
         """Create the controls.
 
         Args:
             on_started: Told the session id when the runner binds (the supervisor
                 records it, so a crash report can name the session).
+            on_usage: Told the tokens of every model response as it completes (the
+                supervisor adds them to the goal and persists the total at once).
         """
         self._on_started: Final[Callable[[str], None] | None] = on_started
+        self._on_usage: Final[Callable[[int], None] | None] = on_usage
+        self._charged = 0
         self._pending: str | None = None
         self._asked: Final[asyncio.Event] = asyncio.Event()
 
@@ -119,6 +141,19 @@ class SessionControls:
         """The runner's session has started with ``session_id``."""
         if self._on_started is not None:
             self._on_started(session_id)
+
+    @property
+    def charged(self) -> int:
+        """Tokens reported through :meth:`charge` so far."""
+        return self._charged
+
+    def charge(self, tokens: int) -> None:
+        """Report the tokens of one model response (turn, subagent, compaction, handoff)."""
+        if tokens <= 0:
+            return
+        self._charged += tokens
+        if self._on_usage is not None:
+            self._on_usage(tokens)
 
     def interrupt(self, reason: str) -> None:
         """Ask for the session's turn to stop cleanly (it ends as ``interrupted``)."""
@@ -155,6 +190,52 @@ class SandboxOpener(Protocol):
 
         Raises:
             SandboxError: (on entering) If the sandbox cannot be started.
+        """
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class VerifyRequest:
+    """One run of a goal's pristine verifier.
+
+    Attributes:
+        goal_id: The goal.
+        script: The approved ``verify.sh``.
+        sha256: Its hash.
+        timeout_s: How long it may run.
+        network: Whether it may use the network (off unless the goal says so).
+        scratch: A host directory of the goal's own (under the ATROX home) where
+            the script may be put for mounting.
+    """
+
+    goal_id: GoalId
+    script: bytes
+    sha256: str
+    timeout_s: float
+    network: bool
+    scratch: Path
+
+
+class VerifierHost(Protocol):
+    """Runs a goal's verifier where nothing of the agent's can interfere."""
+
+    async def verify(self, request: VerifyRequest) -> VerifierRun:
+        """Run ``request.script`` against the workspace and return the verdict.
+
+        A failure of the infrastructure comes back as a result with ``error`` set
+        (``VerifierResult.infrastructure_error``), never as an exception.
+        """
+        ...
+
+
+class HealthCheck(Protocol):
+    """Says whether what work sessions need (model server, sandbox) is there."""
+
+    async def check(self, *, model: bool = True) -> str | None:
+        """Return ``None`` when everything answers, else what does not (one line).
+
+        Args:
+            model: Whether the model server is needed too (not for the verifier).
         """
         ...
 

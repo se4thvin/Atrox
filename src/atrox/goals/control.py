@@ -24,7 +24,7 @@ from atrox.events import format_ts
 from atrox.goals.errors import GoalBusyError, GoalError, GoalFileError, GoalNotFoundError
 from atrox.goals.keeper import GoalKeeper, parse_ts
 from atrox.goals.ports import GoalAudit
-from atrox.goals.record import GoalRecord
+from atrox.goals.record import GoalRecord, SessionEntry
 from atrox.goals.spec import GoalSpec, definition_digest, format_duration
 from atrox.goals.states import ENDED_STATES, GoalState
 from atrox.goals.store import GoalStore
@@ -132,6 +132,11 @@ class GoalControl:
             if digest == record.approved_digest:
                 return keeper.record, False
             old = keeper.record.approved_digest
+            record = keeper.record
+            added = spec.budgets.wall_clock_s - keeper.spec.budgets.wall_clock_s
+            if added and record.deadline is not None:
+                # The deadline follows a changed wall-clock budget (it may shrink).
+                record.deadline = format_ts(parse_ts(record.deadline) + timedelta(seconds=added))
             self._store.approve(spec.with_status(None), script)
             keeper.spec = spec.with_status(None)
             keeper.record.approved_digest = digest
@@ -179,6 +184,7 @@ class GoalControl:
                     f"the files of {goal_id} changed since they were approved: review them "
                     "with `atrox goal approve`"
                 )
+            self._store.clear_request(goal_id)
             await keeper.move(GoalState.ACTIVE, "started by the user", by_user=True)
             return Outcome(goal_id, keeper.state, False, "started")
 
@@ -192,27 +198,35 @@ class GoalControl:
 
     async def _stop(self, goal_id: GoalId, kind: str, reason: str) -> Outcome:
         record = self._store.load_record(goal_id)
-        if record.state in (GoalState.COMPLETED, GoalState.FAILED, GoalState.CANCELLED):
+        if record.state in ENDED_STATES:
             return Outcome(goal_id, record.state, False, f"already {record.state.value}")
         try:
-            async with self._locked(goal_id) as keeper:
-                target = GoalState.CANCELLED if kind == CANCEL else GoalState.PAUSED
-                if keeper.state is target:
-                    return Outcome(goal_id, target, False, f"already {target.value}")
-                if kind == PAUSE and keeper.state not in _PAUSABLE:
-                    raise GoalError(f"{goal_id} is {keeper.state.value} and cannot be paused")
-                if keeper.state is GoalState.WORKING:
-                    keeper.record.current_session = None
-                await keeper.move(target, reason, by_user=True)
-                return Outcome(goal_id, target, False, target.value)
+            return await self._stop_here(goal_id, kind, reason)
         except GoalBusyError:
             self._store.request(goal_id, kind, reason)
+        if self._store.running(goal_id):
             return Outcome(
-                goal_id,
-                record.state,
-                True,
-                f"asked the running supervisor to {kind} the goal",
+                goal_id, record.state, True, f"asked the running supervisor to {kind} the goal"
             )
+        # The supervisor stopped just now: nobody will read the request; act here.
+        self._store.clear_request(goal_id)
+        return await self._stop_here(goal_id, kind, reason)
+
+    async def _stop_here(self, goal_id: GoalId, kind: str, reason: str) -> Outcome:
+        async with self._locked(goal_id) as keeper:
+            target = GoalState.CANCELLED if kind == CANCEL else GoalState.PAUSED
+            if keeper.state is target or keeper.state in ENDED_STATES:
+                return Outcome(goal_id, keeper.state, False, f"already {keeper.state.value}")
+            if kind == PAUSE and keeper.state not in _PAUSABLE:
+                raise GoalError(f"{goal_id} is {keeper.state.value} and cannot be paused")
+            record = keeper.record
+            if keeper.state is GoalState.WORKING:
+                # The supervisor died mid-session: the session was cut off, as on resume.
+                record.add_session(SessionEntry(record.current_session or "?", "crashed"))
+                record.current_session = None
+                record.no_progress += 1
+            await keeper.move(target, reason, by_user=True)
+            return Outcome(goal_id, target, False, target.value)
 
     async def unhold(self, goal_id: GoalId, note: str | None = None) -> Outcome:
         """``PAUSED``/``BLOCKED -> ACTIVE``, with an optional note for the next session.
@@ -234,6 +248,8 @@ class GoalControl:
                     else ""
                 )
                 raise GoalError(f"{goal_id} has ended ({state.value}){hint}")
+            # The user wants it to run: a request left from before is stale.
+            self._store.clear_request(goal_id)
             if note:
                 keeper.record.user_note = note
             if state in (GoalState.PAUSED, GoalState.BLOCKED):

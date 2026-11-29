@@ -28,7 +28,12 @@ TESTS = (
     "def test_add():\n    assert add(2, 3) == 5\n\n\n"
     "def test_mul():\n    assert mul(2, 3) == 6\n"
 )
-VERIFY = "#!/bin/bash\nset -e\ncd /workspace\npython3 -m pytest -q test_calc.py\n"
+# The verifier runs in a fresh container without the agent's ~/.local, so it uses
+# only what the image has (python3, no pytest); `--pin` keeps the tests as written.
+VERIFY = (
+    "#!/bin/bash\nset -e\ncd /workspace\n"
+    'python3 -c "import test_calc as t; t.test_add(); t.test_mul()"\n'
+)
 
 
 def atrox(tmp_path: Path, workspace: Path, *argv: str) -> tuple[int, str, str]:
@@ -76,9 +81,11 @@ def test_a_goal_completes_when_its_verifier_passes(tmp_path: Path) -> None:
             "The tests in test_calc.py fail. Fix calc.py so that they pass. Do not change "
             "the tests.",
             "--criterion",
-            "python3 -m pytest -q test_calc.py passes",
+            "the functions in test_calc.py pass",
             "--criterion",
             "test_calc.py is unchanged",
+            "--pin",
+            "test_calc.py",
             "--verify",
             str(verify),
             "--max-sessions",

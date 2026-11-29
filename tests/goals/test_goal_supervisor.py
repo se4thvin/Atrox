@@ -10,7 +10,7 @@ from goals_fixtures import SCRIPT, Rig, drive, make_rig, wait_until
 
 from atrox.events import decode, format_ts
 from atrox.goals import GoalBusyError, GoalError, GoalState, WakeRecord, claims_completion
-from atrox.goals.testing import FakeVerifier, ScriptedSession
+from atrox.goals.testing import FakeVerifier, ScriptedHealth, ScriptedSession
 
 WORK = ScriptedSession(tokens=1000, touch=True)
 CLAIM = ScriptedSession(claim="pytest passes now", tokens=500)
@@ -344,12 +344,22 @@ async def test_the_verifier_is_retried_when_the_sandbox_is_down(tmp_path: Path) 
     assert verifier.opened == 2
 
 
-async def test_the_verifier_blocks_the_goal_when_it_never_runs(tmp_path: Path) -> None:
-    rig = await make_rig(tmp_path)
-    verifier = FakeVerifier([0], unavailable=10)
-    final = await drive(rig.clock, rig.supervisor(rig.runner(CLAIM), verifier).run())
-    assert final is GoalState.BLOCKED
-    assert verifier.opened == 3
+async def test_a_sandbox_that_never_comes_back_fails_the_goal_at_its_deadline(
+    tmp_path: Path,
+) -> None:
+    rig = await make_rig(tmp_path, wall_clock_s=3600)
+    verifier = FakeVerifier([0], unavailable=1000)
+    health = ScriptedHealth(["docker is not running"])
+    final = await drive(
+        rig.clock, rig.supervisor(rig.runner(CLAIM), verifier, health).run(), step=60.0
+    )
+    assert final is GoalState.FAILED
+    record = rig.store.load_record(rig.goal_id)
+    assert record.failure == "budget"  # `atrox goal extend` can reopen it
+    assert "verifier could not run" in (record.reason or "")
+    assert record.sessions == 1
+    assert record.no_progress == 0
+    assert health.checks >= 3
 
 
 async def test_a_sleeping_goal_wakes_on_its_timer(tmp_path: Path) -> None:

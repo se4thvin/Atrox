@@ -8,7 +8,7 @@ Example::
     )
     verifier = FakeVerifier(exit_codes=[1, 0])               # fails once, then passes
     supervisor = GoalSupervisor(goal, store=store, runner=runner,
-                                sandbox=verifier, clock=FakeClock(), probe=runner)
+                                verifier=verifier, clock=FakeClock(), probe=runner)
 """
 
 import asyncio
@@ -17,15 +17,17 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Final
 
-from atrox.core import Clock, GoalId, SandboxError
-from atrox.goals.ports import SessionControls, WorkOutcome, WorkRequest
-from atrox.goals.record import WakeRecord
+from atrox.core import Clock, GoalId, SandboxError, SystemClock
+from atrox.goals.ports import SessionControls, VerifyRequest, WorkOutcome, WorkRequest
+from atrox.goals.record import VerifierRun, WakeRecord
+from atrox.goals.verify import BackendVerifier
 from atrox.sandbox import ExecBackend, ExecResult
 from atrox.sandbox.fake import FakeBackend, FakeCall
 
 __all__ = [
     "FakeVerifier",
     "RecordingAudit",
+    "ScriptedHealth",
     "ScriptedSession",
     "ScriptedWorkRunner",
 ]
@@ -47,6 +49,7 @@ class ScriptedSession:
         seconds: How long it runs on the clock (interruptible, like a real turn).
         taint: The taint it ends with.
         error: The error of a session that could not run.
+        infrastructure: Whether that error is an outage (model server, sandbox).
     """
 
     claim: str | None = None
@@ -60,6 +63,7 @@ class ScriptedSession:
     seconds: float = 0.0
     taint: Mapping[str, Any] | None = None
     error: str | None = None
+    infrastructure: bool = False
 
 
 @dataclass(slots=True)
@@ -92,7 +96,12 @@ class ScriptedWorkRunner:
         session_id = f"ses_{self._ids:026d}"
         controls.bind(session_id)
         if script.error is not None:
-            return WorkOutcome(session_id, "error", error=script.error)
+            ended = "provider_unavailable" if script.infrastructure else "error"
+            return WorkOutcome(
+                session_id, ended, error=script.error, infrastructure=script.infrastructure
+            )
+        # The model responses complete (and are charged) as the session goes.
+        controls.charge(script.tokens)
         if script.seconds and self.clock is not None:
             clock = self.clock
 
@@ -104,7 +113,7 @@ class ScriptedWorkRunner:
             await wait_or_stop()
         if controls.pending is not None:
             return WorkOutcome(
-                session_id, "interrupted", tokens=script.tokens // 2, steps=1, taint=script.taint
+                session_id, "interrupted", tokens=script.tokens, steps=1, taint=script.taint
             )
         if script.touch:
             self._changes += 1
@@ -129,7 +138,7 @@ class ScriptedWorkRunner:
 
 
 class FakeVerifier:
-    """A :class:`~atrox.goals.ports.SandboxOpener` over a ``FakeBackend``.
+    """A :class:`~atrox.goals.ports.VerifierHost` (and ``SandboxOpener``) over a ``FakeBackend``.
 
     ``bash /tmp/atrox-goal-*/verify.sh`` answers with the next of ``exit_codes``
     (the last repeats); ``outputs`` likewise. ``unavailable`` makes ``open`` fail
@@ -166,7 +175,7 @@ class FakeVerifier:
         if command.startswith("mkdir ") and call.stdin is not None:
             self.scripts.append(call.stdin)
             return ExecResult(exit_code=0)
-        if command.startswith("bash ") and command.endswith("/verify.sh"):
+        if "/bin/bash /tmp/atrox-goal-" in command and command.endswith("/verify.sh"):
             index = min(self._runs, len(self._codes) - 1)
             output = self._outputs[min(self._runs, len(self._outputs) - 1)]
             self._runs += 1
@@ -182,6 +191,11 @@ class FakeVerifier:
         """Yield the fake backend (or fail, see ``unavailable``)."""
         return self._open()
 
+    async def verify(self, request: VerifyRequest) -> VerifierRun:
+        """Run the request through :class:`~atrox.goals.verify.BackendVerifier`."""
+        clock = self._clock if self._clock is not None else SystemClock()
+        return await BackendVerifier(self, clock).verify(request)
+
     @asynccontextmanager
     async def _open(self) -> AsyncIterator[ExecBackend]:
         self.opened += 1
@@ -192,6 +206,27 @@ class FakeVerifier:
             await self._clock.sleep(self._seconds)
         yield self.backend
         await asyncio.sleep(0)
+
+
+@dataclass(slots=True)
+class ScriptedHealth:
+    """A :class:`~atrox.goals.ports.HealthCheck` that answers from a list.
+
+    Attributes:
+        problems: The answers in order (``None`` = everything is back); the last
+            one repeats.
+        checks: How many times it was asked.
+    """
+
+    problems: Sequence[str | None] = (None,)
+    checks: int = 0
+
+    async def check(self, *, model: bool = True) -> str | None:
+        """Return the next answer."""
+        del model
+        answer = self.problems[min(self.checks, len(self.problems) - 1)]
+        self.checks += 1
+        return answer
 
 
 @dataclass(slots=True)

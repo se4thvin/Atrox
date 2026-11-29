@@ -12,9 +12,12 @@ configuration, the way an interactive session is built:
   trust and sandbox as an interactive session. Nobody is there to approve: what
   needs approval is denied, or approved when ``permissions.unattended`` says so,
   as in headless runs.
-* :class:`BackendOpener` gives the workspace's **sandbox** for ``verify.sh``: the
-  Docker container of the workspace (started if needed), or the host backend when
-  the configuration selects it.
+* :class:`IsolatedVerifier` runs ``verify.sh``: it stops the workspace's sandbox
+  container (every agent process ends) and runs the approved script in a fresh
+  one-off container from the same image, without the agent's ``~/.local``, with a
+  clean environment, no network by default and a timeout.
+* :class:`InfrastructureCheck` asks the model server and Docker whether they are
+  back after an outage.
 * :class:`AuditRecorder` writes the goal's records to the **audit log** under
   ``<home>/audit`` (actor ``user`` for what a person did; ``rule`` with rule id
   ``goal.supervisor`` for the supervisor's own decisions).
@@ -40,6 +43,7 @@ from typing import Any, Final
 
 from atrox.app.parts import Contribution, Extension, SessionParts
 from atrox.app.paths import AppPaths
+from atrox.app.sandboxctl import check_docker, image_exists
 from atrox.app.session import Session, Wiring, build_session
 from atrox.app.standard import standard_extensions
 from atrox.core import (
@@ -47,12 +51,15 @@ from atrox.core import (
     AtroxError,
     Clock,
     GoalId,
-    IdGenerator,
     IgnoredSetting,
     ProjectPermissions,
+    ProviderError,
+    SandboxError,
     SystemClock,
+    atomic_write_bytes,
 )
 from atrox.core.fsutil import FileWitness
+from atrox.events import ModelResponseComplete, SubagentEnded, Subscription
 from atrox.goals import (
     GoalControl,
     GoalReport,
@@ -60,11 +67,15 @@ from atrox.goals import (
     GoalSupervisor,
     SessionControls,
     SupervisorSettings,
+    VerifierRun,
+    VerifyRequest,
     WorkOutcome,
     WorkRequest,
     goal_tools,
 )
 from atrox.goals.store import WitnessFactory
+from atrox.goals.verify import BackendVerifier, from_exec, infrastructure_failure
+from atrox.providers.health import probe_server
 from atrox.safety import (
     Actor,
     AuditLog,
@@ -73,13 +84,15 @@ from atrox.safety import (
     TaintSource,
     workspace_id_for,
 )
-from atrox.sandbox import AsyncioProcessRunner, DockerBackend, ExecBackend, HostBackend
+from atrox.sandbox import AsyncioProcessRunner, ExecBackend, HostBackend, compose_stop
+from atrox.sandbox.isolated import IsolatedRun, run_isolated
 
 __all__ = [
     "GOAL_RULE_ID",
     "AuditRecorder",
-    "BackendOpener",
     "Goals",
+    "InfrastructureCheck",
+    "IsolatedVerifier",
     "SessionRunner",
     "WorkspaceProbe",
     "goal_extension",
@@ -90,12 +103,31 @@ GOAL_RULE_ID: Final[str] = "goal.supervisor"
 """The audit ``rule_id`` of the supervisor's own decisions."""
 
 _SKIPPED_DIRS: Final[frozenset[str]] = frozenset(
-    {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".ruff_cache"}
+    {
+        ".git",
+        "node_modules",
+        "__pycache__",
+        ".venv",
+        "venv",
+        ".mypy_cache",
+        ".ruff_cache",
+        # What test runs and verifiers leave behind is not the agent's progress.
+        ".pytest_cache",
+        ".hypothesis",
+        ".tox",
+        ".nox",
+        "htmlcov",
+        ".cache",
+    }
 )
+_SKIPPED_FILE_PREFIXES: Final[tuple[str, ...]] = (".coverage", "coverage.xml")
+_SKIPPED_FILE_SUFFIXES: Final[tuple[str, ...]] = (".pyc", ".pyo")
 _SKIPPED_AGENT: Final[frozenset[str]] = frozenset({"log", "logs", "goals", "inbox"})
 _SKIPPED_AGENT_FILES: Final[frozenset[str]] = frozenset({"progress.md", "MEMORY.md"})
 _MAX_FILES: Final[int] = 50_000
 _INTERRUPT_RETRY_S: Final[float] = 0.05
+_UNAVAILABLE: Final[str] = "provider_unavailable"
+_FAILED_ENDS: Final[frozenset[str]] = frozenset({"error", _UNAVAILABLE})
 
 
 def goals_root(paths: AppPaths, workspace: Path) -> Path:
@@ -163,12 +195,20 @@ class SessionRunner:
         )
 
     async def run(self, request: WorkRequest, controls: SessionControls) -> WorkOutcome:
-        """Run one work session; failures to start or run become an ``error`` outcome."""
+        """Run one work session; failures to start or run become an ``error`` outcome.
+
+        Every model response of the session (the turn's, the explore helper's as it
+        reports, compaction and the handoff at close) is charged to the goal through
+        ``controls.charge`` as it completes. A model server or sandbox that is not
+        there is reported as ``infrastructure`` (an outage, not the agent's fault).
+        """
         session = self._session(request)
         session_id = ""
+        meter: asyncio.Future[None] | None = None
         try:
             await session.start()
             session_id = session.session_id
+            meter = asyncio.ensure_future(_meter(session.subscribe(name="goal usage"), controls))
             controls.bind(session_id)
             turn = asyncio.ensure_future(session.run(request.prompt))
             stopper = asyncio.ensure_future(self._stop_when_asked(session, controls, turn))
@@ -190,7 +230,15 @@ class SessionRunner:
                 steps=result.steps,
                 tokens=result.input_tokens + result.output_tokens,
                 taint=source.to_json() if source is not None else None,
-                error=result.detail if result.reason == "error" else None,
+                error=result.detail if result.reason in _FAILED_ENDS else None,
+                infrastructure=result.reason == _UNAVAILABLE,
+            )
+        except (ProviderError, SandboxError) as exc:
+            return WorkOutcome(
+                session_id=session_id,
+                ended="error",
+                error=f"{type(exc).__name__}: {exc}",
+                infrastructure=True,
             )
         except (AtroxError, OSError) as exc:
             return WorkOutcome(
@@ -200,6 +248,10 @@ class SessionRunner:
             )
         finally:
             await session.close()
+            if meter is not None:
+                # The bus is closed now: the meter has seen the last response.
+                with contextlib.suppress(asyncio.CancelledError, AtroxError):
+                    await meter
 
     async def _stop_when_asked(
         self, session: Session, controls: SessionControls, turn: "asyncio.Future[Any]"
@@ -218,46 +270,144 @@ class SessionRunner:
         return SystemClock()
 
 
+async def _meter(subscription: Subscription, controls: SessionControls) -> None:
+    """Charge every completed model response of a session to the goal."""
+    with subscription:
+        async for envelope in subscription:
+            event = envelope.event
+            if isinstance(event, ModelResponseComplete) and event.usage is not None:
+                usage = event.usage
+                controls.charge((usage.input_tokens or 0) + (usage.output_tokens or 0))
+            elif isinstance(event, SubagentEnded):
+                controls.charge(event.input_tokens + event.output_tokens)
+
+
 @dataclass(frozen=True, slots=True)
-class BackendOpener:
-    """Gives the workspace's sandbox for one verifier run.
+class _Given:
+    """A :class:`~atrox.goals.ports.SandboxOpener` over a backend that is already there."""
+
+    backend: ExecBackend
+
+    def open(self) -> AbstractAsyncContextManager[ExecBackend]:
+        return self._open()
+
+    @asynccontextmanager
+    async def _open(self) -> AsyncIterator[ExecBackend]:
+        yield self.backend
+
+
+@dataclass(frozen=True, slots=True)
+class IsolatedVerifier:
+    """Runs a goal's pristine verifier where nothing of the agent's can interfere.
+
+    With the Docker sandbox (the default):
+
+    1. the workspace's sandbox container is **stopped**, which ends every process
+       the agent started there (background jobs included), so nothing changes the
+       workspace or the script while the verifier runs;
+    2. the approved script is written to the goal's directory under the ATROX home
+       and mounted read-only into a **fresh one-off container** from the same image
+       (``atrox-verify-<id>``, removed afterwards): workspace bind-mounted, no
+       ``~/.local`` volume, empty ``HOME`` and ``/tmp``, read-only root, clean
+       environment, ``/bin/bash`` by absolute path, no network unless the goal
+       allows it, the goal's timeout (``atrox.sandbox.isolated``).
+
+    The next work session starts the sandbox container again. With the host backend
+    there is no isolation (the script runs on the host with a clean environment);
+    with a backend handed in (tests, embedders) it runs there.
 
     Attributes:
-        config: The configuration (``[sandbox]``, guardrails).
-        workspace: The project directory.
-        clock: Time source of the backend.
-        backend: A backend to use instead (tests, embedders).
+        config: The configuration (``[sandbox]``).
+        workspace: The project directory on the host.
+        clock: Time source.
+        wiring: Replacements (a backend or a process runner).
     """
 
     config: AtroxConfig
     workspace: Path
     clock: Clock
-    backend: ExecBackend | None = None
+    wiring: Wiring | None = None
 
-    def open(self) -> AbstractAsyncContextManager[ExecBackend]:
-        """Return a context manager that yields a started backend."""
-        return self._open()
-
-    @asynccontextmanager
-    async def _open(self) -> AsyncIterator[ExecBackend]:
-        if self.backend is not None:
-            yield self.backend
-            return
+    async def verify(self, request: VerifyRequest) -> VerifierRun:
+        """Run ``request.script`` (see the class docstring)."""
+        wiring = self.wiring
         sandbox = self.config.sandbox.model_copy(update={"workspace": self.workspace})
-        runner = AsyncioProcessRunner(self.clock)
-        if sandbox.backend == "host":
-            yield HostBackend.from_config(sandbox, runner=runner, clock=self.clock)
-            return
-        docker = DockerBackend(
-            sandbox,
-            runner=runner,
-            clock=self.clock,
-            new_id=IdGenerator().ulid,
-            protect_host_paths=self.config.guardrails.enabled,
+        if wiring is not None and wiring.backend is not None:
+            return await BackendVerifier(_Given(wiring.backend), self.clock).verify(request)
+        runner = (
+            wiring.runner
+            if wiring is not None and wiring.runner is not None
+            else AsyncioProcessRunner(self.clock)
         )
-        await docker.ensure_running()
-        # The container belongs to the workspace and stays up (like a session's).
-        yield docker
+        if sandbox.backend == "host":
+            host = HostBackend.from_config(sandbox, runner=runner, clock=self.clock)
+            return await BackendVerifier(_Given(host), self.clock).verify(request)
+        try:
+            if not await image_exists(sandbox, runner):
+                raise SandboxError(
+                    f"the sandbox image {sandbox.image} does not exist (`atrox sandbox up`)"
+                )
+            await compose_stop(sandbox, runner=runner)
+            script = request.scratch / "verify.sh"
+            await asyncio.to_thread(atomic_write_bytes, script, request.script)
+            run = IsolatedRun(
+                image=sandbox.image,
+                workspace=self.workspace,
+                script=script,
+                timeout_s=request.timeout_s,
+                network=request.network,
+                env={"ATROX_GOAL_ID": request.goal_id},
+                pids_limit=sandbox.pids_limit,
+                memory_limit=sandbox.memory_limit,
+                cpus=sandbox.cpus,
+                tmp_size=sandbox.tmp_size,
+            )
+            result = await run_isolated(run, runner)
+        except (SandboxError, OSError) as exc:
+            return infrastructure_failure(
+                f"the verifier could not run: {exc}", clock=self.clock, sha256=request.sha256
+            )
+        return from_exec(
+            result, timeout_s=request.timeout_s, clock=self.clock, sha256=request.sha256
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class InfrastructureCheck:
+    """Asks the model server and Docker whether they answer (``HealthCheck``).
+
+    Attributes:
+        config: The configuration (provider, sandbox).
+        env: The environment (API keys).
+        wiring: Replacements: a provider or a backend handed in counts as there.
+    """
+
+    config: AtroxConfig
+    env: Mapping[str, str]
+    wiring: Wiring | None = None
+
+    async def check(self, *, model: bool = True) -> str | None:
+        """Return ``None`` when everything answers, else what does not."""
+        wiring = self.wiring
+        if model and (wiring is None or wiring.provider is None):
+            prober = wiring.prober if wiring is not None and wiring.prober is not None else None
+            try:
+                probe = (
+                    await prober(self.config.provider)
+                    if prober is not None
+                    else await probe_server(self.config.provider, env=self.env)
+                )
+            except (AtroxError, OSError) as exc:
+                return f"the model server does not answer: {exc}"
+            if not probe.reachable:
+                return f"the model server does not answer: {probe.detail}"
+        if self.config.sandbox.backend == "docker" and (wiring is None or wiring.backend is None):
+            runner = wiring.runner if wiring is not None else None
+            try:
+                await check_docker(runner)
+            except SandboxError as exc:
+                return str(exc)
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -295,8 +445,10 @@ class WorkspaceProbe:
     """Fingerprints the workspace: relative paths, sizes and modification times.
 
     The harness's own files (``.agent/log``, ``.agent/logs``, the handoff, the memory
-    index, the goal files) and the usual caches are left out, so a session that only
-    read files and wrote its handoff does not count as progress.
+    index, the goal files), the usual caches and what test runs leave behind
+    (``.pytest_cache``, ``__pycache__``, ``.coverage`` ...) are left out, so a session
+    that only read files, ran the tests and wrote its handoff does not count as
+    progress. The supervisor also fingerprints again after each verifier run.
 
     Attributes:
         workspace: The project directory.
@@ -317,6 +469,8 @@ class WorkspaceProbe:
             )
             for name in sorted(files):
                 if in_agent and name in _SKIPPED_AGENT_FILES:
+                    continue
+                if name.startswith(_SKIPPED_FILE_PREFIXES) or name.endswith(_SKIPPED_FILE_SUFFIXES):
                     continue
                 path = os.path.join(directory, name)
                 try:
@@ -433,14 +587,12 @@ class Goals:
             goal_id,
             store=self.store,
             runner=runner,
-            sandbox=BackendOpener(
-                self.config,
-                workspace,
-                self.clock,
-                backend=self.wiring.backend if self.wiring is not None else None,
-            ),
+            verifier=IsolatedVerifier(self.config, workspace, self.clock, wiring=self.wiring),
             clock=self.clock,
             audit=self.audit,
             probe=WorkspaceProbe(workspace),
+            health=InfrastructureCheck(
+                self.config, self.env if self.env is not None else os.environ, self.wiring
+            ),
             settings=settings,
         )

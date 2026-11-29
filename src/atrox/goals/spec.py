@@ -9,6 +9,7 @@ A goal file is Markdown with a small, fixed frontmatter::
     status: working
     verify: verify.sh
     verify_timeout: 10m
+    verify_network: off
     budgets:
       wall_clock: 1d
       tokens: 5000000
@@ -32,7 +33,8 @@ A goal file is Markdown with a small, fixed frontmatter::
 
 ``status`` is a *mirror* of the supervisor's state file, rewritten after every
 transition; editing it changes nothing. ``verify`` is ``verify.sh`` (the script
-next to the file) or ``none``. Durations are a number of seconds or a sum of
+next to the file) or ``none``; ``verify_network`` (``off`` by default) gives the
+verifier's container a network. Durations are a number of seconds or a sum of
 ``<n>d``/``<n>h``/``<n>m``/``<n>s`` parts (``1h30m``). Every key is optional
 except ``id``, ``title`` and ``created``; a missing budget takes the default.
 
@@ -45,8 +47,9 @@ line: two files with the same digest define the same goal.
 import hashlib
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import Final
 
 from atrox.core import GoalId
@@ -84,14 +87,16 @@ _DURATION_PART: Final[re.Pattern[str]] = re.compile(r"(\d+)([dhms])")
 _TOKENS: Final[re.Pattern[str]] = re.compile(r"(\d+)([kKmM]?)")
 _KEY_LINE: Final[re.Pattern[str]] = re.compile(r"([a-z_]+):(?:\s+(.*))?")
 _BULLET: Final[re.Pattern[str]] = re.compile(r"(?:[-*+]|\d+[.)])\s+(.*)")
-_SECTIONS: Final[dict[str, str]] = {
-    "objective": "objective",
-    "success criteria": "criteria",
-    "criteria": "criteria",
-    "notes": "notes",
-}
+_SECTIONS: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "objective": "objective",
+        "success criteria": "criteria",
+        "criteria": "criteria",
+        "notes": "notes",
+    }
+)
 _TOP_KEYS: Final[frozenset[str]] = frozenset(
-    {"id", "title", "created", "status", "verify", "verify_timeout", "budgets"}
+    {"id", "title", "created", "status", "verify", "verify_timeout", "verify_network", "budgets"}
 )
 _FENCE: Final[str] = "---"
 
@@ -152,6 +157,7 @@ class GoalSpec:
         criteria: The success criteria, one per item.
         notes: Optional free text for the agent.
         has_verifier: Whether ``verify.sh`` decides completion (``verify:``).
+        verify_network: Whether the verifier may use the network.
         budgets: What the goal may spend.
         status: The status line as found in the file (a mirror; informative only).
     """
@@ -163,6 +169,7 @@ class GoalSpec:
     criteria: tuple[str, ...]
     notes: str = ""
     has_verifier: bool = True
+    verify_network: bool = False
     budgets: Budgets = field(default_factory=Budgets)
     status: str | None = None
 
@@ -275,6 +282,9 @@ def parse_goal(text: str) -> GoalSpec:
     verify = keys.get("verify", "verify.sh").strip().lower()
     if verify not in ("verify.sh", "none"):
         raise GoalFileError(f"verify must be verify.sh or none, got {verify!r}")
+    network = keys.get("verify_network", "off").strip().lower()
+    if network not in ("on", "off"):
+        raise GoalFileError(f"verify_network must be on or off, got {network!r}")
     if "verify_timeout" in keys:
         budgets["verify_timeout_s"] = parse_duration(keys["verify_timeout"])
     return GoalSpec(
@@ -285,6 +295,7 @@ def parse_goal(text: str) -> GoalSpec:
         criteria=_criteria(sections.get("criteria", "")),
         notes=sections.get("notes", "").strip(),
         has_verifier=verify == "verify.sh",
+        verify_network=network == "on",
         budgets=Budgets(**budgets),
         status=keys["status"].strip() if keys.get("status") else None,
     )
@@ -412,6 +423,7 @@ def render_goal(spec: GoalSpec, *, status: str | None = None) -> str:
     lines += [
         f"verify: {'verify.sh' if spec.has_verifier else 'none'}",
         f"verify_timeout: {format_duration(b.verify_timeout_s)}",
+        f"verify_network: {'on' if spec.verify_network else 'off'}",
         "budgets:",
         f"  wall_clock: {format_duration(b.wall_clock_s)}",
         f"  tokens: {b.tokens}",

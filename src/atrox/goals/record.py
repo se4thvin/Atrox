@@ -24,6 +24,7 @@ __all__ = [
     "GoalRecord",
     "SessionEntry",
     "VerifierResult",
+    "VerifierRun",
     "WakeRecord",
 ]
 
@@ -113,6 +114,19 @@ class VerifierResult:
             at=str(data.get("at", "")),
             sha256=str(data.get("sha256", "")),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class VerifierRun:
+    """A verifier result and the complete output it was cut from.
+
+    Attributes:
+        result: What goes into the state file and the events.
+        full_output: Everything the script wrote, for the log file.
+    """
+
+    result: VerifierResult
+    full_output: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +228,8 @@ class GoalRecord:
         blocked_reason: Why the goal is blocked.
         failure: What kind of failure ended the goal: ``budget`` (it may be
             extended), or ``None``.
+        outage: What is not there (the model server, the sandbox) while the
+            supervisor waits for it to come back; ``None`` otherwise.
         user_note: What the user said when resuming; goes into the next prompt.
         taint: The first taint of any of the goal's sessions (sticky).
         fingerprint: The workspace fingerprint after the last session.
@@ -242,6 +258,7 @@ class GoalRecord:
     last_verify: VerifierResult | None = None
     blocked_reason: str | None = None
     failure: str | None = None
+    outage: str | None = None
     user_note: str | None = None
     taint: dict[str, Any] | None = None
     fingerprint: str | None = None
@@ -278,6 +295,7 @@ class GoalRecord:
             "last_verify": self.last_verify.to_json() if self.last_verify is not None else None,
             "blocked_reason": self.blocked_reason,
             "failure": self.failure,
+            "outage": self.outage,
             "user_note": self.user_note,
             "taint": self.taint,
             "fingerprint": self.fingerprint,
@@ -321,6 +339,7 @@ class GoalRecord:
                 ),
                 blocked_reason=_opt(data.get("blocked_reason")),
                 failure=_opt(data.get("failure")),
+                outage=_opt(data.get("outage")),
                 user_note=_opt(data.get("user_note")),
                 taint=dict(data["taint"]) if isinstance(data.get("taint"), dict) else None,
                 fingerprint=_opt(data.get("fingerprint")),

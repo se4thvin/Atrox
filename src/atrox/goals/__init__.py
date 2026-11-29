@@ -26,15 +26,25 @@ from atrox.goals.errors import GoalBusyError, GoalError, GoalFileError, GoalNotF
 from atrox.goals.keeper import GoalKeeper
 from atrox.goals.ports import (
     GoalAudit,
+    HealthCheck,
     ProgressProbe,
     SandboxOpener,
     SessionControls,
+    VerifierHost,
+    VerifyRequest,
     WorkOutcome,
     WorkRequest,
     WorkRunner,
 )
 from atrox.goals.prompt import BudgetLeft, WorkspaceContext, build_prompt, read_context
-from atrox.goals.record import Claim, GoalRecord, SessionEntry, VerifierResult, WakeRecord
+from atrox.goals.record import (
+    Claim,
+    GoalRecord,
+    SessionEntry,
+    VerifierResult,
+    VerifierRun,
+    WakeRecord,
+)
 from atrox.goals.spec import (
     DEFAULT_BUDGETS,
     GOAL_FILE,
@@ -60,7 +70,7 @@ from atrox.goals.states import (
 from atrox.goals.store import GOALS_DIR, GoalStore
 from atrox.goals.supervisor import GoalSupervisor, SupervisorSettings, claims_completion
 from atrox.goals.tools import GOAL_TOOL_NAMES, GoalReport, goal_tools
-from atrox.goals.verify import run_verifier
+from atrox.goals.verify import BackendVerifier, run_verifier
 from atrox.goals.wake import ClockWakes, WakeCondition, WakeSource
 
 __all__ = [
@@ -74,6 +84,7 @@ __all__ = [
     "GOAL_TRANSITIONS",
     "RUNNABLE_STATES",
     "VERIFY_FILE",
+    "BackendVerifier",
     "BudgetLeft",
     "Budgets",
     "Claim",
@@ -91,13 +102,17 @@ __all__ = [
     "GoalState",
     "GoalStore",
     "GoalSupervisor",
+    "HealthCheck",
     "Outcome",
     "ProgressProbe",
     "SandboxOpener",
     "SessionControls",
     "SessionEntry",
     "SupervisorSettings",
+    "VerifierHost",
     "VerifierResult",
+    "VerifierRun",
+    "VerifyRequest",
     "WakeCondition",
     "WakeRecord",
     "WakeSource",

@@ -83,7 +83,8 @@ GOAL_TRANSITIONS: Final[Mapping[GoalState, frozenset[GoalState]]] = MappingProxy
         ),
         _S.SLEEPING: frozenset({_S.WORKING, _S.PAUSED, _S.FAILED, _S.CANCELLED}),
         _S.WAITING_ON_JOB: frozenset({_S.WORKING, _S.PAUSED, _S.FAILED, _S.CANCELLED}),
-        _S.VERIFYING: frozenset({_S.COMPLETED, _S.ACTIVE, _S.BLOCKED, _S.CANCELLED}),
+        # FAILED: the wall-clock budget ran out while the verifier could not run.
+        _S.VERIFYING: frozenset({_S.COMPLETED, _S.ACTIVE, _S.BLOCKED, _S.FAILED, _S.CANCELLED}),
         _S.PAUSED: frozenset({_S.ACTIVE, _S.CANCELLED}),
         _S.BLOCKED: frozenset({_S.ACTIVE, _S.COMPLETED, _S.CANCELLED}),
         _S.COMPLETED: frozenset(),

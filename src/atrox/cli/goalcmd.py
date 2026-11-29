@@ -18,9 +18,10 @@ import asyncio
 import contextlib
 import difflib
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Final
 
 from atrox.app.goalctl import Goals
@@ -42,6 +43,7 @@ from atrox.goals import (
     parse_duration,
     parse_tokens,
 )
+from atrox.goals.pins import pin_files
 from atrox.goals.store import MAX_SCRIPT_BYTES
 
 __all__ = ["run_goal"]
@@ -53,11 +55,13 @@ _WAITING: Final[int] = 3
 _TITLE_CHARS: Final[int] = 80
 _WATCH_POLL_S: Final[float] = 0.5
 _OUTPUT_LINES: Final[int] = 12
-_EXIT_FOR: Final[dict[GoalState, int]] = {
-    GoalState.COMPLETED: _OK,
-    GoalState.FAILED: _PROBLEM,
-    GoalState.CANCELLED: _PROBLEM,
-}
+_EXIT_FOR: Final[Mapping[GoalState, int]] = MappingProxyType(
+    {
+        GoalState.COMPLETED: _OK,
+        GoalState.FAILED: _PROBLEM,
+        GoalState.CANCELLED: _PROBLEM,
+    }
+)
 
 
 async def run_goal(invocation: Invocation, runtime: Runtime, console: Console) -> int:
@@ -176,6 +180,11 @@ async def _new(ctx: "_Context") -> int:  # noqa: PLR0911, PLR0912, PLR0915 - ask
             console.error(f"{path} is larger than {MAX_SCRIPT_BYTES} bytes")
             return _USAGE
         script = path.read_bytes()
+    if options.pins:
+        if script is None:
+            console.error("--pin needs a verifier (--verify PATH)")
+            return _USAGE
+        script = pin_files(script, goals.workspace, options.pins)
     try:
         budgets = _budgets(options)
     except GoalError as exc:
@@ -193,6 +202,7 @@ async def _new(ctx: "_Context") -> int:  # noqa: PLR0911, PLR0912, PLR0915 - ask
         criteria=criteria,
         notes=(options.notes or "").strip(),
         has_verifier=script is not None,
+        verify_network=options.verify_network,
         budgets=budgets,
     )
     control = goals.control()
@@ -581,16 +591,18 @@ def _need(options: GoalOptions) -> str:
     return options.goal
 
 
-_HANDLERS: Final[dict[str, Handler]] = {
-    "new": _new,
-    "list": _list,
-    "status": _status,
-    "start": _start,
-    "resume": _resume,
-    "pause": _pause,
-    "cancel": _cancel,
-    "confirm": _confirm,
-    "approve": _approve,
-    "watch": _watch,
-    "extend": _extend,
-}
+_HANDLERS: Final[Mapping[str, Handler]] = MappingProxyType(
+    {
+        "new": _new,
+        "list": _list,
+        "status": _status,
+        "start": _start,
+        "resume": _resume,
+        "pause": _pause,
+        "cancel": _cancel,
+        "confirm": _confirm,
+        "approve": _approve,
+        "watch": _watch,
+        "extend": _extend,
+    }
+)

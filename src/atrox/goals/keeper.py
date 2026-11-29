@@ -3,14 +3,15 @@
 Every transition of a goal goes through :meth:`GoalKeeper.move`, whoever makes it
 (the supervisor, or ``atrox goal pause`` while no supervisor runs). In this order:
 
-1. the state machine checks the move (``IllegalTransition`` otherwise) and its
-   observer publishes ``state.changed`` (machine ``goal``);
+1. the state machine checks the move (``IllegalTransition`` otherwise);
 2. the record is updated (bookkeeping of the deadline across pauses) and the
    **state file is written atomically**, with no ``await`` between the machine
    change and the write, so cancellation cannot separate them;
-3. the workspace ``goal.md`` gets the new status line (a mirror; a failure to write
+3. only then are ``state.changed`` (machine ``goal``) and ``goal.progress`` (and
+   ``goal.ended`` for a final state) published: no event ever tells of a state the
+   state file does not hold;
+4. the workspace ``goal.md`` gets the new status line (a mirror; a failure to write
    it is a warning, never a reason to lose the transition);
-4. ``goal.progress`` (and ``goal.ended`` for a final state) is published;
 5. a ``goal.transition`` record is appended to the audit log.
 
 A crash between 2 and 5 leaves the state file right and the audit trail one record
@@ -90,7 +91,6 @@ class GoalKeeper:
         self.machine = new_goal_machine(record.state)
         first = max(record.event_seq, _last_seq(store, record.goal_id) + 1)
         self.bus: Final[EventBus] = EventBus(SessionId(record.goal_id), clock, first_seq=first)
-        self.machine.subscribe(self._state_changed)
 
     @property
     def state(self) -> GoalState:
@@ -138,6 +138,8 @@ class GoalKeeper:
         if old is GoalState.FAILED:
             record.failure = None
         self.save()
+        # Only now, with the state file written, does anyone hear of the change.
+        self._state_changed(old, to, reason)
         try:
             self.store.write_status(self.spec, to.value)
         except (GoalFileError, OSError) as exc:

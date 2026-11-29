@@ -24,15 +24,29 @@ the same goal, and takes up the goal in whatever state the state file has:
     Found in ``WORKING`` at start-up, the previous process died mid-session: the
     session counts as used, without progress, and the goal goes back to ``ACTIVE``.
 ``VERIFYING``
-    The pristine ``verify.sh`` runs in the sandbox (``atrox.goals.verify``). Pass ->
+    The pristine ``verify.sh`` runs through the :class:`~atrox.goals.ports.
+    VerifierHost` (a fresh one-off container; ``atrox.goals.verify``). Pass ->
     ``COMPLETED``. Fail -> ``ACTIVE``, and the next session's prompt carries the
-    output. Could not run at all -> retried with back-off, ``BLOCKED`` after three
-    tries in a row. A goal without a verifier cannot complete on its own: a claim
-    -> ``BLOCKED`` until a person confirms (``atrox goal confirm``). Found in
-    ``VERIFYING`` at start-up, the verifier simply runs again.
+    output. Could not run at all (the sandbox is down) -> an outage, see below.
+    A goal without a verifier cannot complete on its own: a claim -> ``BLOCKED``
+    until a person confirms (``atrox goal confirm``). Found in ``VERIFYING`` at
+    start-up, the verifier simply runs again.
 ``SLEEPING`` / ``WAITING_ON_JOB``
     The wake condition of the persisted wake record is awaited (``atrox.goals.
     wake``; job watching is issue #30), then -> ``WORKING``.
+
+**Outages are not the agent's fault.** A session that ends because the model
+server or the sandbox is not there (``WorkOutcome.infrastructure``), or a verifier
+that cannot start, does not use up a session and does not count as a session
+without progress. The goal records the outage (``outage`` in the state file, so a
+restart keeps waiting) and the supervisor waits, with exponential back-off
+between health checks (:class:`~atrox.goals.ports.HealthCheck`), publishing a
+``goal.waiting_for_infrastructure`` warning before each wait and
+``goal.infrastructure_back`` at the end, until everything answers again or the
+wall-clock budget runs out (``FAILED``, which ``atrox goal extend`` can reopen).
+Tokens are charged to the goal as each model response completes (the turn's, the
+explore helper's, compaction and handoff requests alike) and persisted at once,
+so a crash or a hard stop loses none of the spend.
 
 Requests from the user (:meth:`GoalSupervisor.request_pause`,
 :meth:`~GoalSupervisor.request_cancel`, or a ``control.json`` left by another
@@ -61,26 +75,27 @@ from collections.abc import Awaitable
 from dataclasses import dataclass
 from typing import Any, Final, TypeVar
 
-from atrox.core import AtroxError, Clock, FileLockedError, GoalId, SandboxError
+from atrox.core import AtroxError, Clock, FileLockedError, GoalId
 from atrox.events import GoalEnded, GoalStarted, GoalVerified, Subscription, format_ts
 from atrox.goals.errors import GoalBusyError, GoalError, GoalFileError
 from atrox.goals.keeper import GoalKeeper, parse_ts
 from atrox.goals.ports import (
     GoalAudit,
+    HealthCheck,
     ProgressProbe,
-    SandboxOpener,
     SessionControls,
+    VerifierHost,
+    VerifyRequest,
     WorkOutcome,
     WorkRequest,
     WorkRunner,
 )
 from atrox.goals.prompt import BudgetLeft, build_prompt, read_context
-from atrox.goals.record import Claim, SessionEntry, VerifierResult, WakeRecord
-from atrox.goals.spec import definition_digest
+from atrox.goals.record import Claim, SessionEntry, VerifierRun, WakeRecord
+from atrox.goals.spec import GoalSpec, definition_digest
 from atrox.goals.states import ENDED_STATES, RUNNABLE_STATES, GoalState
 from atrox.goals.store import GoalStore
 from atrox.goals.tools import GoalReport
-from atrox.goals.verify import VerifierRun, run_verifier
 from atrox.goals.wake import JOB_WAKE, ClockWakes, WakeSource
 from atrox.memory import AgentDir
 
@@ -89,7 +104,8 @@ __all__ = ["CANCEL", "PAUSE", "GoalSupervisor", "SupervisorSettings", "claims_co
 PAUSE: Final[str] = "pause"
 CANCEL: Final[str] = "cancel"
 _T = TypeVar("_T")
-_ERROR_ENDS: Final[frozenset[str]] = frozenset({"error", "provider_unavailable"})
+_ERROR_ENDS: Final[frozenset[str]] = frozenset({"error"})
+_OUTAGE: Final[str] = "outage"
 _COMPLETION: Final[re.Pattern[str]] = re.compile(
     r"\b(?:the\s+)?(?:goal|task|objective)\s+(?:is\s+)?(?:now\s+)?"
     r"(?:complete|completed|done|achieved|accomplished)\b"
@@ -125,11 +141,10 @@ class SupervisorSettings:
             another process.
         session_grace_s: How long a session may overrun the time left before the
             supervisor interrupts it (the engine's own time cap normally ends it).
-        error_backoff_s: Wait after a session that failed (model server away ...),
-            doubled for each further failure in a row.
+        error_backoff_s: Wait after a session that failed, doubled for each further
+            failure in a row; also the first wait during an outage of the model
+            server or the sandbox (then doubled between health checks).
         max_backoff_s: The longest such wait.
-        infra_retries: Verifier runs in a row that could not run at all before the
-            goal is blocked.
         memory: Whether work sessions have the memory tools (for the prompt).
     """
 
@@ -137,7 +152,6 @@ class SupervisorSettings:
     session_grace_s: float = 120.0
     error_backoff_s: float = 30.0
     max_backoff_s: float = 600.0
-    infra_retries: int = 3
     memory: bool = True
 
 
@@ -150,10 +164,11 @@ class GoalSupervisor:
         *,
         store: GoalStore,
         runner: WorkRunner,
-        sandbox: SandboxOpener,
+        verifier: VerifierHost,
         clock: Clock,
         audit: GoalAudit | None = None,
         probe: ProgressProbe | None = None,
+        health: HealthCheck | None = None,
         wakes: WakeSource | None = None,
         settings: SupervisorSettings | None = None,
     ) -> None:
@@ -163,18 +178,21 @@ class GoalSupervisor:
             goal_id: The goal.
             store: Its files.
             runner: Runs work sessions.
-            sandbox: Gives the sandbox for the verifier.
+            verifier: Runs the pristine ``verify.sh`` in isolation.
             clock: Time and sleep.
             audit: Writes the audit records; ``None`` writes none.
             probe: Fingerprints the workspace; ``None`` counts every session that
                 ended on its own as progress.
+            health: Says when the model server and the sandbox are back after an
+                outage; ``None`` takes them as back after each wait.
             wakes: Wake conditions of sleeping goals; default :class:`ClockWakes`.
             settings: Pacing.
         """
         self.goal_id: Final[GoalId] = goal_id
         self._store: Final[GoalStore] = store
         self._runner: Final[WorkRunner] = runner
-        self._sandbox: Final[SandboxOpener] = sandbox
+        self._verifier: Final[VerifierHost] = verifier
+        self._health: Final[HealthCheck | None] = health
         self._clock: Final[Clock] = clock
         self._audit: Final[GoalAudit | None] = audit
         self._probe: Final[ProgressProbe | None] = probe
@@ -252,6 +270,8 @@ class GoalSupervisor:
             if keeper.state is GoalState.DRAFT:
                 raise GoalError(f"{self.goal_id} is a draft: start it with `atrox goal start`")
             self._keeper = keeper
+            # A request left for a supervisor that has gone since is stale.
+            self._store.clear_request(self.goal_id)
             keeper.publish(
                 GoalStarted(goal_id=self.goal_id, objective=spec.title, status=keeper.state.value)
             )
@@ -327,6 +347,9 @@ class GoalSupervisor:
             record.failure = "budget"
             await keeper.move(GoalState.FAILED, exhausted)
             return
+        if record.outage is not None:
+            await self._wait_for_infrastructure(keeper, model=True)
+            return  # the loop checks the budgets (and requests) again
         if record.no_progress >= budgets.no_progress_sessions:
             reason = (
                 f"{record.no_progress} sessions in a row made no progress; "
@@ -339,6 +362,43 @@ class GoalSupervisor:
         if self._request is not None:
             return
         await self._work(keeper, wake_reason=None)
+
+    async def _wait_for_infrastructure(self, keeper: GoalKeeper, *, model: bool) -> None:
+        """Wait with back-off and health checks until the outage is over.
+
+        Returns early on a request, or when the wall-clock budget runs out (the
+        caller's next budget check then fails the goal). Nothing counts against
+        the session budget or as a lack of progress while it waits.
+        """
+        record = keeper.record
+        attempt = 0
+        while record.outage is not None:
+            left = self._seconds_left(keeper)
+            if left <= 0:
+                return
+            delay = min(
+                self._settings.error_backoff_s * 2**attempt, self._settings.max_backoff_s, left
+            )
+            keeper.warn(
+                "goal.waiting_for_infrastructure",
+                f"{record.outage}; checking again in {delay:g}s",
+                attempt=attempt + 1,
+                problem=record.outage,
+            )
+            if await self._until_request(self._pause_for(delay)) is None:
+                return
+            attempt += 1
+            problem = await self._health.check(model=model) if self._health is not None else None
+            if problem is None:
+                keeper.warn("goal.infrastructure_back", f"back after {attempt} check(s)")
+                record.outage = None
+            else:
+                record.outage = problem
+            keeper.save()
+
+    async def _pause_for(self, seconds: float) -> bool:
+        await self._clock.sleep(seconds)
+        return True
 
     def _exhausted(self, keeper: GoalKeeper) -> str | None:
         record, budgets = keeper.record, keeper.spec.budgets
@@ -388,7 +448,13 @@ class GoalSupervisor:
         )
         context = await asyncio.to_thread(read_context, AgentDir(self._store.workspace))
         prompt = build_prompt(
-            spec, record, context, left, session_number=number, memory=self._settings.memory
+            spec,
+            record,
+            context,
+            left,
+            session_number=number,
+            memory=self._settings.memory,
+            tainted=record.taint is not None,
         )
         if wake_reason:
             prompt += f"\nYou were woken: {wake_reason}\n"
@@ -417,7 +483,12 @@ class GoalSupervisor:
             keeper.record.current_session = session_id
             keeper.save()
 
-        controls = SessionControls(on_started=started)
+        def used(tokens: int) -> None:
+            # Persisted at once: a crash or a hard stop loses none of the spend.
+            keeper.record.tokens += tokens
+            keeper.save()
+
+        controls = SessionControls(on_started=started, on_usage=used)
         self._controls = controls
         if self._request is not None:
             controls.interrupt(self._request[1])
@@ -426,10 +497,12 @@ class GoalSupervisor:
             self._watchdog(controls, request.time_cap_s + self._settings.session_grace_s)
         )
         try:
-            return await asyncio.shield(task)
+            outcome = await asyncio.shield(task)
         except (AtroxError, OSError) as exc:
             # The runner reports failures as outcomes; this is the backstop.
-            return WorkOutcome(session_id="", ended="error", error=f"{type(exc).__name__}: {exc}")
+            outcome = WorkOutcome(
+                session_id="", ended="error", error=f"{type(exc).__name__}: {exc}"
+            )
         except asyncio.CancelledError:
             # A hard stop: the runner closes its session; the state stays WORKING.
             task.cancel()
@@ -441,6 +514,11 @@ class GoalSupervisor:
             watchdog.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await watchdog
+        # A runner that did not report usage as it went: charge what it says now.
+        unreported = outcome.tokens - controls.charged
+        if unreported > 0:
+            used(unreported)
+        return outcome
 
     async def _watchdog(self, controls: SessionControls, seconds: float) -> None:
         await self._clock.sleep(seconds)
@@ -450,9 +528,11 @@ class GoalSupervisor:
         self, keeper: GoalKeeper, request: WorkRequest, outcome: WorkOutcome
     ) -> None:
         record, report = keeper.record, request.report
-        record.tokens += max(0, outcome.tokens)
         if outcome.taint and record.taint is None:
             record.taint = dict(outcome.taint)
+        if outcome.infrastructure and report.claim is None and report.blocked is None:
+            await self._outage(keeper, request, outcome)
+            return
         progress = await self._progressed(keeper, outcome)
         record.no_progress = 0 if progress else record.no_progress + 1
         record.add_session(
@@ -499,20 +579,47 @@ class GoalSupervisor:
             session_id=session,
         )
 
+    async def _outage(self, keeper: GoalKeeper, request: WorkRequest, outcome: WorkOutcome) -> None:
+        """The model server or the sandbox was not there: give the session back, wait."""
+        record = keeper.record
+        problem = outcome.error or f"the session ended with {outcome.ended}"
+        record.sessions = max(0, record.sessions - 1)
+        record.outage = problem
+        record.current_session = None
+        record.add_session(
+            SessionEntry(
+                outcome.session_id or "?", _OUTAGE, tokens=outcome.tokens, steps=outcome.steps
+            )
+        )
+        if self._request is not None and await self._apply_request(keeper, self._request):
+            return
+        await keeper.move(
+            GoalState.ACTIVE,
+            f"session {request.number} hit an outage; waiting for it to end: {problem}",
+            session_id=outcome.session_id or None,
+        )
+
     async def _progressed(self, keeper: GoalKeeper, outcome: WorkOutcome) -> bool:
         """Whether the session changed the work (the workspace fingerprint moved)."""
         if outcome.ended in _ERROR_ENDS:
             return False
         if self._probe is None:
             return outcome.completed
-        probe = self._probe
-        try:
-            fingerprint = await asyncio.to_thread(probe.fingerprint)
-        except OSError:
+        fingerprint = await self._fingerprint()
+        if fingerprint is None:
             return outcome.completed
         changed = fingerprint != keeper.record.fingerprint
         keeper.record.fingerprint = fingerprint
         return changed
+
+    async def _fingerprint(self) -> str | None:
+        probe = self._probe
+        if probe is None:
+            return None
+        try:
+            return await asyncio.to_thread(probe.fingerprint)
+        except OSError:
+            return None
 
     async def _recover_session(self, keeper: GoalKeeper) -> None:
         """The process died while a session ran: count it as used and carry on."""
@@ -540,17 +647,35 @@ class GoalSupervisor:
             record.blocked_reason = reason
             await keeper.move(GoalState.BLOCKED, reason)
             return
-        await self._check_definition(keeper)
         digest = definition_digest(spec, script)
         if record.approved_digest and digest != record.approved_digest:
-            raise GoalFileError(
-                f"the approved copy of {self.goal_id} under the ATROX home changed outside "
-                "ATROX; approve the goal again (`atrox goal approve`)"
+            reason = (
+                "the approved copy of the goal under the ATROX home changed outside ATROX; "
+                "check it and approve the goal again (`atrox goal approve`)"
             )
-        run = await self._until_request(self._run_verifier(script, spec.budgets.verify_timeout_s))
+            record.blocked_reason = reason
+            await keeper.move(GoalState.BLOCKED, reason)
+            return
+        await self._check_definition(keeper)
+        if record.outage is not None:
+            await self._wait_for_infrastructure(keeper, model=False)
+            if record.outage is not None:
+                if self._seconds_left(keeper) <= 0:
+                    record.failure = "budget"
+                    await keeper.move(
+                        GoalState.FAILED,
+                        "the wall-clock budget ran out while the verifier could not run: "
+                        f"{record.outage}",
+                    )
+                return
+        run = await self._until_request(self._run_verifier(spec, script))
         if run is None:
             return  # cancelled: the loop applies the request
         result = run.result
+        # What the verifier wrote (caches, reports) is not the agent's progress.
+        after = await self._fingerprint()
+        if after is not None:
+            record.fingerprint = after
         log = self._store.write_verify_log(self.goal_id, record.sessions, run.full_output)
         keeper.publish(
             GoalVerified(
@@ -578,60 +703,27 @@ class GoalSupervisor:
         )
         record.last_verify = result
         if result.passed:
-            record.infra_failures = 0
             await keeper.move(GoalState.COMPLETED, "verify.sh passed")
             return
         if result.infrastructure_error:
-            await self._verifier_unavailable(keeper, result)
-            return
-        record.infra_failures = 0
+            record.outage = f"the verifier could not run: {result.error}"
+            keeper.save()
+            return  # the loop runs it again once the outage is over
         record.verify_failures += 1
         record.claim = None
         how = "timed out" if result.timed_out else f"exit {result.exit_code}"
         await keeper.move(GoalState.ACTIVE, f"verify.sh failed ({how})")
 
-    async def _run_verifier(self, script: bytes, timeout_s: int) -> VerifierRun:
-        sha = hashlib.sha256(script).hexdigest()
-        try:
-            async with self._sandbox.open() as backend:
-                return await run_verifier(
-                    backend,
-                    script,
-                    timeout_s=float(timeout_s),
-                    clock=self._clock,
-                    sha256=sha,
-                    env={"ATROX_GOAL_ID": self.goal_id},
-                )
-        except (SandboxError, OSError) as exc:
-            result = VerifierResult(
-                passed=False,
-                exit_code=None,
-                output="",
-                duration_ms=0,
-                error=f"the sandbox could not be started: {exc}",
-                at=format_ts(self._clock.now()),
-                sha256=sha,
-            )
-            return VerifierRun(result, "")
-
-    async def _verifier_unavailable(self, keeper: GoalKeeper, result: VerifierResult) -> None:
-        record = keeper.record
-        record.infra_failures += 1
-        if record.infra_failures >= self._settings.infra_retries:
-            reason = f"the verifier could not run {record.infra_failures} times: {result.error}"
-            record.blocked_reason = reason
-            await keeper.move(GoalState.BLOCKED, reason)
-            return
-        keeper.save()
-        delay = min(
-            self._settings.error_backoff_s * 2 ** (record.infra_failures - 1),
-            self._settings.max_backoff_s,
+    async def _run_verifier(self, spec: GoalSpec, script: bytes) -> VerifierRun:
+        request = VerifyRequest(
+            goal_id=self.goal_id,
+            script=script,
+            sha256=hashlib.sha256(script).hexdigest(),
+            timeout_s=float(spec.budgets.verify_timeout_s),
+            network=spec.verify_network,
+            scratch=self._store.home(self.goal_id) / "verify",
         )
-        keeper.warn(
-            "goal.verifier_unavailable",
-            f"the verifier could not run ({result.error}); trying again in {delay:g}s",
-        )
-        await self._until_request(self._clock.sleep(delay))
+        return await self._verifier.verify(request)
 
     # --- SLEEPING / WAITING_ON_JOB ------------------------------------------------------
 
