@@ -1,5 +1,6 @@
 """The parts of the terminal UI that need no terminal: parsing, history, figures, views."""
 
+import io
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -47,7 +48,7 @@ def estimated(status: StatusModel) -> bool:
 
 
 def plain(renderable: object, width: int = 100) -> str:
-    console = Console(width=width, record=True, color_system=None)
+    console = Console(file=io.StringIO(), width=width, record=True, color_system=None)
     console.print(renderable)
     return console.export_text()
 

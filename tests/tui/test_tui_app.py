@@ -4,6 +4,7 @@ Each test starts a session over ``ScriptedProvider`` and the in-memory sandbox a
 runs the app headless; nothing needs a model, Docker or a network.
 """
 
+import io
 from pathlib import Path
 
 import pytest
@@ -106,7 +107,7 @@ async def test_long_tool_output_is_capped_until_opened(tmp_path: Path) -> None:
         (card,) = ui.app.query(ToolCard)
         card.toggle(True)
         await ui.pilot.pause()
-        console = Console(width=100, record=True, color_system=None)
+        console = Console(file=io.StringIO(), width=100, record=True, color_system=None)
         console.print(card.build())
         assert "line 50" in console.export_text()
 
