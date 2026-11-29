@@ -10,7 +10,8 @@ from app_fixtures import make_config, make_workspace
 from atrox.app import build_session
 from atrox.app.testing import fake_wiring
 from atrox.core import ConfigError, FakeClock, ProjectPermissions
-from atrox.events import PolicyModeChanged, ToolCallApproved, ToolCallDenied
+from atrox.engine import SessionStore
+from atrox.events import PolicyModeChanged, SessionTainted, ToolCallApproved, ToolCallDenied
 from atrox.providers.fake import RawToolCall, response
 from atrox.safety import (
     ApprovalChoice,
@@ -18,6 +19,7 @@ from atrox.safety import (
     ApprovalResponse,
     AuditLog,
     PermissionMode,
+    TaintKind,
     workspace_id_for,
 )
 
@@ -120,3 +122,57 @@ async def test_an_invalid_rule_fails_the_start_and_leaves_nothing_open(tmp_path:
     with pytest.raises(ConfigError, match="permission rule"):
         await session.start()
     assert session.policy is None
+
+
+async def test_an_untrusted_workspace_taints_the_session_and_its_file(tmp_path: Path) -> None:
+    config = make_config(
+        tmp_path,
+        permissions={
+            "workspace": "untrusted",
+            "allow": ["bash"],
+            "relax": [{"rule": "builtin.git-remote-write"}],
+        },
+    )
+    workspace = make_workspace(tmp_path)
+    fakes = fake_wiring(
+        response(tool_calls=[call("bash", command="git push origin main")]), response("Pushed.")
+    )
+    approver = Approver()
+    session = build_session(config, workspace=workspace, wiring=fakes.wiring, responder=approver)
+
+    async with session:
+        events = session.subscribe(name="test", maxsize=10_000)
+        await session.run("ship it")
+        seen = [envelope.event for envelope in events.drain()]
+        assert session.policy is not None
+        assert session.policy.taint is not None
+        session_id = session.session_id
+
+    tainted = [e for e in seen if isinstance(e, SessionTainted)]
+    assert [(e.source_kind, e.inherited) for e in tainted] == [("workspace", False)]
+    # The relax entry and the allow rule would have let the push run without asking.
+    (prompt,) = approver.prompts
+    assert prompt.taint is not None
+    assert prompt.taint.kind is TaintKind.WORKSPACE
+    stored = SessionStore(config.paths.home / "sessions").load(session_id)
+    assert stored.taint is not None
+    assert stored.taint.message_index == 0
+
+    # Resumed with a trusted workspace, the session is still tainted.
+    trusted = make_config(tmp_path, permissions={"allow": ["bash"]})
+    again = build_session(
+        trusted,
+        workspace=workspace,
+        resume=session_id,
+        wiring=fake_wiring(
+            response(tool_calls=[call("bash", command="git push origin main")]), response("No.")
+        ).wiring,
+    )
+    async with again:
+        events = again.subscribe(name="test", maxsize=10_000)
+        await again.run("again")
+        seen = [envelope.event for envelope in events.drain()]
+    tainted = [e for e in seen if isinstance(e, SessionTainted)]
+    assert [(e.source_kind, e.inherited) for e in tainted] == [("workspace", True)]
+    denied = [e for e in seen if isinstance(e, ToolCallDenied)]
+    assert "untrusted content" in denied[0].reason

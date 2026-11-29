@@ -90,6 +90,10 @@ class SessionMemory(Protocol):
         """Return what was wrong with memory when the session started, one line each."""
         ...
 
+    def mark_tainted(self, reason: str | None = None) -> None:
+        """Record that the session has read untrusted content (see ``atrox.engine.taint``)."""
+        ...
+
     def turn_block(self, user_text: str | None = None, *, after_compaction: bool = False) -> str:
         """Return the "where am I" block for the turn, or the empty string for none."""
         ...

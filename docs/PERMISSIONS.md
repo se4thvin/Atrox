@@ -22,8 +22,9 @@ The **shell classifier** is something else: a best-effort *tripwire*. It reads t
 First hit wins:
 
 1. **Guardrails off** (the master switch, below): allowed.
-2. A **deny** rule matches: denied.
+2. A **deny** rule matches, or the call writes a **memory file** (below): denied.
 3. **Plan mode** and the tool is not read-only: denied.
+3b. The session is **tainted** (below) and a built-in always-ask rule applies: a person is asked, and nothing below can answer for them.
 4. You already approved **this exact call** for the session: allowed.
 5. A **built-in always-ask** rule applies and you have not relaxed it: ask.
 6. An **ask** rule matches: ask.
@@ -116,6 +117,7 @@ These ask with the exact payload, in every mode, even when an `allow` rule match
 | `builtin.outward-tool` | Tools that act outside the sandbox: every MCP tool, web tools |
 | `builtin.unresolved-path` | A write whose real location is outside the workspace or could not be checked |
 | `builtin.plugin-install`, `builtin.network-domain` | Plugin installs; new network domains in allowlist mode |
+| `builtin.memory-inbox-read` | Reads of `.agent/inbox/` (see "The memory files") |
 
 They can be lifted only by:
 
@@ -123,6 +125,8 @@ They can be lifted only by:
 - a `[[permissions.relax]]` entry in **your** config;
 - for `builtin.outward-tool` only: naming the tool in **your** `allow` list (`mcp__github__get_*`), or answering "allow for this session" for that tool;
 - answering "allow for this session" for that exact call.
+
+In a tainted session none of these but the master switch lifts them (see "Tainted sessions").
 
 ## The shell classifier fails towards asking
 
@@ -136,6 +140,54 @@ Within what it can read (see "What protects you" above), a shell command runs wi
 - **A sensitive command carried by another program:** `taskset -c 0 git push`, `bundle exec git push`, `some-launcher --run "npm publish"`. Known wrappers are unwrapped; for any other program, a known sensitive program name followed by arguments, or an argument that is itself a command line, is classified too.
 - **A command line that is too large to analyse:** over 16 KB, nested too deeply, or more than 500 commands.
 - **Writes whose target is only known at run time:** `echo x > $F`, `> ${F:-.envrc}`, `cd $D`, `cp x "$GIT_DIR/hooks/pre-commit"`. Targets under `/tmp/` or `$TMPDIR/` and `/dev/null` are exempt.
+
+## Tainted sessions
+
+A session is **tainted** once untrusted content has entered its context: text that someone other than you wrote, and that may carry instructions for the model. Detecting such instructions does not work against an attacker who adapts, so ATROX does not try. It records *that* it happened (`atrox.safety.taint`) and changes what may run without you.
+
+**What taints.** Decided from the tool's name and arguments, after the call ran (a call that was denied or refused brings nothing in):
+
+| Output of | Taints? |
+|---|---|
+| `read`, `write`, `edit`, `grep`, `glob`, `todo`, the memory tools, `tool_search`, `skill` | No: your workspace and the harness's own state. |
+| `bash` | Only when the command fetches content from another machine (`curl`, `wget`, HTTPie, `git clone`/`fetch`/`pull`/`submodule`, `gh`/`glab`/`hub`, `ssh`, `scp`, `rsync` from a remote, `nc`, `/dev/tcp/...`), or when the line cannot be read with confidence (what it runs is then unknown). |
+| An MCP tool (`mcp__<server>__<tool>`) | Yes, unless you mark it trusted. |
+| Web and fetch tools, and any tool ATROX does not know | Yes, unless you mark it trusted. |
+| The workspace itself | When you set `permissions.workspace = "untrusted"` (someone else's repository: its files, `AGENTS.md` and skills are its author's words), every session there is tainted from the start. |
+
+Mark sources trusted in **your** config (no project file can, trusted or not):
+
+```toml
+[permissions]
+trusted_sources = ["mcp__docs__*", "web_fetch"]   # tool-name patterns; * and ? are wildcards
+workspace = "trusted"                              # or "untrusted"
+```
+
+**What changes in a tainted session** (guardrails on):
+
+- Every built-in always-ask rule (the table above, including `builtin.memory-inbox-read`) asks **a person**, every time. Nothing stands in for that answer: not an earlier "allow for this session", not a `[[permissions.relax]]` entry, not an `allow` rule (also not for `builtin.outward-tool`), and no classifier. Deny rules and plan mode still come first.
+- "Allow for this session" counts for that one call only.
+- A run where nobody can be asked (headless `-p`) denies, even with `permissions.unattended = "allow"`. The gate also refuses any automatic answer (approver `unattended`) a responder gives.
+- The approval request's payload carries `taint` (what tainted the session and through which tool call), so you see why you are asked.
+- Memory writes go to `.agent/inbox/` for your review, and the handoff in `progress.md` is written by the harness alone.
+- Everything else (reads, edits inside the workspace, ordinary shell commands in the container) runs as before.
+
+**It is never cleared within a session.** Not by a compaction: the summary was written by a model that had read the untrusted content, so it is untrusted content itself. Not by masking, and not by switching guardrails off and on. The session file records the taint the moment it happens (a `taint` record, forced to disk), so a resumed session is tainted again, and a fork is tainted if it copies the message the taint came with. Only a new session, or a fork from before that message, starts clean, and then only if its workspace is trusted.
+
+**Guardrails off** stops the gating, not the tracking: `session.tainted` is still published (with `gated: false`) and audited, and memory writes are not quarantined. Turning guardrails on again in a tainted session gates from then on, memory included.
+
+Every taint is a `session.tainted` event and an audit record (`session.tainted`), and every policy decision of a tainted session carries the `taint` in its audit record.
+
+What taint tracking does not see: code in another language (`python -c "urllib..."`), a script file, a package manager. That is one more reason the sandbox, its network profile and the absence of your credentials in it remain the boundary.
+
+## The memory files
+
+The memory under `.agent/` reaches later sessions' prompts, so only the memory tools (`memory_write`, which enforces the note format, one note per call and the inbox for tainted sessions) and the harness write it. With guardrails on, in every session, tainted or not:
+
+- **Denied** (`builtin.memory-file`): a write by `write`, `edit`, `bash` or any MCP or plugin tool to `.agent/notes/`, `.agent/inbox/`, `.agent/log/`, `.agent/MEMORY.md`, `.agent/progress.md`, or to `.agent` itself (moving or deleting it). For `bash` this covers redirections and `tee`, and any command not known to be read-only that names such a path (`cp`, `mv`, `sed -i`, `rm`, `ln`, `touch`, `git checkout`/`restore`, `python -c "open(...)"`, also inside `bash -c` and behind `sudo`). No rule lifts it; use `memory_write`. `.agent/tasks/` and `.agent/logs/` stay writable.
+- **Asked** (`builtin.memory-inbox-read`, a built-in always-ask rule): a read of `.agent/inbox/` by `read`, `grep`, `glob` or `bash` (`cat`, `grep -r .agent`, `git show`, `cd .agent`). The inbox holds notes of tainted sessions nobody has approved yet. Reading `MEMORY.md`, notes and `progress.md` runs as usual.
+
+For `bash` this is the shell classifier again: a tripwire, not a wall (a script file or a `cd` followed by relative paths is not followed). Mounting these paths read-only inside the container is the robust form and is planned.
 
 ## Answering an approval request
 
@@ -154,7 +206,7 @@ An unanswered request is denied after `engine.approval_timeout_s`. In a run wher
 
 `atrox --no-guardrails`, `guardrails.mode = "off"` in the **user** config, or `ATROX_GUARDRAILS__MODE=off`. For abliterated models and fully trusted setups. No project file can set it, trusted or not.
 
-With guardrails off the policy allows every action: no prompts, no rules, no always-ask classes, no taint gating.
+With guardrails off the policy allows every action: no prompts, no rules, no always-ask classes, no taint gating, no memory-file protection. Taint is still tracked and reported.
 
 What stays on: the sandbox (unless you separately choose the host backend), snapshots and undo, the audit log (every call is still recorded, with rule `guardrails.off`; if a record cannot be written, an `error` event says so and the call still runs), the loop guard, and the step, token and time caps. The state is announced by a `policy.mode_changed` event with `guardrails: "off"` and a `warning` with code `guardrails.off`; front ends show a persistent "GUARDRAILS OFF" indicator, and every `tool.approved` carries `by: "guardrails_off"`.
 

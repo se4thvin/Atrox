@@ -64,4 +64,5 @@ def _verdict(decision: PolicyDecision) -> ApprovalVerdict:
         return ApprovalVerdict.allow(by=decision.by, rule=decision.rule_id)
     if decision.effect is Effect.DENY:
         return ApprovalVerdict.deny(decision.reason, by=decision.by, rule=decision.rule_id)
-    return ApprovalVerdict.ask(rule=decision.rule_id, reason=decision.reason)
+    taint = decision.taint.to_json() if decision.taint is not None else None
+    return ApprovalVerdict.ask(rule=decision.rule_id, reason=decision.reason, taint=taint)

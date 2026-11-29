@@ -28,9 +28,10 @@ the "session context" of the memory layer:
   fixed line pointing at the files. The safety layer decides when a session is
   tainted; this class only honours it.
 
-  Taint covers what goes through the memory layer. It does not stop a model from
-  writing a file under ``.agent/`` with the generic tools; that needs the policy
-  engine or a read-only mount (issue #21). Do not rely on taint alone.
+  Taint covers what goes through the memory layer. Writes to the memory files
+  with the generic tools are denied by the policy engine with guardrails on
+  (``builtin.memory-file``, ``docs/PERMISSIONS.md``); for shell commands that is
+  a tripwire, and a read-only mount in the container is the robust form.
 """
 
 import asyncio

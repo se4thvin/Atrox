@@ -41,7 +41,7 @@ def test_steering_and_interrupt_events_are_part_of_the_protocol() -> None:
     assert EVENT_TYPES["steering.queued"] is SteeringQueued
     assert EVENT_TYPES["steering.delivered"] is SteeringDelivered
     assert EVENT_TYPES["interrupt.requested"] is InterruptRequested
-    assert len(EVENT_TYPES) == 38
+    assert len(EVENT_TYPES) == 39
 
     bus = EventBus(SESSION, FakeClock())
     subscription = bus.subscribe()

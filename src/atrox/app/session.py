@@ -150,6 +150,8 @@ from atrox.safety import (
     Policy,
     PolicyGate,
     SandboxPathResolver,
+    TaintSources,
+    TaintTracker,
     UnattendedResponder,
     workspace_id_for,
 )
@@ -698,7 +700,8 @@ class Session:
                 workspace, shown_directory=f"{backend.workspace_root}/{DEFAULT_SPILL_DIR}"
             )
         )
-        gate, approval = self._approval(slots.approval, config, backend, bus, session_id)
+        taint = self._taint(config, bus, session_id, stored)
+        gate, approval = self._approval(slots.approval, config, backend, bus, session_id, taint)
         deps = AgentDeps(
             provider=provider,
             registry=registry,
@@ -717,6 +720,7 @@ class Session:
             profile=profile,
             approval=approval,
             compactor=slots.compactor,
+            taint=taint,
         )
         if stored is not None:
             # A fork that never ran is a new session with a history, not a resumed one.
@@ -758,27 +762,65 @@ class Session:
             policy=gate,
         )
 
-    def _approval(
+    def _approval(  # noqa: PLR0913, PLR0917 - the parts of one session it wires
         self,
         contributed: ApprovalGate | None,
         config: AtroxConfig,
         backend: ExecBackend,
         bus: EventBus,
         session_id: SessionId,
+        taint: TaintTracker,
     ) -> tuple[PolicyGate | None, ApprovalGate | None]:
         """Return the session's policy gate (if it has one) and the engine's approval gate."""
         if contributed is not None:
             # An extension's own gate. Guardrails off: nothing may deny a call.
+            taint.set_gating(config.guardrails.enabled)
             return None, contributed if config.guardrails.enabled else None
-        gate = self._open_policy(config, backend, bus, session_id)
+        gate = self._open_policy(config, backend, bus, session_id, taint)
         # `session.started` must stay the first event, so the starting state is
         # published just before the gate's first decision. The session's own
         # notice says "guardrails off" (and more, such as the host backend).
         gate.announce_before_first_decision(warn=False)
         return gate, PolicyApprovalGate(gate)
 
+    def _taint(
+        self,
+        config: AtroxConfig,
+        bus: EventBus,
+        session_id: SessionId,
+        stored: StoredSession | None,
+    ) -> TaintTracker:
+        """Build the session's taint tracker (``atrox.safety.taint``).
+
+        A stored session that was tainted stays tainted; a session in a workspace
+        the user marked untrusted (``permissions.workspace``) starts tainted.
+        """
+        sources = TaintSources(config.permissions.trusted_sources)
+        initial = stored.taint.source if stored is not None and stored.taint else None
+        inherited = initial is not None
+        if initial is None and config.permissions.workspace == "untrusted":
+            initial = TaintSources.workspace(str(self.workspace))
+        return TaintTracker(
+            sources,
+            bus=bus,
+            session_id=session_id,
+            audit=self._audit_log(),
+            initial=initial,
+            inherited=inherited,
+        )
+
+    def _audit_log(self) -> AuditLog:
+        return AuditLog(
+            self.paths.audit, clock=self._clock, workspace_id=workspace_id_for(self.workspace)
+        )
+
     def _open_policy(
-        self, config: AtroxConfig, backend: ExecBackend, bus: EventBus, session_id: SessionId
+        self,
+        config: AtroxConfig,
+        backend: ExecBackend,
+        bus: EventBus,
+        session_id: SessionId,
+        taint: TaintTracker | None = None,
     ) -> PolicyGate:
         """Build the policy gate: rules, audit log, responder, path resolver.
 
@@ -796,14 +838,13 @@ class Session:
         )
         return PolicyGate(
             policy,
-            audit=AuditLog(
-                self.paths.audit, clock=self._clock, workspace_id=workspace_id_for(self.workspace)
-            ),
+            audit=self._audit_log(),
             bus=bus,
             session_id=session_id,
             responder=responder,
             resolver=SandboxPathResolver(backend),
             guardrails=config.guardrails.enabled,
+            taint=taint,
         )
 
     def _note_configuration(self) -> None:

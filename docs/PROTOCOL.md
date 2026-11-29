@@ -102,6 +102,7 @@ So a consumer may see **gaps in `seq`** (deltas merged or dropped for it) but ne
 | [`approval.requested`](#approvalrequested) | lifecycle | The harness needs a person to decide something. |
 | [`approval.resolved`](#approvalresolved) | lifecycle | An approval request was answered. |
 | [`policy.mode_changed`](#policymode_changed) | lifecycle | The permission mode or the guardrails master switch was set or changed. |
+| [`session.tainted`](#sessiontainted) | lifecycle | The session read content that someone else wrote. |
 | [`memory.written`](#memorywritten) | lifecycle | The harness wrote a memory file under `.agent/`. |
 | [`goal.started`](#goalstarted) | lifecycle | Work on a long-horizon goal began in this session. |
 | [`goal.progress`](#goalprogress) | lifecycle | A goal reported progress or changed status. |
@@ -506,7 +507,7 @@ The harness needs a person to decide something.
 | `approval_id` | string | yes | Id of the request; `approval.resolved` carries the same value. |
 | `kind` | string | yes | What is asked: `"tool_call"`, `"memory_write"`, `"plugin_install"` and so on. |
 | `summary` | string | yes | One line describing the action. |
-| `payload` | object | no | The exact action to be approved, as JSON data. For a tool call: `name`, the unchanged `arguments`, and the `rule` and `reason` that make the policy ask. |
+| `payload` | object | no | The exact action to be approved, as JSON data. For a tool call: `name`, the unchanged `arguments`, and the `rule` and `reason` that make the policy ask; in a tainted session also `taint` (`kind`, `name`, `detail`, `tool_call_id` of what tainted it): only a person's answer settles such a request, and it counts for that one call. |
 | `tool_call_id` | string \| null | no | The tool call this is about, if any. |
 
 ```json
@@ -542,6 +543,23 @@ The permission mode or the guardrails master switch was set or changed. Publishe
 
 ```json
 {"by":"config","guardrails":"on","mode":"default","previous":null,"previous_guardrails":null,"protocol_version":1,"seq":38,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:09.250000Z","type":"policy.mode_changed"}
+```
+
+### `session.tainted`
+
+The session read content that someone else wrote: the output of a web or fetch tool, of an MCP server the user has not marked trusted, of a shell command that fetched network content, or a workspace marked untrusted (see `docs/PERMISSIONS.md`, "Tainted sessions"). Published once per session, when it becomes tainted, or at the start of a session that is tainted already. Taint is never cleared within a session. While it is `gated`, every always-ask action needs a person's answer (no session approval, `relax` entry or allow rule stands in for it, and a run where nobody can be asked denies it) and memory writes go to the approval inbox. With guardrails off it is tracked but not `gated`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `source_kind` | string | yes | `"tool"`, `"mcp"`, `"shell_network"` or `"workspace"`. |
+| `source` | string | yes | The tool (`mcp__github__get_issue`, `bash`) or the workspace. |
+| `detail` | string | yes | Why, in words. |
+| `tool_call_id` | string \| null | no | The tool call whose result brought the content, if any. |
+| `inherited` | boolean | no | Whether the taint was carried over from the stored session (resume, fork). Default `false`. |
+| `gated` | boolean | no | Whether the guardrails act on it (`false` with guardrails off). Default `true`. |
+
+```json
+{"detail":"output of the MCP server 'github', which is not marked trusted","gated":true,"inherited":false,"protocol_version":1,"seq":39,"session_id":"ses_01JDV5Q8K0000000000000000A","source":"mcp__github__get_issue","source_kind":"mcp","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:09.500000Z","type":"session.tainted"}
 ```
 
 ## Events: memory
@@ -843,3 +861,4 @@ Further fields of a `"record":"session"` line:
 | 1 | `model.request_started` and `model.response_complete`: added the optional field `purpose` (`"turn"` by default). Warning codes `memory.failed` and `memory.handoff_fallback`. |
 | 1 | `tool.requested`, `tool.started` and `tool.completed`: added the optional field `routed_name` (the real tool behind a `call_tool` call); `name` stays the name the model called. Error codes `tool.router_failed`; `tool.crashed` details name the routed tool in `tool` and the called one in `called_as`. |
 | 1 | Added the event type `policy.mode_changed`. `turn.ended`: new `reason` value `denial_limit`. `approval.requested`: the `payload` of a tool call also carries `rule` and `reason`. |
+| 1 | Added the event type `session.tainted`. `approval.requested`: the `payload` of a tool call in a tainted session also carries `taint`. Error codes `taint.audit_failed` and `session.taint_not_saved`. |

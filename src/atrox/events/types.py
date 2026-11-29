@@ -99,6 +99,7 @@ __all__ = [
     "PolicyModeChanged",
     "SessionEnded",
     "SessionStarted",
+    "SessionTainted",
     "StateChanged",
     "SteeringDelivered",
     "SteeringQueued",
@@ -871,6 +872,36 @@ class PolicyModeChanged(Event):
     by: str
 
 
+class SessionTainted(Event):
+    """The session read content that someone else wrote (``atrox.safety.taint``).
+
+    Published once per session, when it becomes tainted, or at the start of a
+    session that is tainted already (``inherited`` for a resumed or forked
+    session; a workspace marked untrusted is a source of its own). Taint is never
+    cleared within a session. While it is ``gated``, every always-ask action needs
+    a person's answer (no session approval, ``relax`` entry or allow rule stands in
+    for it, and a run where nobody can be asked denies it) and memory writes go to
+    the approval inbox. With guardrails off it is tracked but not ``gated``.
+
+    Attributes:
+        type: ``"session.tainted"``.
+        source_kind: ``"tool"``, ``"mcp"``, ``"shell_network"`` or ``"workspace"``.
+        source: The tool (``mcp__github__get_issue``, ``bash``) or the workspace.
+        detail: Why, in words.
+        tool_call_id: The tool call whose result brought the content, if any.
+        inherited: Whether the taint was carried over from the stored session.
+        gated: Whether the guardrails act on it (``false`` with guardrails off).
+    """
+
+    type: Literal["session.tainted"] = "session.tainted"
+    source_kind: str
+    source: str
+    detail: str
+    tool_call_id: str | None = None
+    inherited: bool = False
+    gated: bool = True
+
+
 class MemoryWritten(Event):
     """The harness wrote a memory file under ``.agent/``.
 
@@ -1110,6 +1141,7 @@ KnownEvent: TypeAlias = Annotated[
     | ApprovalRequested
     | ApprovalResolved
     | PolicyModeChanged
+    | SessionTainted
     | MemoryWritten
     | GoalStarted
     | GoalProgress

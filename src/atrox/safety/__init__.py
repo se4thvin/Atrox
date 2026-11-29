@@ -9,7 +9,10 @@ the other L3 packages.
 * :mod:`~atrox.safety.rules` - the permission rule language and its matcher.
 * :mod:`~atrox.safety.commands` - which shell commands always need a person.
 * :mod:`~atrox.safety.shell` - the conservative shell reader behind both.
-* :mod:`~atrox.safety.paths` - files the host later runs, and real path locations.
+* :mod:`~atrox.safety.paths` - files the host later runs, the memory files, and
+  real path locations.
+* :mod:`~atrox.safety.taint` - ``TaintTracker``: whether the session has read
+  untrusted content (web, MCP servers, network fetches, an untrusted workspace).
 * :mod:`~atrox.safety.snapshots` - ``SnapshotStore``: shadow-git snapshots of the
   workspace, restore, undo/rewind, retention.
 * :mod:`~atrox.safety.audit` - ``AuditLog``: the append-only, hash-chained audit log.
@@ -50,6 +53,7 @@ from atrox.safety.commands import Finding, classify_command
 from atrox.safety.paths import PathResolver, SandboxPathResolver, host_executed
 from atrox.safety.policy import (
     BUILTIN_RULES,
+    DEFAULT_MEMORY_TOOLS,
     ApprovalChoice,
     ApprovalPrompt,
     ApprovalResponder,
@@ -84,11 +88,21 @@ from atrox.safety.snapshots import (
     undo_targets,
     workspace_id_for,
 )
+from atrox.safety.taint import (
+    DEFAULT_TRUSTED_TOOLS,
+    TaintKind,
+    TaintSource,
+    TaintSources,
+    TaintState,
+    TaintTracker,
+)
 
 __all__ = [
     "ARCHIVE_ACTION",
     "BUILTIN_RULES",
     "DEFAULT_EXCLUDES",
+    "DEFAULT_MEMORY_TOOLS",
+    "DEFAULT_TRUSTED_TOOLS",
     "GENESIS_HASH",
     "RECOVERY_ACTION",
     "Action",
@@ -141,6 +155,11 @@ __all__ = [
     "SnapshotOptions",
     "SnapshotStore",
     "StoreSize",
+    "TaintKind",
+    "TaintSource",
+    "TaintSources",
+    "TaintState",
+    "TaintTracker",
     "UnattendedResponder",
     "VerifyReport",
     "classify_command",

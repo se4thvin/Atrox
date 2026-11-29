@@ -44,6 +44,7 @@ from atrox.events.types import (
     PolicyModeChanged,
     SessionEnded,
     SessionStarted,
+    SessionTainted,
     StateChanged,
     SteeringDelivered,
     SteeringQueued,
@@ -187,6 +188,12 @@ def sample_events() -> tuple[Event, ...]:
         # New samples go at the end, so the documented examples before them keep
         # their `seq` and `ts`.
         PolicyModeChanged(mode="default", guardrails="on", by="config"),
+        SessionTainted(
+            source_kind="mcp",
+            source="mcp__github__get_issue",
+            detail="output of the MCP server 'github', which is not marked trusted",
+            tool_call_id=_CALL,
+        ),
     )
 
 

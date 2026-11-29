@@ -13,6 +13,7 @@ The agent loop, tool dispatch, loop guards and the session store.
 * ``compaction``: the ``Compactor`` and ``Masker`` hooks the context layer plugs into.
 * ``context_hooks``: :class:`ContextHooks`, which plugs ``atrox.context`` into them.
 * ``memory``: the ``SessionMemory`` hook the memory layer plugs into.
+* ``taint``: the ``SessionTaint`` hook the taint tracker of ``atrox.safety`` plugs into.
 * ``loop``: :class:`Agent`, which ties them together.
 
 The names below are the public API of the layer; import them from ``atrox.engine``.
@@ -79,6 +80,7 @@ from atrox.engine.sessions import (
     SessionLog,
     SessionStore,
     StoredSession,
+    TaintRecord,
     TurnRecord,
 )
 from atrox.engine.states import (
@@ -90,6 +92,7 @@ from atrox.engine.states import (
     new_loop_machine,
     new_tool_call_machine,
 )
+from atrox.engine.taint import SessionTaint
 
 __all__ = [
     "CANCELLED_TEXT",
@@ -139,8 +142,10 @@ __all__ = [
     "SessionLog",
     "SessionMemory",
     "SessionStore",
+    "SessionTaint",
     "StaticSlot",
     "StoredSession",
+    "TaintRecord",
     "ToolCallState",
     "ToolDispatcher",
     "TurnEndReason",

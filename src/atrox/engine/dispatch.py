@@ -185,6 +185,8 @@ class CallOutcome:
             wrote it (unparseable, unknown tool, arguments that do not fit).
         routed_name: For a call made through a :class:`CallRouter`: the name of
             the tool it stood for.
+        ran: Whether the tool was started, so its result holds what it produced
+            (``False`` for a call that was denied, refused or cancelled first).
     """
 
     call: ToolCallPart
@@ -192,6 +194,7 @@ class CallOutcome:
     state: ToolCallState
     malformed: bool = False
     routed_name: str | None = None
+    ran: bool = False
 
     @property
     def tool_name(self) -> str:
@@ -546,6 +549,7 @@ class ToolDispatcher:
                     "arguments": dict(request.arguments),
                     "rule": asked.rule,
                     "reason": asked.reason,
+                    **({} if asked.taint is None else {"taint": dict(asked.taint)}),
                 },
                 tool_call_id=call.id,
             )
@@ -715,6 +719,7 @@ class ToolDispatcher:
             state=record.machine.state,
             malformed=malformed,
             routed_name=record.routed_name,
+            ran=started is not None,
         )
         elapsed = 0.0 if started is None else max(0.0, self._clock.monotonic() - started)
         path = result.metadata.get("raw_output_path")
