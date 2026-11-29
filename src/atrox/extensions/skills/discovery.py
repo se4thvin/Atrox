@@ -14,7 +14,7 @@ A project skill overrides a user skill of the same name, the convention of the
 standard's client guide; within a scope the first root in the list wins. Every
 shadowed skill is reported as a warning. Plugin skills carry their plugin's
 namespace (``<plugin>:<name>``, as in Claude Code), so they do not collide with
-the others.
+the others. A plugin root whose namespace is not a usable name is skipped.
 
 Below a root, a directory holding a ``SKILL.md`` is a skill. Directories without
 one are searched further (``MAX_SCAN_DEPTH`` levels, which covers layouts such as
@@ -47,6 +47,7 @@ from typing import Final
 
 from atrox.extensions.skills.frontmatter import (
     SkillFileError,
+    is_usable_name,
     parse_skill_file,
     read_skill_file,
     skill_fields,
@@ -163,6 +164,15 @@ def discover_skills(
         if root.scope is SkillScope.PROJECT and resolved_root in user_owned:
             continue  # the project is the home directory: the root is the user's
         seen_roots.add(resolved_root)
+        if root.namespace is not None and not is_usable_name(root.namespace):
+            problems.append(
+                SkillProblem(
+                    "",
+                    root.label,
+                    "the plugin's namespace is not a usable name; its skills were not loaded",
+                )
+            )
+            continue
         for directory in _skill_directories(root.path):
             where = f"{root.label}/{directory.relative_to(root.path).as_posix()}"
             skill = _load(directory, root, where, project, problems)
@@ -177,7 +187,8 @@ def discover_skills(
                     SkillProblem(
                         skill.name,
                         where,
-                        f"shadowed by the skill of the same name in {winner.source}",
+                        f"shadowed by the skill of the same name in {winner.source} "
+                        f"(directory {winner.directory.name})",
                     )
                 )
     return SkillCatalog(

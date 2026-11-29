@@ -19,7 +19,12 @@ whose YAML cannot be read at all, is refused (:class:`SkillFileError`).
 
 One repair is attempted on YAML that does not parse: plain one-line values such as
 ``description: Use when: the user asks`` (a colon inside an unquoted value, which
-several other clients accept) are quoted and the text is parsed once more.
+several other clients accept) are quoted and the text is parsed once more. Only
+the *text* fields are quoted (``name``, ``description``, ``license``,
+``compatibility``, ``allowed-tools``): quoting changes a YAML boolean or number
+into a string, and a repair must never change what ``disable-model-invocation:
+true`` means. That field is read strictly: anything but ``true`` or ``false``
+keeps the skill away from the model, with a warning.
 """
 
 import json
@@ -43,6 +48,7 @@ __all__ = [
     "SkillFields",
     "SkillFileError",
     "decode_skill_file",
+    "is_usable_name",
     "parse_allowed_tools",
     "parse_skill_file",
     "read_skill_file",
@@ -74,8 +80,10 @@ _DELIMITER: Final[str] = "---"
 _SPEC_NAME: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 # What this harness can work with: usable as a tool argument and a directory name.
 _USABLE_NAME: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-_PLAIN_ENTRY: Final[re.Pattern[str]] = re.compile(
-    r"^([A-Za-z_][A-Za-z0-9_-]*):[ \t]+(\S.*?)[ \t]*$"
+_PLAIN_ENTRY: Final[re.Pattern[str]] = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*):[ \t]+(\S.*)")
+# The fields whose value is text; the repair pass quotes these and no others.
+_TEXT_FIELDS: Final[frozenset[str]] = frozenset(
+    {"name", "description", "license", "compatibility", "allowed-tools"}
 )
 _YAML_INDICATORS: Final[str] = "\"'|>[{&*!%@`#"
 
@@ -165,6 +173,8 @@ def parse_skill_file(text: str) -> ParsedSkillFile:
             nested, uses aliases, is not valid YAML or is not a mapping.
     """
     lines = text.split("\n")
+    while len(lines) > 1 and not lines[0].strip():
+        del lines[0]  # blank lines before the frontmatter, as other clients accept
     if lines[0].rstrip() != _DELIMITER:
         raise SkillFileError("SKILL.md does not start with a `---` frontmatter line")
     try:
@@ -240,7 +250,7 @@ def skill_fields(frontmatter: Mapping[str, Any], *, directory_name: str) -> Skil
         compatibility=compatibility,
         metadata=_metadata(frontmatter.get("metadata"), warnings),
         allowed_tools=allowed_tools or (),
-        model_invocable=frontmatter.get("disable-model-invocation") is not True,
+        model_invocable=_model_invocable(frontmatter, warnings),
         warnings=tuple(warnings),
     )
 
@@ -289,8 +299,12 @@ def _quote_plain_values(block: str) -> str:
     """Quote the plain one-line values of top-level entries (the repair pass)."""
     lines = []
     for line in block.split("\n"):
-        match = _PLAIN_ENTRY.match(line)
-        if match is not None and match.group(2)[0] not in _YAML_INDICATORS:
+        match = _PLAIN_ENTRY.fullmatch(line.rstrip())
+        if (
+            match is not None
+            and match.group(1) in _TEXT_FIELDS
+            and match.group(2)[0] not in _YAML_INDICATORS
+        ):
             lines.append(f"{match.group(1)}: {json.dumps(match.group(2), ensure_ascii=False)}")
             continue
         lines.append(line)
@@ -329,6 +343,29 @@ def _name(value: object, directory_name: str, warnings: list[str]) -> str:
         )
     warnings.append(f"{problem}; the directory name {directory_name!r} is used")
     return directory_name
+
+
+def is_usable_name(name: str) -> bool:
+    """Return whether ``name`` can serve as a skill name or a plugin namespace.
+
+    Looser than the standard (capitals, ``.`` and ``_`` pass) but safe as a tool
+    argument, a line of the prompt and a directory name: 1-64 characters, no
+    separators, spaces or control characters.
+    """
+    return _USABLE_NAME.fullmatch(name) is not None
+
+
+def _model_invocable(frontmatter: Mapping[str, Any], warnings: list[str]) -> bool:
+    """Read ``disable-model-invocation`` strictly: only a YAML ``false`` enables."""
+    flag = frontmatter.get("disable-model-invocation")
+    if flag is None or flag is False:
+        return True
+    if flag is not True:
+        warnings.append(
+            "`disable-model-invocation` must be `true` or `false`; the skill is kept away "
+            "from the model until that is fixed"
+        )
+    return False
 
 
 def _optional_text(frontmatter: Mapping[str, Any], key: str, warnings: list[str]) -> str | None:

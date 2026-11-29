@@ -2,15 +2,25 @@
 
 import dataclasses
 import json
+from pathlib import Path
 from typing import Any
 
 from engine_fixtures import make_rig
 
-from atrox.context import PINNED_METADATA_KEY, ContextManager, is_stub
-from atrox.core import ToolResult, ToolSpec
+from atrox.context import (
+    PINNED_METADATA_KEY,
+    ContextManager,
+    MaskPolicy,
+    estimate_output_tokens,
+    is_stub,
+    mask_tool_results,
+)
+from atrox.core import ToolMessage, ToolResult, ToolSpec
 from atrox.engine import Agent, ContextHooks
 from atrox.events import ToolCallCompleted
+from atrox.extensions.skills import Skill, SkillCatalog, SkillScope, SkillTool
 from atrox.extensions.skills import tool as skill_tool
+from atrox.providers import estimate_request_tokens
 from atrox.providers.fake import RawToolCall, response
 from atrox.tools import BaseTool, ToolContext
 
@@ -85,3 +95,59 @@ async def test_a_pinned_result_gets_the_larger_cap_and_is_reported_as_pinned() -
     assert other is not None
     assert not other.pinned
     assert not is_stub(pinned.text)
+
+
+async def test_a_four_thousand_token_skill_body_arrives_whole_and_is_not_masked(
+    tmp_path: Path,
+) -> None:
+    # The standard recommends bodies of up to 5,000 tokens: far over the 2K tier-0 cap.
+    body = "# Release procedure\n\n" + GUIDE
+    assert 3_500 < estimate_output_tokens(body) < 5_000
+    project = tmp_path / "project"
+    skill = Skill(
+        name="release",
+        description="Runs the release procedure.",
+        directory=project / ".claude" / "skills" / "release",
+        scope=SkillScope.PROJECT,
+        source=".claude/skills",
+    )
+    catalog = SkillCatalog(skills=(skill,), project_dir=project)
+    load = RawToolCall("skill", json.dumps({"name": "release"}))
+    rig = make_rig(
+        [
+            response(tool_calls=[load]),
+            *[response(tool_calls=[guide(False)]) for _ in range(3)],
+            response("Done."),
+        ],
+        files={
+            ".claude/skills/release/SKILL.md": f"---\nname: release\ndescription: d\n---\n{body}\n"
+        },
+        extra_tools=[GuideTool(), SkillTool(catalog)],
+    )
+    manager = ContextManager(rig.deps.provider, rig.bus, rig.clock, rig.deps.context)
+    hooks = ContextHooks(manager)
+    rig.deps = dataclasses.replace(rig.deps, compactor=hooks, masker=hooks, sizer=hooks)
+    rig.agent = Agent(rig.deps, rig.header)
+
+    result = await rig.agent.run_turn("Release it.")
+
+    assert result.completed
+    loaded = rig.tool_messages()[0]
+    assert loaded.text.startswith('<skill_content name="release">\n# Release procedure\n\nStep 0:')
+    assert body in loaded.text  # the middle is there: nothing was cut or collapsed
+    assert "[output truncated:" not in loaded.text
+    assert loaded.text.endswith("Bundled files: none")
+    completed = rig.of(ToolCallCompleted)[0]
+    assert (completed.name, completed.pinned, completed.capped) == ("skill", True, False)
+
+    # Tier 1, asked to mask everything it may: the instructions stay, the rest goes.
+    manager.poll()
+    outcome = mask_tool_results(
+        rig.agent.history,
+        count=estimate_request_tokens,
+        policy=MaskPolicy(keep_recent=0, keep_recent_errors=0),
+        ledger=manager.ledger,
+    )
+    masked = [m for m in outcome.messages if isinstance(m, ToolMessage)]
+    assert masked[0].text == loaded.text
+    assert [is_stub(m.text) for m in masked[1:]] == [True, True, True]

@@ -1,11 +1,10 @@
 """The skills list of the prefix and the ``skill`` tool, over the fake sandbox."""
 
 import shutil
-from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 
 import pytest
-from skill_fixtures import FIXTURE_SKILLS, write_skill
+from skill_fixtures import FIXTURE_SKILLS, ShellBackend, write_skill
 
 from atrox.core import FakeClock, SandboxError
 from atrox.engine.prompt import SKILLS_SLOT_TITLE, PromptSlot, build_prefix
@@ -23,7 +22,7 @@ from atrox.extensions.skills import (
 from atrox.extensions.skills.listing import SKILLS_LIST_INTRO
 from atrox.extensions.skills.tool import MAX_BUNDLED_FILES, MAX_COPY_FILE_BYTES
 from atrox.providers.tokens import estimate_text_tokens
-from atrox.sandbox.backend import Command, ExecResult
+from atrox.sandbox.backend import ExecResult
 from atrox.sandbox.fake import FakeBackend
 from atrox.tools import Tool, ToolContext, default_registry
 
@@ -39,40 +38,6 @@ def skill(name: str, description: str = "Does it.", *, invocable: bool = True) -
         source="~/.claude/skills",
         model_invocable=invocable,
     )
-
-
-class ShellBackend(FakeBackend):
-    """A fake sandbox that carries out the two commands the skill tool runs."""
-
-    def _remove(self, path: str) -> None:
-        prefix = f"/workspace/{path}/"
-        for key in [key for key in self.files if key.startswith(prefix)]:
-            del self.files[key]
-
-    async def run(
-        self,
-        cmd: Command,
-        *,
-        cwd: str | None = None,
-        env: Mapping[str, str] | None = None,
-        timeout_s: float | None = None,
-        stdin: bytes | None = None,
-    ) -> ExecResult:
-        result = await super().run(cmd, cwd=cwd, env=env, timeout_s=timeout_s, stdin=stdin)
-        assert not isinstance(cmd, str)
-        assert timeout_s is not None
-        if cmd[0] == "rm":
-            assert list(cmd[:3]) == ["rm", "-rf", "--"]
-            self._remove(cmd[3])
-        else:
-            assert list(cmd[:2]) == ["sh", "-c"]
-            staging, target, old = cmd[4:7]
-            self._remove(old)
-            self._remove(target)
-            prefix = f"/workspace/{staging}/"
-            for key in [key for key in self.files if key.startswith(prefix)]:
-                self.files[f"/workspace/{target}/{key[len(prefix) :]}"] = self.files.pop(key)
-        return result
 
 
 def context(backend: FakeBackend | None = None) -> ToolContext:
@@ -319,10 +284,19 @@ async def test_a_user_skill_is_copied_into_the_workspace_cache(project: Path, ho
     assert result.metadata["bundled_files"] == 3
 
     assert result.metadata["pinned"] is True
-    assert [call.cmd[0] for call in backend.calls] == ["rm", "sh"]
-    swap = backend.calls[1].cmd
+    assert [call.cmd[0] for call in backend.calls] == ["sh", "rm", "sh"]
+    check = backend.calls[0].cmd
+    assert list(check[3:]) == [
+        "skill-cache-check",
+        ".agent",
+        ".agent/skills-cache",
+        ".agent/skills-cache/changelog-writer",
+        ".agent/skills-cache/.staging-changelog-writer",
+        ".agent/skills-cache/.old-changelog-writer",
+    ]
+    swap = backend.calls[2].cmd
     assert list(swap[3:]) == [
-        "sh",
+        "skill-cache-swap",
         ".agent/skills-cache/.staging-changelog-writer",
         ".agent/skills-cache/changelog-writer",
         ".agent/skills-cache/.old-changelog-writer",
@@ -434,10 +408,18 @@ async def test_sandbox_and_host_failures_are_results(project: Path, home: Path) 
         assert "sandbox error: container is gone" in failed.content
 
     refusing = ShellBackend()
-    refusing.queue(ExecResult(exit_code=1, stderr=b"rm: cannot remove: Read-only file system\n"))
+    refusing.queue(
+        ExecResult(exit_code=0),
+        ExecResult(exit_code=1, stderr=b"rm: cannot remove: Read-only file system\n"),
+    )
     refused = await tool.run({"name": "notes"}, context(refusing))
     assert refused.metadata == {"error_kind": "sandbox", "skill": "notes"}
-    assert "`rm` failed while copying the skill: rm: cannot remove: Read-only" in refused.content
+    assert (
+        "the skill could not be copied into the workspace: rm: cannot remove: Read-only"
+        in refused.content
+    )
+    assert refusing.files == {}  # nothing was written, and staging was cleaned up
+    assert [call.cmd[0] for call in refusing.calls] == ["sh", "rm", "rm"]
 
     shutil.rmtree(user_dir)  # removed after the session started
     missing = await tool.run({"name": "notes"}, context())

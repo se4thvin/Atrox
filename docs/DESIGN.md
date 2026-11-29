@@ -134,7 +134,7 @@ v1, native:
 2. **Tool search** on our side (§5) so dozens of MCP tools don't flood a 49K context; honour `alwaysLoad`.
 3. **Claude-compatible config:** `mcpServers` JSON, `mcp__server__tool` names, `${VAR:-default}` expansion; importers for Claude, Codex, Cursor, Goose and LM Studio configs.
 4. **Agent Skills** per spec from `.agents/skills`, `.claude/skills`, home equivalents and plugins.
-5. **AGENTS.md** (nearest wins), falling back to CLAUDE.md / GEMINI.md.
+5. **AGENTS.md** (nearest wins), falling back to CLAUDE.md / GEMINI.md. Instructions are content, not configuration: they are loaded for untrusted projects too, inside a block marked as project-provided, and can change no setting or permission. Project *skills* wait for trust.
 6. **Hooks** using the Claude/Codex contract as-is (event names, stdin JSON, exit 2 = block, `hookSpecificOutput`); project/plugin hooks require trust first.
 7. **Plugins:** one loader for Agent Plugins 1.0, `.claude-plugin/` and `.codex-plugin/` layouts; marketplaces from `.claude-plugin/marketplace.json` and `.agents/plugins/marketplace.json`; `${CLAUDE_PLUGIN_ROOT}` etc. set so existing plugins work.
 

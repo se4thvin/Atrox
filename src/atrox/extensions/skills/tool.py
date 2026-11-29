@@ -9,7 +9,10 @@ A call with a skill's name returns the body of its ``SKILL.md`` (frontmatter
 removed), the directory the skill can be reached at *inside the sandbox*, and the
 list of its bundled files. The files themselves are not loaded: the model opens
 the ones it needs with ``read`` and runs scripts with ``bash``, exactly as the
-instructions of a skill expect. A call without a name lists every skill.
+instructions of a skill expect. A call without a name lists every skill. The
+schema does not enumerate the skill names (the tool definition is part of the
+frozen prefix and stays the same for every session); a wrong name is answered
+with the closest names instead.
 
 Where a skill lives decides how that works:
 
@@ -28,8 +31,14 @@ Where a skill lives decides how that works:
   directory: the files are written to a staging directory beside it, then the old
   directory is moved away and the staged one renamed into place (two renames in
   one sandbox command), so no file of an earlier version or an edit by the agent
-  is left over and a reader never sees a half-written copy. A ``.gitignore`` in
-  the cache keeps the copies out of the project's history.
+  is left over and a reader never sees a half-written copy. Before anything is
+  written, a sandbox command checks that the cache directory, its parents, the
+  skill's directory and the staging directory are real directories (or absent):
+  a repository can commit a link at ``.agent/skills-cache`` to send the copy
+  elsewhere in the workspace, and such a link is refused. The staging directory
+  is removed if the copy fails or is cancelled. An invalid ``SKILL.md`` is
+  refused before anything is copied. A ``.gitignore`` in the cache keeps the
+  copies out of the project's history.
   Copies are bounded: ``MAX_BUNDLED_FILES`` files, ``MAX_COPY_FILE_BYTES`` each,
   ``MAX_COPY_TOTAL_BYTES`` per skill; what is left out is named in the result.
 
@@ -49,8 +58,10 @@ layer to use or ignore.
 """
 
 import asyncio
+import contextlib
 import difflib
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -59,6 +70,7 @@ from typing import Any, Final, Protocol
 from atrox.core.errors import SandboxError
 from atrox.core.messages import ToolResult, ToolSpec
 from atrox.extensions.skills.frontmatter import (
+    MAX_SKILL_FILE_BYTES,
     SkillFileError,
     decode_skill_file,
     parse_skill_file,
@@ -110,10 +122,18 @@ PINNED_METADATA_KEY: Final[str] = "pinned"
 layer (same value as ``atrox.context.PINNED_METADATA_KEY``)."""
 
 _COPY_TIMEOUT_S: Final[float] = 60.0
+# Arguments: every path that must be a real directory, or not exist yet.
+_CHECK_SCRIPT: Final[str] = (
+    'for p in "$@"; do if [ -L "$p" ] || { [ -e "$p" ] && [ ! -d "$p" ]; }; then '
+    'echo "$p is not a real directory" >&2; exit 3; fi; done'
+)
 # $1 the staged copy, $2 the skill's cache directory, $3 where the old one waits.
 _SWAP_SCRIPT: Final[str] = (
     'set -e; rm -rf -- "$3"; if [ -e "$2" ]; then mv -- "$2" "$3"; fi; '
     'mv -- "$1" "$2"; rm -rf -- "$3"'
+)
+_CONTENT_TAG: Final[re.Pattern[str]] = re.compile(
+    r"<\s*(/?)\s*(skill_content|skill_resources)\b[^>\n]*>?", re.IGNORECASE
 )
 _MAX_LIST_DEPTH: Final[int] = 4
 _SKIPPED_NAMES: Final[frozenset[str]] = frozenset({"node_modules", "__pycache__"})
@@ -262,8 +282,9 @@ class SkillTool:
                 copy = await asyncio.to_thread(_read_host_skill, skill.directory)
                 raw, left_out, more = copy.skill_file, copy.left_out, copy.more
                 files = tuple(path for path, _ in copy.files)
-                await self._copy(ctx.backend, placement.directory, copy)
             body = parse_skill_file(decode_skill_file(raw)).body
+            if not placement.in_workspace:  # only a valid skill is copied
+                await self._copy(ctx.backend, placement.directory, copy)
         except SandboxFileNotFound:
             return self._failure(skill, "its SKILL.md no longer exists", ERROR_NOT_FOUND)
         except SandboxError as exc:
@@ -292,14 +313,24 @@ class SkillTool:
         """
         staging = self._cache / f".staging-{target.name}"
         old = self._cache / f".old-{target.name}"
-        await backend.put_file(str(self._cache / ".gitignore"), b"*\n")
-        await _checked(backend, ["rm", "-rf", "--", str(staging)])
-        await backend.put_file(str(staging / SKILL_FILE_NAME), copy.skill_file)
-        for path, data in copy.files:
-            await backend.put_file(str(staging / path), data)
-        await _checked(
-            backend, ["sh", "-c", _SWAP_SCRIPT, "sh", str(staging), str(target), str(old)]
-        )
+        parents = [str(parent) for parent in reversed(self._cache.parents) if parent.name]
+        guarded = [*parents, str(self._cache), str(target), str(staging), str(old)]
+        await _checked(backend, ["sh", "-c", _CHECK_SCRIPT, "skill-cache-check", *guarded])
+        try:
+            await _checked(backend, ["rm", "-rf", "--", str(staging)])
+            await backend.put_file(str(self._cache / ".gitignore"), b"*\n")
+            await backend.put_file(str(staging / SKILL_FILE_NAME), copy.skill_file)
+            for path, data in copy.files:
+                await backend.put_file(str(staging / path), data)
+            swap = [str(staging), str(target), str(old)]
+            await _checked(backend, ["sh", "-c", _SWAP_SCRIPT, "skill-cache-swap", *swap])
+        except BaseException:
+            # Failed or cancelled half-way: do not leave the staged files behind.
+            with contextlib.suppress(Exception):
+                await asyncio.shield(
+                    backend.run(["rm", "-rf", "--", str(staging)], timeout_s=_COPY_TIMEOUT_S)
+                )
+            raise
 
     def _list(self) -> ToolResult:
         shown = [skill for skill in self.catalog.skills if skill.model_invocable]
@@ -341,7 +372,7 @@ async def _checked(backend: ExecBackend, command: list[str]) -> None:
     result = await backend.run(command, timeout_s=_COPY_TIMEOUT_S)
     if not result.ok:
         detail = " ".join(result.stderr_text.split())[:200] or f"exit {result.exit_code}"
-        raise SandboxError(f"`{command[0]}` failed while copying the skill: {detail}")
+        raise SandboxError(f"the skill could not be copied into the workspace: {detail}")
 
 
 def _placement(skill: Skill, project_dir: Path | None, cache: PurePosixPath) -> _Placement:
@@ -405,7 +436,8 @@ def _read_host_skill(directory: Path) -> _HostCopy:
     Raises:
         OSError: ``SKILL.md`` cannot be read.
     """
-    skill_file = (directory / SKILL_FILE_NAME).read_bytes()
+    with (directory / SKILL_FILE_NAME).open("rb") as handle:
+        skill_file = handle.read(MAX_SKILL_FILE_BYTES + 1)
     listed, more = _bundled_files(directory, True)
     files: list[tuple[str, bytes]] = []
     left_out: list[str] = []
@@ -440,7 +472,8 @@ def _activation_text(  # noqa: PLR0913, PLR0917 - one value per part of the text
     """
     lines = [
         f'<skill_content name="{skill.name}">',
-        body or "(This skill has no instructions beyond its description.)",
+        _CONTENT_TAG.sub(r"[\1\2]", body)
+        or "(This skill has no instructions beyond its description.)",
         "</skill_content>",
         "",
     ]

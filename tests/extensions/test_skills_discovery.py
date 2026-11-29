@@ -76,7 +76,9 @@ def test_each_root_wins_over_every_later_one(project: Path, home: Path) -> None:
     assert len(shadowed) == sum(range(len(roots)))
     assert shadowed[0].name == "s0"
     assert shadowed[0].source == ".claude/skills/s0"
-    assert shadowed[0].reason == "shadowed by the skill of the same name in .agents/skills"
+    assert shadowed[0].reason == (
+        "shadowed by the skill of the same name in .agents/skills (directory s0)"
+    )
     assert catalog.pending_trust == ()
 
 

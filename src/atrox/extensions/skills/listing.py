@@ -68,12 +68,17 @@ def render_skills_list(skills: Sequence[Skill], *, max_tokens: int = DEFAULT_LIS
         text = _render(shown, width, len(shown))
         if estimate_text_tokens(text) <= max_tokens:
             return text
+    # Even the shortest form is too long: keep the largest number of skills that
+    # fits. More skills never make the text shorter, so a binary search finds it.
     width = _DESCRIPTION_STEPS[-1]
-    for count in range(len(shown) - 1, 0, -1):
-        text = _render(shown, width, count)
-        if estimate_text_tokens(text) <= max_tokens:
-            return text
-    return _render(shown, width, 0)
+    low, high = 0, len(shown) - 1
+    while low < high:
+        middle = (low + high + 1) // 2
+        if estimate_text_tokens(_render(shown, width, middle)) <= max_tokens:
+            low = middle
+        else:
+            high = middle - 1
+    return _render(shown, width, low)
 
 
 @dataclass(frozen=True, slots=True)
