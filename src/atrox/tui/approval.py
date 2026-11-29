@@ -305,7 +305,13 @@ class ApprovalCard(Vertical, can_focus=True):
     """
 
     def __init__(
-        self, prompt: ApprovalPrompt, body: ApprovalBody, *, quiet_s: float = QUIET_S
+        self,
+        prompt: ApprovalPrompt,
+        body: ApprovalBody,
+        *,
+        quiet_s: float = QUIET_S,
+        tainted: bool = False,
+        taint_source: str = "",
     ) -> None:
         """Create the card.
 
@@ -313,6 +319,9 @@ class ApprovalCard(Vertical, can_focus=True):
             prompt: The request.
             body: Its prepared view (:func:`approval_body`).
             quiet_s: Seconds without input before an answer key counts.
+            tainted: Whether the session has read untrusted content; the card
+                says so, since the request may come from that content.
+            taint_source: What tainted the session, if the request does not say.
         """
         super().__init__(classes="approval")
         self.prompt: Final[ApprovalPrompt] = prompt
@@ -322,6 +331,8 @@ class ApprovalCard(Vertical, can_focus=True):
         )
         self.pending: Answer | None = None
         self._quiet_s: Final[float] = quiet_s
+        self.tainted: Final[bool] = tainted or prompt.taint is not None
+        self._taint_source: Final[str] = taint_source
         self._last_input: float = time.monotonic()
         self._head: Final[Static] = Static("", classes="approval-head")
         self._view: Final[Static] = Static("", classes="approval-body")
@@ -371,6 +382,17 @@ class ApprovalCard(Vertical, can_focus=True):
         for finding in prompt.findings:
             lines.append(_escaped_text(f"  {GLYPH.dot} {finding.detail}", palette, palette.warning))
         lines.append(Text(f"  rule {visible(prompt.rule_id)}", style=palette.muted))
+        if self.tainted:
+            taint = prompt.taint
+            source = (
+                f"{taint.kind.value}: {taint.name} ({taint.detail})"
+                if taint is not None
+                else self._taint_source
+            )
+            line = "  ! this session has read untrusted content: this request may come from it"
+            lines.append(Text(line, style=f"bold {palette.warning}"))
+            if source:
+                lines.append(_escaped_text(f"    source: {source}", palette, palette.warning))
         self._head.update(Group(*lines))
         self._answers.update(self._answer_lines(palette))
 

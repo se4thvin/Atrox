@@ -7,7 +7,7 @@ from tui_fixtures import make_config, running
 from atrox.app import build_session
 from atrox.app.testing import fake_wiring
 from atrox.providers.fake import response
-from atrox.tui.blocks import Notice, UserBlock
+from atrox.tui.blocks import UserBlock
 from atrox.tui.theme import DARK, LIGHT
 
 
@@ -113,15 +113,6 @@ async def test_goal_is_a_placeholder_until_m7(tmp_path: Path) -> None:
         await ui.pilot.pause()
         assert "M7" in ui.screen_text()
         assert ui.fakes.provider.calls == []
-
-
-async def test_not_yet_wired_commands_say_so(tmp_path: Path) -> None:
-    async with running(tmp_path) as ui:
-        for name in ("compact", "undo", "rewind", "mcp", "memory", "skills"):
-            await ui.send(f"/{name}")
-        await ui.pilot.pause()
-        texts = [str(notice.text) for notice in ui.app.query(Notice)]
-        assert sum("arrive" in text for text in texts) == 6
 
 
 async def test_guardrails_off_needs_a_confirmation(tmp_path: Path) -> None:

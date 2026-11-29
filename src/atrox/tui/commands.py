@@ -48,13 +48,26 @@ class SlashCommand:
 
 COMMANDS: Final[tuple[SlashCommand, ...]] = (
     SlashCommand("help", "show the commands and the keys"),
-    SlashCommand("compact", "summarise the conversation to free context"),
-    SlashCommand("undo", "take back the files changed by the last step"),
-    SlashCommand("rewind", "go back to an earlier snapshot of the workspace", "[SNAPSHOT]"),
+    SlashCommand("compact", "summarise the conversation now to free context"),
+    SlashCommand("undo", "take back the files changed by the last write step", "[force]"),
+    SlashCommand("rewind", "take back the last N write steps", "N [force]"),
+    SlashCommand("snapshots", "list the workspace snapshots /undo and /rewind restore"),
+    SlashCommand(
+        "queue", "list the queued messages; drop one or all", "[drop N | drop all]", ("drop",)
+    ),
     SlashCommand("model", "show the model, its profile and the context window"),
-    SlashCommand("mcp", "show the MCP servers of this session"),
+    SlashCommand(
+        "mcp", "show the MCP servers and what waits for approval", "[approve NAME]", ("approve",)
+    ),
+    SlashCommand("hooks", "show project hooks waiting for approval", "[approve ID]", ("approve",)),
     SlashCommand("memory", "show what the agent remembers about this project"),
     SlashCommand("skills", "show the skills the agent can load"),
+    SlashCommand(
+        "trust",
+        "trust this project's settings and skills (next session on)",
+        "[revoke]",
+        ("revoke",),
+    ),
     SlashCommand(
         "sessions",
         "list this project's sessions; resume or fork one",

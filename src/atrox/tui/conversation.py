@@ -79,7 +79,7 @@ from atrox.tui.blocks import (
     ToolStatus,
     UserBlock,
 )
-from atrox.tui.text import format_duration, format_tokens, plural
+from atrox.tui.text import NOTE_PREFIX, format_duration, format_tokens, plural
 
 __all__ = ["MAX_BLOCKS", "REPLAY_MESSAGES", "Conversation", "EventView"]
 
@@ -200,7 +200,8 @@ class EventView:
             await self._freeze_answers()
         elif isinstance(event, SteeringDelivered):
             if event.mode == "inject":
-                await self.conversation.add(UserBlock(event.text, tag="steered"))
+                tag = "note" if event.text.startswith(NOTE_PREFIX) else "steered"
+                await self.conversation.add(UserBlock(event.text, tag=tag))
         elif isinstance(event, InterruptRequested):
             await self._notice(f"interrupting ({event.during})…", NoticeKind.WARNING)
         else:

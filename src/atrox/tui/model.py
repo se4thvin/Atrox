@@ -33,11 +33,12 @@ from atrox.events import (
     ModelTextDelta,
     ModelToolCallDelta,
     PolicyModeChanged,
+    SessionTainted,
     StateChanged,
     ToolCallStarted,
 )
 
-__all__ = ["SANDBOX_MACHINE_NAME", "StatusModel"]
+__all__ = ["SANDBOX_MACHINE_NAME", "StatusModel", "taint_label"]
 
 SANDBOX_MACHINE_NAME: Final[str] = "sandbox"
 """Name of the sandbox container's machine in ``state.changed`` events."""
@@ -45,6 +46,7 @@ SANDBOX_MACHINE_NAME: Final[str] = "sandbox"
 _CHARS_PER_TOKEN: Final[float] = 4.0
 _MIN_LIVE_SECONDS: Final[float] = 0.5
 _MS_PER_S: Final[float] = 1000.0
+_TAINT_LABEL_CHARS: Final[int] = 32
 _ACTIVITY: Final[Mapping[str, str]] = MappingProxyType(
     {
         "idle": "ready",
@@ -60,6 +62,19 @@ _ACTIVITY: Final[Mapping[str, str]] = MappingProxyType(
 )
 
 
+def taint_label(kind: str, source: str) -> str:
+    """Return a short label for a taint source: ``workspace: project``, ``mcp: mcp__web__f…``.
+
+    A workspace is named by its last path component; anything else is cut to a few
+    dozen characters (the full source is in the detail view).
+    """
+    if kind == "workspace":
+        name = source.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        return f"workspace {name}" if name else "workspace"
+    short = source if len(source) <= _TAINT_LABEL_CHARS else source[: _TAINT_LABEL_CHARS - 1] + "…"
+    return f"{kind}: {short}"
+
+
 @dataclass(slots=True)
 class StatusModel:
     """The figures of the status line.
@@ -68,6 +83,10 @@ class StatusModel:
         model: The model id requests are made with.
         mode: The permission mode (``default``, ``accept-edits``, ``plan``).
         guardrails: ``False`` while the master switch is off.
+        tainted: Whether the session has read untrusted content (web pages,
+            third-party tool output); ``None`` while the session does not say.
+        taint_source: What tainted it, in a few words (``mcp: mcp__web__fetch``).
+        taint_detail: Why, in the engine's words (for the detail view).
         sandbox: The backend: ``docker`` or ``host``.
         sandbox_state: The container's state, once an event reported one.
         compact_threshold: Fraction of the history budget at which the history is
@@ -87,6 +106,9 @@ class StatusModel:
     model: str
     mode: str = "default"
     guardrails: bool = True
+    tainted: bool | None = None
+    taint_source: str = ""
+    taint_detail: str = ""
     sandbox: str = "docker"
     sandbox_state: str | None = None
     compact_threshold: float = 0.8
@@ -136,6 +158,11 @@ class StatusModel:
             return False
         if isinstance(event, ModelResponseComplete):
             return self._completed(event)
+        if isinstance(event, SessionTainted):
+            self.tainted = True
+            self.taint_source = taint_label(event.source_kind, event.source)
+            self.taint_detail = event.detail
+            return True
         if isinstance(event, PolicyModeChanged):
             self.mode = event.mode
             self.guardrails = event.guardrails == "on"

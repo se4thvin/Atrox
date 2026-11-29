@@ -17,6 +17,7 @@ from atrox.events import (
     ModelTextDelta,
     ModelTimings,
     PolicyModeChanged,
+    SessionTainted,
     StateChanged,
 )
 from atrox.safety import Action, ApprovalPrompt
@@ -25,7 +26,7 @@ from atrox.tui.commands import COMMANDS, complete_command, find_context, parse_c
 from atrox.tui.diff import call_view, diff_lines, lexer_for
 from atrox.tui.history import InputHistory
 from atrox.tui.mentions import WorkspaceIndex, rank
-from atrox.tui.model import SANDBOX_MACHINE_NAME, StatusModel
+from atrox.tui.model import SANDBOX_MACHINE_NAME, StatusModel, taint_label
 from atrox.tui.state import UI_TRANSITIONS, UiState, new_ui_machine
 from atrox.tui.statusbar import gauge, status_line
 from atrox.tui.text import clean, display_path, format_duration, format_tokens, one_line
@@ -297,3 +298,41 @@ def test_themes() -> None:
     assert choose_palette({"ATROX_TUI_THEME": "Light"}) is LIGHT
     assert palette_named(LIGHT.name) is LIGHT
     assert palette_named("textual-dark") is DARK
+
+
+def test_untrusted_content_shows_in_the_status_line() -> None:
+    status = StatusModel(model="qwen3")
+    assert "UNTRUSTED" not in status_line(status, DARK, width=140, busy=False).plain
+    status.tainted = True
+    assert "UNTRUSTED" in status_line(status, DARK, width=140, busy=False).plain
+
+
+def test_a_taint_event_sets_the_source() -> None:
+    status = StatusModel(model="qwen3")
+    status.apply(
+        envelope(SessionTainted(source_kind="mcp", source="mcp__web__fetch", detail="web page"))
+    )
+    assert (status.tainted, status.taint_source) == (True, "mcp: mcp__web__fetch")
+    assert "UNTRUSTED" in status_line(status, DARK, width=160, busy=False).plain
+    long = taint_label("workspace", "C:/Users/someone/projects/a-very-long-project-name")
+    assert long == "workspace a-very-long-project-name"
+    assert len(taint_label("mcp", "mcp__" + "x" * 80)) < 40
+
+
+@pytest.mark.parametrize("width", [40, 50, 60, 80])
+@pytest.mark.parametrize("guardrails", [True, False])
+def test_the_taint_badge_always_fits(width: int, guardrails: bool) -> None:
+    status = StatusModel(model="qwen3-coder-30b-a3b-instruct-q4_k_m", guardrails=guardrails)
+    status.apply(
+        envelope(
+            SessionTainted(
+                source_kind="workspace",
+                source="C:/Users/someone/projects/some-long-project-directory-name",
+                detail="the workspace is not trusted",
+            )
+        )
+    )
+    line = status_line(status, DARK, width=width, busy=True, elapsed_s=12).plain
+    assert "UNTRUSTED" in line
+    assert ("GUARDRAILS OFF" in line) is not guardrails
+    assert len(line) <= width

@@ -184,7 +184,7 @@ async def test_esc_during_an_approval_interrupts_the_turn(tmp_path: Path) -> Non
 
 async def test_enter_while_running_steers_the_agent(tmp_path: Path) -> None:
     async with running(
-        tmp_path, (TextDelta("working"), Delay(0.4)), response("Steered: using tabs.")
+        tmp_path, (TextDelta("working"), Delay(2.0)), response("Steered: using tabs.")
     ) as ui:
         await ui.send("format the file")
         await ui.wait_for(lambda: ui.app.busy)
@@ -198,7 +198,7 @@ async def test_enter_while_running_steers_the_agent(tmp_path: Path) -> None:
 
 
 async def test_tab_while_running_queues_for_the_next_turn(tmp_path: Path) -> None:
-    async with running(tmp_path, (TextDelta("first"), Delay(0.4)), response("second answer")) as ui:
+    async with running(tmp_path, (TextDelta("first"), Delay(2.0)), response("second answer")) as ui:
         await ui.send("first task")
         await ui.wait_for(lambda: ui.app.busy)
         await ui.type("second task")

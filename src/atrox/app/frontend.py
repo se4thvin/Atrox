@@ -52,6 +52,9 @@ class InteractiveRequest:
         project_trusted: Whether the user trusts the project (``atrox trust``,
             ``--trust-project``): project skills load and sessions start untainted
             only then.
+        reload: Loads the request again (the configuration with the project's
+            trust as it is now); the front end calls it after the user trusted the
+            project from the UI. ``None`` when that is not possible.
     """
 
     loaded: LoadedConfig
@@ -61,6 +64,7 @@ class InteractiveRequest:
     resume: SessionId | None = None
     wiring: Wiring | None = None
     project_trusted: bool = False
+    reload: "Callable[[], InteractiveRequest] | None" = None
 
 
 InteractiveLauncher = Callable[[InteractiveRequest], int]
