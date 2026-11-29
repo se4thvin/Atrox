@@ -187,7 +187,9 @@ creates in the workspace belong to you, and change the tmpfs `uid`/`gid` in
 * Background jobs are detached with `setsid` and keep their state in
   `/workspace/.agent/jobs/<id>/` (`command`, `pid`, `output`, `exit_code`), so they
   outlive the harness and are found again after a restart. Stopping the container
-  ends them.
+  ends them. With guardrails on, the end of an ATROX session kills every process of
+  the agent's user in the container (seen from the host with `docker top`); the
+  container keeps running.
 * One container serves one workspace. By default ATROX names the container (and its
   compose project) `atrox-sandbox-<hash>`, where the hash is derived from the
   workspace path, so every project gets its own container, package volume and

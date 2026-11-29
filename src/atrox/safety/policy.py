@@ -636,16 +636,20 @@ class Policy:
                     )
                 )
         if not action.read_only:
-            for path in subject.all_paths:
-                name = host_executed(path) or _hook_script(path, scripts)
-                if name is not None:
-                    found.append(
-                        Finding(
-                            RULE_HOST_EXECUTED_FILE,
-                            f"`{action.tool}` writes {path}, which the host may run ({name})",
-                        )
+            named = [
+                (path, name)
+                for path in subject.all_paths
+                if (name := host_executed(path) or _hook_script(path, scripts)) is not None
+            ]
+            if named:
+                path, name = named[0]
+                found.append(
+                    Finding(
+                        RULE_HOST_EXECUTED_FILE,
+                        f"`{action.tool}` writes {path}, which the host may run ({name})",
+                        paths=tuple(dict.fromkeys(p for p, _ in named)),
                     )
-                    break
+                )
             if subject.location_unknown:
                 found.append(
                     Finding(
@@ -983,7 +987,7 @@ class PolicyGate:
         self._asked: Final[dict[str, PolicyDecision]] = {}
         # Tool calls allowed although they write host-executed files (by a person,
         # or by the user's relax entries or session approvals), oldest first.
-        self._host_writes: Final[dict[str, None]] = {}
+        self._host_writes: Final[dict[str, tuple[str, ...]]] = {}
         # The `warn` argument of an announcement still to be made (see
         # `announce_before_first_decision`); empty when none is pending.
         self._pending_announcement: Final[list[bool]] = []
@@ -1161,30 +1165,45 @@ class PolicyGate:
         self._note_host_write(action, final, human=False)
         return final
 
-    def approved_host_write(self, tool_call_id: str | None) -> bool:
-        """Whether the call ``tool_call_id`` was allowed to write host-executed files.
+    def approved_host_write(self, tool_call_id: str | None) -> tuple[str, ...]:
+        """The protected paths the call ``tool_call_id`` was allowed to write.
 
-        True when the gate allowed it although ``builtin.host-executed-file``
+        Non-empty when the gate allowed the call although ``builtin.host-executed-file``
         applied: a person approved it (or "allow for this session" earlier), or the
         user's own configuration lifted the rule (``relax``, ``permissions.unattended
         = "allow"``). In a tainted session only a person's answer counts (as for
-        the always-ask rules themselves). ``atrox.safety.integrity`` then takes what
-        the call changed in those files as approved. Each answer is given once: the
-        record is removed.
+        the always-ask rules themselves). The paths are those the findings named
+        (``Finding.paths``: a file, a directory entered, ``.git/config`` for
+        ``git config``, or the text that names them); ``atrox.safety.integrity``
+        takes the call's changes to those and treats every other change as foreign.
+
+        Each answer is given once. Asking also forgets every older record: calls
+        run one after another, so a record left by a call that was allowed but
+        never ran cannot be picked up by a later call with the same id.
         """
-        if tool_call_id is None or tool_call_id not in self._host_writes:
-            return False
-        del self._host_writes[tool_call_id]
-        return True
+        if tool_call_id is None:
+            return ()
+        paths = self._host_writes.pop(tool_call_id, ())
+        self._host_writes.clear()
+        return paths
 
     def _note_host_write(self, action: Action, decision: PolicyDecision, *, human: bool) -> None:
         if decision.effect is not Effect.ALLOW or action.tool_call_id is None:
             return
         if (decision.taint is not None or self.taint is not None) and not human:
             return  # tainted: nothing but a person's answer approves a host write
-        if not any(f.rule_id == RULE_HOST_EXECUTED_FILE for f in decision.lifted):
+        paths = tuple(
+            dict.fromkeys(
+                path
+                for finding in decision.lifted
+                if finding.rule_id == RULE_HOST_EXECUTED_FILE
+                for path in finding.paths
+            )
+        )
+        if not paths:
             return
-        self._host_writes[action.tool_call_id] = None
+        self._host_writes.pop(action.tool_call_id, None)
+        self._host_writes[action.tool_call_id] = paths
         while len(self._host_writes) > _MAX_HOST_WRITES:
             del self._host_writes[next(iter(self._host_writes))]
 
@@ -1475,6 +1494,7 @@ def _script_findings(
                             RULE_HOST_EXECUTED_FILE,
                             f"touches {piece} ({name})",
                             argv=invocation.argv,
+                            paths=(piece,),
                         ),
                     )
     return ()

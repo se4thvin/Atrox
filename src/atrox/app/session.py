@@ -35,8 +35,10 @@ What :meth:`Session.start` wires, in this order:
 If any step fails, everything opened so far is closed again and the error is
 raised; nothing is left half-open. :meth:`Session.close` undoes it all in reverse
 order. The sandbox container is left running on purpose: it belongs to the
-workspace, not to the session, and its background jobs outlive a session
-(``atrox sandbox down`` removes it).
+workspace, not to the session (``atrox sandbox down`` removes it). With guardrails
+on, what the agent started in it (background jobs included) is killed as the
+session ends, checked from the host, so nothing writes the workspace unwatched
+between sessions (``_end_durable_files``); with guardrails off it is left running.
 
 Sequence numbers after a crash
 ------------------------------
@@ -1407,17 +1409,21 @@ class Session:
     ) -> DurableFiles:
         """The session's check of the memory, instruction and host-executed files.
 
-        It checks once more when the session ends, and then records whether
-        background jobs still run (``_end_durable_files``).
+        It checks once more when the session ends, then (guardrails on) ends what
+        the agent left running and records whether anything survived
+        (``_end_durable_files``).
         """
         enabled = self._config.guardrails.enabled
         hook_scripts = tuple(scripts)
+        durable_guardrails: Callable[[], bool] = (
+            (lambda: gate.status.guardrails) if gate is not None else (lambda: enabled)
+        )
         durable = DurableFiles(
             manifest,
             bus=bus,
             session_id=session_id,
             ids=self._ids,
-            guardrails=(lambda: gate.status.guardrails) if gate is not None else (lambda: enabled),
+            guardrails=durable_guardrails,
             audit=self._audit_log(),
             taint=taint,
             gate=gate,
@@ -1428,7 +1434,9 @@ class Session:
                 else (lambda: hook_scripts)
             ),
         )
-        stack.push_async_callback(_end_durable_files, manifest, durable, backend)
+        stack.push_async_callback(
+            _end_durable_files, manifest, durable, backend, durable_guardrails
+        )
         return durable
 
     def _check_durable_files(
@@ -2059,23 +2067,42 @@ def _last_trace_seq(path: Path) -> int | None:
 
 
 async def _end_durable_files(
-    manifest: IntegrityManifest, durable: DurableFiles, backend: ExecBackend
+    manifest: IntegrityManifest,
+    durable: DurableFiles,
+    backend: ExecBackend,
+    guardrails: Callable[[], bool],
 ) -> None:
     """At session end: a last check of the protected files, then the session record.
 
-    Whether background jobs are still running decides how the next session start
-    treats changes it finds (``IntegrityManifest.unsettled``). When that cannot be
-    found out, they are assumed to run.
+    Whether anything the agent started is still alive decides how the next session
+    start treats the changes it finds (``IntegrityManifest.unsettled``). It is
+    found out from the host, never from files the agent can write: for the Docker
+    sandbox with ``docker top``. With guardrails on, the agent's processes are
+    killed first (the container keeps running), and the session counts as ended
+    cleanly only if none survived. When it cannot be found out, they are assumed
+    to run.
     """
     with contextlib.suppress(AtroxError, OSError):
         durable.verify("as the session ends")
         durable.restore_pending()  # nobody is left to ask about an instruction change
     try:
-        jobs = await asyncio.wait_for(backend.list_jobs(), _JOBS_AT_END_S)
-        running = any(not job.done for job in jobs)
+        running = await asyncio.wait_for(_still_running(backend, guardrails()), _JOBS_AT_END_S)
     except (AtroxError, OSError, TimeoutError):
         running = True
     manifest.close_session(jobs_running=running)
+
+
+async def _still_running(backend: ExecBackend, stop: bool) -> bool:
+    """Whether the agent left anything running in ``backend`` (killing it first if ``stop``)."""
+    if isinstance(backend, DockerBackend):
+        left = await (backend.end_agent_processes() if stop else backend.agent_processes())
+        return bool(left)
+    jobs = [job for job in await backend.list_jobs() if not job.done]
+    if stop:
+        for job in jobs:
+            await backend.kill_job(job.job_id)
+        jobs = [job for job in await backend.list_jobs() if not job.done]
+    return bool(jobs)
 
 
 async def _close_bus(bus: EventBus, tracer_task: "asyncio.Task[None]") -> None:

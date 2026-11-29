@@ -35,12 +35,15 @@ it is seen.
 :data:`MAX_INCLUDES` include targets (depth :data:`MAX_INCLUDE_DEPTH`, git's own
 limit), config files read up to :data:`MAX_CONFIG_BYTES`, pointer files up to
 :data:`MAX_POINTER_BYTES`, submodules :data:`MAX_MODULE_DEPTH` directories deep.
-Trees are bounded by the caller (``integrity.MAX_TREE_ENTRIES``).
+Trees are bounded by the caller (``integrity.MAX_TREE_ENTRIES``). Reaching a cap
+is never silent: it is one of :attr:`Found.problems`, and so is a pointer that
+cannot be read the way git reads it (:func:`read_pointer`); the caller fails closed.
 """
 
 import os
 import re
 import stat
+import unicodedata
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,13 +59,15 @@ __all__ = [
     "MAX_MODULE_DEPTH",
     "MAX_POINTER_BYTES",
     "Found",
+    "PointerKind",
     "Role",
     "Target",
+    "classify_path",
     "find_targets",
     "inert_git_config",
     "name_key",
     "pointer_target",
-    "resolve_inside",
+    "read_pointer",
 ]
 
 HOST_DIRS: Final[tuple[str, ...]] = (
@@ -74,6 +79,9 @@ HOST_DIRS: Final[tuple[str, ...]] = (
     ".cursor",
     ".husky",
     ".devcontainer",
+    ".zed",
+    ".lefthook",
+    ".mise",
 )
 """Directories at the workspace root whose whole tree is host-executed."""
 
@@ -82,10 +90,20 @@ HOST_FILES: Final[tuple[str, ...]] = (
     ".mcp.json",
     ".devcontainer.json",
     ".pre-commit-config.yaml",
+    # Git hook managers and tool version managers run what these name.
+    "lefthook.yml",
+    "lefthook.yaml",
+    ".lefthook.yml",
+    "lefthook-local.yml",
+    "mise.toml",
+    ".mise.toml",
+    "mise.local.toml",
+    ".tool-versions",
+    ".gitlab-ci.yml",
 )
 """Files at the workspace root that are host-executed."""
 
-MAX_GIT_DIRS: Final[int] = 32
+MAX_GIT_DIRS: Final[int] = 64
 """Most git directories tracked per workspace (the repository, submodules, worktrees)."""
 
 MAX_INCLUDES: Final[int] = 64
@@ -137,9 +155,16 @@ class Target:
 
 
 def name_key(name: str) -> str:
-    """Normalise one path component the way a case-insensitive host compares it."""
-    cleaned = _IGNORABLE.sub("", name).split(":", 1)[0].lower().rstrip(" .")
-    return cleaned or name.lower()
+    """Normalise one path component the way a case-insensitive host compares it.
+
+    Case folded after NFC normalisation (APFS compares decomposed names), without
+    zero-width characters, an NTFS stream suffix or trailing dots and spaces.
+    Folding is wider than NTFS's own comparison (the long s matches ``s``): it
+    errs towards tracking a file.
+    """
+    cleaned = _IGNORABLE.sub("", unicodedata.normalize("NFC", name)).split(":", 1)[0]
+    cleaned = cleaned.casefold().rstrip(" .")
+    return cleaned or name.casefold()
 
 
 def _lstat(path: Path) -> os.stat_result | None:
@@ -179,26 +204,6 @@ def _matches(root: Path, rel: str) -> list[str]:
             nxt.extend(_children(root, parent, part))
         found = nxt
     return found
-
-
-def resolve_inside(root: Path, base: Path, value: str) -> str | None:
-    """Where ``value`` (a path git reads, relative to ``base``) really is, if inside ``root``.
-
-    Links are resolved on the host; a location outside the workspace, a path that
-    starts with ``~`` or one that cannot be resolved gives ``None``.
-    """
-    text = value.strip()
-    if not text or text.startswith("~") or "\x00" in text:
-        return None
-    try:
-        candidate = Path(text) if os.path.isabs(text) else base / text
-        real = Path(os.path.realpath(candidate))
-        top = Path(os.path.realpath(root))
-        rel = real.relative_to(top)
-    except (OSError, ValueError):
-        return None
-    text = rel.as_posix()
-    return None if text in ("", ".") else text
 
 
 def _read_small(path: Path, limit: int) -> str | None:
@@ -318,13 +323,87 @@ def inert_git_config(data: bytes) -> bool:
     return True
 
 
-def pointer_target(root: Path, rel: str) -> str | None:
-    """Where the ``gitdir:`` file ``rel`` points, if it is one and that is in ``root``."""
+PointerKind = Literal["inside", "outside", "malformed"]
+"""How a pointer git follows resolves: to a place in the workspace, to a well-formed
+absolute path outside it, or to nothing the harness can read with confidence."""
+
+
+def classify_path(root: Path, base: Path, text: str) -> tuple[PointerKind, str]:
+    """Resolve ``text`` (a path git reads, relative to ``base``) on the host.
+
+    Returns:
+        ``("inside", rel)`` for a place in the workspace (links resolved);
+        ``("outside", "")`` for an absolute path that lies elsewhere (host git
+        finds nothing of the agent's there: the agent can write only the
+        workspace); ``("malformed", "")`` for anything else: empty, ``~`` (git does
+        not expand it in pointers), a NUL, a line break, or a relative path that
+        leaves the workspace.
+    """
+    if not text or text.startswith("~") or "\x00" in text or "\n" in text or "\r" in text:
+        return "malformed", ""
+    absolute = text.startswith("/") or os.path.isabs(text)
+    try:
+        candidate = Path(text) if absolute else base / text
+        real = Path(os.path.realpath(candidate))
+        top = Path(os.path.realpath(root))
+    except (OSError, ValueError):
+        return "malformed", ""
+    try:
+        rel = real.relative_to(top).as_posix()
+    except ValueError:
+        return ("outside", "") if absolute else ("malformed", "")
+    return ("inside", rel) if rel not in ("", ".") else ("malformed", "")
+
+
+def read_pointer(
+    root: Path, rel: str, *, prefix: str = "", base: str | None = None
+) -> tuple[PointerKind, str]:
+    r"""Read the pointer file ``rel`` the way git does, failing closed.
+
+    The file must be a plain file of at most :data:`MAX_POINTER_BYTES`, valid UTF-8
+    without NUL; only trailing ``\r`` and ``\n`` are stripped; with ``prefix``
+    (``"gitdir: "``) it must start with exactly that. Anything else is
+    ``malformed``.
+
+    Args:
+        root: The workspace.
+        rel: The pointer file.
+        prefix: What the content starts with (``"gitdir: "``), if anything.
+        base: The directory a relative path is relative to (default: the file's).
+    """
     path = root / rel
-    text = _read_small(path, MAX_POINTER_BYTES)
-    if text is None or not text.lower().startswith("gitdir:"):
-        return None
-    return resolve_inside(root, path.parent, text[len("gitdir:") :].strip())
+    info = _lstat(path)
+    if info is None or _is_link(info) or not stat.S_ISREG(info.st_mode):
+        return "malformed", ""
+    if info.st_size > MAX_POINTER_BYTES:
+        return "malformed", ""
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return "malformed", ""
+    text = text.rstrip("\r\n")
+    if prefix:
+        if not text.startswith(prefix):
+            return "malformed", ""
+        text = text[len(prefix) :]
+    directory = root / base if base is not None else path.parent
+    return classify_path(root, directory, text)
+
+
+def pointer_target(root: Path, rel: str) -> tuple[PointerKind, str]:
+    """Where the ``gitdir:`` file ``rel`` points (see :func:`read_pointer`)."""
+    return read_pointer(root, rel, prefix=_GITDIR_PREFIX)
+
+
+_GITDIR_PREFIX: Final[str] = "gitdir: "
+_REPOSITORY_MARKS: Final[tuple[str, ...]] = (
+    "HEAD",
+    "config",
+    "commondir",
+    "hooks",
+    "modules",
+    "worktrees",
+)
 
 
 class _Finder:
@@ -335,6 +414,7 @@ class _Finder:
         self.targets: dict[str, Target] = {}
         self.git_dirs: dict[str, str] = {}  # git directory -> the pointer that led there
         self.includes = 0
+        self.problems: list[str] = []
 
     def add(self, rel: str, role: Role, git_dir: str = "", via: str = "") -> None:
         self.targets.setdefault(rel, Target(rel, role, git_dir, via))
@@ -343,6 +423,10 @@ class _Finder:
         for name in names:
             for rel in _children(self.root, parent, name):
                 self.add(rel, role, git_dir, via)
+
+    def problem(self, text: str) -> None:
+        if text not in self.problems:
+            self.problems.append(text)
 
     # --- git ----------------------------------------------------------------------
 
@@ -357,25 +441,49 @@ class _Finder:
             try:
                 link = os.readlink(path)
             except OSError:
+                self.problem(f"the link {rel} cannot be read")
                 return
-            target = resolve_inside(self.root, path.parent, link)
-            if target is not None:
-                self.git_dir(target, via=rel)
+            self.follow(rel, classify_path(self.root, path.parent, link))
         elif stat.S_ISDIR(info.st_mode):
             self.git_dir(rel)
         elif stat.S_ISREG(info.st_mode):
             self.add(rel, "git-pointer")
-            target = pointer_target(self.root, rel)
-            if target is not None:
-                self.git_dir(target, via=rel)
+            self.follow(rel, pointer_target(self.root, rel))
+
+    def follow(self, pointer: str, where: tuple[PointerKind, str], via: str = "") -> None:
+        kind, target = where
+        if kind == "inside":
+            self.git_dir(target, via=via or pointer)
+        elif kind == "malformed":
+            self.problem(f"{pointer} is not a pointer git reads the same way")
 
     def git_dir(self, rel: str, *, worktree: bool = False, via: str = "") -> None:
         """Track what git reads in the git directory ``rel`` (a real directory)."""
-        if rel in self.git_dirs or len(self.git_dirs) >= MAX_GIT_DIRS:
-            return
+        if self.register(rel, worktree=worktree, via=via):
+            self.descend(rel, worktree=worktree, via=via)
+
+    def known(self, rels: Sequence[str]) -> None:
+        """Git directories found before: all of them take their place in the budget first."""
+        registered = [
+            (rel, worktree)
+            for rel in rels
+            if self.register(rel, worktree=(worktree := _is_worktree_admin(rel)))
+        ]
+        for rel, worktree in registered:
+            self.descend(rel, worktree=worktree, via="")
+
+    def register(self, rel: str, *, worktree: bool = False, via: str = "") -> bool:
+        """Count ``rel`` as a git directory and track its own files; ``False`` if not."""
+        if rel in self.git_dirs:
+            return False
         info = _lstat(self.root / rel)
         if info is None or _is_link(info) or not stat.S_ISDIR(info.st_mode):
-            return
+            return False
+        if not any(_children(self.root, rel, mark) for mark in _REPOSITORY_MARKS):
+            return False  # an empty directory is no repository, and costs nothing
+        if len(self.git_dirs) >= MAX_GIT_DIRS:
+            self.problem(f"more than {MAX_GIT_DIRS} git directories")
+            return False
         self.git_dirs[rel] = via
         if worktree:
             self.files(rel, ("config.worktree",), "git-config", rel, via)
@@ -384,10 +492,11 @@ class _Finder:
             self.files(rel, ("config", "config.worktree"), "git-config", rel, via)
             self.files(rel, ("commondir", "gitdir"), "git-pointer", rel, via)
             self.files(rel, ("hooks",), "hooks", rel, via)
-        for name in ("config", "config.worktree"):
-            for config in _children(self.root, rel, name):
-                self.config_includes(config, 0)
-        self.common_dir(rel, via)
+        return True
+
+    def descend(self, rel: str, *, worktree: bool, via: str) -> None:
+        """Follow what the git directory ``rel`` leads to: pointers, submodules, worktrees."""
+        self.git_pointers(rel, via)
         if not worktree:
             for modules in _children(self.root, rel, "modules"):
                 self.modules(modules, 0, via)
@@ -395,14 +504,13 @@ class _Finder:
                 for name in self.subdirectories(worktrees):
                     self.git_dir(f"{worktrees}/{name}", worktree=True, via=via)
 
-    def common_dir(self, rel: str, via: str) -> None:
-        """Follow the ``commondir`` of the git directory ``rel``, if it has one."""
+    def git_pointers(self, rel: str, via: str) -> None:
+        """Follow the includes of the git directory's config files and its ``commondir``."""
+        for name in ("config", "config.worktree"):
+            for config in _children(self.root, rel, name):
+                self.config_includes(config, 0)
         for pointer in _children(self.root, rel, "commondir"):
-            text = _read_small(self.root / pointer, MAX_POINTER_BYTES)
-            if text is not None:
-                target = resolve_inside(self.root, self.root / rel, text.strip())
-                if target is not None:
-                    self.git_dir(target, via=via or pointer)
+            self.follow(pointer, read_pointer(self.root, pointer, base=rel), via)
 
     def modules(self, rel: str, depth: int, via: str) -> None:
         """Submodule git directories below ``modules/`` (names may contain ``/``)."""
@@ -436,15 +544,20 @@ class _Finder:
         if depth >= MAX_INCLUDE_DEPTH:
             return
         path = self.root / rel
+        info = _lstat(path)
+        if info is not None and stat.S_ISREG(info.st_mode) and info.st_size > MAX_CONFIG_BYTES:
+            self.problem(f"{rel} is over {MAX_CONFIG_BYTES} bytes; its includes are not read")
+            return
         text = _read_small(path, MAX_CONFIG_BYTES)
         if text is None:
             return
         for value in _includes(text):
+            kind, target = classify_path(self.root, path.parent, value)
+            if kind != "inside" or target in self.targets:
+                continue  # `~/...` and absolute paths elsewhere: outside the workspace
             if self.includes >= MAX_INCLUDES:
+                self.problem(f"more than {MAX_INCLUDES} include targets")
                 return
-            target = resolve_inside(self.root, path.parent, value)
-            if target is None or target in self.targets:
-                continue
             self.includes += 1
             self.add(target, "git-config", "", rel)
             self.config_includes(target, depth + 1)
@@ -458,22 +571,25 @@ class Found:
         targets: Every one that exists, by relative path.
         git_dirs: The git directories found (relative), each with the pointer
             that led there (empty when it was found in place).
+        problems: Why the scan may have missed something: a cap was reached or a
+            pointer could not be read with confidence. Each one makes the
+            integrity check fail closed (``integrity.unverifiable``).
     """
 
     targets: dict[str, Target]
     git_dirs: dict[str, str]
+    problems: tuple[str, ...] = ()
 
 
-def find_targets(root: Path, *, nested_git: Sequence[str] = (), extra: Sequence[str] = ()) -> Found:
-    """Every host-executed path that exists in ``root``.
+def _is_worktree_admin(rel: str) -> bool:
+    """Whether ``rel`` is ``<git dir>/worktrees/<name>`` (a worktree's admin directory)."""
+    parts = rel.split("/")
+    return len(parts) >= 2 and name_key(parts[-2]) == "worktrees"  # noqa: PLR2004
 
-    Args:
-        root: The workspace on the host.
-        nested_git: ``.git`` entries found below the root (the bounded walk of
-            ``integrity``), relative.
-        extra: More host-executed files (the scripts configured hooks run).
-    """
-    finder = _Finder(root)
+
+def _fixed_targets(finder: _Finder) -> None:
+    """The editor, CI, agent and tool files at the root (:data:`HOST_DIRS`, :data:`HOST_FILES`)."""
+    root = finder.root
     for rel in HOST_DIRS:
         if "/" in rel:
             # A link where the parent should be (`.github -> elsewhere`) is tracked.
@@ -486,6 +602,28 @@ def find_targets(root: Path, *, nested_git: Sequence[str] = (), extra: Sequence[
     for rel in HOST_FILES:
         for found in _matches(root, rel):
             finder.add(found, "file")
+
+
+def find_targets(
+    root: Path,
+    *,
+    nested_git: Sequence[str] = (),
+    extra: Sequence[str] = (),
+    known_git: Sequence[str] = (),
+) -> Found:
+    """Every host-executed path that exists in ``root``.
+
+    Args:
+        root: The workspace on the host.
+        nested_git: ``.git`` entries found below the root (the bounded walk of
+            ``integrity``), relative.
+        extra: More host-executed files (the scripts configured hooks run).
+        known_git: Git directories found before (kept in the manifest). They are
+            scanned first, so filling the budget with new ones cannot hide them.
+    """
+    finder = _Finder(root)
+    finder.known(known_git)
+    _fixed_targets(finder)
     for found in _children(root, "", ".git"):
         finder.git_entry(found)
     for rel in nested_git:
@@ -495,4 +633,4 @@ def find_targets(root: Path, *, nested_git: Sequence[str] = (), extra: Sequence[
         if clean and ".." not in clean.split("/"):
             for found in _matches(root, clean):
                 finder.add(found, "file")
-    return Found(finder.targets, dict(finder.git_dirs))
+    return Found(finder.targets, dict(finder.git_dirs), tuple(finder.problems))

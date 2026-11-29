@@ -12,10 +12,11 @@ oldest first, and how many were dropped) and ``quarantine/blobs/<sha256>`` (the
 bytes, shared by records with the same content). Both are written atomically under
 ``quarantine/index.lock``.
 
-**Bounded, oldest dropped first.** At most :data:`MAX_QUARANTINED` versions are
-kept. Keeping one more drops the oldest; the number dropped so far is part of the
-listing (:attr:`QuarantineListing.dropped`), and the integrity warning that caused a
-drop says so.
+**Bounded, oldest dropped first.** At most :data:`MAX_QUARANTINED` versions and
+:data:`MAX_QUARANTINE_BYTES` bytes are kept. Keeping one more drops the oldest; the
+number dropped so far is part of the listing (:attr:`QuarantineListing.dropped`), and
+the integrity warning that caused a drop says so. A version over the byte cap, or over
+``integrity.MAX_KEPT_BYTES`` (only its hash is known), is not kept.
 
 **Restoring** is the user's act (``atrox integrity restore <id>`` or
 ``Session.restore_quarantined``): ``atrox.safety.integrity.restore_quarantined`` puts
@@ -38,6 +39,7 @@ from atrox.safety._lock import locked
 
 __all__ = [
     "MAX_QUARANTINED",
+    "MAX_QUARANTINE_BYTES",
     "Quarantine",
     "QuarantineListing",
     "QuarantinedFile",
@@ -45,6 +47,10 @@ __all__ = [
 
 MAX_QUARANTINED: Final[int] = 256
 """How many rejected versions are kept per workspace; the oldest are dropped first."""
+
+MAX_QUARANTINE_BYTES: Final[int] = 64 * 1024 * 1024
+"""How many bytes the kept versions of a workspace may hold together; the oldest are
+dropped first, and a single version bigger than this is not kept."""
 
 _FORMAT: Final[int] = 1
 _LOCK_TIMEOUT_S: Final[float] = 10.0
@@ -144,6 +150,11 @@ class Quarantine:
             SafetyError: If the quarantine cannot be written or is damaged.
         """
         digest = hashlib.sha256(data).hexdigest()
+        if len(data) > MAX_QUARANTINE_BYTES:
+            raise SafetyError(
+                f"{path} is {len(data)} bytes, more than the quarantine holds "
+                f"({MAX_QUARANTINE_BYTES}); it is not kept"
+            )
         try:
             with locked(self._dir / "index.lock", _LOCK_TIMEOUT_S):
                 files, dropped, last = self._read()
@@ -162,6 +173,8 @@ class Quarantine:
                     atomic_write_bytes(blob, data)
                 files.append(record)
                 gone = max(0, len(files) - self._limit)
+                while _bytes(files[gone:]) > MAX_QUARANTINE_BYTES:
+                    gone += 1
                 kept = files[gone:]
                 self._write(kept, dropped + gone, last + 1)
                 self._prune({f.sha256 for f in kept})
@@ -241,6 +254,11 @@ class Quarantine:
             for blob in blobs.iterdir():
                 if blob.name not in referenced:
                     blob.unlink(missing_ok=True)
+
+
+def _bytes(files: Sequence[QuarantinedFile]) -> int:
+    """The bytes the blobs of ``files`` hold (each content once)."""
+    return sum({record.sha256: record.size for record in files}.values())
 
 
 def _record(item: Any) -> QuarantinedFile:

@@ -697,3 +697,21 @@ async def test_egress_logs_every_request(egress: DockerBackend) -> None:
     assert "TCP_DENIED/403" in combined, combined[-2000:]
     assert "logged-by-the-proxy" in combined
     assert "pypi.org:443" in combined  # allowed requests are logged too
+
+
+async def test_what_the_agent_left_running_is_seen_and_ended_from_the_host(
+    backend: DockerBackend,
+) -> None:
+    """The review of #70: a detached writer outlives its command and fakes its job
+    status; the end of a session must see it from the host and end it."""
+    started = await backend.run(
+        "env -i setsid sh -c 'sleep 600' </dev/null >/dev/null 2>&1 & echo started",
+        cwd="/workspace",
+    )
+    assert started.ok, started.stderr_text
+    alive = await backend.agent_processes()
+    assert any("sleep 600" in line for line in alive), alive
+    assert await backend.end_agent_processes() == ()
+    assert await backend.agent_processes() == ()
+    # The container itself is still there for the next session.
+    assert (await backend.run("true")).ok

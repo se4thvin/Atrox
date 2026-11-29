@@ -62,20 +62,26 @@ host-executed change is reported (``integrity.changed``) and audited.
 Limits: changes are seen, not prevented, and only at those points; a file bigger
 than :data:`MAX_KEPT_BYTES` is watched by its hash only and cannot be restored
 (``integrity.unrestorable``, and the session is tainted). Host-executed scans are
-bounded (:data:`MAX_TREE_ENTRIES`, :data:`MAX_HASHED_BYTES` and the caps of
-``_hostexec``; ``docs/SECURITY.md``). Read-only mounts of these paths in the
-container are the complementary wall (sandbox hardening).
+bounded (:data:`MAX_TREE_ENTRIES`, :data:`MAX_HASH_SECONDS` and the caps of
+``_hostexec``; ``docs/SECURITY.md``) and fail closed: a scan that reached a cap or
+met a pointer it cannot read like git is reported (``integrity.unverifiable``) and
+taints the session, so host-executed writes then need a person. An approval covers
+the protected paths it named (``Finding.paths``), not everything its call changed.
+Read-only mounts of these paths in the container are the complementary wall
+(sandbox hardening).
 """
 
 import asyncio
 import contextlib
 import difflib
+import fnmatch
 import hashlib
 import json
 import os
 import posixpath
 import shutil
 import stat
+import time
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -87,16 +93,17 @@ from atrox.core.errors import SafetyError
 from atrox.core.fsutil import write_in_place_text
 from atrox.events import ApprovalRequested, ApprovalResolved, ErrorEvent, EventBus, WarningEvent
 from atrox.safety._hostexec import (
-    MAX_GIT_DIRS,
     Found,
     Target,
     find_targets,
     inert_git_config,
     name_key,
     pointer_target,
+    read_pointer,
 )
 from atrox.safety._lock import FileLock
 from atrox.safety.audit import Actor, AuditLog
+from atrox.safety.paths import host_executed, path_components, path_pieces
 from atrox.safety.policy import PolicyGate
 from atrox.safety.quarantine import MAX_QUARANTINED, Quarantine, QuarantinedFile
 from atrox.safety.rules import DEFAULT_SHELL_TOOLS, Action, Effect
@@ -106,7 +113,7 @@ __all__ = [
     "FILE_CHANGE_KIND",
     "INSTRUCTION_NAMES",
     "INSTRUCTION_PATHS",
-    "MAX_HASHED_BYTES",
+    "MAX_HASH_SECONDS",
     "MAX_KEPT_BYTES",
     "MAX_QUARANTINED",
     "MAX_TREE_ENTRIES",
@@ -144,9 +151,10 @@ MAX_TREE_ENTRIES: Final[int] = 512
 directory). A bigger tree is tracked as a whole ("capped"): growing past the cap is
 a change, a change inside a capped tree is not seen."""
 
-MAX_HASHED_BYTES: Final[int] = 32 * 1024 * 1024
-"""Largest host-executed file that is hashed; a bigger one is tracked by size and
-modification time."""
+MAX_HASH_SECONDS: Final[float] = 5.0
+"""How long one scan may spend hashing host-executed files. They are hashed
+completely; a file the budget does not cover is unverifiable and the check fails
+closed (``integrity.unverifiable``)."""
 
 _FORMAT: Final[int] = 1
 _NESTED_DEPTH: Final[int] = 5
@@ -154,6 +162,26 @@ _NESTED_DIRECTORIES: Final[int] = 5000
 # The directories the instruction loader does not enter (``atrox.extensions.instructions``).
 _SKIPPED: Final[frozenset[str]] = frozenset(
     {"node_modules", "__pycache__", "venv", "vendor", "dist", "build", "target"}
+)
+# Dot-directories not searched for nested repositories: git's own, and tool caches
+# that hold thousands of directories (a limit, see docs/SECURITY.md).
+_SKIPPED_DOT: Final[frozenset[str]] = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        ".tox",
+        ".nox",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".pytest_cache",
+        ".gradle",
+        ".next",
+        ".nuxt",
+        ".terraform",
+        ".agent",
+    }
 )
 _EDIT_TOOLS: Final[frozenset[str]] = frozenset({"write", "edit"})
 _DIFF_CHARS: Final[int] = 4000
@@ -230,6 +258,22 @@ class _Scan:
 
     files: Snapshot
     found: Found = field(default_factory=lambda: Found({}, {}))
+    problems: tuple[str, ...] = ()
+
+
+class _Budget:
+    """How long one scan may spend hashing host-executed files (``MAX_HASH_SECONDS``)."""
+
+    def __init__(self) -> None:
+        self.deadline: Final[float] = time.monotonic() + MAX_HASH_SECONDS
+        self.problems: list[str] = []
+
+    def spent(self) -> bool:
+        return time.monotonic() > self.deadline
+
+    def problem(self, text: str) -> None:
+        if text not in self.problems:
+            self.problems.append(text)
 
 
 def _scan(root: Path, tracked: Sequence[str] = (), expected: Snapshot | None = None) -> Snapshot:
@@ -237,7 +281,12 @@ def _scan(root: Path, tracked: Sequence[str] = (), expected: Snapshot | None = N
     return _scan_all(root, tracked, expected).files
 
 
-def _scan_all(root: Path, tracked: Sequence[str] = (), expected: Snapshot | None = None) -> _Scan:
+def _scan_all(
+    root: Path,
+    tracked: Sequence[str] = (),
+    expected: Snapshot | None = None,
+    known_git: Sequence[str] = (),
+) -> _Scan:
     """Read the memory, instruction and host-executed files of ``root``.
 
     Args:
@@ -246,32 +295,51 @@ def _scan_all(root: Path, tracked: Sequence[str] = (), expected: Snapshot | None
         expected: The manifest: every path in it is read as well, so a file that is
             no longer found by the walk (a cap, a pointer that moved) but is still
             there is not taken for deleted.
+        known_git: Git directories found before; scanned first.
+
+    Returns:
+        The files, where the host-executed ones came from, and every reason the
+        scan may have missed something (a cap reached, a pointer that cannot be
+        read with confidence, the hashing time budget spent).
     """
     found: Snapshot = {}
+    budget = _Budget()
     for top in (*MEMORY_PATHS, *INSTRUCTION_PATHS):
         if _real_parents_present(root, top, found):
             _walk(root, top, found)
-    instructions, gits = _nested(root)
+    instructions, gits, complete = _nested(root)
+    if not complete:
+        budget.problem(f"more than {_NESTED_DIRECTORIES} directories to search for repositories")
     for rel in instructions:
         _walk(root, rel, found)
-    host = find_targets(root, nested_git=gits, extra=tracked)
+    host = find_targets(root, nested_git=gits, extra=tracked, known_git=known_git)
     for target in host.targets.values():
-        _walk_host(root, target, found)
+        _walk_host(root, target, found, budget)
     for rel in expected or {}:
         if rel not in found and _real_parents_present(root, rel, {}):
-            _walk(root, rel, found, host=_group(rel) == "host")
-    return _Scan(found, host)
+            is_host = _group(rel) == "host"
+            _walk(root, rel, found, host=is_host, budget=budget if is_host else None)
+    return _Scan(found, host, (*host.problems, *budget.problems))
 
 
-def _walk_host(root: Path, target: Target, found: Snapshot) -> None:
+def _walk_host(root: Path, target: Target, found: Snapshot, budget: _Budget) -> None:
     """Read one host-executed target; a tree bigger than the cap is one entry."""
     if target.role not in ("tree", "hooks"):
-        _walk(root, target.rel, found, host=True)
+        _walk(root, target.rel, found, host=True, budget=budget)
         return
     tree: Snapshot = {}
-    _walk(root, target.rel, tree, host=True, samples=target.role == "hooks", limit=MAX_TREE_ENTRIES)
+    _walk(
+        root,
+        target.rel,
+        tree,
+        host=True,
+        samples=target.role == "hooks",
+        limit=MAX_TREE_ENTRIES,
+        budget=budget,
+    )
     if len(tree) > MAX_TREE_ENTRIES:
         found[target.rel] = _Entry("other", "capped")
+        budget.problem(f"{target.rel} holds more than {MAX_TREE_ENTRIES} entries")
         return
     for rel, entry in tree.items():
         found.setdefault(rel, entry)
@@ -307,6 +375,7 @@ def _walk(  # noqa: PLR0913 - how one path is read
     host: bool = False,
     samples: bool = False,
     limit: int | None = None,
+    budget: _Budget | None = None,
 ) -> None:
     """Record ``rel`` (recursively) in ``found``.
 
@@ -314,10 +383,11 @@ def _walk(  # noqa: PLR0913 - how one path is read
         root: The workspace.
         rel: The path to read.
         found: Where entries go.
-        host: A host-executed path: the executable bit counts, and a file over
-            :data:`MAX_HASHED_BYTES` is tracked by size and time.
+        host: A host-executed path: the executable bit counts.
         samples: Skip ``*.sample`` files (git's inert hook examples).
         limit: Stop once ``found`` holds more entries than this.
+        budget: The hashing time budget of the scan; a file it does not cover is
+            recorded as unhashed and the budget reports it.
     """
     if rel.lower() in _LOCK_FILES or (limit is not None and len(found) > limit):
         return
@@ -338,23 +408,40 @@ def _walk(  # noqa: PLR0913 - how one path is read
             found[rel] = _Entry("other", "unreadable")
             return
         for name in names:
-            _walk(root, f"{rel}/{name}", found, host=host, samples=samples, limit=limit)
+            _walk(
+                root,
+                f"{rel}/{name}",
+                found,
+                host=host,
+                samples=samples,
+                limit=limit,
+                budget=budget,
+            )
     elif stat.S_ISREG(mode):
-        found[rel] = _read(path, info, host=host)
+        found[rel] = _read(path, info, host=host, budget=budget, rel=rel)
     else:
         found[rel] = _Entry("other", f"mode:{stat.S_IFMT(mode)}")
 
 
-def _read(path: Path, info: os.stat_result, *, host: bool = False) -> _Entry:
+def _read(
+    path: Path,
+    info: os.stat_result,
+    *,
+    host: bool = False,
+    budget: _Budget | None = None,
+    rel: str = "",
+) -> _Entry:
+    """Hash a file completely; with a ``budget``, stop when its time is spent."""
     size = info.st_size
-    if host and size > MAX_HASHED_BYTES:
-        return _Entry("other", f"large:{size}:{info.st_mtime_ns}")
     digest = hashlib.sha256()
     chunks: list[bytes] = []
     keep = size <= MAX_KEPT_BYTES
     try:
         with path.open("rb") as handle:
             while chunk := handle.read(_CHUNK):
+                if budget is not None and budget.spent():
+                    budget.problem(f"hashing ran out of time ({MAX_HASH_SECONDS:g} s) at {rel}")
+                    return _Entry("other", "unhashed")
                 digest.update(chunk)
                 if keep:
                     chunks.append(chunk)
@@ -365,20 +452,27 @@ def _read(path: Path, info: os.stat_result, *, host: bool = False) -> _Entry:
     return _Entry("file", digest.hexdigest() + suffix, b"".join(chunks) if keep else None)
 
 
-def _nested(root: Path) -> tuple[list[str], list[str]]:
+def _nested(root: Path) -> tuple[list[str], list[str], bool]:
     """Instruction files and ``.git`` entries in nested directories (bounded walk).
 
+    Dot-directories are searched for ``.git`` entries only (an editor opens a
+    repository in ``.cache/x`` too; the instruction loader does not look there),
+    except git's own and the tool caches of :data:`_SKIPPED_DOT`.
+
     Returns:
-        The instruction files (at the root too), and the ``.git`` entries below the
-        root (the root's own is found by ``find_targets``).
+        The instruction files (at the root too), the ``.git`` entries below the
+        root (the root's own is found by ``find_targets``), and whether the walk
+        got through every directory (``False``: :data:`_NESTED_DIRECTORIES` hit).
     """
     instructions: list[str] = []
     gits: list[str] = []
-    queue: deque[tuple[Path, str, int]] = deque([(root, "", 0)])
+    queue: deque[tuple[Path, str, int, bool]] = deque([(root, "", 0, False)])
     scanned = 0
     wanted = {name.lower() for name in INSTRUCTION_NAMES}
-    while queue and scanned < _NESTED_DIRECTORIES:
-        directory, prefix, depth = queue.popleft()
+    while queue:
+        if scanned >= _NESTED_DIRECTORIES:
+            return instructions, gits, False
+        directory, prefix, depth, dotted = queue.popleft()
         scanned += 1
         try:
             with os.scandir(directory) as entries:
@@ -386,25 +480,67 @@ def _nested(root: Path) -> tuple[list[str], list[str]]:
         except OSError:
             continue
         for entry in listing:
-            if entry.name.lower() in wanted:
+            key = name_key(entry.name)
+            if not dotted and entry.name.lower() in wanted:
                 instructions.append(f"{prefix}{entry.name}")
                 continue
-            if prefix and len(gits) < MAX_GIT_DIRS and name_key(entry.name) == ".git":
-                gits.append(f"{prefix}{entry.name}")
+            if key == ".git":
+                if prefix:
+                    gits.append(f"{prefix}{entry.name}")
                 continue
-            if depth >= _NESTED_DEPTH or entry.name.startswith(".") or entry.name in _SKIPPED:
+            if depth >= _NESTED_DEPTH or entry.name in _SKIPPED or key in _SKIPPED_DOT:
                 continue
             try:
                 if entry.is_dir(follow_symlinks=False):
-                    queue.append((Path(entry.path), f"{prefix}{entry.name}/", depth + 1))
+                    hidden = dotted or entry.name.startswith(".")
+                    queue.append((Path(entry.path), f"{prefix}{entry.name}/", depth + 1, hidden))
             except OSError:
                 continue
-    return instructions, gits
+    return instructions, gits, True
 
 
 def _changed(expected: Snapshot, current: Snapshot) -> list[str]:
     paths = expected.keys() | current.keys()
     return sorted(p for p in paths if expected.get(p) != current.get(p))
+
+
+def _approved_keys(texts: Sequence[str]) -> tuple[str, ...]:
+    """The normalised paths (or patterns) an approval named (``Finding.paths``).
+
+    A text may be a path (``.git/config``, ``/workspace/.vscode/x``), a directory, a
+    glob, or a piece of code or a redirection that names one: it is cut into
+    pieces as the policy reads it, and each piece that names a host-executed path
+    counts.
+    """
+    keys: list[str] = []
+    for text in texts:
+        for piece in path_pieces(text):
+            parts = path_components(piece)
+            if piece.replace("\\", "/").startswith("/workspace/"):
+                parts = parts[1:]
+            if not parts or parts[0] == "..":
+                continue
+            rel = "/".join(parts)
+            # A protected name, or something file-like (a hook script's path).
+            if host_executed(rel, directories=True) or len(parts) > 1 or "." in parts[-1]:
+                keys.append(rel)
+    return tuple(dict.fromkeys(keys))
+
+
+def _is_approved(rel: str, found: Found, keys: tuple[str, ...]) -> bool:
+    """Whether the change to ``rel`` lies under a path the approval named.
+
+    An include target counts when the config that includes it was approved
+    (``git config`` names ``.git/config``).
+    """
+    if not keys:
+        return False
+    key = "/".join(path_components(rel))
+    for approved in keys:
+        if key == approved or key.startswith(approved + "/") or fnmatch.fnmatchcase(key, approved):
+            return True
+    target = _target_of(found, rel)
+    return target is not None and bool(target.via) and _is_approved(target.via, found, keys)
 
 
 def _target_of(found: Found, rel: str) -> Target | None:
@@ -444,13 +580,16 @@ def _benign(  # noqa: PLR0911 - one answer per kind of file
     if target.role == "worktree-commondir":
         # `<repo>/worktrees/<name>/commondir` holds `../..`: back to `<repo>`.
         owner = posixpath.dirname(posixpath.dirname(target.git_dir))
-        text = entry.data.decode("utf-8", "replace").strip()
-        return bool(owner) and posixpath.normpath(posixpath.join(target.git_dir, text)) == owner
+        kind, where = read_pointer(root, rel, base=target.git_dir)
+        return bool(owner) and kind == "inside" and where == owner
     if target.role == "git-pointer" and name_key(PurePosixPath(rel).name) == ".git":
-        pointed = pointer_target(root, rel)
-        if pointed is None:
-            # Out of the workspace or nowhere: host git finds nothing of the agent's.
+        kind, pointed = pointer_target(root, rel)
+        if kind == "outside":
+            # A well-formed absolute path elsewhere (a container path such as
+            # `/workspace/.git/worktrees/x`): host git finds nothing of the agent's.
             return True
+        if kind == "malformed":
+            return False  # what git would make of it is not known: foreign
         return any(
             pointed.startswith((f"{git}/modules/", f"{git}/worktrees/"))
             for git in scan.found.git_dirs
@@ -482,6 +621,7 @@ class IntegrityManifest:
         self._entries: Snapshot = {}
         self._tainted = False
         self._tracked: list[str] = []
+        self._git_dirs: list[str] = []
         # The session record on disk: {"id", "state": "running" | "ended", "jobs"}.
         self._session: dict[str, Any] | None = None
         # Why changes found at the start cannot be taken as the user's (set by
@@ -515,6 +655,22 @@ class IntegrityManifest:
     def tracked(self) -> tuple[str, ...]:
         """Host-executed files tracked besides the built-in list (hook scripts)."""
         return tuple(self._tracked)
+
+    @property
+    def git_dirs(self) -> tuple[str, ...]:
+        """Git directories found in place by earlier scans; scanned first by later ones."""
+        return tuple(self._git_dirs)
+
+    def remember_git_dirs(self, found: Sequence[str]) -> None:
+        """Add git directories a scan found in place (saved when there are new ones).
+
+        Kept for good: a directory that is gone costs nothing, and one that was
+        pushed out of the scan budget by a flood of new ones is still scanned.
+        """
+        new = [rel for rel in found if rel not in self._git_dirs]
+        if new:
+            self._git_dirs.extend(new)
+            self.save()
 
     def track(self, paths: Sequence[str]) -> tuple[str, ...]:
         """Track ``paths`` from now on; their current content is taken. Returns the new ones."""
@@ -682,6 +838,7 @@ class IntegrityManifest:
             "tainted": self._tainted,
             "entries": entries,
             "tracked": list(self._tracked),
+            "git_dirs": list(self._git_dirs),
         }
         if self._session is not None:
             document["session"] = self._session
@@ -705,6 +862,9 @@ class IntegrityManifest:
         tracked = document.get("tracked", [])
         if isinstance(tracked, list):
             self._tracked = [str(rel) for rel in tracked if isinstance(rel, str)]
+        git_dirs = document.get("git_dirs", [])
+        if isinstance(git_dirs, list):
+            self._git_dirs = [str(rel) for rel in git_dirs if isinstance(rel, str)]
         session = document.get("session")
         if isinstance(session, dict):
             self._session = dict(session)
@@ -847,6 +1007,9 @@ class StartReport:
         unsettled: Why changes could not be taken as the user's
             (:attr:`IntegrityManifest.unsettled`); empty when they were.
         quarantined: The quarantine ids of the rejected versions of restored files.
+        problems: Why the scan may have missed something (a cap reached, a
+            pointer that cannot be read with confidence); with any, changes are
+            not taken as the user's, and the session fails closed.
     """
 
     restored: tuple[str, ...] = ()
@@ -856,6 +1019,7 @@ class StartReport:
     host_changed: tuple[str, ...] = ()
     unsettled: tuple[str, ...] = ()
     quarantined: tuple[str, ...] = ()
+    problems: tuple[str, ...] = ()
 
 
 def check_at_start(
@@ -877,7 +1041,8 @@ def check_at_start(
     """
     root = manifest.workspace
     stored = manifest.expected() if manifest.stored else None
-    scan = _scan_all(root, manifest.tracked, stored)
+    scan = _scan_all(root, manifest.tracked, stored, manifest.git_dirs)
+    manifest.remember_git_dirs(tuple(rel for rel, via in scan.found.git_dirs.items() if not via))
     current = scan.files
     if stored is None or not guardrails:
         changed = _changed(stored, current) if stored is not None else []
@@ -887,10 +1052,12 @@ def check_at_start(
             kept=tuple(p for p in changed if not _is_memory(p)),
             first_use=stored is None,
             host_changed=tuple(p for p in changed if _group(p) == "host"),
+            problems=scan.problems,
         )
     expected = stored
     changed = _changed(expected, current)
-    reasons = manifest.unsettled
+    # A scan that may have missed something cannot vouch for what it saw either.
+    reasons = (*manifest.unsettled, *scan.problems)
     foreign: list[str] = []
     left: list[str] = []
     for rel in changed:
@@ -920,6 +1087,7 @@ def check_at_start(
         host_changed=tuple(p for p in changed if _group(p) == "host" and p not in left),
         unsettled=reasons if foreign else (),
         quarantined=tuple(quarantined.values()),
+        problems=scan.problems,
     )
     if audit is not None and changed:
         # Reported through the StartReport either way; the session start goes on.
@@ -1077,6 +1245,8 @@ class DurableFiles:
         self._gate: Final[PolicyGate | None] = gate
         self._shell_tools: Final[frozenset[str]] = shell_tools
         self._host_paths: Final[Callable[[], Sequence[str]] | None] = host_paths
+        # What made a scan incomplete, already reported in this session.
+        self._problems: Final[set[str]] = set()
         # Instruction changes waiting for a person's answer: path -> who changed it.
         self._pending: Final[dict[str, str]] = {}
         if taint is not None:
@@ -1105,11 +1275,12 @@ class DurableFiles:
             tool_call_id: The call. When the gate allowed it to write
                 host-executed files (a person approved, or the user's own
                 configuration lifted the always-ask rule), what changed in the
-                host-executed and instruction files is taken, byte for byte.
+                protected paths the approval named is taken, byte for byte;
+                every other change in the same call stays foreign.
         """
         named = tuple(p.lower() for p in paths) if tool in _EDIT_TOOLS else ()
-        approved = self._gate is not None and self._gate.approved_host_write(tool_call_id)
-        self._check(tool, named, approved=approved)
+        approved = self._gate.approved_host_write(tool_call_id) if self._gate is not None else ()
+        self._check(tool, named, approved=_approved_keys(approved))
 
     async def after_step(self) -> None:
         """Put each queued instruction change before a person; undo what is refused.
@@ -1141,10 +1312,21 @@ class DurableFiles:
     def _scan_now(self) -> _Scan:
         if self._host_paths is not None:
             self._manifest.track(tuple(self._host_paths()))
-        return _scan_all(self._root, self._manifest.tracked, self._manifest.expected())
+        scan = _scan_all(
+            self._root,
+            self._manifest.tracked,
+            self._manifest.expected(),
+            self._manifest.git_dirs,
+        )
+        self._manifest.remember_git_dirs(
+            tuple(rel for rel, via in scan.found.git_dirs.items() if not via)
+        )
+        return scan
 
-    def _check(self, tool: str, named: tuple[str, ...], *, approved: bool = False) -> None:
+    def _check(self, tool: str, named: tuple[str, ...], *, approved: tuple[str, ...] = ()) -> None:
         scan = self._scan_now()
+        if scan.problems:
+            self._unverifiable(scan.problems, tool)
         current = scan.files
         expected = self._manifest.expected()
         changed = _changed(expected, current)
@@ -1167,7 +1349,9 @@ class DurableFiles:
             if _group(rel) != "instruction":
                 continue
             low = rel.lower()
-            if approved or any(low == n or low.startswith(n + "/") for n in named):
+            if _is_approved(rel, scan.found, approved) or any(
+                low == n or low.startswith(n + "/") for n in named
+            ):
                 self._manifest.take(rel, current.get(rel))
                 self._pending.pop(rel, None)
             else:
@@ -1181,14 +1365,18 @@ class DurableFiles:
         changed: Sequence[str],
         tool: str,
         *,
-        approved: bool,
+        approved: tuple[str, ...],
     ) -> None:
         """Take approved and git's own host-executed changes; undo the rest at once."""
         current = scan.files
         taken: list[str] = []
         foreign: list[str] = []
         for rel in paths:
-            verdict = True if approved else _benign(self._root, rel, expected, scan, changed)
+            verdict = (
+                True
+                if _is_approved(rel, scan.found, approved)
+                else _benign(self._root, rel, expected, scan, changed)
+            )
             if verdict:
                 self._manifest.take(rel, current.get(rel))
                 taken.append(rel)
@@ -1198,10 +1386,42 @@ class DurableFiles:
             self._audit_quietly(
                 "integrity.accepted",
                 taken,
-                {"tool": tool, "files": "host-executed", "approved": approved},
+                {"tool": tool, "files": "host-executed", "approved": list(approved)},
             )
         if foreign:
             self._restore(foreign, current, tool, "host-executed")
+
+    def _unverifiable(self, problems: Sequence[str], tool: str) -> None:
+        """A scan may have missed something: say so once each, audit, and taint.
+
+        Fail closed: the session is tainted, so every host-executed write from
+        now on needs a person's answer (``atrox.safety.policy``, step 3b).
+        """
+        new = [p for p in problems if p not in self._problems]
+        if not new:
+            return
+        self._problems.update(new)
+        guarded = self._guardrails()
+        self._bus.publish(
+            WarningEvent(
+                code="integrity.unverifiable",
+                message=(
+                    f"the protected files cannot all be verified ({'; '.join(new)}; seen "
+                    f"{tool}). "
+                    + (
+                        "The session is tainted: host-executed writes now need your answer"
+                        if guarded
+                        else "Guardrails are off: nothing is blocked"
+                    )
+                ),
+                details={"problems": new, "tool": tool},
+            )
+        )
+        self._audit_quietly("integrity.unverifiable", (), {"problems": new, "tool": tool})
+        if guarded and self._taint is not None:
+            self._taint.taint(
+                TaintSource(TaintKind.TAMPERING, tool, f"unverifiable: {'; '.join(new)}"[:300])
+            )
 
     def _unguarded(self, paths: Sequence[str], tool: str) -> None:
         """Guardrails off: report a host-executed change, leave it in place."""
