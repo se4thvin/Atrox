@@ -41,6 +41,7 @@ from atrox.events import EventBus, SubagentEnded, Subscription
 from atrox.providers import ChatCompletionsProvider, select_profile
 from atrox.tools import BashTool, GlobTool, GrepTool, ReadTool, ToolContext, default_registry
 from atrox.tools.testing import FakeSandbox
+from llm_artefacts import LlmArtefacts
 
 pytestmark = pytest.mark.llm
 
@@ -92,7 +93,7 @@ class Live:
 
 
 @pytest.fixture
-async def live() -> AsyncIterator[Live]:
+async def live(llm_artefacts: LlmArtefacts) -> AsyncIterator[Live]:
     model = await _model_id()
     clock = SystemClock()
     provider = ChatCompletionsProvider(
@@ -109,6 +110,7 @@ async def live() -> AsyncIterator[Live]:
     sandbox = FakeSandbox(REPO)
     session_id = SessionId("ses_llm_explore")
     bus = EventBus(session_id, clock)
+    llm_artefacts.trace(bus)  # printed with the failure, if the test fails
     events = bus.subscribe(name="test", maxsize=100_000)
     context = ContextConfig(window_tokens=32_768, output_reserve=4_000)
     pipeline = OutputPipeline(context, MemoryOutputSink("/workspace/.agent/logs/out"))
@@ -151,14 +153,18 @@ async def live() -> AsyncIterator[Live]:
     yield Live(agent=agent, events=events)
     agent.close()
     await provider.close()
+    await llm_artefacts.aclose()
 
 
-async def test_the_main_agent_answers_through_explore(live: Live) -> None:
-    result = await live.agent.run_turn(
-        "Use the explore tool (not your own read or grep) to find out on which port the "
-        "web server listens by default, and in which file and function that default is "
-        "set. Then answer in one sentence."
-    )
+async def test_the_main_agent_answers_through_explore(
+    live: Live, llm_artefacts: LlmArtefacts
+) -> None:
+    async with llm_artefacts.deadline("the turn"):
+        result = await live.agent.run_turn(
+            "Use the explore tool (not your own read or grep) to find out on which port the "
+            "web server listens by default, and in which file and function that default is "
+            "set. Then answer in one sentence."
+        )
 
     assert (result.reason, result.state) == ("completed", LoopState.DONE), result.detail
     assert PORT in result.text

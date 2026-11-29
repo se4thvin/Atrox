@@ -93,15 +93,22 @@ def test_console_script_reports_version() -> None:
     assert result.stdout.strip() == f"atrox {atrox.__version__}"
 
 
-def test_opt_in_markers_are_skipped_by_default(
-    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pytester.makeconftest(Path(__file__).with_name("conftest.py").read_text(encoding="utf-8"))
+def _copy_conftest(pytester: pytest.Pytester) -> None:
+    here = Path(__file__).parent
+    pytester.makeconftest((here / "conftest.py").read_text(encoding="utf-8"))
+    pytester.makepyfile(llm_artefacts=(here / "llm_artefacts.py").read_text(encoding="utf-8"))
     pytester.makeini(
         "[pytest]\n"
+        "asyncio_mode = auto\n"
         "asyncio_default_fixture_loop_scope = function\n"
         "markers =\n    docker: needs Docker\n    llm: needs a model\n"
     )
+
+
+def test_opt_in_markers_are_skipped_by_default(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _copy_conftest(pytester)
     pytester.makepyfile(
         """
         import pytest
@@ -124,3 +131,53 @@ def test_opt_in_markers_are_skipped_by_default(
 
     monkeypatch.setenv("ATROX_RUN_LLM", "1")
     pytester.runpytest().assert_outcomes(passed=2, skipped=1)
+
+
+def test_a_failing_llm_test_reports_its_artefacts_and_a_clear_timeout(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Issue #67: an llm test failed after 553 s with nothing to say why.
+    _copy_conftest(pytester)
+    pytester.makepyfile(
+        test_model="""
+        import asyncio
+
+        import pytest
+
+        from atrox.core import SessionId, SystemClock
+        from atrox.events import ErrorEvent, EventBus
+
+        pytestmark = pytest.mark.llm
+
+        async def test_wrong_answer(llm_artefacts):
+            bus = EventBus(SessionId("ses_artefacts"), SystemClock())
+            llm_artefacts.trace(bus)
+            bus.publish(ErrorEvent(code="x", message="the model said something odd"))
+            await asyncio.sleep(0.05)
+            await llm_artefacts.aclose()
+            assert False, "wrong answer"
+
+        async def test_slow_model(llm_artefacts):
+            async with llm_artefacts.deadline("the turn", seconds=1):
+                await asyncio.sleep(30)
+
+        def test_fine(llm_artefacts):
+            pass
+        """
+    )
+    monkeypatch.setenv("ATROX_RUN_LLM", "1")
+    monkeypatch.delenv("ATROX_TEST_LLM_TIMEOUT_S", raising=False)
+    monkeypatch.setenv("ATROX_TEST_ARTEFACTS", str(pytester.path / "artefacts"))
+    result = pytester.runpytest("-p", "no:cacheprovider")
+    result.assert_outcomes(passed=1, failed=2)
+    result.stdout.fnmatch_lines(
+        [
+            "*failure artefacts (call)*",
+            "ran for *s (limit 1800s)",
+            "*ses_artefacts.jsonl",
+            "*the turn did not finish within 1s (the limit is ATROX_TEST_LLM_TIMEOUT_S)*",
+        ],
+        consecutive=False,
+    )
+    (trace,) = (pytester.path / "artefacts").rglob("ses_artefacts.jsonl")
+    assert "the model said something odd" in trace.read_text(encoding="utf-8")

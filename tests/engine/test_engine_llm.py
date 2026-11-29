@@ -36,6 +36,7 @@ from atrox.sandbox.backend import ExecResult
 from atrox.sandbox.fake import FakeCall, fake_result
 from atrox.tools import ToolContext, default_registry
 from atrox.tools.testing import FakeSandbox
+from llm_artefacts import LlmArtefacts
 
 pytestmark = pytest.mark.llm
 
@@ -96,7 +97,7 @@ class Live:
 
 
 @pytest.fixture
-async def live() -> AsyncIterator[Live]:
+async def live(llm_artefacts: LlmArtefacts) -> AsyncIterator[Live]:
     model = await _model_id()
     clock = SystemClock()
     provider = ChatCompletionsProvider(
@@ -114,6 +115,7 @@ async def live() -> AsyncIterator[Live]:
     registry = default_registry()
     session_id = SessionId("ses_llm_e2e")
     bus = EventBus(session_id, clock)
+    llm_artefacts.trace(bus)  # printed with the failure, if the test fails
     events = bus.subscribe(name="test", maxsize=100_000)
     context = ContextConfig(window_tokens=32_768, output_reserve=4_000)
     deps = AgentDeps(
@@ -138,13 +140,17 @@ async def live() -> AsyncIterator[Live]:
     yield Live(agent=agent, shell=shell, events=events)
     agent.close()
     await provider.close()
+    await llm_artefacts.aclose()
 
 
-async def test_the_model_creates_a_file_and_finishes(live: Live) -> None:
-    result = await live.agent.run_turn(
-        "Create a file named hello.txt in the workspace whose only content is the line "
-        "`Hello from ATROX`. Then tell me in one sentence what you did."
-    )
+async def test_the_model_creates_a_file_and_finishes(
+    live: Live, llm_artefacts: LlmArtefacts
+) -> None:
+    async with llm_artefacts.deadline("the turn"):
+        result = await live.agent.run_turn(
+            "Create a file named hello.txt in the workspace whose only content is the line "
+            "`Hello from ATROX`. Then tell me in one sentence what you did."
+        )
 
     files = live.shell.sandbox.backend.files
     assert "/workspace/hello.txt" in files, f"turn ended with {result.reason}: {result.detail}"
