@@ -86,6 +86,7 @@ __all__ = [
     "exit_code_for",
     "resolve_format",
     "run_headless",
+    "session_to_resume",
     "startup_error_code",
 ]
 
@@ -171,7 +172,7 @@ async def run_headless(invocation: Invocation, runtime: Runtime, console: Consol
     )
     try:
         prompt = _read_prompt(invocation, runtime)
-        resume = _session_to_resume(invocation, settings)
+        resume = session_to_resume(invocation, settings)
         if prompt is None and resume is None:
             raise AtroxError("nothing to run: give a task with -p")
         if prompt is None and resume is not None:
@@ -224,6 +225,8 @@ async def _run_job(
         env=runtime.env,
         wiring=runtime.wiring,
         project_permissions=settings.loaded.project_permissions,
+        # Project skills load only for a project the user trusted.
+        project_trusted=settings.loaded.project_trusted,
         # Headless: nobody can be asked. What needs approval is denied with a
         # message telling the model so (`permissions.unattended` can change that).
         responder=None,
@@ -334,7 +337,13 @@ def _require_unfinished_turn(settings: Settings, session_id: SessionId) -> None:
         raise SessionError(f"nothing to carry on: {reason}; give a task with -p")
 
 
-def _session_to_resume(invocation: Invocation, settings: Settings) -> SessionId | None:
+def session_to_resume(invocation: Invocation, settings: Settings) -> SessionId | None:
+    """Return the stored session ``--resume`` or ``--continue`` names, if either was given.
+
+    Raises:
+        AtroxError: If the session does not exist, the id is ambiguous, or there
+            is no session to continue in the workspace.
+    """
     paths = AppPaths.from_config(settings.loaded.config)
     if invocation.resume is not None:
         return find_session(paths, invocation.resume)

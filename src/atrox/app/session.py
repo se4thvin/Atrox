@@ -24,9 +24,11 @@ What :meth:`Session.start` wires, in this order:
    and the **tracer** under ``<home>/traces``;
 4. the sandbox container (``compose up`` from the packaged ``sandbox/`` files; its
    state changes are published as ``state.changed`` events of the machine
-   ``sandbox``);
-5. the **extensions** (see below);
-6. the tool registry with ``ToolLimits`` from ``[tools]``, the output pipeline with
+   ``sandbox``) and, at the same time,
+5. the **extensions** (see below): memory, skills and ``AGENTS.md``, snapshots and
+   the MCP servers, unless the caller brought its own;
+6. the **context manager** (tier-1 masking, tier-2 compaction, cache metrics),
+   the tool registry with ``ToolLimits`` from ``[tools]``, the output pipeline with
    its spill sink in the workspace, the frozen prompt prefix, the session file
    under ``<home>/sessions`` and the :class:`~atrox.engine.Agent`.
 
@@ -62,13 +64,31 @@ have a ``seq`` above the one a new session starts with.
 Extensions
 ----------
 
-Later layers plug in without this module importing them: an :data:`Extension` is an
+Later layers plug in without this module naming them: an :data:`Extension` is an
 async function that receives the :class:`SessionParts` built so far (provider,
 backend, bus, configuration ...) and returns a :class:`Contribution`: tools to
-append to the registry, a compactor, an approval gate, the ``AGENTS.md`` and memory
-slots of the prompt prefix, and a function to call on close. That is the hook for
-MCP servers and skills (tools), compaction (it needs the provider) and memory
-(prompt slots).
+append to the registry, the ``AGENTS.md``, skills and memory slots of the prompt
+prefix, the session's memory, a wrapper for the approval gate, a compactor, and a
+function to call on close (``atrox.app.parts``). Without ``extensions`` a session
+gets the standard set of ``atrox.app.standard``: memory (``memoryctl``), skills and
+``AGENTS.md`` (``skillsctl``), a snapshot before every write step (``safetyctl``)
+and the MCP servers behind the tool catalogue (``mcpctl``). Each of those modules
+says what it wires and which warnings it can publish.
+
+Extensions load while the sandbox container starts, so a slow part of one (MCP
+servers connecting) does not add to the start-up time of the other. If either
+fails, the other is cancelled and the failure is raised.
+
+Memory at the end of a session
+------------------------------
+
+:meth:`Session.close` ends the session through the engine's ``end_session``, which
+writes the handoff entry of ``progress.md`` first. The model is asked for it (one
+more request, reported as ``model.*`` events with purpose ``handoff``) only if
+``memory.session_end_handoff`` is ``model``, the session ran at least one tool and
+its last turn ended on its own or at a limit. After an interrupt or an error
+the harness writes the entry itself, so leaving is never held up. A resumed
+session gets its stored goal back (``StoredSession.goal``).
 
 Permissions
 -----------
@@ -91,19 +111,56 @@ The session's own lifecycle is a state machine (:class:`SessionState`).
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import os
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType, TracebackType
-from typing import Any, Final
+from typing import Any, Final, TypeVar
 
+from atrox.app.frozen import frozen_registry
+from atrox.app.hooksctl import HOOK_APPROVED_ACTION, HookRow, approve_hooks, pending_hooks
+from atrox.app.mcpctl import (
+    ServerRow,
+    TrustOutcome,
+    approve_servers,
+    pending_servers,
+    revoke_servers,
+)
+from atrox.app.memoryctl import MemoryOverview, memory_overview
+from atrox.app.parts import (
+    Contribution,
+    Extension,
+    HookReload,
+    McpServerState,
+    Notice,
+    SessionParts,
+    SkillsSummary,
+    ToolApprovals,
+    ToolChange,
+)
 from atrox.app.paths import AppPaths, workspace_key
+from atrox.app.safetyctl import (
+    RewindOutcome,
+    SnapshotsOverview,
+    audit_log,
+    rewind_workspace,
+    snapshots_overview,
+)
 from atrox.app.sandboxctl import check_docker, image_exists
-from atrox.context import DEFAULT_SPILL_DIR, FileOutputSink, OutputPipeline, OutputSink
+from atrox.app.standard import standard_extensions
+from atrox.app.trust import TrustedProject, TrustStore, fingerprint, read_project_config
+from atrox.context import (
+    DEFAULT_SPILL_DIR,
+    ContextManager,
+    FileOutputSink,
+    OutputPipeline,
+    OutputSink,
+)
 from atrox.core import (
     AtroxConfig,
     AtroxError,
@@ -123,19 +180,30 @@ from atrox.core import (
     SessionId,
     StateMachine,
     SystemClock,
+    ToolSpec,
 )
 from atrox.engine import (
     DEFAULT_SYSTEM_PROMPT,
     LOOP_MACHINE_NAME,
     Agent,
     AgentDeps,
+    AllowAll,
     ApprovalGate,
+    AuditHookRecorder,
+    CompactionRequest,
+    CompactionResult,
     Compactor,
+    ContextHooks,
+    HistorySizer,
+    Hooks,
     LoopState,
+    Masker,
     PolicyApprovalGate,
     PromptSlot,
+    QueuedMessage,
     SessionHeader,
     SessionLog,
+    SessionMemory,
     SessionStore,
     StoredSession,
     TurnResult,
@@ -185,6 +253,25 @@ TRACER_QUEUE_SIZE: Final[int] = 8192
 _TAIL_BYTES: Final[int] = 256 * 1024
 _NEWLINE: Final[bytes] = b"\n"
 _LIMIT_REASONS: Final[frozenset[str]] = frozenset({"step_limit", "token_limit", "time_limit"})
+_SINGLE_SLOTS: Final[tuple[str, ...]] = (
+    "compactor",
+    "masker",
+    "sizer",
+    "approval",
+    "agents_md",
+    "skills",
+    "memory_index",
+    "memory",
+    "mcp_status",
+    "skills_summary",
+    "tool_approvals",
+    "hooks",
+    "reload_hooks",
+)
+"""Contributions only one extension may make."""
+
+_HANDOFF_BY_MODEL: Final[str] = "model"
+_T = TypeVar("_T")
 
 StatusCallback = Callable[[str], None]
 """Receives one-line progress messages while a session starts."""
@@ -215,77 +302,6 @@ SESSION_TRANSITIONS: Final[Mapping[SessionState, frozenset[SessionState]]] = Map
 everything has been closed again); ``close`` goes READY -> CLOSING -> CLOSED, and
 straight to CLOSED from NEW or FAILED."""
 
-
-@dataclass(frozen=True, slots=True)
-class Notice:
-    """Something found while wiring that the user should be told.
-
-    Published as a ``warning`` event with the same fields.
-
-    Attributes:
-        code: Stable machine-readable code, e.g. ``guardrails.off``.
-        message: The text to show.
-        details: Extra JSON data.
-    """
-
-    code: str
-    message: str
-    details: Mapping[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True, slots=True)
-class SessionParts:
-    """What is already built when the extensions are asked for their contribution.
-
-    Attributes:
-        config: The configuration, with the model id and context window resolved.
-        workspace: The project directory on this machine.
-        paths: Where ATROX keeps its own files.
-        session_id: Id of the session being started.
-        provider: The model client.
-        profile: The model profile, if the provider has one.
-        backend: The execution backend; its container is running.
-        bus: The session's event bus.
-        clock: The time source.
-        ids: The id generator.
-    """
-
-    config: AtroxConfig
-    workspace: Path
-    paths: AppPaths
-    session_id: SessionId
-    provider: Provider
-    profile: ModelProfile | None
-    backend: ExecBackend
-    bus: EventBus
-    clock: Clock
-    ids: IdGenerator
-
-
-@dataclass(frozen=True, slots=True)
-class Contribution:
-    """What an extension adds to a session.
-
-    Attributes:
-        tools: Tools appended to the registry after the built-in ones, in order.
-        compactor: Shrinks a history that no longer fits.
-        approval: Decides whether tool calls may run. Not used while guardrails are
-            off.
-        agents_md: Provider of the project instructions in the prompt prefix.
-        memory_index: Provider of the memory index in the prompt prefix.
-        close: Awaited when the session closes (extensions close in reverse order).
-    """
-
-    tools: tuple[Tool, ...] = ()
-    compactor: Compactor | None = None
-    approval: ApprovalGate | None = None
-    agents_md: PromptSlot | None = None
-    memory_index: PromptSlot | None = None
-    close: Callable[[], Awaitable[None]] | None = None
-
-
-Extension = Callable[[SessionParts], Awaitable[Contribution]]
-"""An async function that builds one extension's :class:`Contribution`."""
 
 ServerProber = Callable[[ProviderConfig], Awaitable[ServerProbe]]
 """Asks a model server for its models (``atrox.providers.health.probe_server``)."""
@@ -321,6 +337,34 @@ class Wiring:
     system_prompt: str | None = None
 
 
+class _CompactOnRequest:
+    """A compactor that is also due at the next safe point after :meth:`request`.
+
+    Wraps the session's compactor so that ``Session.compact_now`` needs nothing
+    from the engine: the loop asks ``due`` at every safe point and compacts
+    through the same path as at the threshold.
+    """
+
+    def __init__(self, inner: Compactor) -> None:
+        self._inner: Final[Compactor] = inner
+        self._requests = 0
+
+    def request(self) -> None:
+        """Make the next ``due`` say yes (requests do not add up)."""
+        self._requests = 1
+
+    def due(self, history_tokens: int, history_budget_tokens: int) -> bool:
+        """Yes once after a request; otherwise whatever the wrapped compactor says."""
+        if self._requests:
+            self._requests = 0
+            return True
+        return self._inner.due(history_tokens, history_budget_tokens)
+
+    async def compact(self, request: CompactionRequest) -> CompactionResult | None:
+        """Compact through the wrapped compactor."""
+        return await self._inner.compact(request)
+
+
 @dataclass(frozen=True, slots=True)
 class _Live:
     """Everything a started session holds."""
@@ -336,6 +380,14 @@ class _Live:
     session_path: Path
     resumed: bool
     policy: PolicyGate | None
+    memory: SessionMemory | None
+    after_turn: tuple[Callable[[], None], ...]
+    deps: AgentDeps
+    compaction: _CompactOnRequest | None
+    mcp_status: Callable[[], tuple[McpServerState, ...]] | None
+    skills_summary: SkillsSummary | None
+    tool_approvals: ToolApprovals | None
+    reload_hooks: HookReload | None = None
 
 
 @dataclass(slots=True)
@@ -344,9 +396,21 @@ class _Slots:
 
     tools: list[Tool] = field(default_factory=list)
     compactor: Compactor | None = None
+    masker: Masker | None = None
+    sizer: HistorySizer | None = None
     approval: ApprovalGate | None = None
     agents_md: PromptSlot | None = None
+    skills: PromptSlot | None = None
     memory_index: PromptSlot | None = None
+    memory: SessionMemory | None = None
+    mcp_status: Callable[[], tuple[McpServerState, ...]] | None = None
+    skills_summary: SkillsSummary | None = None
+    tool_approvals: ToolApprovals | None = None
+    hooks: Hooks | None = None
+    reload_hooks: HookReload | None = None
+    host_executed_paths: list[str] = field(default_factory=list)
+    wrappers: list[Callable[[ApprovalGate], ApprovalGate]] = field(default_factory=list)
+    after_turn: list[Callable[[], None]] = field(default_factory=list)
 
 
 class Session:
@@ -372,13 +436,15 @@ class Session:
         resume: SessionId | None,
         ignored: Sequence[IgnoredSetting],
         env: Mapping[str, str],
-        extensions: Sequence[Extension],
+        extensions: Sequence[Extension] | None,
         wiring: Wiring,
         project_permissions: ProjectPermissions | None = None,
         responder: ApprovalResponder | None = None,
+        project_trusted: bool = False,
     ) -> None:
         """Remember what to build. Use :func:`build_session` instead."""
         self._project_permissions: Final[ProjectPermissions | None] = project_permissions
+        self._project_trusted: Final[bool] = project_trusted
         self._responder: Final[ApprovalResponder | None] = responder
         self.workspace: Final[Path] = workspace
         self.paths: Final[AppPaths] = AppPaths.from_config(config)
@@ -386,7 +452,9 @@ class Session:
         self._resume: Final[SessionId | None] = resume
         self._ignored: Final[tuple[IgnoredSetting, ...]] = tuple(ignored)
         self._env: Final[Mapping[str, str]] = env
-        self._extensions: Final[tuple[Extension, ...]] = tuple(extensions)
+        self._extensions: Final[tuple[Extension, ...] | None] = (
+            tuple(extensions) if extensions is not None else None
+        )
         self._wiring: Final[Wiring] = wiring
         self._clock: Final[Clock] = wiring.clock if wiring.clock is not None else SystemClock()
         self._ids: Final[IdGenerator] = wiring.ids if wiring.ids is not None else IdGenerator()
@@ -495,6 +563,250 @@ class Session:
         """How the most recent turn ended, if one has run."""
         return self._last
 
+    @property
+    def tools(self) -> tuple[ToolSpec, ...]:
+        """The tools of the session, in the order the model sees them. Once started.
+
+        Fixed for the whole session (``docs/ARCHITECTURE.md`` 6.2): extension tools
+        that are not loaded are found with ``tool_search`` and run through
+        ``call_tool``.
+        """
+        return self._started().deps.registry.specs()
+
+    @property
+    def memory(self) -> SessionMemory | None:
+        """The session's memory (``.agent/``), or ``None`` without one. Once started."""
+        return self._started().memory
+
+    # --- controls for front ends (slash commands) -------------------------------------
+    #
+    # Thin wrappers over the subsystems, for the TUI's /compact, /undo, /rewind,
+    # /snapshots, /mcp, /memory, /skills and /trust. The same operations back the
+    # `atrox` subcommands (atrox.app.safetyctl, mcpctl, memoryctl, skillsctl).
+
+    def compact_now(self) -> bool:
+        """Ask for a compaction at the next safe point.
+
+        The engine compacts only at a safe point of a turn (before a model
+        request), through the same path as at the threshold: if no turn is
+        running, the compaction happens when the next one starts. Asking twice
+        before it happens asks once.
+
+        Returns:
+            ``False`` if the session has no compactor, ``True`` otherwise.
+
+        Raises:
+            IllegalTransition: If the session is not started.
+        """
+        compaction = self._ready().compaction
+        if compaction is None:
+            return False
+        compaction.request()
+        return True
+
+    async def undo(self, *, force: bool = False) -> RewindOutcome:
+        """Take back the last write step of the agent (``atrox undo``); see :meth:`rewind`."""
+        return await self.rewind(1, force=force)
+
+    async def rewind(self, steps: int, *, force: bool = False) -> RewindOutcome:
+        """Restore the workspace to before the last ``steps`` write steps (``atrox rewind``).
+
+        The steps of every session on this workspace count, newest first. The
+        state replaced is snapshotted first, so the rewind can itself be undone,
+        and the restore is recorded in the audit log as the user's act. The
+        conversation history is not changed: tell the model what was undone.
+
+        Args:
+            steps: How many write steps (at least 1).
+            force: Also overwrite files that are in the way although no snapshot
+                holds them (their content is lost).
+
+        Raises:
+            IllegalTransition: If the session is not started.
+            AtroxError: If a turn is running (interrupt it first).
+            NothingToUndo: If fewer than ``steps`` steps can be undone.
+            SafetyError: If the restore fails; the workspace is then unchanged.
+        """
+        self._ready()
+        if self._turn_lock.locked():
+            raise AtroxError("a turn is running: interrupt it before undoing")
+        # Held for the whole restore: a turn asked for meanwhile is refused (as
+        # a second turn is), so no tool writes while files are put back.
+        async with self._turn_lock:
+            result, restored, problem = await rewind_workspace(
+                self._config,
+                self.workspace,
+                steps,
+                force=force,
+                env=self._env,
+                session_id=self.session_id,
+            )
+        return RewindOutcome(result=result, restored=restored, audit_problem=problem)
+
+    async def snapshots(self) -> SnapshotsOverview:
+        """List the workspace's snapshots and which ones undo would restore.
+
+        Raises:
+            SafetyError: If git fails or the store is busy for too long.
+        """
+        return await snapshots_overview(self._config, self.workspace, env=self._env)
+
+    def mcp_status(self) -> tuple[McpServerState, ...]:
+        """The live state of the session's MCP servers, by name; empty without any.
+
+        Raises:
+            IllegalTransition: If the session is not started.
+        """
+        status = self._started().mcp_status
+        return status() if status is not None else ()
+
+    async def memory_overview(self) -> MemoryOverview:
+        """The workspace's memory: index, note and inbox counts, handoff entries.
+
+        Read from disk, so a note written in this session is counted (the index
+        in this session's prompt stays as it was at the start).
+
+        Raises:
+            MemoryStoreError: If the files cannot be read.
+        """
+        return await asyncio.to_thread(memory_overview, self.workspace, clock=self._clock)
+
+    def skills_overview(self) -> SkillsSummary:
+        """The skills of this session: listed ones, those held back, problems.
+
+        Empty when skills are off or the search timed out.
+
+        Raises:
+            IllegalTransition: If the session is not started.
+        """
+        summary = self._started().skills_summary
+        return summary if summary is not None else SkillsSummary()
+
+    async def pending_mcp_servers(self) -> tuple[ServerRow, ...]:
+        """The project MCP servers waiting for approval, with their definitions.
+
+        Show each ``definition`` and ``fingerprint``; approve with
+        :meth:`approve_mcp_servers` passing the fingerprints that were shown.
+        """
+        return await asyncio.to_thread(pending_servers, self._config, self.workspace, env=self._env)
+
+    async def approve_mcp_servers(self, approvals: Mapping[str, str]) -> TrustOutcome:
+        """Approve project MCP servers exactly as they were shown (``atrox mcp trust``).
+
+        The definitions are read again; a server whose fingerprint is not the
+        one shown is not approved (``TrustOutcome.mismatched``): show it again.
+        Takes effect from the next session on: this one's tool list is fixed.
+
+        Args:
+            approvals: ``{server name: fingerprint shown}``.
+
+        Raises:
+            OSError: If the approvals file cannot be written.
+        """
+        return await asyncio.to_thread(
+            approve_servers, self._config, self.workspace, approvals, env=self._env
+        )
+
+    async def pending_hooks(self) -> tuple[HookRow, ...]:
+        """The project hooks waiting for approval (``atrox hooks trust``), for a front end.
+
+        Show each ``command``, ``scripts`` and ``fingerprint``; approve with
+        :meth:`approve_hooks`, passing the fingerprints that were shown.
+        """
+        return await asyncio.to_thread(pending_hooks, self._config, self.workspace, env=self._env)
+
+    async def approve_hooks(self, approvals: Mapping[str, str]) -> TrustOutcome:
+        """Approve project hooks exactly as they were shown.
+
+        The definitions and scripts are read again; a hook whose fingerprint is
+        not the one shown is not approved (``TrustOutcome.mismatched``). In a
+        started session the approved hooks run from the next hook event on.
+
+        Args:
+            approvals: ``{hook id: fingerprint shown}``.
+
+        Raises:
+            OSError: If the approvals file cannot be written.
+        """
+        outcome = await asyncio.to_thread(
+            approve_hooks, self._config, self.workspace, approvals, env=self._env
+        )
+        live = self._live
+        if outcome.changed and live is not None and live.reload_hooks is not None:
+            gate = live.policy
+
+            async def protect(paths: tuple[str, ...]) -> None:
+                # Audited by the gate; a script of a newly approved hook is
+                # always-ask from here on, like those known at the start.
+                if gate is not None:
+                    await gate.add_host_executed_paths(paths, by=HOOK_APPROVED_ACTION)
+
+            await live.reload_hooks(protect)
+        return outcome
+
+    def pending_tool_changes(self) -> tuple[ToolChange, ...]:
+        """MCP tools whose definition changed and that are disabled until approved.
+
+        Raises:
+            IllegalTransition: If the session is not started.
+        """
+        approvals = self._started().tool_approvals
+        return approvals.pending() if approvals is not None else ()
+
+    def approve_tool_change(self, tool: str, definition_hash: str) -> bool:
+        """Re-enable ``tool`` with the new definition whose hash the user was shown.
+
+        The approval is kept for later sessions.
+
+        Returns:
+            ``False`` if ``tool`` has no pending change with that hash (it
+            changed again: show it again).
+
+        Raises:
+            IllegalTransition: If the session is not started.
+        """
+        approvals = self._started().tool_approvals
+        return approvals.approve(tool, definition_hash) if approvals is not None else False
+
+    async def revoke_mcp_servers(
+        self, names: Sequence[str] = (), *, everything: bool = False
+    ) -> TrustOutcome:
+        """Take back approvals of project MCP servers, from the next session on.
+
+        Raises:
+            OSError: If the approvals file cannot be written.
+        """
+        return await asyncio.to_thread(
+            revoke_servers, self._config, self.workspace, names, everything=everything
+        )
+
+    async def trust_project(self) -> TrustedProject:
+        """Trust the workspace as it is now (``atrox trust``), from the next session on.
+
+        Trust is pinned to the bytes of ``.atrox/config.toml``: if the file
+        changes, the project must be trusted again. Project skills and the
+        project's security-sensitive settings apply to sessions started after
+        this one.
+
+        Raises:
+            AtroxError: If the trust store cannot be written.
+            OSError: If the project file cannot be read.
+        """
+
+        def trust() -> TrustedProject:
+            content = read_project_config(self.workspace)
+            store = TrustStore(self.paths.trust_file)
+            return store.trust(
+                self.workspace.resolve(), format_ts(self._clock.now()), fingerprint(content)
+            )
+
+        return await asyncio.to_thread(trust)
+
+    async def revoke_project_trust(self) -> bool:
+        """Stop trusting the workspace (``atrox trust --revoke``); ``False`` if it was not."""
+        store = TrustStore(self.paths.trust_file)
+        return await asyncio.to_thread(store.revoke, self.workspace.resolve())
+
     # --- lifecycle --------------------------------------------------------------------
 
     async def start(self, on_status: StatusCallback | None = None) -> None:
@@ -556,7 +868,12 @@ class Session:
         try:
             live.agent.interrupt("the session is closing")
             async with self._turn_lock:
-                live.agent.close(reason if reason is not None else self._end_reason(), detail)
+                ending = reason if reason is not None else self._end_reason()
+                # Writes the memory handoff first (if the session has a memory),
+                # and closes the agent whatever happens to it.
+                await live.agent.end_session(
+                    ending, detail, ask_model=self._ask_for_handoff(live, ending)
+                )
         finally:
             try:
                 await live.stack.aclose()
@@ -589,7 +906,14 @@ class Session:
         return self._started().bus.subscribe(name=name, maxsize=maxsize)
 
     async def run(self, text: str) -> TurnResult:
-        """Run one turn for the user message ``text`` and return how it ended.
+        """Run a turn for the user message ``text``, then the queued messages.
+
+        Messages queued with :meth:`queue` (before or during the turn) each get a
+        turn of their own afterwards, in order, as long as each turn completes;
+        after one that does not, the rest stay queued for the next call.
+
+        Returns:
+            How the last turn that ran ended (also :attr:`last_result`).
 
         Raises:
             IllegalTransition: If the session is not started, or a turn is running.
@@ -599,6 +923,7 @@ class Session:
         live = self._ready()
         async with self._turn(live):
             self._last = await live.agent.run_turn(text)
+            await self._run_queued(live)
         return self._last
 
     async def resume_turn(self) -> TurnResult:
@@ -611,7 +936,17 @@ class Session:
         live = self._ready()
         async with self._turn(live):
             self._last = await live.agent.resume_turn()
+            await self._run_queued(live)
         return self._last
+
+    async def _run_queued(self, live: _Live) -> None:
+        """Run the queued messages after a turn that completed (see :meth:`run`)."""
+        last = self._last
+        if last is None or not last.completed:
+            return
+        results = await live.agent.run_queued()
+        if results:
+            self._last = results[-1]
 
     def interrupt(self, reason: str | None = None) -> bool:
         """Stop the running turn cleanly; it ends as ``interrupted``.
@@ -628,9 +963,29 @@ class Session:
         """Hand the agent a message to read at its next safe point."""
         self._ready().agent.inject(text)
 
-    def queue(self, text: str) -> None:
-        """Hold a message until the current turn is over."""
-        self._ready().agent.queue(text)
+    def queue(self, text: str) -> QueuedMessage:
+        """Hold a message for a turn of its own after the current one.
+
+        It runs when the running turn completes (see :meth:`run`); with no turn
+        running, after the next turn that :meth:`run` starts. A
+        ``steering.queued`` event is published.
+
+        Returns:
+            The message with its id, for :meth:`withdraw`.
+        """
+        return self._ready().agent.queue(text)
+
+    def queued(self) -> tuple[QueuedMessage, ...]:
+        """The messages waiting for a turn, in the order they will run."""
+        return self._started().agent.queued_messages
+
+    def withdraw(self, message_id: str) -> bool:
+        """Take a queued message back before its turn starts.
+
+        Returns:
+            ``True`` if it was still waiting, ``False`` otherwise.
+        """
+        return self._started().agent.withdraw(message_id)
 
     # --- wiring -----------------------------------------------------------------------
 
@@ -667,12 +1022,7 @@ class Session:
         bus = EventBus(session_id, clock, first_seq=first_seq)
         trace_path = await self._open_tracer(stack, bus, session_id)
 
-        # 4. The sandbox container.
-        if isinstance(backend, DockerBackend):
-            backend.subscribe(bus.state_observer("sandbox"))
-            await self._start_container(backend, sandbox, runner, status)
-
-        # 5. Extensions.
+        # 4. and 5. The sandbox container and, meanwhile, the extensions.
         parts = SessionParts(
             config=config,
             workspace=workspace,
@@ -684,13 +1034,26 @@ class Session:
             bus=bus,
             clock=clock,
             ids=self._ids,
+            env=self._env,
+            project_trusted=self._project_trusted,
+            resumed=stored is not None,
+            warn=lambda code, message, details: self._warn(bus, code, message, details),
         )
-        slots = await self._load_extensions(stack, parts)
-
-        # 6. Tools, pipeline, prompt prefix, session file, agent.
         registry: ToolRegistry = default_registry()
-        if slots.tools:
-            registry = registry.extended(slots.tools)
+        loading = self._load_extensions(stack, parts, registry.names)
+        if isinstance(backend, DockerBackend):
+            backend.subscribe(bus.state_observer("sandbox"))
+            slots = await _alongside(
+                self._start_container(backend, sandbox, runner, status), loading
+            )
+        else:
+            slots = await loading
+
+        # 6. Context manager, tools, pipeline, prompt prefix, session file, agent.
+        registry = _session_registry(registry, slots.tools, stored)
+        compaction = _compaction(
+            stack, slots, lambda: ContextManager(provider, bus, clock, context)
+        )
         sink = (
             wiring.sink
             if wiring.sink is not None
@@ -698,7 +1061,10 @@ class Session:
                 workspace, shown_directory=f"{backend.workspace_root}/{DEFAULT_SPILL_DIR}"
             )
         )
-        gate, approval = self._approval(slots.approval, config, backend, bus, session_id)
+        gate, approval = self._approval(
+            slots.approval, config, backend, bus, session_id, tuple(slots.host_executed_paths)
+        )
+        approval = _wrapped(approval, slots.wrappers)
         deps = AgentDeps(
             provider=provider,
             registry=registry,
@@ -716,12 +1082,28 @@ class Session:
             context=context,
             profile=profile,
             approval=approval,
-            compactor=slots.compactor,
+            compactor=compaction,
+            masker=slots.masker,
+            sizer=slots.sizer,
+            memory=slots.memory,
+            hooks=slots.hooks,
+            hook_recorder=(
+                AuditHookRecorder(audit_log(config, workspace=workspace, clock=clock), session_id)
+                if slots.hooks is not None
+                else None
+            ),
         )
         if stored is not None:
             # A fork that never ran is a new session with a history, not a resumed one.
             resumed = bool(stored.turns) or stored.header.parent_relation != "fork"
-            agent = Agent(deps, stored.header, history=stored.messages, log=log, resumed=resumed)
+            agent = Agent(
+                deps,
+                stored.header,
+                history=stored.messages,
+                log=log,
+                resumed=resumed,
+                goal=stored.goal,
+            )
         else:
             header = SessionHeader(
                 session_id=session_id,
@@ -736,6 +1118,7 @@ class Session:
                     ),
                     agents_md=slots.agents_md,
                     memory_index=slots.memory_index,
+                    skills=slots.skills,
                 ),
                 profile=profile.name if profile is not None else None,
                 workspace=str(workspace),
@@ -756,21 +1139,30 @@ class Session:
             session_path=store.path(session_id),
             resumed=resumed,
             policy=gate,
+            memory=slots.memory,
+            after_turn=tuple(slots.after_turn),
+            deps=deps,
+            compaction=compaction,
+            mcp_status=slots.mcp_status,
+            skills_summary=slots.skills_summary,
+            tool_approvals=slots.tool_approvals,
+            reload_hooks=slots.reload_hooks,
         )
 
-    def _approval(
+    def _approval(  # noqa: PLR0913, PLR0917 - the parts of the gate
         self,
         contributed: ApprovalGate | None,
         config: AtroxConfig,
         backend: ExecBackend,
         bus: EventBus,
         session_id: SessionId,
+        host_executed: tuple[str, ...] = (),
     ) -> tuple[PolicyGate | None, ApprovalGate | None]:
         """Return the session's policy gate (if it has one) and the engine's approval gate."""
         if contributed is not None:
             # An extension's own gate. Guardrails off: nothing may deny a call.
             return None, contributed if config.guardrails.enabled else None
-        gate = self._open_policy(config, backend, bus, session_id)
+        gate = self._open_policy(config, backend, bus, session_id, host_executed)
         # `session.started` must stay the first event, so the starting state is
         # published just before the gate's first decision. The session's own
         # notice says "guardrails off" (and more, such as the host backend).
@@ -778,7 +1170,12 @@ class Session:
         return gate, PolicyApprovalGate(gate)
 
     def _open_policy(
-        self, config: AtroxConfig, backend: ExecBackend, bus: EventBus, session_id: SessionId
+        self,
+        config: AtroxConfig,
+        backend: ExecBackend,
+        bus: EventBus,
+        session_id: SessionId,
+        host_executed: tuple[str, ...] = (),
     ) -> PolicyGate:
         """Build the policy gate: rules, audit log, responder, path resolver.
 
@@ -788,7 +1185,12 @@ class Session:
         # A backend handed in (tests, embedders) is taken to isolate; the host
         # backend this session builds itself does not.
         on_host = isinstance(backend, HostBackend)
-        policy = Policy(config.permissions, self._project_permissions, sandboxed=not on_host)
+        policy = Policy(
+            config.permissions,
+            self._project_permissions,
+            sandboxed=not on_host,
+            host_executed_paths=host_executed,
+        )
         responder = (
             self._responder
             if self._responder is not None
@@ -993,14 +1395,24 @@ class Session:
                 )
             )
 
-    async def _load_extensions(self, stack: AsyncExitStack, parts: SessionParts) -> _Slots:
+    async def _load_extensions(
+        self, stack: AsyncExitStack, parts: SessionParts, builtin: Sequence[str]
+    ) -> _Slots:
+        """Ask every extension for its contribution, in order, and merge them."""
         slots = _Slots()
-        for extension in self._extensions:
-            contribution = await extension(parts)
+        extensions = self._extensions if self._extensions is not None else standard_extensions()
+        for extension in extensions:
+            names = (*builtin, *(tool.spec.name for tool in slots.tools))
+            contribution = await extension(dataclasses.replace(parts, tool_names=names))
             if contribution.close is not None:
                 stack.push_async_callback(contribution.close)
             slots.tools.extend(contribution.tools)
-            for name in ("compactor", "approval", "agents_md", "memory_index"):
+            slots.host_executed_paths.extend(contribution.host_executed_paths)
+            if contribution.approval_wrapper is not None:
+                slots.wrappers.append(contribution.approval_wrapper)
+            if contribution.after_turn is not None:
+                slots.after_turn.append(contribution.after_turn)
+            for name in _SINGLE_SLOTS:
                 value = getattr(contribution, name)
                 if value is None:
                     continue
@@ -1042,6 +1454,29 @@ class Session:
         self._notices.append(notice)
         self._unpublished.append(notice)
 
+    def _warn(self, bus: EventBus, code: str, message: str, details: Mapping[str, Any]) -> None:
+        """Tell the user something that stops nothing (``SessionParts.warn``).
+
+        Until the session is ready nobody can be subscribed, so it becomes a
+        notice (published when the first turn starts); afterwards it is
+        published at once. A closing bus is not an error: the words are lost.
+        """
+        if self._machine.state is SessionState.STARTING:
+            self._note(code, message, **details)
+            return
+        with contextlib.suppress(AtroxError):
+            bus.publish(WarningEvent(code=code, message=message, details=dict(details)))
+
+    def _ask_for_handoff(self, live: _Live, ending: str) -> bool:
+        """Whether the model may be asked for the handoff entry at session end."""
+        memory = live.memory
+        if memory is None or ending not in ("completed", "limit"):
+            return False  # nobody to hand over to, or the user is waiting to leave
+        if self._config.memory.session_end_handoff != _HANDOFF_BY_MODEL:
+            return False
+        # A session that ran no tool has nothing a model request would be worth.
+        return bool(getattr(memory, "actions", ()))
+
     def _publish_notices(self, bus: EventBus) -> None:
         pending, self._unpublished = self._unpublished, []
         for notice in pending:
@@ -1070,6 +1505,9 @@ class Session:
                 raise
             else:
                 self._abandoned = None
+            finally:
+                for callback in live.after_turn:
+                    callback()
 
     def _end_reason(self) -> str:
         if self._abandoned is not None:
@@ -1100,10 +1538,11 @@ def build_session(  # noqa: PLR0913 - independent keyword options
     resume: SessionId | None = None,
     ignored: Sequence[IgnoredSetting] = (),
     env: Mapping[str, str] | None = None,
-    extensions: Sequence[Extension] = (),
+    extensions: Sequence[Extension] | None = None,
     wiring: Wiring | None = None,
     project_permissions: ProjectPermissions | None = None,
     responder: ApprovalResponder | None = None,
+    project_trusted: bool = False,
 ) -> Session:
     """Describe a session for ``config``; nothing is opened until it is started.
 
@@ -1116,14 +1555,19 @@ def build_session(  # noqa: PLR0913 - independent keyword options
         ignored: Settings the configuration loader skipped
             (``LoadedConfig.ignored``); each becomes a warning.
         env: The environment API keys are read from. Defaults to ``os.environ``.
-        extensions: Functions that add tools, a compactor, an approval gate or
-            prompt slots; see the module docstring.
+        extensions: Functions that add tools, prompt slots, memory, a compactor
+            or an approval gate; see the module docstring. ``None`` (the default)
+            is the standard set of ``atrox.app.standard``: memory, skills and
+            ``AGENTS.md``, snapshots and MCP servers. An empty sequence gives a
+            bare session.
         wiring: Replacements for what would be constructed (tests).
         project_permissions: The permission rules of a trusted project file
             (``LoadedConfig.project_permissions``).
         responder: Puts approval requests before a person (the TUI). ``None``
             for a run where nobody can be asked: what needs approval is then
             denied, or approved if ``permissions.unattended`` says so.
+        project_trusted: Whether the user has trusted the project (``atrox trust``
+            or ``--trust-project``); project skills load only then.
 
     Returns:
         The session, in state ``NEW``. ``await session.start()`` wires it.
@@ -1138,7 +1582,77 @@ def build_session(  # noqa: PLR0913 - independent keyword options
         wiring=wiring if wiring is not None else Wiring(),
         project_permissions=project_permissions,
         responder=responder,
+        project_trusted=project_trusted,
     )
+
+
+async def _alongside(first: Coroutine[Any, Any, None], second: Coroutine[Any, Any, _T]) -> _T:
+    """Run two start-up steps at the same time and return the second one's result.
+
+    If either fails (or the caller is cancelled), the other is cancelled and
+    awaited, so it can clean up, before the failure is raised. With both failing
+    the first step's error wins.
+    """
+    one: asyncio.Task[None] = asyncio.ensure_future(first)
+    two: asyncio.Task[_T] = asyncio.ensure_future(second)
+    try:
+        await asyncio.wait({one, two}, return_when=asyncio.FIRST_EXCEPTION)
+    finally:
+        for task in (one, two):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(one, two, return_exceptions=True)
+    for task in (one, two):
+        if not task.cancelled():
+            error = task.exception()
+            if error is not None:
+                raise error
+    return two.result()
+
+
+def _session_registry(
+    builtin: ToolRegistry, tools: Sequence[Tool], stored: StoredSession | None
+) -> ToolRegistry:
+    """The built-in tools and the extensions'; for a resume, as the stored prefix has them."""
+    registry = builtin.extended(tools) if tools else builtin
+    if stored is not None:
+        # The stored prefix wins: the same tool definitions, whatever connected.
+        registry = frozen_registry(registry, stored.header.prefix.tools)
+    return registry
+
+
+def _compaction(
+    stack: AsyncExitStack, slots: _Slots, manager: Callable[[], ContextManager]
+) -> _CompactOnRequest | None:
+    """Give the session the context manager unless an extension brought a compactor."""
+    if slots.compactor is None:
+        _add_context_manager(stack, slots, manager())
+    return _CompactOnRequest(slots.compactor) if slots.compactor is not None else None
+
+
+def _add_context_manager(stack: AsyncExitStack, slots: _Slots, manager: ContextManager) -> None:
+    """Make ``manager`` the session's compactor, masker and sizer."""
+    # The handoff before a compaction is the engine loop's (it needs the loop's
+    # model request), so the manager was given no hook of its own.
+    stack.callback(manager.close)
+    hooks = ContextHooks(manager)
+    slots.compactor, slots.masker, slots.sizer = hooks, hooks, hooks
+    # Cache warnings about a turn's last request appear with the turn, not the next.
+    slots.after_turn.append(manager.poll)
+
+
+def _wrapped(
+    approval: ApprovalGate | None, wrappers: Sequence[Callable[[ApprovalGate], ApprovalGate]]
+) -> ApprovalGate | None:
+    """Apply the extensions' gate wrappers, the first extension's outermost."""
+    if not wrappers:
+        return approval
+    # Something must happen between approval and execution (a snapshot), also
+    # when nothing decides: the allow-everything gate is wrapped then.
+    gate: ApprovalGate = approval if approval is not None else AllowAll()
+    for wrap in reversed(wrappers):
+        gate = wrap(gate)
+    return gate
 
 
 def resume_seq(stored_next_seq: int, trace_path: str | os.PathLike[str]) -> int:

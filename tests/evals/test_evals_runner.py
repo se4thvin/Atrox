@@ -646,3 +646,14 @@ async def test_sandbox_environment_removes_the_container(tmp_path: Path) -> None
     assert len(docker.commands) == before
     gone = SandboxEnvironment(wiring=Wiring(runner=ScriptedProcessRunner(FakeDocker(daemon=False))))
     await gone.dispose(workspace, make_config(tmp_path))
+
+
+def test_sessions_see_an_empty_home_directory_inside_the_eval_home(tmp_path: Path) -> None:
+    from atrox.evals.environments import isolated_env  # noqa: PLC0415
+
+    config = make_config(tmp_path)
+    env = isolated_env({"PATH": "/bin", "USERPROFILE": "C:/me", "HOME": "/home/me"}, config)
+    user = config.paths.home / "user"
+    assert env == {"PATH": "/bin", "USERPROFILE": str(user), "HOME": str(user)}
+    assert user.is_dir()
+    assert list(user.iterdir()) == []

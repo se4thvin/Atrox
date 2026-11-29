@@ -14,6 +14,8 @@ atrox eval run --replay --tasks create-and-edit  # no model, no Docker (what CI 
 
 Each run gets a fresh temporary workspace and its own sandbox container (Docker only; the host backend is refused); both are removed afterwards. `--out` keeps `results.json` (one record per run), `summary.md`, and the session files and event traces of every run under `home/`. Keep `--parallel 1` (the default) for a model server with one slot.
 
+Runs are isolated from the machine's user: they use an empty ATROX home (`<out>/home`), so your `~/.atrox/config.toml`, skills (`~/.atrox/skills`, `~/.agents/skills`, `~/.claude/skills`), MCP servers, trusted projects and memory do not affect the results. Settings come from flags and `ATROX_*` variables (`--model`, `--base-url` ...). To evaluate a prepared setup, opt in with `--eval-home DIR`: `DIR/config.toml` is the configuration, `DIR/mcp.json` the MCP servers, `DIR/skills/` and `DIR/user/.agents/skills/` the skills (`DIR/user` is the home directory sessions see), and the session files and traces go under `DIR`.
+
 ### Verdicts
 
 | status | meaning |

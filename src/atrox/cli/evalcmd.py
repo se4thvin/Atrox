@@ -11,6 +11,19 @@ directory (``--out``)::
 
 Progress goes to standard error, the summary table to standard output.
 
+Isolation. Results must not depend on the machine they were made on, so the runs
+use an ATROX home of their own, ``<out>/home``, which starts empty: the user's
+``~/.atrox/config.toml`` is not read, and no user skill, MCP server, trust
+decision or memory reaches a run (the workspaces are fresh temporary
+directories; ``atrox.evals.environments.isolated_env`` gives the sessions an empty
+home directory, ``<home>/user``). Settings come from the command line and
+``ATROX_*`` environment variables only (``--model``, ``--base-url`` ...).
+
+To evaluate with a prepared setup, pass ``--eval-home DIR``: ``DIR/config.toml``
+is the user configuration, ``DIR/mcp.json`` the MCP servers, ``DIR/skills`` and
+``DIR/user/.agents/skills`` the user's skills, and the sessions and traces of the
+runs are written under ``DIR`` instead of ``<out>/home``.
+
 ``--resume`` continues the evaluation in ``--out``: runs that were judged (passed
 or failed) are kept, runs that are missing or ended in an infrastructure error are
 made. Without it, an ``--out`` that already holds results is refused, so two
@@ -24,6 +37,7 @@ judged.
 
 import dataclasses
 import json
+import tempfile
 from pathlib import Path
 from typing import Final
 
@@ -32,7 +46,7 @@ from atrox.app import AppPaths
 from atrox.cli.args import Invocation
 from atrox.cli.console import Console
 from atrox.cli.headless import headless_config
-from atrox.cli.runtime import Runtime, load_settings
+from atrox.cli.runtime import Runtime, Settings, load_settings
 from atrox.core import AtroxConfig, AtroxError, Clock, ConfigError, SystemClock
 from atrox.core.fsutil import atomic_write_text
 from atrox.evals import (
@@ -65,6 +79,7 @@ _OK: Final[int] = 0
 _NOT_ALL_PASSED: Final[int] = 1
 _USAGE: Final[int] = 2
 _REPLAY_MODEL: Final[str] = "scripted-replay"
+_CONFIG_FILE: Final[str] = "config.toml"
 
 
 @dataclasses.dataclass(slots=True)
@@ -98,7 +113,7 @@ async def eval_run(invocation: Invocation, runtime: Runtime, console: Console) -
     try:
         # Nobody can be asked during an evaluation: the same permission mode as
         # `atrox -p` (accept-edits unless the user chose one).
-        config = headless_config(load_settings(invocation, runtime).loaded)
+        config = headless_config(_eval_settings(invocation, runtime).loaded)
         tasks = load_tasks(
             cwd / (invocation.tasks_dir or DEFAULT_TASKS_DIR),
             suites=invocation.suites,
@@ -123,10 +138,10 @@ async def eval_run(invocation: Invocation, runtime: Runtime, console: Console) -
     except (ConfigError, EvalError) as exc:
         console.error(str(exc))
         return _USAGE
-    # Sessions and traces of the runs stay with the results, not in the user's home.
-    config = config.model_copy(
-        update={"paths": config.paths.model_copy(update={"home": out / "home"})}
-    )
+    # Sessions and traces of the runs stay with the results, not in the user's home,
+    # and nothing of the user's home (skills, MCP servers, trust) reaches a run.
+    home = invocation.eval_home.resolve() if invocation.eval_home is not None else out / "home"
+    config = config.model_copy(update={"paths": config.paths.model_copy(update={"home": home})})
     if results is None:
         results = EvalResults(
             atrox_version=__version__,
@@ -149,6 +164,20 @@ async def eval_run(invocation: Invocation, runtime: Runtime, console: Console) -
         return _NOT_ALL_PASSED
     console.out(summary)
     return _exit_code(invocation, tasks, final, console)
+
+
+def _eval_settings(invocation: Invocation, runtime: Runtime) -> Settings:
+    """Load the configuration of an evaluation: without the user's own file.
+
+    With ``--eval-home DIR`` the user configuration is ``DIR/config.toml``.
+    """
+    if invocation.eval_home is not None:
+        isolated = dataclasses.replace(runtime, user_config=invocation.eval_home / _CONFIG_FILE)
+        return load_settings(invocation, isolated, trust_store=False)
+    with tempfile.TemporaryDirectory(prefix="atrox-eval-") as empty:
+        # A file that does not exist: the defaults, then the environment and flags.
+        isolated = dataclasses.replace(runtime, user_config=Path(empty) / _CONFIG_FILE)
+        return load_settings(invocation, isolated, trust_store=False)
 
 
 def _exit_code(

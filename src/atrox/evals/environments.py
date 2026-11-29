@@ -19,6 +19,7 @@ recognise them (:func:`is_verify_command`).
 
 import contextlib
 import json
+import os
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -110,7 +111,8 @@ class SandboxEnvironment:
     def session(self, task: EvalTask, workspace: Path, config: AtroxConfig) -> Session:
         """Return the session ``atrox -p`` would build for ``workspace``."""
         del task
-        return build_session(config, workspace=workspace, env=self._env, wiring=self._wiring)
+        env = isolated_env(self._env if self._env is not None else os.environ, config)
+        return build_session(config, workspace=workspace, env=env, wiring=self._wiring)
 
     async def dispose(self, workspace: Path, config: AtroxConfig) -> None:
         """Remove the workspace's sandbox container and its package volume."""
@@ -155,6 +157,28 @@ class _ReplayShell:
         return None
 
 
+USER_HOME_DIR: Final[str] = "user"
+"""The directory under the eval home that sessions see as the user's home."""
+
+_HOME_VARIABLES: Final[tuple[str, ...]] = ("USERPROFILE", "HOME")
+
+
+def isolated_env(env: Mapping[str, str], config: AtroxConfig) -> dict[str, str]:
+    """Return ``env`` with the user's home moved to ``<eval home>/user``.
+
+    A session reads the user's own skills (``~/.agents/skills``, ``~/.claude/skills``)
+    from the home directory its environment names. An eval run must not depend on
+    what the machine's user has installed, so its sessions see an empty home
+    directory inside the eval home (``paths.home``) instead; put skills there to
+    evaluate with them. Everything else (``PATH``, API keys) is kept.
+    """
+    user = config.paths.home / USER_HOME_DIR
+    user.mkdir(parents=True, exist_ok=True)
+    isolated = {name: value for name, value in env.items() if name not in _HOME_VARIABLES}
+    isolated.update(dict.fromkeys(_HOME_VARIABLES, str(user)))
+    return isolated
+
+
 class ReplayEnvironment:
     """Plays each task's ``replay.json`` against an in-memory sandbox."""
 
@@ -190,7 +214,8 @@ class ReplayEnvironment:
         shell = _ReplayShell(replay.expect)
         fakes = fake_wiring(*scripts, files=_fixture_files(task.fixture), shell=shell)
         shell.files = fakes.sandbox.backend.files
-        return build_session(config, workspace=workspace, env={}, wiring=fakes.wiring)
+        env = isolated_env({}, config)
+        return build_session(config, workspace=workspace, env=env, wiring=fakes.wiring)
 
     async def dispose(self, workspace: Path, config: AtroxConfig) -> None:
         """Nothing lives outside the process."""

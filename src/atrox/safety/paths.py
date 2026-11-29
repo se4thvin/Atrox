@@ -9,7 +9,7 @@ one of them is a way out of the sandbox, so it always needs a person
 * anything under ``.git/`` (hooks, config, and every other internal file: nothing
   but git itself has a reason to write there), ``.vscode/``, ``.idea/``,
   ``.devcontainer/``, ``.husky/``, ``.circleci/``, ``.buildkite/``, ``.atrox/``,
-  ``.claude/``, ``.cursor/``, ``.zed/``, ``.vs/``;
+  ``.claude/``, ``.codex/``, ``.cursor/``, ``.zed/``, ``.vs/``;
 * ``.github/workflows/``, ``.github/actions/``, ``.gitea/workflows/``,
   ``.forgejo/workflows/``;
 * the files ``.envrc``, ``.mcp.json``, ``.gitconfig``, ``.gitmodules``,
@@ -54,6 +54,7 @@ __all__ = [
     "host_executed",
     "host_executed_in_text",
     "path_components",
+    "path_suffix_match",
 ]
 
 _PROTECTED_DIRS: Final[frozenset[str]] = frozenset(
@@ -66,6 +67,7 @@ _PROTECTED_DIRS: Final[frozenset[str]] = frozenset(
         ".circleci",
         ".atrox",
         ".claude",
+        ".codex",
         ".cursor",
         ".zed",
         ".vs",
@@ -142,6 +144,20 @@ def path_components(path: str) -> tuple[str, ...]:
             continue
         parts.append(_normal(raw))
     return tuple(parts)
+
+
+def path_suffix_match(path: str, protected: tuple[tuple[str, ...], ...]) -> str | None:
+    """Return the first of ``protected`` (component tuples) that ``path`` ends with.
+
+    Used for files named at run time, such as the scripts hooks run: a path given
+    as ``scripts/check.sh``, ``./scripts/check.sh`` or ``/workspace/scripts/check.sh``
+    all end with ``("scripts", "check.sh")``.
+    """
+    parts = path_components(path)
+    for candidate in protected:
+        if candidate and len(parts) >= len(candidate) and parts[-len(candidate) :] == candidate:
+            return "/".join(candidate)
+    return None
 
 
 def _normal(component: str) -> str:

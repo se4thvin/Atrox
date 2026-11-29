@@ -110,6 +110,9 @@ So a consumer may see **gaps in `seq`** (deltas merged or dropped for it) but ne
 | [`steering.delivered`](#steeringdelivered) | lifecycle | A steering message became part of the history. |
 | [`interrupt.requested`](#interruptrequested) | lifecycle | Someone asked the agent to stop what it is doing. |
 | [`loop_guard.triggered`](#loop_guardtriggered) | lifecycle | The loop guard saw the agent repeating itself. |
+| [`hook.started`](#hookstarted) | lifecycle | A lifecycle hook command was started. |
+| [`hook.completed`](#hookcompleted) | lifecycle | A lifecycle hook command finished, failed or was stopped. |
+| [`hook.blocked`](#hookblocked) | lifecycle | Hooks denied, held back or stopped something. |
 | [`warning`](#warning) | lifecycle | Something unexpected happened that the harness handled. |
 | [`error`](#error) | lifecycle | An operation failed. |
 | [`trace.truncated`](#tracetruncated) | lifecycle | A trace file reached its size cap. |
@@ -165,7 +168,7 @@ A turn ended.
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `turn_id` | string | yes | Id of the turn. |
-| `reason` | string | yes | Why: `"completed"` (the model replied without a tool call), `"denial_limit"` (3 tool calls in a row or 20 in the turn were denied), `"interrupted"`, `"error"`, `"step_limit"`, `"token_limit"`, `"time_limit"`, `"loop_guard"`, `"no_progress"` (the model kept answering with nothing usable), `"context_overflow"` or `"provider_unavailable"`. |
+| `reason` | string | yes | Why: `"completed"` (the model replied without a tool call), `"denial_limit"` (3 tool calls in a row or 20 in the turn were denied), `"interrupted"`, `"error"`, `"step_limit"`, `"token_limit"`, `"time_limit"`, `"loop_guard"`, `"no_progress"` (the model kept answering with nothing usable), `"context_overflow"`, `"provider_unavailable"`, `"hook_blocked"` (a `UserPromptSubmit` hook held the prompt back; it is not in the history) or `"hook_stopped"` (a hook answered `continue: false`). |
 | `steps` | integer | yes | Number of model requests made in the turn. |
 | `detail` | string \| null | no | Optional human-readable explanation of `reason`. |
 
@@ -650,6 +653,60 @@ Someone asked the agent to stop what it is doing (Esc in the TUI). Published onc
 {"during":"tools","protocol_version":1,"reason":"user pressed Esc","seq":24,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:05.750000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"interrupt.requested"}
 ```
 
+## Events: hooks
+
+Hooks are commands the user configures (Claude Code's `hooks` settings shape) that ATROX runs on the host at points of the session: before and after a tool call, when a prompt is submitted, when the session starts and ends, when the model wants to stop, before a compaction and when an approval is requested. Each command run is a `hook.started` and a `hook.completed`; when the hooks of one event change what happens, a `hook.blocked` follows. `hook_event` uses the Claude Code event names (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `UserPromptSubmit`, `SessionStart`, `SessionEnd`, `Stop`, `PreCompact`, `Notification`). Every hook decision is also written to the audit log.
+
+### `hook.started`
+
+A lifecycle hook command was started on the host.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `hook_event` | string | yes | The hook event, e.g. `"PreToolUse"`. |
+| `hook_id` | string | yes | Where the hook is defined: `<scope>:<event>[group][index]`, scope `user` or `project`. |
+| `command` | string | yes | The command as configured, `${VAR}` references unexpanded. |
+| `tool_call_id` | string \| null | no | The tool call the hook is about (tool events only). |
+
+```json
+{"command":"python3 ~/.atrox/hooks/no_push.py","hook_event":"PreToolUse","hook_id":"user:PreToolUse[0][0]","protocol_version":1,"seq":39,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:09.500000Z","type":"hook.started"}
+```
+
+### `hook.completed`
+
+A lifecycle hook command finished, failed or was stopped.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `hook_event` | string | yes | As in `hook.started`. |
+| `hook_id` | string | yes | As in `hook.started`. |
+| `status` | string | yes | `"success"` (exit 0), `"blocking"` (exit 2), `"error"` (another exit status, unreadable JSON output, a command that could not be started) or `"timeout"`. |
+| `exit_code` | integer \| null | no | The exit status; `null` if the hook did not exit on its own. |
+| `duration_ms` | integer | yes | Wall-clock time of the run. |
+| `message` | string \| null | no | What went wrong, or the hook's standard error after exit 2; bounded. |
+| `system_message` | string \| null | no | `systemMessage` from the hook's JSON output, meant for the user; bounded. |
+| `tool_call_id` | string \| null | no | As in `hook.started`. |
+
+```json
+{"duration_ms":140,"exit_code":2,"hook_event":"PreToolUse","hook_id":"user:PreToolUse[0][0]","message":"pushing is not allowed from this machine","protocol_version":1,"seq":40,"session_id":"ses_01JDV5Q8K0000000000000000A","status":"blocking","system_message":null,"tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:09.750000Z","type":"hook.completed"}
+```
+
+### `hook.blocked`
+
+The hooks of one event decided something that changes what the harness does.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `hook_event` | string | yes | As in `hook.started`. |
+| `decision` | string | yes | `"deny"` (a tool call is refused), `"ask"` (a tool call needs a person), `"block"` (a prompt, a compaction or the end of the turn is held back, or a tool result carries the hook's feedback) `"update_input"` (a tool call's arguments were replaced; they are checked and decided again) or `"stop"` (`continue: false`: the turn ends with reason `hook_stopped`). |
+| `reason` | string | yes | The reason, as the model or the user is told; bounded. |
+| `hook_ids` | array of string | no | The hooks that decided it. |
+| `tool_call_id` | string \| null | no | The tool call concerned (tool events only). |
+
+```json
+{"decision":"deny","hook_event":"PreToolUse","hook_ids":["user:PreToolUse[0][0]"],"protocol_version":1,"reason":"pushing is not allowed from this machine","seq":41,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:10.000000Z","type":"hook.blocked"}
+```
+
 ## Events: diagnostics
 
 ### `loop_guard.triggered`
@@ -674,6 +731,8 @@ Something unexpected happened that the harness handled.
 Codes published by the agent loop: `engine.recovery_nudge` (a response had no answer and no tool call; the model was asked again), `engine.verify_nudge` (the model finished after editing files without checking them and was reminded once), `engine.constrained_retry` (repeated unusable calls of one tool; the next response is constrained to a valid call), `engine.constrained_unsupported` (the server refused such a request; not tried again in this session), `session.tools_changed` (a resumed session runs with other tools than it was started with), `memory.failed` (a memory file could not be read or written; the turn went on), `memory.invalid_notes` (at session start: files in `.agent/notes/` do not parse and are left out of the index) and `memory.handoff_fallback` (the model's `progress.md` update was missing or unusable, so the harness wrote the entry from the action log).
 
 Codes published by the composition root (`atrox.app`) at the start of a session's first turn, for things found while the session was being set up: `config.ignored_setting` (a security-sensitive setting of an untrusted project file was not applied; `details` has `key`, `source`, `reason`), `guardrails.off` (guardrails are switched off for this session), `sandbox.host` (commands run on the host, without the sandbox), `provider.model_not_listed`, `provider.model_not_loaded`, `context.window_lowered` (the configured context window is larger than the one the model is loaded with; `details` has `configured` and `loaded`), `session.torn_line`, `session.workspace_changed` and `session.model_changed` (a resumed session continues after a crash, in another directory, or with another model).
+
+Codes published by the session's standard extensions (`atrox.app`; found while the session starts they appear at the start of its first turn, later ones at once): `memory.unavailable` (the workspace's `.agent/` directory cannot be used; the session runs without memory), `instructions.problem` (a project instruction file was passed over or cut; `details` has `path`), `skills.pending_trust` (project skills were not loaded because the project is not trusted; `details` has `skills`), `skills.problem` (a skill was skipped or loaded with a caveat; `details` has `skill`, `source`, `skipped`), `skills.discovery_timeout`, `mcp.config_problem` (an MCP server file or definition could not be used; `details` has `server`, `source`), `mcp.pending_trust` (servers defined by the project were not started because the user has not approved them, or their definition changed since; `details` has `servers` and `changed`), `mcp.server_failed` and `mcp.server_slow` (a server could not be connected, or was still connecting when the session stopped waiting for it; `details` has `server`), `mcp.tool_rejected` (a server's tool definition was refused), the tool catalogue's `tools.added`, `tools.removed`, `tools.restored`, `tools.definition_changed` (`details` has `approved_hash` and `definition_hash`) and `tools.definition_approved` (the tools of an MCP server changed during the session; noticed at the next `tool_search` or routed call), `snapshots.unavailable` (no snapshots are taken in this session, so `atrox undo` cannot restore its steps) and `snapshots.failed` (the snapshot before one write step failed; the step ran and cannot be undone; `details` has `tool` and `tool_call_id`). The connection of each MCP server is a state machine named `mcp:<server>`; its changes are `state.changed` events.
 
 Codes published by the context layer: `context.cache_break` (the server reported fewer cached prompt tokens than the previous request had, with no masking or compaction in between: something changed the earlier prompt or the server lost its state; `details` has `prompt_tokens`, `cached_tokens`, `processed_tokens` and `previous_prompt_tokens`), `context.prompt_shrank` (the server counted a much smaller prompt although nothing was removed: it may be truncating), `context.pre_compaction_hook_failed` (the hook raised or timed out; compaction went on), `context.mask_rejected` (a masked history was not valid and was not applied) and `context.events_missed`. LM Studio reports no cached tokens, so `context.cache_break` can only appear with servers that do (llama-server, hosted APIs).
 
@@ -843,3 +902,5 @@ Further fields of a `"record":"session"` line:
 | 1 | `model.request_started` and `model.response_complete`: added the optional field `purpose` (`"turn"` by default). Warning codes `memory.failed` and `memory.handoff_fallback`. |
 | 1 | `tool.requested`, `tool.started` and `tool.completed`: added the optional field `routed_name` (the real tool behind a `call_tool` call); `name` stays the name the model called. Error codes `tool.router_failed`; `tool.crashed` details name the routed tool in `tool` and the called one in `called_as`. |
 | 1 | Added the event type `policy.mode_changed`. `turn.ended`: new `reason` value `denial_limit`. `approval.requested`: the `payload` of a tool call also carries `rule` and `reason`. |
+| 1 | Warning codes of the standard extensions: `memory.unavailable`, `instructions.problem`, `skills.*`, `mcp.*`, `tools.*` and `snapshots.*`; state machines `mcp:<server>`. |
+| 1 | Added the event types `hook.started`, `hook.completed` and `hook.blocked`. `turn.ended`: new `reason` values `hook_blocked` and `hook_stopped`. `tool.approved` / `tool.denied`: new `by` value `hook`. |

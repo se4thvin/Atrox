@@ -1,6 +1,8 @@
 """The ``atrox`` console entry point.
 
-``main`` parses the command line and hands over to the command. The parser needs
+``main`` parses the command line and hands over to the command: a subcommand, a
+headless run (``-p``), or the interactive terminal UI when there is nothing to run
+and a terminal to run it on (:mod:`atrox.cli.interactive`). The parser needs
 nothing but the standard library; the commands, and with them the rest of ATROX
 (pydantic models, the HTTP client), are imported only when one actually runs, so
 ``atrox --help`` and usage errors answer at once.
@@ -15,25 +17,16 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final
 
 from atrox.cli.args import Invocation, parse
+from atrox.cli.opsargs import OPS_COMMANDS
 
 if TYPE_CHECKING:
     from atrox.cli.console import Console
     from atrox.cli.runtime import Runtime
 
-__all__ = ["INTERACTIVE_MESSAGE", "main", "run"]
-
-INTERACTIVE_MESSAGE: Final[str] = """\
-The interactive terminal UI arrives with milestone M5.
-Until then, run a task headless:
-
-  atrox -p "create hello.py that prints hello, run it, and tell me the output"
-
-`atrox --help` lists everything else; `atrox doctor` checks your setup.
-"""
+__all__ = ["main", "run"]
 
 _EXIT_OK: Final[int] = 0
 _EXIT_INTERNAL: Final[int] = 1
-_EXIT_USAGE: Final[int] = 2
 _EXIT_INTERRUPTED: Final[int] = 130
 _DEBUG_VARIABLE: Final[str] = "ATROX_DEBUG"
 
@@ -84,15 +77,11 @@ def _dispatch(  # noqa: PLR0911 - one return per command
 ) -> int:
     from atrox.cli import commands  # noqa: PLC0415
     from atrox.cli.headless import run_headless  # noqa: PLC0415
+    from atrox.cli.interactive import run_interactive, wants_interactive  # noqa: PLC0415
 
     command = invocation.command
-    if command == "interactive":
-        # The TUI (issue #24) replaces this branch.
-        if console.stdout_is_terminal:
-            console.out(INTERACTIVE_MESSAGE)
-            return _EXIT_OK
-        console.error("nothing to do: give a task with -p (see `atrox --help`)")
-        return _EXIT_USAGE
+    if wants_interactive(invocation, runtime, console):
+        return run_interactive(invocation, runtime, console)
     if command in ("run", "sessions.resume"):
         return asyncio.run(run_headless(invocation, runtime, console))
     if command == "sessions.list":
@@ -115,6 +104,10 @@ def _dispatch(  # noqa: PLR0911 - one return per command
         if command == "eval.report":
             return evalcmd.eval_report(invocation, console)
         return evalcmd.eval_compare(invocation, console)
+    if command in OPS_COMMANDS:
+        from atrox.cli.ops import run_ops  # noqa: PLC0415
+
+        return asyncio.run(run_ops(invocation, runtime, console))
     return asyncio.run(commands.sandbox_command(invocation, runtime, console))
 
 

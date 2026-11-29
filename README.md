@@ -33,14 +33,39 @@ atrox --resume <session> [-p "..."]               # continue any stored session
 atrox sessions list | show <id> | fork <id>       # stored sessions (~/.atrox/sessions)
 atrox config show --sources                       # the effective configuration and where each value comes from
 atrox sandbox up | down | status | shell          # the per-project sandbox container
-atrox trust [DIR] | --list | --revoke [DIR]       # trust a project's .atrox/config.toml
+atrox trust [DIR] | --list | --revoke [DIR]       # trust a project's .atrox/config.toml (and its skills)
+atrox undo | rewind N                             # take back the agent's last (N) write steps
+atrox snapshots list | diff <id> [<id>]           # the snapshots taken before each write step
+atrox audit verify                                # check the hash chain of ~/.atrox/audit
+atrox mcp list [--probe] | import <tool> | trust [NAME] | login NAME   # MCP servers (~/.atrox/mcp.json)
+atrox memory show | garden [--apply]              # the workspace's memory in .agent/
+atrox skills list                                 # Agent Skills a session here would have
 ```
+
+Sessions use memory (`.agent/`), the project's `AGENTS.md`, Agent Skills (`~/.atrox/skills`, `~/.agents/skills`, `~/.claude/skills`; a project's own only once it is trusted), and the MCP servers of `~/.atrox/mcp.json` (a project's `.mcp.json` servers only after `atrox mcp trust` approves their exact definition). MCP tools are found with `tool_search` and run through `call_tool`, so the tool list never changes during a session.
 
 Useful options: `--model`, `--base-url`, `--provider chat_completions|anthropic`, `--sandbox docker|host`, `--workspace DIR`, `--max-steps N`, and `--no-guardrails`. Exit codes of `-p`: `0` done, `1` failed, `2` usage or startup error, `3` stopped at a limit (resumable), `130` interrupted. Ctrl+C once stops the turn cleanly; twice quits. Either way the session can be resumed.
 
 Settings live in `~/.atrox/config.toml` and `<project>/.atrox/config.toml`, can be overridden with `ATROX_<SECTION>__<KEY>` environment variables, and then by flags. A project file is not trusted by default: settings that could weaken safety or redirect traffic are ignored (and reported) until you run `atrox trust` in the project (remembered under `~/.atrox/trust`, and asked for again when the file changes) or pass `--trust-project` for a single run. ATROX never trusts a project on its own. The events of `--format jsonl` are documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
-The interactive terminal UI is not there yet.
+### The terminal UI
+
+`atrox` with nothing to run opens the terminal UI in the current directory (`atrox --continue` / `atrox --resume <session>` open it on a stored session):
+
+![The ATROX terminal UI](docs/images/tui.svg)
+
+| Key | Idle | While the agent works |
+|---|---|---|
+| Enter | send | steer: the agent reads it before its next step |
+| Tab | complete (in a menu) | queue: sent as the next turn |
+| Esc | close the menu | interrupt the turn; again: cancel at once |
+| Ctrl+C | clear the prompt; on an empty one, exit | as Esc |
+| Ctrl+J, Alt+Enter, `\` Enter | new line | new line |
+| Up / Down | input history | input history |
+| Ctrl+O | open or close tool output and reasoning | same |
+| Ctrl+D | exit (the session is saved) | |
+
+Approvals appear as a card above the prompt showing exactly what will run: the command with all its arguments, the diff, the address or the payload. Control and invisible characters are written out (`\x1b`, `<U+202E>`), and nothing is cut without saying so; `v` opens the whole action. Answer with `1` allow once, `2` then `y` allow for the session, `3` deny, `4` deny and tell the agent why. An answer key counts only after a short pause in typing; anything typed while the card is up goes to the prompt. `/help` lists the slash commands; `@path` completes files of the workspace. The status line shows the model, the context used (with the compaction mark), cache and speed figures, the sandbox and the permission mode, and a **GUARDRAILS OFF** badge whenever the master switch is off. `ATROX_TUI_THEME=light` (or `/theme`) picks the light theme; `NO_COLOR` is honoured.
 
 ## Docs
 

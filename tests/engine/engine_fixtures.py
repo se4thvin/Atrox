@@ -21,6 +21,8 @@ from atrox.engine import (
     Agent,
     AgentDeps,
     ApprovalGate,
+    HookRecorder,
+    Hooks,
     SessionHeader,
     SessionLog,
     build_prefix,
@@ -160,6 +162,8 @@ def make_rig(  # noqa: PLR0913 - one keyword per thing a test may replace
     first_seq: int = 1,
     context: ContextConfig | None = None,
     profile: ModelProfile | None = QWEN3,
+    hooks: Callable[[EventBus], Hooks] | None = None,
+    hook_recorder: HookRecorder | None = None,
 ) -> Rig:
     clock = clock if clock is not None else FakeClock()
     sandbox = FakeSandbox(files, clock=clock)
@@ -193,6 +197,8 @@ def make_rig(  # noqa: PLR0913 - one keyword per thing a test may replace
         context=context,
         approval=approval,
         profile=profile,
+        hooks=hooks(bus) if hooks is not None else None,
+        hook_recorder=hook_recorder,
     )
     agent = Agent(deps, header, history=history, log=log, resumed=resumed)
     return Rig(

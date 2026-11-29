@@ -13,6 +13,7 @@ The agent loop, tool dispatch, loop guards and the session store.
 * ``compaction``: the ``Compactor`` and ``Masker`` hooks the context layer plugs into.
 * ``context_hooks``: :class:`ContextHooks`, which plugs ``atrox.context`` into them.
 * ``memory``: the ``SessionMemory`` hook the memory layer plugs into.
+* ``hooks``: lifecycle hooks (``atrox.extensions.hooks``) at the engine's event points.
 * ``loop``: :class:`Agent`, which ties them together.
 
 The names below are the public API of the layer; import them from ``atrox.engine``.
@@ -62,7 +63,18 @@ from atrox.engine.history import (
     missing_tool_results,
     open_tool_calls,
 )
-from atrox.engine.loop import Agent, AgentDeps, TurnEndReason, TurnResult
+from atrox.engine.hooks import (
+    MAX_STOP_CONTINUATIONS,
+    AuditHookRecorder,
+    HookPoints,
+    HookRecorder,
+    Hooks,
+    PreToolDecision,
+    PromptDecision,
+    StopDecision,
+    permission_mode_name,
+)
+from atrox.engine.loop import Agent, AgentDeps, QueuedMessage, TurnEndReason, TurnResult
 from atrox.engine.memory import HandoffReason, ModelAsker, SessionMemory, where_note
 from atrox.engine.policy import PolicyApprovalGate
 from atrox.engine.prompt import (
@@ -101,6 +113,7 @@ __all__ = [
     "LOOP_MACHINE_NAME",
     "LOOP_TRANSITIONS",
     "LOST_RESULT_TEXT",
+    "MAX_STOP_CONTINUATIONS",
     "NOTE_PREFIX",
     "SESSION_FORMAT_VERSION",
     "TIME_LIMIT_TEXT",
@@ -112,6 +125,7 @@ __all__ = [
     "ApprovalOutcome",
     "ApprovalRequest",
     "ApprovalVerdict",
+    "AuditHookRecorder",
     "CallOutcome",
     "CallRouter",
     "CompactionRequest",
@@ -125,14 +139,20 @@ __all__ = [
     "HandoffReason",
     "History",
     "HistorySizer",
+    "HookPoints",
+    "HookRecorder",
+    "Hooks",
     "LoopGuard",
     "LoopState",
     "MaskResult",
     "Masker",
     "ModelAsker",
     "PolicyApprovalGate",
+    "PreToolDecision",
+    "PromptDecision",
     "PromptPrefix",
     "PromptSlot",
+    "QueuedMessage",
     "RepetitionDetector",
     "RoutedCall",
     "SessionHeader",
@@ -140,6 +160,7 @@ __all__ = [
     "SessionMemory",
     "SessionStore",
     "StaticSlot",
+    "StopDecision",
     "StoredSession",
     "ToolCallState",
     "ToolDispatcher",
@@ -153,5 +174,6 @@ __all__ = [
     "new_loop_machine",
     "new_tool_call_machine",
     "open_tool_calls",
+    "permission_mode_name",
     "where_note",
 ]

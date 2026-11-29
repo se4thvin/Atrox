@@ -15,7 +15,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Final, TextIO
 
-from atrox.app import AppPaths, TrustState, TrustStore, Wiring
+from atrox.app import AppPaths, InteractiveLauncher, TrustState, TrustStore, Wiring
 from atrox.app.trust import fingerprint, read_project_config
 from atrox.cli.args import Invocation
 from atrox.core import LoadedConfig, load_config
@@ -68,6 +68,8 @@ class Runtime:
             ``~/.atrox/config.toml``.
         wiring: Replacements for what the composition root would construct (tests).
         on_interrupt: Arranges Ctrl+C handling; tests pass their own to press it.
+        interactive: The interactive front end to open; ``None`` means the one
+            registered in the package metadata (the terminal UI).
     """
 
     env: Mapping[str, str] = field(default_factory=lambda: os.environ)
@@ -76,6 +78,7 @@ class Runtime:
     user_config: Path | None = None
     wiring: Wiring | None = None
     on_interrupt: InterruptInstaller = install_sigint
+    interactive: InteractiveLauncher | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,7 +101,9 @@ class Settings:
     trust: str = "none"
 
 
-def load_settings(invocation: Invocation, runtime: Runtime) -> Settings:
+def load_settings(
+    invocation: Invocation, runtime: Runtime, *, trust_store: bool = True
+) -> Settings:
     """Load the configuration for ``invocation``.
 
     The project file is the one of ``--workspace`` (or of the current directory).
@@ -113,6 +118,9 @@ def load_settings(invocation: Invocation, runtime: Runtime) -> Settings:
     The project file is read exactly once. The bytes that are hashed for the trust
     check are the bytes that are parsed, so a file swapped in between (the
     workspace is writable from the sandbox) cannot be applied as trusted.
+
+    With ``trust_store=False`` the user's trust decisions are not consulted (an
+    evaluation, which must not depend on them): only ``--trust-project`` trusts.
 
     Raises:
         ConfigError: If a file cannot be read, the merged configuration is not
@@ -134,7 +142,7 @@ def load_settings(invocation: Invocation, runtime: Runtime) -> Settings:
 
     loaded = load(invocation.trust_project)
     trust = "flag" if invocation.trust_project else "none"
-    if not invocation.trust_project and loaded.project_config is not None:
+    if trust_store and not invocation.trust_project and loaded.project_config is not None:
         store = TrustStore(AppPaths.from_config(loaded.config).trust_file)
         state = store.state(project_dir, fingerprint(content))
         if state is TrustState.TRUSTED:

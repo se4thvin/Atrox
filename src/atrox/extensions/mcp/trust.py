@@ -51,9 +51,16 @@ _MAX_BYTES: Final[int] = 4 * 1024 * 1024
 class McpTrustStore:
     """The record of which project server definitions the user has approved."""
 
-    def __init__(self, home: Path) -> None:
-        """Use ``<home>/mcp/trust.json``; the file is created on the first approval."""
-        self._path: Final[Path] = home.joinpath(*TRUST_FILE)
+    def __init__(self, home: Path, *, file: tuple[str, ...] = TRUST_FILE) -> None:
+        """Use ``<home>/mcp/trust.json``; the file is created on the first approval.
+
+        Args:
+            home: The ATROX home directory.
+            file: The approvals file below ``home``. Other project-defined commands
+                (hooks) keep their approvals in a file of their own, in the same
+                format.
+        """
+        self._path: Final[Path] = home.joinpath(*file)
 
     @property
     def path(self) -> Path:

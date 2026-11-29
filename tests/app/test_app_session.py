@@ -889,8 +889,10 @@ def _ok(stdout: str) -> ExecResult:
 
 
 async def _until(predicate: Callable[[], bool], *, tries: int = 2000) -> None:
+    # Real (if short) sleeps: a session start hands work to threads (the search for
+    # project instructions), which a loop of zero sleeps can outrun on a slow runner.
     for _ in range(tries):
         if predicate():
             return
-        await asyncio.sleep(0)
+        await asyncio.sleep(0.005)
     raise AssertionError("condition not reached")
