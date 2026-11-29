@@ -80,6 +80,10 @@ ALLOWLIST: Final[Mapping[tuple[str, str, str, str], str]] = MappingProxyType(
             f"{_DEFERRED} handle of the running turn task; the loop's phase is the "
             "agent_loop StateMachine"
         ),
+        ("atrox.engine.loop", "Agent", "_constrained_retry", "literal-state"): (
+            f"{_DEFERRED} constrained-decoding retry mode, downgraded once to off when the "
+            "server rejects response_format (a one-way setting)"
+        ),
         ("atrox.engine.loop", "_Parts", "_open_reasoning", "none-sentinel"): (
             f"{_DEFERRED} buffer of the reasoning part being accumulated"
         ),
@@ -90,6 +94,15 @@ ALLOWLIST: Final[Mapping[tuple[str, str, str, str], str]] = MappingProxyType(
         ),
         ("atrox.goals.supervisor", "GoalSupervisor", "_keep_jobs", "bool-flag"): (
             f"{_DEFERRED} option of the pending pause request; goes with _request"
+        ),
+        ("atrox.goals.supervisor", "GoalSupervisor", "_woken", "event-gate"): (
+            f"{_DEFERRED} wake-up signal that ends a sleep early; cleared after each wait"
+        ),
+        ("atrox.goals.supervisor", "GoalSupervisor", "_signal", "event-gate"): (
+            f"{_DEFERRED} wake-up signal for a new control request; goes with _request"
+        ),
+        ("atrox.goals.ports", "SessionControls", "_asked", "event-gate"): (
+            f"{_DEFERRED} one-way latch: an interrupt was asked for (the reason is _pending)"
         ),
         ("atrox.goals.testing", "FakeVerifier", "opened", "lifecycle-name"): (
             f"{_DEFERRED} test fake: a counter of opened sandboxes"
@@ -102,6 +115,16 @@ ALLOWLIST: Final[Mapping[tuple[str, str, str, str], str]] = MappingProxyType(
         # --- tracing (under change in the reliability branch) ----------------------------
         ("atrox.tracing.metrics", "MetricsCollector", "_turns_started", "lifecycle-name"): (
             f"{_DEFERRED} a counter of turns, not a flag"
+        ),
+        # --- events --------------------------------------------------------------------
+        ("atrox.events.bus", "Subscription", "_wakeup", "event-gate"): (
+            f"{_NOT} consumer wake-up, cleared before each wait; the phase is the "
+            "SubscriptionState machine"
+        ),
+        # --- safety (outside the files under change) -------------------------------------
+        ("atrox.safety.policy", "PolicyGate", "_guardrails", "literal-state"): (
+            f"{_NOT} a user setting toggled on/off at any time (no order); changes are "
+            "published as policy events"
         ),
         # --- engine (outside the files under change) -------------------------------------
         ("atrox.engine.reasoning", "ReasoningWatch", "_started", "lifecycle-name"): (
@@ -123,6 +146,9 @@ ALLOWLIST: Final[Mapping[tuple[str, str, str, str], str]] = MappingProxyType(
         ),
         ("atrox.extensions.mcp.connection", "McpConnection", "_live", "none-sentinel"): (
             f"{_NOT} handle of the live session; the phase is the mcp ConnectionState machine"
+        ),
+        ("atrox.extensions.mcp.connection", "McpConnection", "_changed", "event-gate"): (
+            f"{_NOT} set by an observer on every ConnectionState transition, to wake waiters"
         ),
         ("atrox.extensions.mcp.connection", "McpConnection", "_last_error", "none-sentinel"): (
             f"{_NOT} diagnostic text of the last failure, shown to the user"
@@ -187,13 +213,17 @@ ALLOWLIST: Final[Mapping[tuple[str, str, str, str], str]] = MappingProxyType(
             f"{_NOT} the mcp connection state as a snapshot string, for colouring"
         ),
         ("atrox.tui.conversation", "EventView", "_assistant", "none-sentinel"): (
-            f"{_NOT} cursor: the answer block events are appended to"
+            f"{_NOT} cursor to the answer block of the current step, reset with _reasoning "
+            "in _end_step; a step streams reasoning, answer, both or neither, in any order, "
+            "so there is no phase order to enforce"
         ),
         ("atrox.tui.conversation", "EventView", "_reasoning", "none-sentinel"): (
-            f"{_NOT} cursor: the reasoning block events are appended to"
+            f"{_NOT} cursor to the reasoning block of the current step (see _assistant); "
+            "whether it finished is ReasoningBlock.finished_ms, set once"
         ),
         ("atrox.tui.conversation", "EventView", "_compaction", "none-sentinel"): (
-            f"{_NOT} cursor: the compaction notice progress events update"
+            f"{_NOT} cursor to the notice of a running compaction, between its events; "
+            "the phase is the context compaction machine that emits them"
         ),
         ("atrox.tui.conversation", "EventView", "_reasoning_started", "lifecycle-name"): (
             f"{_NOT} timestamp of the first reasoning delta, used for the duration"

@@ -128,6 +128,53 @@ def test_scanner_finds_lifecycle_events() -> None:
     assert found == {("Server", "_stopped", "event-flag")}
 
 
+def test_scanner_finds_string_and_enum_states_by_shape() -> None:
+    found = _scan(
+        """
+        class Splitter:
+            def __init__(self):
+                self._mode = "start"
+            def feed(self):
+                if self._mode == "start":
+                    self._mode = "text"
+                elif self._mode == "text":
+                    pass
+
+        class Holder:
+            def __init__(self, kind):
+                self._kind = kind
+            def step(self):
+                if self._kind is _Kind.HOLD:
+                    self._kind = _Kind.TEXT
+        """
+    )
+    assert ("Splitter", "_mode", "literal-state") in found
+    assert ("Holder", "_kind", "literal-state") in found
+    assert ("Holder", "_kind", "enum-state") in found
+
+
+def test_scanner_finds_events_that_gate_behaviour() -> None:
+    found = _scan(
+        """
+        class Pump:
+            def __init__(self):
+                self._stop = asyncio.Event()
+            def request_stop(self):
+                self._stop.set()
+            async def run(self):
+                while not self._stop.is_set():
+                    await step()
+        """
+    )
+    assert ("Pump", "_stop", "event-gate") in found
+
+
+def test_parallel_and_serial_scans_agree() -> None:
+    assert scan_tree(ATROX_ROOT / "core", "atrox.core", workers=1) == scan_tree(
+        ATROX_ROOT / "core", "atrox.core", workers=2
+    )
+
+
 def test_scanner_accepts_explicit_machines_and_plain_data() -> None:
     found = _scan(
         """
