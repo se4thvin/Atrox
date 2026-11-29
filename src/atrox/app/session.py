@@ -138,12 +138,14 @@ from atrox.app.parts import (
     HookReload,
     McpServerState,
     Notice,
+    PluginsSummary,
     SessionParts,
     SkillsSummary,
     ToolApprovals,
     ToolChange,
 )
 from atrox.app.paths import AppPaths, workspace_key
+from atrox.app.pluginsctl import active_plugins
 from atrox.app.safetyctl import (
     RewindOutcome,
     SnapshotsOverview,
@@ -285,6 +287,7 @@ _SINGLE_SLOTS: Final[tuple[str, ...]] = (
     "memory",
     "mcp_status",
     "skills_summary",
+    "plugins_summary",
     "tool_approvals",
     "hooks",
     "reload_hooks",
@@ -409,6 +412,7 @@ class _Live:
     skills_summary: SkillsSummary | None
     tool_approvals: ToolApprovals | None
     reload_hooks: HookReload | None = None
+    plugins_summary: PluginsSummary | None = None
 
 
 @dataclass(slots=True)
@@ -426,6 +430,7 @@ class _Slots:
     memory: SessionMemory | None = None
     mcp_status: Callable[[], tuple[McpServerState, ...]] | None = None
     skills_summary: SkillsSummary | None = None
+    plugins_summary: PluginsSummary | None = None
     tool_approvals: ToolApprovals | None = None
     hooks: Hooks | None = None
     reload_hooks: HookReload | None = None
@@ -711,6 +716,32 @@ class Session:
         """
         summary = self._started().skills_summary
         return summary if summary is not None else SkillsSummary()
+
+    def plugins_overview(self) -> PluginsSummary:
+        """The plugins of this session: loaded ones, their commands and agents.
+
+        Raises:
+            IllegalTransition: If the session is not started.
+        """
+        summary = self._started().plugins_summary
+        return summary if summary is not None else PluginsSummary()
+
+    def render_command(self, text: str) -> str | None:
+        """Return the prompt of a plugin slash command, or ``None`` if ``text`` is none.
+
+        ``text`` is what the user typed, e.g. ``/review-kit:review the parser``;
+        the front end sends the returned prompt with :meth:`run`.
+
+        Raises:
+            IllegalTransition: If the session is not started.
+        """
+        if not text.startswith("/"):
+            return None
+        name, _, arguments = text[1:].partition(" ")
+        for command in self.plugins_overview().commands:
+            if command.name == name:
+                return command.render(arguments.strip())
+        return None
 
     async def pending_mcp_servers(self) -> tuple[ServerRow, ...]:
         """The project MCP servers waiting for approval, with their definitions.
@@ -1073,6 +1104,8 @@ class Session:
             resumed=stored is not None,
             warn=lambda code, message, details: self._warn(bus, code, message, details),
             witness=manifest,
+            # Hashed once here; the plugin, skills, hooks and MCP extensions share it.
+            plugins=await asyncio.to_thread(active_plugins, self.paths.home, self._env, workspace),
         )
         registry: ToolRegistry = default_registry()
         loading = self._load_extensions(
@@ -1243,6 +1276,7 @@ class Session:
             skills_summary=slots.skills_summary,
             tool_approvals=slots.tool_approvals,
             reload_hooks=slots.reload_hooks,
+            plugins_summary=slots.plugins_summary,
         )
 
     @staticmethod

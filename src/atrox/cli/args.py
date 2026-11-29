@@ -18,7 +18,7 @@ The grammar::
     atrox trust [DIR] | --list | --revoke [DIR]
     atrox doctor
     atrox eval run [--suite S] [--tasks T] [--repeat N] [--out DIR] | report R | compare A B
-    atrox mcp|hooks|undo|rewind|snapshots|audit|memory|skills ...   (atrox.cli.opsargs)
+    atrox mcp|hooks|plugin|undo|rewind|snapshots|audit|memory|skills ...   (atrox.cli.opsargs)
 
 The configuration options (``--model``, ``--sandbox`` ...) are accepted before and
 after a subcommand. They become the ``overrides`` of ``load_config``, the last and
@@ -146,6 +146,8 @@ class Invocation:
         revoke: ``mcp trust --revoke``.
         tool: ``mcp trust --tool``: the names are changed tools.
         fingerprint: ``mcp trust --fingerprint``: the definition that was shown.
+        options: ``plugin install --set``: ``KEY=VALUE`` values of plugin options.
+        keep_data: ``plugin remove --keep-data``.
     """
 
     command: str
@@ -189,6 +191,8 @@ class Invocation:
     revoke: bool = False
     tool: bool = False
     fingerprint: str | None = None
+    options: tuple[str, ...] = ()
+    keep_data: bool = False
 
 
 def _names(text: str) -> list[str]:
@@ -601,7 +605,7 @@ def parse(argv: Sequence[str] | None = None) -> Invocation:
         running = prompt is not None or resume is not None or continue_last
         command = "run" if running else "interactive"
     else:
-        ops = ops_command(group, action)
+        ops = ops_command(group, action, values.get("sub_action"))
         if ops is not None:
             command = ops
         elif group == "doctor":

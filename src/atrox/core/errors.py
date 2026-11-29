@@ -49,6 +49,7 @@ __all__ = [
     "LockTimeout",
     "NothingToUndo",
     "ObserverError",
+    "PluginError",
     "PolicyDenied",
     "ProtocolError",
     "ProviderError",
@@ -206,6 +207,14 @@ class ProviderUnavailable(ProviderError):  # noqa: N818 - reads as a condition
 
 class SandboxError(AtroxError):
     """The sandbox backend failed (container missing, exec failed to start, timeout)."""
+
+
+class PluginError(AtroxError):
+    """A plugin, its manifest or a marketplace cannot be used, fetched or installed.
+
+    The message is fit to show the user. A *component* of a plugin that cannot be
+    used is not this: it is reported as a problem and the rest of the plugin loads.
+    """
 
 
 class ToolError(AtroxError):

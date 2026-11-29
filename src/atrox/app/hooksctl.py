@@ -4,7 +4,8 @@ What a session gets from :func:`hooks_extension` (``docs/PERMISSIONS.md``, Hooks
 
 1. The hooks are read from the user's ``<home>/hooks.json`` and the project's
    ``.claude/settings.json``, ``.claude/settings.local.json``, ``.codex/hooks.json``
-   and ``.atrox/hooks.json`` (``atrox.extensions.hooks.load_hooks_config``). A
+   and ``.atrox/hooks.json`` (``atrox.extensions.hooks.load_hooks_config``), then
+   from the installed plugins (approved with the plugin, whose tree is pinned). A
    project hook runs only if the user approved that exact definition, scripts
    included (``atrox hooks trust``); the others are named in a
    ``hooks.pending_trust`` warning.
@@ -22,13 +23,14 @@ the session reads the configuration again (:attr:`Contribution.reload_hooks`).
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final
 
 from atrox.app.mcpctl import TrustOutcome
 from atrox.app.parts import Contribution, SessionParts
 from atrox.app.paths import AppPaths
+from atrox.app.pluginsctl import active_plugins, plugins_of
 from atrox.app.safetyctl import record_user_action
 from atrox.core import AtroxConfig
 from atrox.extensions.hooks import (
@@ -40,6 +42,7 @@ from atrox.extensions.hooks import (
     hook_trust_store,
     load_hooks_config,
 )
+from atrox.extensions.plugins import ActivePlugins
 from atrox.sandbox import AsyncioProcessRunner
 
 __all__ = [
@@ -99,7 +102,24 @@ class HooksOverview:
 
 
 def _load(config: AtroxConfig, workspace: Path, env: Mapping[str, str]) -> LoadedHooks:
-    return load_hooks_config(home=AppPaths.from_config(config).home, project_dir=workspace, env=env)
+    return _load_all(config, workspace, env)[0]
+
+
+def _load_all(
+    config: AtroxConfig,
+    workspace: Path,
+    env: Mapping[str, str],
+    plugins: ActivePlugins | None = None,
+) -> tuple[LoadedHooks, ActivePlugins]:
+    home = AppPaths.from_config(config).home
+    loaded = load_hooks_config(home=home, project_dir=workspace, env=env)
+    active = plugins if plugins is not None else active_plugins(home, env, workspace)
+    plugin_hooks = active.hooks
+    if not plugin_hooks:
+        return loaded, active
+    # Approved with their plugin (whose whole tree is pinned): they run like the
+    # user's own hooks, after them.
+    return replace(loaded, hooks=(*loaded.hooks, *plugin_hooks)), active
 
 
 def _row(hook: HookCommand, status: str, fingerprint: str = "") -> HookRow:
@@ -204,7 +224,9 @@ def approve_hooks(
 
 async def hooks_extension(parts: SessionParts) -> Contribution:
     """The extension that gives a session its lifecycle hooks."""
-    loaded = await asyncio.to_thread(_load, parts.config, parts.workspace, parts.env)
+    loaded, active = await asyncio.to_thread(
+        _load_all, parts.config, parts.workspace, parts.env, plugins_of(parts)
+    )
     for problem in loaded.problems:
         where = f"hook `{problem.hook_id}`" if problem.hook_id else "the file"
         parts.warn(
@@ -230,10 +252,15 @@ async def hooks_extension(parts: SessionParts) -> Contribution:
         bus=parts.bus,
         project_dir=parts.workspace,
         env=parts.env,
+        # A plugin hook runs only while its plugin is still the approved tree.
+        verify=active.guard.check_hook,
+        secrets=active.secrets,
     )
 
     async def reload(protect: Callable[[tuple[str, ...]], Awaitable[None]]) -> None:
-        again = await asyncio.to_thread(_load, parts.config, parts.workspace, parts.env)
+        again, _ = await asyncio.to_thread(
+            _load_all, parts.config, parts.workspace, parts.env, active
+        )
         # The scripts are protected before any hook that runs them can fire.
         await protect(again.script_paths)
         runner.replace_hooks(again.hooks)

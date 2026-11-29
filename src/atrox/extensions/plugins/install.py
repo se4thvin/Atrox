@@ -1,0 +1,695 @@
+"""Fetching, approving and recording plugins and marketplaces.
+
+Installing is two steps with a person in between:
+
+1. :meth:`PluginInstaller.prepare` fetches the plugin into a staging directory
+   (a copy of a local directory, or a ``git clone`` checked out at one commit),
+   scans and hashes its whole tree and loads it *for display*. The
+   :class:`InstallPlan` it returns lists every component and capability.
+2. The front end shows that list and asks. Only with the answer does it call
+   :meth:`PluginInstaller.complete` with the digest that was shown; the staged
+   tree is hashed again and installed only if it is still exactly that tree.
+   :meth:`PluginInstaller.discard` drops a plan that was not approved.
+
+Nothing here asks anybody, and nothing installs without ``complete``: there is
+no unattended path. Updates work the same way (:meth:`prepare_update`): the
+plugin is fetched again from where it came from, and the plan carries what the
+new version adds and removes, compared with what was approved before. Nothing is
+ever updated on its own.
+
+Sources (:func:`parse_source`):
+
+* a plugin of an added marketplace: ``<plugin>@<marketplace>``,
+  ``marketplace:<plugin>`` or ``marketplace:<plugin>@<marketplace>``. This form
+  always goes to the marketplace, even if a directory of that name exists;
+* a git URL (``https://``, ``ssh://``, ``user@host:path``, and ``file://``
+  because the user typed it), optionally followed by ``#<branch, tag or
+  commit>``; ``github:owner/repo[#ref]``;
+* a local directory, only when written as a path (``./x``, ``../x``, ``~/x`` or
+  absolute): a bare name is never looked up in the current directory.
+
+Every git URL, typed or from a marketplace or a recorded install, passes
+:func:`~atrox.extensions.plugins.marketplace.check_git_url`. Git runs through the
+injected process runner with ``GIT_TERMINAL_PROMPT=0`` and
+``GIT_PROTOCOL_FROM_USER=0``, ``protocol.allow=never`` plus explicit allows for
+https and ssh (and file when typed), ``core.hooksPath`` set to an empty
+directory, no submodules, git-lfs filters and fsmonitor off.
+"""
+
+import os
+import re
+import shutil
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any, Final
+
+from atrox.core import PluginError, SandboxError
+from atrox.extensions.plugins.loader import load_plugin
+from atrox.extensions.plugins.marketplace import (
+    GitSource,
+    LocalSource,
+    Marketplace,
+    check_git_url,
+    read_marketplace,
+)
+from atrox.extensions.plugins.model import LoadedPlugin, UserConfigOption
+from atrox.extensions.plugins.store import InstalledPlugin, MarketplaceRecord, PluginStore
+from atrox.extensions.plugins.summary import PluginSummary, summarize_plugin, summary_diff
+from atrox.extensions.plugins.tree import PluginTree, copy_tree, scan_tree, tree_changes
+from atrox.sandbox.process import ProcessRunner
+
+__all__ = [
+    "DEFAULT_GIT_TIMEOUT_S",
+    "GitFetcher",
+    "GitRequest",
+    "InstallPlan",
+    "MarketplaceRequest",
+    "PathRequest",
+    "PluginInstaller",
+    "SourceRequest",
+    "check_user_config",
+    "parse_source",
+]
+
+DEFAULT_GIT_TIMEOUT_S: Final[float] = 300.0
+"""Time limit of one git command."""
+
+_SHA: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{40}")
+_URL_SCHEME: Final[re.Pattern[str]] = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+_SCP_LIKE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:.+")
+_PATH_PREFIXES: Final[tuple[str, ...]] = ("./", "../", ".\\", "..\\", "~/", "~\\")
+_GIT_SETTINGS: Final[tuple[str, ...]] = (
+    "protocol.allow=never",
+    "protocol.https.allow=always",
+    "protocol.ssh.allow=always",
+    "submodule.recurse=false",
+    "core.fsmonitor=false",
+    "filter.lfs.smudge=",
+    "filter.lfs.process=",
+    "filter.lfs.required=false",
+)
+_MARKETPLACE_PREFIX: Final[str] = "marketplace:"
+_GITHUB_PREFIX: Final[str] = "github:"
+_PLUGIN_AT: Final[re.Pattern[str]] = re.compile(
+    r"(?P<plugin>[a-z0-9][a-z0-9.-]*)@(?P<market>[A-Za-z0-9][A-Za-z0-9._-]*)"
+)
+_STDERR_CHARS: Final[int] = 600
+
+
+@dataclass(frozen=True, slots=True)
+class PathRequest:
+    """Install from a local directory."""
+
+    path: Path
+
+
+@dataclass(frozen=True, slots=True)
+class GitRequest:
+    """Install from a git repository."""
+
+    source: GitSource
+
+
+@dataclass(frozen=True, slots=True)
+class MarketplaceRequest:
+    """Install a plugin an added marketplace offers.
+
+    Attributes:
+        plugin: The plugin's name.
+        marketplace: The marketplace; ``None`` searches all added ones.
+    """
+
+    plugin: str
+    marketplace: str | None = None
+
+
+SourceRequest = PathRequest | GitRequest | MarketplaceRequest
+"""What ``atrox plugin install <source>`` asks for."""
+
+
+def parse_source(text: str, *, cwd: Path) -> SourceRequest:
+    """Read the source of an install (see the module docstring).
+
+    Raises:
+        PluginError: ``text`` is none of the accepted forms.
+    """
+    value = text.strip()
+    if not value or value.startswith("-"):
+        raise PluginError(f"`{text}` is not a plugin source")
+    match = _PLUGIN_AT.fullmatch(value)
+    if match is not None:
+        return MarketplaceRequest(match.group("plugin"), match.group("market"))
+    if value.startswith(_MARKETPLACE_PREFIX):
+        rest = value[len(_MARKETPLACE_PREFIX) :]
+        plugin, _, market = rest.partition("@")
+        if not plugin:
+            raise PluginError("name the plugin: marketplace:<plugin>[@<marketplace>]")
+        return MarketplaceRequest(plugin, market or None)
+    if value.startswith(_GITHUB_PREFIX):
+        repo, _, ref = value[len(_GITHUB_PREFIX) :].partition("#")
+        if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) is None:
+            raise PluginError("github sources are github:<owner>/<repo>[#ref]")
+        return GitRequest(_git_source(f"https://github.com/{repo}.git", ref))
+    url, _, ref = value.partition("#")
+    if "::" in url or _URL_SCHEME.match(url) or _SCP_LIKE.fullmatch(url):
+        return GitRequest(_git_source(url, ref, typed=True))
+    if value.startswith(_PATH_PREFIXES) or value in (".", "..", "~") or Path(value).is_absolute():
+        path = Path(value).expanduser()
+        path = path if path.is_absolute() else cwd / path
+        if not path.is_dir():
+            raise PluginError(f"`{text}` is not a directory")
+        return PathRequest(path.resolve())
+    raise PluginError(
+        f"`{text}` is not a plugin source: write a local directory as a path (./{value}), "
+        "or give a git URL or <plugin>@<marketplace>"
+    )
+
+
+def check_user_config(
+    options: tuple[UserConfigOption, ...], values: Mapping[str, str]
+) -> dict[str, str]:
+    """Return the values to record for ``options``: given ones, else defaults.
+
+    Raises:
+        PluginError: A value is given for an unknown option, a required option
+            has no value, or a value does not fit its type.
+    """
+    known = {option.key: option for option in options}
+    unknown = sorted(set(values) - set(known))
+    if unknown:
+        raise PluginError(f"the plugin has no option {', '.join(unknown)}")
+    chosen: dict[str, str] = {}
+    for option in options:
+        value = values.get(option.key, option.default)
+        if value is None:
+            if option.required:
+                raise PluginError(f"the option {option.key} is required (--set {option.key}=...)")
+            continue
+        if option.type == "number":
+            try:
+                float(value)
+            except ValueError:
+                raise PluginError(f"{option.key} must be a number") from None
+        if option.type == "boolean" and value not in ("true", "false"):
+            raise PluginError(f"{option.key} must be true or false")
+        chosen[option.key] = value
+    return chosen
+
+
+class GitFetcher:
+    """Clones a git repository at one commit, through an injected process runner."""
+
+    def __init__(
+        self,
+        runner: ProcessRunner,
+        *,
+        env: Mapping[str, str],
+        executable: str = "git",
+        timeout_s: float = DEFAULT_GIT_TIMEOUT_S,
+    ) -> None:
+        """Bind the fetcher to a runner.
+
+        Args:
+            runner: Runs git on the host.
+            env: The environment; ``GIT_*`` variables are dropped from it and
+                prompts are turned off.
+            executable: The git program.
+            timeout_s: Time limit of each git command.
+        """
+        self._runner: Final[ProcessRunner] = runner
+        self._executable: Final[str] = executable
+        self._timeout_s: Final[float] = timeout_s
+        clean = {key: value for key, value in env.items() if not key.upper().startswith("GIT_")}
+        clean["GIT_TERMINAL_PROMPT"] = "0"
+        clean["GIT_PROTOCOL_FROM_USER"] = "0"
+        self._env: Final[dict[str, str]] = clean
+
+    async def fetch(self, source: GitSource, destination: Path) -> str:
+        """Clone ``source`` into the new directory ``destination``; return the commit.
+
+        Raises:
+            PluginError: git failed, timed out or could not be started.
+        """
+        protocol = check_git_url(source.url, allow_local=source.local)
+        no_hooks = destination.with_name(f".{destination.name}-no-hooks")
+        no_hooks.mkdir(parents=True, exist_ok=True)
+        try:
+            settings = [*_GIT_SETTINGS, f"core.hooksPath={no_hooks.as_posix()}"]
+            if protocol == "file":
+                settings.append("protocol.file.allow=always")
+            git = [self._executable]
+            for setting in settings:
+                git += ["-c", setting]
+            clone = [*git, "clone", "--quiet", "--no-recurse-submodules"]
+            if source.ref and not source.sha:
+                clone += ["--branch", source.ref]
+            await self._git([*clone, "--", source.url.strip(), str(destination)], "clone")
+            here = [*git, "-C", str(destination)]
+            if source.sha:
+                await self._git([*here, "checkout", "--quiet", "--detach", source.sha], "checkout")
+            out = await self._git([*here, "rev-parse", "HEAD"], "rev-parse")
+        finally:
+            shutil.rmtree(no_hooks, ignore_errors=True)
+        commit = out.strip()
+        if _SHA.fullmatch(commit) is None:
+            raise PluginError("git did not report the commit it checked out")
+        if source.sha and commit != source.sha:
+            raise PluginError(f"git checked out {commit}, not the pinned {source.sha}")
+        return commit
+
+    async def _git(self, argv: list[str], what: str) -> str:
+        try:
+            result = await self._runner.run(argv, timeout_s=self._timeout_s, env=self._env)
+        except SandboxError as exc:
+            raise PluginError(f"git could not be started: {exc}") from exc
+        if result.timed_out:
+            raise PluginError(f"git {what} took longer than {self._timeout_s:g} s")
+        if result.exit_code != 0:
+            detail = result.stderr.decode("utf-8", "replace").strip()[-_STDERR_CHARS:]
+            raise PluginError(f"git {what} failed: {detail or f'exit status {result.exit_code}'}")
+        return result.stdout.decode("utf-8", "replace")
+
+
+@dataclass(frozen=True, slots=True)
+class InstallPlan:
+    """A fetched plugin waiting for the user's answer.
+
+    Attributes:
+        name: The plugin's name.
+        staging: The staging directory (removed by ``complete`` or ``discard``).
+        tree: The scanned tree of the staged plugin.
+        plugin: The plugin, loaded for display.
+        summary: Its components and capabilities: what the user approves.
+        source: Where it comes from, as one line.
+        origin: How to fetch it again.
+        commit: The git commit, for a git source.
+        previous: The installed version an update replaces, if any.
+        file_changes: For an update: ``(added|removed|changed, path)`` per file.
+        added: For an update: summary lines the new version adds.
+        removed: For an update: summary lines it drops.
+    """
+
+    name: str
+    staging: Path
+    tree: PluginTree
+    plugin: LoadedPlugin
+    summary: PluginSummary
+    source: str
+    origin: Mapping[str, Any]
+    commit: str | None = None
+    previous: InstalledPlugin | None = None
+    file_changes: tuple[tuple[str, str], ...] = ()
+    added: tuple[str, ...] = ()
+    removed: tuple[str, ...] = ()
+
+    @property
+    def digest(self) -> str:
+        """The digest of the staged tree: what an approval names."""
+        return self.tree.digest
+
+    @property
+    def unchanged(self) -> bool:
+        """For an update: whether the fetched tree is the one installed."""
+        return self.previous is not None and self.previous.tree_hash == self.digest
+
+
+class PluginInstaller:
+    """Installs, updates and removes plugins and marketplaces of one ATROX home."""
+
+    def __init__(self, store: PluginStore, fetcher: GitFetcher, *, cwd: Path) -> None:
+        """Bind the installer to the store, a git fetcher and the current directory."""
+        self._store: Final[PluginStore] = store
+        self._fetcher: Final[GitFetcher] = fetcher
+        self._cwd: Final[Path] = cwd
+
+    @property
+    def store(self) -> PluginStore:
+        """The record of installed plugins."""
+        return self._store
+
+    # --- plugins ----------------------------------------------------------------------
+
+    async def prepare(self, source: str) -> InstallPlan:
+        """Fetch the plugin ``source`` names, for the user to approve.
+
+        Raises:
+            PluginError: It cannot be fetched, is not a valid plugin or is
+                installed already.
+        """
+        request = parse_source(source, cwd=self._cwd)
+        plan = await self._fetch(request)
+        if self._store.get(plan.name) is not None:
+            self.discard(plan)
+            raise PluginError(
+                f"{plan.name} is installed already; `atrox plugin update {plan.name}` fetches "
+                "it again"
+            )
+        return plan
+
+    async def prepare_update(self, name: str) -> InstallPlan:
+        """Fetch the installed plugin ``name`` again from where it came from.
+
+        Raises:
+            PluginError: It is not installed or cannot be fetched.
+        """
+        previous = self._store.get(name)
+        if previous is None:
+            raise PluginError(f"{name} is not installed")
+        request = _request_of(previous.origin)
+        plan = await self._fetch(request, origin_name=name)
+        if plan.name != name:
+            self.discard(plan)
+            raise PluginError(f"the source now holds a plugin named {plan.name}, not {name}")
+        before = _scan_or_empty(self._store.plugin_dir(previous))
+        added, removed = summary_diff(previous.summary, plan.summary.lines)
+        return replace(
+            plan,
+            previous=previous,
+            file_changes=tree_changes(before, plan.tree),
+            added=added,
+            removed=removed,
+        )
+
+    def complete(
+        self,
+        plan: InstallPlan,
+        *,
+        approved_digest: str,
+        user_config: Mapping[str, str] | None = None,
+    ) -> InstalledPlugin:
+        """Install ``plan`` if its staged tree is still the one with ``approved_digest``.
+
+        Args:
+            plan: The plan the user was shown.
+            approved_digest: The digest that was shown (``plan.digest``).
+            user_config: Values for the plugin's options; an update keeps the
+                recorded values of the options the new version still has, unless
+                given again.
+
+        Raises:
+            PluginError: The staged tree changed, or the options are not valid.
+            OSError: The files cannot be moved or the record written.
+        """
+        try:
+            current = scan_tree(plan.staging)
+            if current.digest != approved_digest or plan.digest != approved_digest:
+                raise PluginError(
+                    f"{plan.name} changed after it was shown and was NOT installed; review it again"
+                )
+            options = plan.plugin.manifest.user_config
+            known = {option.key for option in options}
+            kept = (
+                {**plan.previous.user_config, **self._store.secrets(plan.name)}
+                if plan.previous is not None
+                else {}
+            )
+            values = {key: value for key, value in kept.items() if key in known}
+            values.update(user_config or {})
+            chosen = check_user_config(options, values)
+            relative = self._store.cache_dir(plan.name, approved_digest)
+            target = self._store.root.joinpath(*relative.split("/"))
+            if target.exists():
+                shutil.rmtree(target)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(plan.staging, target)
+        except BaseException:
+            self.discard(plan)
+            raise
+        self._store.data_dir(plan.name).mkdir(parents=True, exist_ok=True)
+        sensitive = {option.key for option in options if option.sensitive}
+        # Sensitive values first: if they cannot be stored privately, nothing is recorded.
+        self._store.save_secrets(
+            plan.name, {key: value for key, value in chosen.items() if key in sensitive}
+        )
+        record = InstalledPlugin(
+            name=plan.name,
+            source=plan.source,
+            origin=dict(plan.origin),
+            tree_hash=approved_digest,
+            directory=relative,
+            enabled=True,
+            commit=plan.commit,
+            version=plan.plugin.manifest.version,
+            layout=plan.plugin.manifest.layout.value,
+            user_config={key: value for key, value in chosen.items() if key not in sensitive},
+            summary=plan.summary.lines,
+        )
+        self._store.save(record)
+        if plan.previous is not None and plan.previous.directory != relative:
+            shutil.rmtree(self._store.plugin_dir(plan.previous), ignore_errors=True)
+        return record
+
+    def discard(self, plan: InstallPlan) -> None:
+        """Remove the staging directory of a plan that was not approved."""
+        shutil.rmtree(plan.staging, ignore_errors=True)
+
+    def remove(self, name: str, *, keep_data: bool = False) -> InstalledPlugin | None:
+        """Uninstall ``name``: its record, its files and (unless kept) its data.
+
+        Raises:
+            OSError: The record cannot be written.
+        """
+        record = self._store.forget(name)
+        if record is None:
+            return None
+        shutil.rmtree(self._store.plugin_dir(record), ignore_errors=True)
+        self._store.save_secrets(name, {})
+        if not keep_data:
+            shutil.rmtree(self._store.data_dir(name), ignore_errors=True)
+        return record
+
+    # --- marketplaces -----------------------------------------------------------------
+
+    async def add_marketplace(self, source: str) -> tuple[MarketplaceRecord, Marketplace]:
+        """Add (or refresh) the marketplace at ``source``: a directory or a git URL.
+
+        Raises:
+            PluginError: It cannot be fetched or has no usable catalogue.
+            OSError: The record cannot be written.
+        """
+        request = parse_source(source, cwd=self._cwd)
+        if isinstance(request, PathRequest):
+            marketplace = read_marketplace(request.path)
+            record = MarketplaceRecord(
+                marketplace.name, source, "path", str(request.path.resolve())
+            )
+            self._store.save_marketplace(record)
+            return record, marketplace
+        if not isinstance(request, GitRequest):
+            raise PluginError("a marketplace is a directory or a git URL")
+        staging = self._store.staging_dir()
+        staging.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            commit = await self._fetcher.fetch(request.source, staging)
+            marketplace = read_marketplace(staging)
+            relative = f"marketplaces/{marketplace.name}"
+            target = self._store.root / "marketplaces" / marketplace.name
+            if target.exists():
+                shutil.rmtree(target)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(staging, target)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        record = MarketplaceRecord(marketplace.name, source, "git", relative, commit)
+        self._store.save_marketplace(record)
+        return record, read_marketplace(target)
+
+    def remove_marketplace(self, name: str) -> MarketplaceRecord | None:
+        """Forget the marketplace ``name`` (and its clone). Installed plugins stay."""
+        record = self._store.forget_marketplace(name)
+        if record is not None and record.kind == "git":
+            shutil.rmtree(self._store.marketplace_dir(record), ignore_errors=True)
+        return record
+
+    def marketplaces(self) -> tuple[tuple[MarketplaceRecord, Marketplace | None, str], ...]:
+        """Return each added marketplace with its catalogue (or why it cannot be read)."""
+        found: list[tuple[MarketplaceRecord, Marketplace | None, str]] = []
+        for record in self._store.marketplaces():
+            try:
+                found.append((record, read_marketplace(self._store.marketplace_dir(record)), ""))
+            except PluginError as exc:
+                found.append((record, None, str(exc)))
+        return tuple(found)
+
+    # --- internals --------------------------------------------------------------------
+
+    async def _fetch(
+        self, request: SourceRequest, *, origin_name: str | None = None
+    ) -> InstallPlan:
+        if isinstance(request, MarketplaceRequest):
+            return await self._from_marketplace(request)
+        staging = self._store.staging_dir()
+        staging.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(request, PathRequest):
+            origin = {"kind": "path", "path": str(request.path.resolve())}
+            return self._stage(
+                request.path,
+                staging=staging,
+                source=f"local directory {request.path}",
+                origin=origin,
+                commit=None,
+                name=origin_name or request.path.resolve().name.lower(),
+            )
+        return await self._stage_git(
+            request.source, staging, origin_name, _git_origin(request.source)
+        )
+
+    async def _stage_git(
+        self,
+        source: GitSource,
+        staging: Path,
+        name: str | None,
+        origin: Mapping[str, Any],
+        *,
+        label: str | None = None,
+    ) -> InstallPlan:
+        clone = staging.with_name(staging.name + "-clone")
+        try:
+            commit = await self._fetcher.fetch(source, clone)
+            root = clone.joinpath(*source.subdir.split("/")) if source.subdir else clone
+            if not root.is_dir():
+                raise PluginError(f"the repository has no directory {source.subdir}")
+            hint = name or _name_hint(source)
+            return self._stage(
+                root,
+                staging=staging,
+                source=label or source.describe(),
+                origin=origin,
+                commit=commit,
+                name=hint,
+            )
+        finally:
+            shutil.rmtree(clone, ignore_errors=True)
+
+    async def _from_marketplace(self, request: MarketplaceRequest) -> InstallPlan:
+        offers = [
+            (record, marketplace)
+            for record, marketplace, _ in self.marketplaces()
+            if marketplace is not None
+            and (request.marketplace is None or record.name == request.marketplace)
+            and marketplace.entry(request.plugin) is not None
+        ]
+        if not offers:
+            where = (
+                f"marketplace {request.marketplace}"
+                if request.marketplace
+                else "any added marketplace"
+            )
+            raise PluginError(f"{request.plugin} is not offered by {where}")
+        if len(offers) > 1:
+            names = ", ".join(record.name for record, _ in offers)
+            raise PluginError(
+                f"{request.plugin} is offered by {names}; name one: {request.plugin}@<marketplace>"
+            )
+        record, marketplace = offers[0]
+        entry = marketplace.entry(request.plugin)
+        if entry is None:  # filtered above; keeps the type checker informed
+            raise PluginError(f"{request.plugin} is not offered by {record.name}")
+        origin = {"kind": "marketplace", "marketplace": record.name, "plugin": entry.name}
+        label = f"{entry.name}@{record.name} ({entry.source.describe()})"
+        staging = self._store.staging_dir()
+        staging.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(entry.source, LocalSource):
+            root = marketplace.root.joinpath(*entry.source.path.split("/"))
+            plan = self._stage(
+                root,
+                staging=staging,
+                source=label,
+                origin=origin,
+                commit=record.commit,
+                name=entry.name,
+            )
+        else:
+            plan = await self._stage_git(entry.source, staging, entry.name, origin, label=label)
+        if plan.name != entry.name:
+            self.discard(plan)
+            raise PluginError(
+                f"the marketplace lists {entry.name}, but the plugin's manifest names it "
+                f"{plan.name}"
+            )
+        return plan
+
+    def _stage(  # noqa: PLR0913 - the parts of one plan
+        self,
+        root: Path,
+        *,
+        staging: Path,
+        source: str,
+        origin: Mapping[str, Any],
+        commit: str | None,
+        name: str | None,
+    ) -> InstallPlan:
+        try:
+            tree = copy_tree(scan_tree(root), staging)
+            plugin = load_plugin(staging, name=name)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        return InstallPlan(
+            name=plugin.name,
+            staging=staging,
+            tree=tree,
+            plugin=plugin,
+            summary=summarize_plugin(plugin),
+            source=source,
+            origin=origin,
+            commit=commit,
+        )
+
+
+def _git_source(url: str, ref: str, *, typed: bool = False) -> GitSource:
+    url = url.strip()
+    local = check_git_url(url, allow_local=typed) == "file"
+    ref = ref.strip()
+    if not ref:
+        return GitSource(url, local=local)
+    if ref.startswith("-") or any(char.isspace() for char in ref):
+        raise PluginError(f"`{ref}` is not a branch, tag or commit")
+    if _SHA.fullmatch(ref):
+        return GitSource(url, sha=ref, local=local)
+    return GitSource(url, ref=ref, local=local)
+
+
+def _git_origin(source: GitSource) -> dict[str, Any]:
+    return {
+        "kind": "git",
+        "url": source.url,
+        "ref": source.ref,
+        "sha": source.sha,
+        "subdir": source.subdir,
+        "local": source.local,
+    }
+
+
+def _request_of(origin: Mapping[str, Any]) -> SourceRequest:
+    kind = origin.get("kind")
+    if kind == "path" and isinstance(origin.get("path"), str):
+        return PathRequest(Path(origin["path"]))
+    if kind == "git" and isinstance(origin.get("url"), str):
+        ref, sha, subdir = origin.get("ref"), origin.get("sha"), origin.get("subdir", "")
+        return GitRequest(
+            GitSource(
+                origin["url"],
+                ref if isinstance(ref, str) else None,
+                sha if isinstance(sha, str) else None,
+                subdir if isinstance(subdir, str) else "",
+                local=origin.get("local") is True,
+            )
+        )
+    if kind == "marketplace" and isinstance(origin.get("plugin"), str):
+        market = origin.get("marketplace")
+        return MarketplaceRequest(origin["plugin"], market if isinstance(market, str) else None)
+    raise PluginError("the record does not say where the plugin came from")
+
+
+def _name_hint(source: GitSource) -> str:
+    last = (source.subdir or source.url).rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+    return last.removesuffix(".git").lower()
+
+
+def _scan_or_empty(directory: Path) -> PluginTree:
+    try:
+        return scan_tree(directory)
+    except PluginError:
+        return PluginTree(root=directory, entries=(), digest="")

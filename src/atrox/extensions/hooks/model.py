@@ -88,6 +88,8 @@ class HookCommand:
             command or the arguments), as ``(path relative to the project root,
             SHA-256)`` when the hooks were loaded. They are part of the approval
             fingerprint, and a hook whose file has changed since does not run.
+        env: Extra environment variables of this hook's process (a plugin's
+            options, ``CLAUDE_PLUGIN_OPTION_<KEY>``), as sorted pairs.
     """
 
     id: str
@@ -101,6 +103,7 @@ class HookCommand:
     project: bool = False
     written: str | None = None
     files: tuple[tuple[str, str], ...] = ()
+    env: tuple[tuple[str, str], ...] = ()
 
     @property
     def display(self) -> str:

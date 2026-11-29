@@ -1,0 +1,9 @@
+{
+  "name": "notes-codex",
+  "version": "0.3.0",
+  "description": "Note taking (test fixture, Codex layout)",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "apps": "./.app.json",
+  "interface": {"displayName": "Notes", "category": "Productivity"}
+}

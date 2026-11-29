@@ -43,6 +43,7 @@ from atrox.extensions.skills.discovery import (
     PROJECT_SKILL_DIRS,
     USER_SKILL_DIRS,
     default_skill_roots,
+    discover_plugin_skills,
     discover_skills,
 )
 from atrox.extensions.skills.frontmatter import (
@@ -95,6 +96,7 @@ __all__ = [
     "SkillToolContext",
     "SkillsListSlot",
     "default_skill_roots",
+    "discover_plugin_skills",
     "discover_skills",
     "parse_allowed_tools",
     "parse_skill_file",

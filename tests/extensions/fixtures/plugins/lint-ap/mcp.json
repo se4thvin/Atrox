@@ -1,0 +1,6 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "lint": {"type": "stdio", "command": "${PLUGIN_ROOT}/bin/lint", "args": ["--cache", "${PLUGIN_DATA}/cache"], "cwd": "${PLUGIN_ROOT}"}
+  }
+}
