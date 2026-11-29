@@ -160,6 +160,8 @@ def test_every_command_is_reachable() -> None:
             ["mcp", "import", "claude"],
             ["mcp", "trust"],
             ["mcp", "login", "x"],
+            ["hooks", "list"],
+            ["hooks", "trust"],
             ["undo"],
             ["rewind", "2"],
             ["snapshots", "list"],

@@ -1,4 +1,4 @@
-"""The subcommands of :mod:`atrox.cli.opsargs`: MCP, undo, snapshots, audit, memory, skills.
+"""The subcommands of :mod:`atrox.cli.opsargs`: MCP, hooks, undo, snapshots, audit, memory, skills.
 
 Each function takes the parsed :class:`~atrox.cli.args.Invocation`, the
 :class:`~atrox.cli.runtime.Runtime` and the :class:`~atrox.cli.console.Console` and
@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Any, Final
 
+from atrox.app.hooksctl import HookRow, approve_hooks, hooks_overview, pending_hooks
 from atrox.app.mcpctl import (
     McpOverview,
     ServerRow,
@@ -283,14 +284,16 @@ def _confirmed(
     return shown
 
 
-def _report_trust(console: Console, outcome: TrustOutcome, verb: str) -> int:
+def _report_trust(
+    console: Console, outcome: TrustOutcome, verb: str, again: str = "atrox mcp trust"
+) -> int:
     if outcome.changed:
         console.line(clean_text(f"{verb}: {', '.join(outcome.changed)}"))
     for name in outcome.mismatched:
         console.err(
             clean_text(
                 f"atrox: {name} changed after it was shown and was NOT approved; "
-                "review it again with `atrox mcp trust`"
+                f"review it again with `{again}`"
             )
         )
     for name in outcome.unknown:
@@ -357,6 +360,103 @@ async def _mcp_login(
 
 
 # --- undo, rewind, snapshots ----------------------------------------------------------
+
+
+# --- hooks ----------------------------------------------------------------------------
+
+
+async def _hooks_list(
+    invocation: Invocation, runtime: Runtime, console: Console, settings: Settings
+) -> int:
+    overview = await asyncio.to_thread(
+        hooks_overview, settings.loaded.config, settings.workspace, env=runtime.env
+    )
+    if invocation.as_json:
+        _dump(
+            console,
+            {
+                "user_file": str(overview.user_file),
+                "hooks": [
+                    {
+                        "id": row.id,
+                        "event": row.event,
+                        "matcher": row.matcher,
+                        "command": row.command,
+                        "source": row.source,
+                        "status": row.status,
+                        "fingerprint": row.fingerprint or None,
+                        "scripts": list(row.scripts),
+                    }
+                    for row in overview.hooks
+                ],
+                "problems": list(overview.problems),
+            },
+        )
+        return _OK
+    for problem in overview.problems:
+        console.err(clean_text(f"atrox: warning: {problem}"))
+    if not overview.hooks:
+        console.err(f"no hooks (add them to {overview.user_file})")
+        return _OK
+    rows = [["ID", "STATUS", "EVENT", "MATCHER", "COMMAND"]]
+    rows.extend(
+        [row.id, row.status, row.event, row.matcher or "*", _one_line(row.command, 60)]
+        for row in overview.hooks
+    )
+    _table(console, rows)
+    if any(row.status in ("pending", "changed") for row in overview.hooks):
+        console.err("atrox: project hooks wait for approval: see `atrox hooks trust`")
+    return _OK
+
+
+async def _hooks_trust(
+    invocation: Invocation, runtime: Runtime, console: Console, settings: Settings
+) -> int:
+    config, workspace = settings.loaded.config, settings.workspace
+    rows = await asyncio.to_thread(pending_hooks, config, workspace, env=runtime.env)
+    if not invocation.names and not invocation.everything:
+        if not rows:
+            console.line("no project hook waits for approval")
+            return _OK
+        _show_hooks(console, rows)
+        console.line("")
+        console.line("A project hook runs on this machine as your user, outside the sandbox.")
+        console.line("Approve one with `atrox hooks trust ID` (or all with `--all`).")
+        return _OK
+    by_id = {row.id: row for row in rows}
+    chosen = list(by_id) if invocation.everything else list(dict.fromkeys(invocation.names))
+    unknown = [hook_id for hook_id in chosen if hook_id not in by_id]
+    shown = [by_id[hook_id] for hook_id in chosen if hook_id in by_id]
+    for hook_id in unknown:
+        console.err(
+            clean_text(f"atrox: {hook_id}: no such hook waits here (see `atrox hooks list`)")
+        )
+    if not shown:
+        console.err("atrox: nothing changed")
+        return _PROBLEM
+    approvals = _confirmed(
+        invocation,
+        runtime,
+        console,
+        {row.id: row.fingerprint for row in shown},
+        lambda: _show_hooks(console, shown),
+    )
+    if approvals is None:
+        return _PROBLEM
+    outcome = await asyncio.to_thread(approve_hooks, config, workspace, approvals, env=runtime.env)
+    code = _report_trust(console, outcome, "approved", "atrox hooks trust")
+    return _PROBLEM if unknown else code
+
+
+def _show_hooks(console: Console, rows: "Sequence[HookRow]") -> None:
+    for row in rows:
+        note = " (CHANGED since you approved it)" if row.status == "changed" else ""
+        console.line(clean_text(f"{row.id}{note}  from {row.source}"))
+        console.line(clean_text(f"    on {row.event}, matcher {row.matcher or '*'}"))
+        console.line(clean_text(f"    runs {row.command}"))
+        for script in row.scripts:
+            console.line(clean_text(f"    script {script} (its content is pinned too)"))
+        console.line(f"    fingerprint {row.fingerprint}")
 
 
 async def _rewind(
@@ -624,6 +724,8 @@ OPS_HANDLERS: Final[Mapping[str, Handler]] = MappingProxyType(
         "mcp.import": _mcp_import,
         "mcp.trust": _mcp_trust,
         "mcp.login": _mcp_login,
+        "hooks.list": _hooks_list,
+        "hooks.trust": _hooks_trust,
         "undo": _rewind,
         "rewind": _rewind,
         "snapshots.list": _snapshots_list,

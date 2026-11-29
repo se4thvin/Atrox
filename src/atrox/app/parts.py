@@ -20,6 +20,7 @@ from atrox.engine import (
     ApprovalGate,
     Compactor,
     HistorySizer,
+    Hooks,
     Masker,
     PromptSlot,
     SessionMemory,
@@ -202,6 +203,12 @@ class Contribution:
         mcp_status: Reports the live state of the session's MCP servers.
         skills_summary: What the session's skill discovery found.
         tool_approvals: Lists and approves changed MCP tool definitions.
+        hooks: Runs the session's lifecycle hooks (``atrox.extensions.hooks``).
+        reload_hooks: Reads the hooks configuration again (after an approval), so
+            newly approved hooks run from the next event on.
+        host_executed_paths: Workspace-relative files the host runs (the scripts
+            hooks run); the policy treats a write to one as host-executed. Added
+            up over the extensions.
         close: Awaited when the session closes (extensions close in reverse order).
     """
 
@@ -219,6 +226,9 @@ class Contribution:
     mcp_status: Callable[[], tuple[McpServerState, ...]] | None = None
     skills_summary: SkillsSummary | None = None
     tool_approvals: ToolApprovals | None = None
+    hooks: Hooks | None = None
+    reload_hooks: Callable[[], Awaitable[None]] | None = None
+    host_executed_paths: tuple[str, ...] = ()
     close: Callable[[], Awaitable[None]] | None = None
 
 

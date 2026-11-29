@@ -122,7 +122,8 @@ class HookRunner:
             max_output_bytes: Bytes kept per output stream of one run.
             argv: Builds the argument vector of a hook (tests replace it).
         """
-        self._hooks: Final[tuple[HookCommand, ...]] = tuple(hooks)
+        # Replaced by `replace_hooks` when the user approves a hook mid-session.
+        self._hooks: tuple[HookCommand, ...] = tuple(hooks)
         self._runner: Final[ProcessRunner] = runner
         self._bus: Final[EventBus] = bus
         self._root: Final[Path] = project_dir
@@ -141,6 +142,10 @@ class HookRunner:
     def hooks(self) -> tuple[HookCommand, ...]:
         """Every hook this runner may run, in configuration order."""
         return self._hooks
+
+    def replace_hooks(self, hooks: Sequence[HookCommand]) -> None:
+        """Run ``hooks`` from the next event on (after an approval, say)."""
+        self._hooks = tuple(hooks)
 
     def handles(self, event: HookEvent) -> bool:
         """Return whether any hook is configured for ``event``."""
