@@ -1,0 +1,33 @@
+# Normalise every text file to LF in the repository and in the working tree, on every
+# platform. Prompt and serialisation fixtures must be byte-identical on Windows and Linux.
+* text=auto eol=lf
+
+# Binary files: never normalised, never diffed as text.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.tar binary
+*.tgz binary
+*.bz2 binary
+*.xz binary
+*.7z binary
+*.whl binary
+*.pyc binary
+*.so binary
+*.dll binary
+*.dylib binary
+*.exe binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.sqlite binary
+*.db binary
+
+# Generated; keep it out of diffs and language statistics.
+uv.lock linguist-generated=true
