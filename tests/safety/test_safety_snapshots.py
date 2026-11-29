@@ -787,7 +787,9 @@ async def test_unreadable_file_does_not_stop_the_snapshot(
         (workspace / "locked.txt").chmod(0o644)
 
 
-async def test_unchanged_tree_takes_the_fast_path(workspace: Path, home: Path) -> None:
+async def test_unchanged_tree_takes_the_fast_path_and_is_not_stored_again(
+    workspace: Path, home: Path
+) -> None:
     runner = RecordingRunner()
     store = make_store(workspace, home, runner=runner)
     write(workspace, {"a.txt": "a\n"})
@@ -796,16 +798,32 @@ async def test_unchanged_tree_takes_the_fast_path(workspace: Path, home: Path) -
 
     second = await step(store)
 
-    assert runner.commands() == [
-        "diff-files",
-        "ls-files",
-        "write-tree",
-        "commit-tree",
-        "update-ref",
-    ]
+    # Staged and compared, but no commit: the step in between wrote nothing.
+    assert runner.commands() == ["diff-files", "ls-files", "write-tree", "for-each-ref"]
+    assert second == first
     listed = await store.list()
-    assert [(s.id, s.changes) for s in listed] == [(first, 1), (second, 0)]
-    assert listed[0].tree == listed[1].tree
+    assert [(s.id, s.changes) for s in listed] == [(first, 1)]
+
+    # A manual checkpoint of the same content is still recorded.
+    manual = await store.snapshot("checkpoint", SnapshotMeta(kind=SnapshotKind.MANUAL))
+    assert manual != first
+
+
+async def test_undo_skips_steps_that_changed_nothing(store: SnapshotStore, workspace: Path) -> None:
+    write(workspace, {"a.txt": "one\n"})
+    before_edit = await step(store, "before edit")
+    write(workspace, {"a.txt": "two\n"})
+    before_check = await step(store, "before a read-only shell check")
+    # The check (say `ls`) changed nothing; then another step that writes nothing.
+    assert await step(store, "before another check") == before_check
+
+    restored = await store.undo()
+
+    # Not the no-op state just before the check, but the last one that differs.
+    assert restored.restored == before_edit
+    assert (workspace / "a.txt").read_text(encoding="utf-8") == "one\n"
+    with pytest.raises(NothingToUndo):
+        await store.undo()
 
 
 async def test_empty_workspace_can_be_snapshotted_and_restored(
@@ -879,7 +897,10 @@ async def test_lock_wait_times_out_while_another_holder_has_the_store(
 
 async def test_concurrent_tasks_take_turns(store: SnapshotStore, workspace: Path) -> None:
     write(workspace, {"a.txt": "a\n"})
-    ids = await asyncio.gather(*(step(store, f"task {n}") for n in range(6)))
+    # Manual checkpoints: a step of unchanged content would not be stored again.
+    ids = await asyncio.gather(
+        *(store.snapshot(f"task {n}", SnapshotMeta(kind=SnapshotKind.MANUAL)) for n in range(6))
+    )
     assert len(set(ids)) == 6
     assert sorted(ids) == [snapshot.id for snapshot in await store.list()]
 
@@ -888,7 +909,7 @@ _WORKER = """
 import asyncio, sys
 from pathlib import Path
 from atrox.core import IdGenerator, SessionId, SystemClock
-from atrox.safety import SnapshotMeta, SnapshotStore
+from atrox.safety import SnapshotKind, SnapshotMeta, SnapshotStore
 from atrox.sandbox import AsyncioProcessRunner
 
 async def main() -> None:
@@ -898,7 +919,8 @@ async def main() -> None:
                           clock=SystemClock(), ids=IdGenerator())
     for number in range(count):
         (workspace / f"{name}-{number}.txt").write_text(f"{name} {number}\\n" * 20)
-        await store.snapshot(f"{name} {number}", SnapshotMeta(session_id=SessionId(name)))
+        meta = SnapshotMeta(session_id=SessionId(name), kind=SnapshotKind.MANUAL)
+        await store.snapshot(f"{name} {number}", meta)
 
 asyncio.run(main())
 """
@@ -1008,7 +1030,7 @@ async def test_files_added_behind_a_link_that_was_always_there(
     second = await step(store)
     assert [c.path for c in (await store.diff(first, second)).files] == ["a.txt"]
 
-    await store.undo()
+    # `second` holds what the workspace has now, so one undo goes back to `first`.
     await store.undo()
 
     assert (workspace / "a.txt").read_bytes() == b"a\n"
@@ -1066,14 +1088,16 @@ async def test_store_owned_default_excludes(store: SnapshotStore, workspace: Pat
         ".venv/lib/site.py": "x\n",
         "pkg/__pycache__/m.cpython-312.pyc": b"\x00",
         ".agent/logs/run.jsonl": "{}\n",
+        ".agent/notes/pref-tabs.md": "note\n",
+        ".agent/MEMORY.md": "index\n",
     }
-    write(workspace, {**skipped, "app.js": "y\n", ".agent/memory.md": "m\n"})
+    write(workspace, {**skipped, "app.js": "y\n", ".agent/other.md": "m\n"})
     empty = await store.snapshot("first", SnapshotMeta(kind=SnapshotKind.MANUAL))
     write(workspace, dict.fromkeys(skipped, "changed\n"))
-    write(workspace, {"app.js": "changed\n", ".agent/memory.md": "changed\n"})
+    write(workspace, {"app.js": "changed\n", ".agent/other.md": "changed\n"})
     second = await step(store)
     changed = sorted(change.path for change in (await store.diff(empty, second)).files)
-    assert changed == [".agent/memory.md", "app.js"]
+    assert changed == [".agent/other.md", "app.js"]
 
     # Excluded files are in no snapshot, so a restore leaves them as they are.
     await store.restore(empty)
