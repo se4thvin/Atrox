@@ -221,8 +221,10 @@ class VerifyRequest:
         sha256: Its hash.
         timeout_s: How long it may run.
         network: Whether it may use the network (off unless the goal says so).
-        scratch: A host directory of the goal's own (under the ATROX home) where
-            the script may be put for mounting.
+        scratch: A host directory of the goal's own (under the ATROX home) that a
+            verifier may use. The Docker verifier does not: it sends the script into
+            its container through standard input, since a bind mount of a deep host
+            path fails on Docker Desktop for Windows.
     """
 
     goal_id: GoalId

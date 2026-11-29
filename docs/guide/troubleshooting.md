@@ -54,9 +54,13 @@ with other clients, raise it.
 when you set `sandbox.container_name` yourself. Stop the other one, or take it over
 with `atrox sandbox up --replace`.
 
-**`Input/output error` reading `/atrox-verify/verify.sh` (Windows, Docker Desktop)**
-— single-file bind mounts from very long host paths (around 190 characters) fail on
-Docker Desktop. Keep the ATROX home short; the default `~/.atrox` is fine.
+**`Input/output error` in the sandbox or the verifier (Windows, Docker Desktop)**
+— Docker Desktop cannot share a folder more than about 16 folders below the drive
+with a process that is not root. The goal verifier no longer mounts anything from
+the ATROX home, but the workspace (and its protected sub-mounts, and the egress
+proxy's configuration) still are mounts: keep them a few folders below the drive. A
+verifier that cannot read the workspace is an infrastructure error; after five in a
+row (`[watchdog] max_verifier_errors`) the goal is blocked with the error.
 
 **`integrity.restored` warnings** — something changed a memory file, `AGENTS.md` or a
 file the host runs without going through an approved path (a `git checkout`, a script,

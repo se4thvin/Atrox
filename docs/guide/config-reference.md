@@ -263,6 +263,7 @@ The model-server watchdog (`[watchdog]`; `atrox.goals.watchdog`).
 | `watchdog.restart_grace_s` | float (≥ 0, ≤ 86400) | `30.0` | user only | How long to give the server after the command before the next check. Environment: `ATROX_WATCHDOG__RESTART_GRACE_S`. |
 | `watchdog.interactive_wait_s` | float (≥ 0, ≤ 86400) | `0.0` | user only | How long a headless run (`-p`) waits for the model server to come back after a turn ended because it was not there, summed over the turn's outages (like `tui_wait_s`), before it gives up (exit code 3, resumable); 0 (default) gives up at once, as before. The turn carries on with what is left of its step, token and time budgets, and an outage that follows another starts at twice the last wait. Environment: `ATROX_WATCHDOG__INTERACTIVE_WAIT_S`. |
 | `watchdog.tui_wait_s` | float (> 0, ≤ 86400) | `1800.0` | user only | How long the terminal UI waits for the model server per turn, summed over the turn's outages, before it stops the turn (resumable with `/continue`). Environment: `ATROX_WATCHDOG__TUI_WAIT_S`. |
+| `watchdog.max_verifier_errors` | int (≥ 1, ≤ 1000) | `5` | user only | A goal's verifier that could not run this many times in a row (Docker, a mount, an unreadable workspace) blocks the goal. Environment: `ATROX_WATCHDOG__MAX_VERIFIER_ERRORS`. |
 
 ## `[hygiene]`
 
