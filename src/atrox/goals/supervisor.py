@@ -61,7 +61,12 @@ infrastructure error, ``VerifierResult.error``) is not a failed verification
 either: the goal stays ``VERIFYING`` and the verifier runs again after the wait,
 and each further infrastructure error in a row doubles the first wait (up to
 ``[watchdog] max_wait_s``), so a health check that answers while the verifier
-still cannot run never makes it a tight loop. A verdict (pass or fail) resets it.
+still cannot run never makes it a tight loop. After ``max_verifier_errors`` such
+errors in a row (``[watchdog] max_verifier_errors``, 5 by default) the goal is
+``BLOCKED`` with the last error, for a person to look at (a workspace uid 1000
+cannot read, for instance, which no session can repair). The count is kept in the
+state file (``infra_failures``), so a restart does not reset it; a verdict (pass
+or fail) and ``atrox goal resume`` do.
 With a :class:`~atrox.goals.watchdog.Restarter` (the user's own restart command,
 ``[watchdog] restart_command``; never by default) a model server that stays away
 is restarted after a few failed checks (``goal.model_restart``,
@@ -130,7 +135,7 @@ from atrox.goals.ports import (
     WorkRunner,
 )
 from atrox.goals.prompt import BudgetLeft, build_prompt, read_context
-from atrox.goals.record import Claim, SessionEntry, VerifierRun, WakeRecord
+from atrox.goals.record import Claim, GoalRecord, SessionEntry, VerifierRun, WakeRecord
 from atrox.goals.spec import GoalSpec, definition_digest
 from atrox.goals.states import ENDED_STATES, RUNNABLE_STATES, GoalState
 from atrox.goals.store import GoalStore, take_lock
@@ -203,6 +208,8 @@ class SupervisorSettings:
             restarted (only with a restarter).
         max_restarts: Restarts per outage.
         restart_grace_s: The wait after a restart before the next health check.
+        max_verifier_errors: Verifier infrastructure errors in a row before the
+            goal is blocked.
     """
 
     control_poll_s: float = 2.0
@@ -217,6 +224,7 @@ class SupervisorSettings:
     restart_after: int = 2
     max_restarts: int = 3
     restart_grace_s: float = 30.0
+    max_verifier_errors: int = 5
 
     @property
     def watchdog(self) -> WatchdogSettings:
@@ -301,7 +309,6 @@ class GoalSupervisor:
         self._restarter: Final[Restarter | None] = restarter
         self._housekeeper: Final[Housekeeper | None] = housekeeper
         self._keep_jobs = False
-        self._verifier_outages = 0
         self._keeper: GoalKeeper | None = None
         self._request: tuple[str, str] | None = None
         self._signal: Final[asyncio.Event] = asyncio.Event()
@@ -865,7 +872,7 @@ class GoalSupervisor:
         await self._check_definition(keeper)
         if record.outage is not None:
             await self._wait_for_infrastructure(
-                keeper, model=False, first_wait_s=self._verifier_wait_s()
+                keeper, model=False, first_wait_s=self._verifier_wait_s(record)
             )
             if record.outage is not None:
                 if self._seconds_left(keeper) <= 0:
@@ -911,24 +918,42 @@ class GoalSupervisor:
         )
         record.last_verify = result
         if result.passed:
-            self._verifier_outages = 0
+            record.infra_failures = 0
             await keeper.move(GoalState.COMPLETED, "verify.sh passed")
             return
         if result.infrastructure_error:
-            # Not a verdict: no session, no failed verification; wait, then again.
-            self._verifier_outages += 1
-            record.outage = f"the verifier could not run: {result.error}"
-            keeper.save()
-            return  # the loop runs it again once the outage is over
-        self._verifier_outages = 0
+            await self._verifier_did_not_run(keeper, result.error or "unknown error")
+            return
+        record.infra_failures = 0
         record.verify_failures += 1
         record.claim = None
         how = "timed out" if result.timed_out else f"exit {result.exit_code}"
         await keeper.move(GoalState.ACTIVE, f"verify.sh failed ({how})")
 
-    def _verifier_wait_s(self) -> float | None:
+    async def _verifier_did_not_run(self, keeper: GoalKeeper, error: str) -> None:
+        """Not a verdict: no session, no failed verification; wait and run it again.
+
+        After ``max_verifier_errors`` in a row the goal is blocked instead.
+        """
+        record = keeper.record
+        record.infra_failures += 1
+        if record.infra_failures < self._settings.max_verifier_errors:
+            record.outage = f"the verifier could not run: {error}"
+            keeper.save()
+            return  # the loop runs it again once the outage is over
+        record.outage = None
+        reason = (
+            f"the verifier could not start {record.infra_failures} times in a row: {error}. "
+            "No session can fix that: check that the sandbox image exists and the "
+            "workspace can be read (its permissions, and on Docker Desktop its depth), "
+            f"then `atrox goal resume {self.goal_id}`"
+        )
+        record.blocked_reason = reason
+        await keeper.move(GoalState.BLOCKED, reason)
+
+    def _verifier_wait_s(self, record: GoalRecord) -> float | None:
         """The first wait after the verifier could not run, doubled for each time in a row."""
-        outages = self._verifier_outages
+        outages = record.infra_failures
         if outages <= 1:
             return None  # the watchdog's own first wait
         pacing = self._settings.watchdog

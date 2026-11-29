@@ -11,18 +11,22 @@ run. So the verifier runs in a container of its own (:func:`run_isolated`):
   ``atrox-verify-<id>`` and removed afterwards (also after a timeout or a
   cancellation, with ``docker rm -f``);
 * the **workspace** bind-mounted at ``/workspace`` (it is what is being verified);
-  the approved script is **not** a host file: its bytes go in through the
-  container's standard input and land on a tmpfs of its own
-  (``/atrox-verify/verify.sh``) before it runs, so no host path under the ATROX
-  home is mounted (Docker Desktop for Windows answers ``Input/output error`` to a
-  non-root process reading a bind mount whose host path is more than about 16
-  folders deep; issue #92);
+  the approved script is **not a file** anywhere: its bytes go in through the
+  container's standard input, ``bash`` reads all of them into memory, switches
+  its standard input to ``/dev/null`` and only then runs them (``eval``). So no
+  host path under the ATROX home is mounted (Docker Desktop for Windows answers
+  ``Input/output error`` to a non-root process reading a bind mount whose host
+  path is more than about 16 folders deep; issue #92), and nothing the script
+  starts can rewrite the part of it bash has not run yet (bash reads a script
+  *file* a piece at a time, and a file the verifier's uid could write would be
+  open to that);
 * **no** ``~/.local`` volume: ``HOME`` is an empty tmpfs, ``/tmp`` is a fresh tmpfs,
   the root file system is read-only;
 * a **clean environment**: ``/usr/bin/env -i`` sets only a minimal ``PATH`` of
   image directories, ``HOME``, ``LANG``, ``PYTHONNOUSERSITE=1`` and
   ``PYTHONDONTWRITEBYTECODE=1`` (plus the caller's few variables), and the script
-  runs as ``/bin/bash /atrox-verify/verify.sh``, by absolute path;
+  runs in ``/bin/bash``, by absolute path, with ``$0`` set to ``verify.sh`` and
+  standard input at ``/dev/null`` (a script that reads it gets end of file);
 * **no network** unless the caller allows it (``--network none``); allowed in
   allowlist mode, it joins the sandbox's internal network and goes through the
   egress proxy like the agent does;
@@ -41,13 +45,14 @@ caller stops the agent's container before (so no agent process runs while the
 verifier does).
 
 **Infrastructure or verdict.** A small ``/bin/sh`` wrapper runs first: it checks
-that ``/workspace`` can be read, stages the script, writes :data:`READY_MARK` as the
-first line of standard error and only then executes the script. Whatever goes
-wrong before that line (Docker cannot start the container, a mount answers
-``Input/output error``, the script cannot be staged), and a ``docker run`` that does
-not end on its own, is an infrastructure problem (:func:`run_isolated` raises
-``SandboxError``), never a verdict on the work. Once the line is there, the exit
-status is the script's, whatever it is (125, 126 and 127 included).
+that ``/workspace`` can be read, writes :data:`READY_MARK` as the first line of
+standard error and only then starts ``timeout`` and ``bash``. Whatever goes wrong
+before that line (Docker cannot start the container, a mount answers
+``Input/output error``, the workspace cannot be read), and a ``docker run`` that
+does not end on its own (``timeout`` is PID 1 and ends the script long before), is
+an infrastructure problem (:func:`run_isolated` raises ``SandboxError``), never a
+verdict on the work. Once the line is there, the exit status is the script's,
+whatever it is (125, 126 and 127 included).
 """
 
 import contextlib
@@ -67,7 +72,8 @@ __all__ = [
     "CLEAN_PATH",
     "INFRA_MARK",
     "READY_MARK",
-    "SCRIPT_TARGET",
+    "RUN_FROM_MEMORY",
+    "SCRIPT_NAME",
     "VERIFY_CONTAINER_PREFIX",
     "IsolatedRun",
     "argv_environment",
@@ -78,10 +84,15 @@ __all__ = [
 ]
 
 VERIFY_CONTAINER_PREFIX: Final[str] = "atrox-verify-"
-SCRIPT_DIR: Final[str] = "/atrox-verify"
-SCRIPT_TARGET: Final[str] = f"{SCRIPT_DIR}/verify.sh"
+SCRIPT_NAME: Final[str] = "verify.sh"
+"""The script's ``$0`` (it is no file: see :data:`RUN_FROM_MEMORY`)."""
+RUN_FROM_MEMORY: Final[str] = (
+    'IFS= read -r -d "" __atrox_script; exec </dev/null; '
+    'eval "unset __atrox_script\n$__atrox_script"'
+)
+"""What ``bash -c`` runs: read all of stdin (the script), detach stdin, run it."""
 READY_MARK: Final[str] = "atrox-verify: ready"
-"""The wrapper's first line of standard error once the script is staged (then it runs)."""
+"""The wrapper's first line of standard error once the container works (then it runs)."""
 INFRA_MARK: Final[str] = "atrox-verify: cannot run: "
 """Starts the wrapper's first line of standard error when the script cannot run at all."""
 CLEAN_PATH: Final[str] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -94,19 +105,15 @@ _START_GRACE_S: Final[float] = 120.0
 _REMOVE_TIMEOUT_S: Final[float] = 60.0
 _KILL_AFTER_S: Final[int] = 10
 _TIMED_OUT: Final[int] = 124
-_SCRIPT_DIR_SIZE: Final[str] = "16m"
 _WRAPPER: Final[str] = (
     f'w=$(/bin/ls -d {_WORKSPACE}/. 2>&1) || {{ printf "%s%s\\n" "{INFRA_MARK}" '
-    '"the workspace cannot be read in the verifier container (Docker Desktop cannot share '
-    'a folder that lies more than about 16 folders deep; move the workspace up): $w" >&2; '
-    "exit 125; }; "
-    "umask 077; "
-    f'e=$(/bin/cat > {SCRIPT_TARGET} 2>&1) || {{ printf "%s%s\\n" "{INFRA_MARK}" '
-    '"the verifier could not be staged in the container: $e" >&2; exit 125; }; '
+    '"the workspace cannot be read in the verifier container (check its permissions: '
+    "uid 1000 must be able to read it; on Docker Desktop also its depth: a folder more "
+    'than about 16 folders below the drive cannot be shared): $w" >&2; exit 125; }; '
     f'printf "%s\\n" "{READY_MARK}" >&2; '
-    'exec "$@" </dev/null'
+    'exec "$@"'
 )
-"""Checks the workspace mount, stages the script from stdin, marks the start, runs it."""
+"""Checks the workspace mount, marks the start, runs the rest (stdin is the script)."""
 _BASE_ENV: Final[Mapping[str, str]] = MappingProxyType(
     {
         "PATH": CLEAN_PATH,
@@ -166,7 +173,7 @@ def isolated_argv(run: IsolatedRun, *, docker: str = "docker") -> list[str]:
         docker,
         "run",
         "--rm",
-        # Standard input carries the script (the wrapper stages it from there).
+        # Standard input carries the script (bash reads it into memory).
         "--interactive",
         "--name",
         run.name,
@@ -191,8 +198,6 @@ def isolated_argv(run: IsolatedRun, *, docker: str = "docker") -> list[str]:
         f"/tmp:rw,exec,nosuid,nodev,mode=1777,size={run.tmp_size}",
         "--tmpfs",
         f"{_HOME}:rw,exec,nosuid,nodev,uid=1000,gid=1000,mode=0700,size={run.tmp_size}",
-        "--tmpfs",
-        f"{SCRIPT_DIR}:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700,size={_SCRIPT_DIR_SIZE}",
         "--mount",
         f"type=bind,source={run.workspace},target={_WORKSPACE}",
         "--workdir",
@@ -212,7 +217,7 @@ def isolated_argv(run: IsolatedRun, *, docker: str = "docker") -> list[str]:
         run.image,
         "-i",
         *(f"{key}={value}" for key, value in sorted(environment.items())),
-        # The wrapper (module docstring) stages the script from stdin, then runs:
+        # The wrapper (module docstring) checks the container, then runs:
         "/bin/sh",
         "-c",
         _WRAPPER,
@@ -223,7 +228,9 @@ def isolated_argv(run: IsolatedRun, *, docker: str = "docker") -> list[str]:
         f"--kill-after={_KILL_AFTER_S}",
         str(max(1, math.ceil(run.timeout_s))),
         "/bin/bash",
-        SCRIPT_TARGET,
+        "-c",
+        RUN_FROM_MEMORY,
+        SCRIPT_NAME,
     ]
 
 
@@ -238,10 +245,13 @@ async def run_isolated(
 
     Raises:
         SandboxError: If the script never ran (Docker could not start the
-            container, a mount or the staging failed, the ``docker`` program is
-            missing) or ``docker run`` did not end on its own: an infrastructure
-            problem, not a verdict (module docstring).
+            container, a mount failed, the workspace cannot be read, the
+            ``docker`` program is missing, the script holds a NUL byte, which
+            bash cannot carry in memory) or ``docker run`` did not end on its own:
+            an infrastructure problem, not a verdict (module docstring).
     """
+    if b"\0" in run.script:
+        raise SandboxError("verify.sh contains a NUL byte; bash cannot run it")
     try:
         result = await runner.run(
             isolated_argv(run, docker=docker),

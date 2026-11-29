@@ -834,6 +834,8 @@ class WatchdogConfig(_Section):
         tui_wait_s: How long the terminal UI waits for the model server per turn,
             summed over the turn's outages, before it stops the turn (resumable with
             ``/continue``).
+        max_verifier_errors: A goal's verifier that could not run this many times
+            in a row (Docker, a mount, an unreadable workspace) blocks the goal.
     """
 
     first_wait_s: float = Field(default=30.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
@@ -846,6 +848,7 @@ class WatchdogConfig(_Section):
     restart_grace_s: float = Field(default=30.0, ge=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
     interactive_wait_s: float = Field(default=0.0, ge=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
     tui_wait_s: float = Field(default=1800.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    max_verifier_errors: int = Field(default=5, ge=1, le=1000)
 
     @field_validator("restart_command")
     @classmethod

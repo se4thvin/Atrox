@@ -21,7 +21,8 @@ from atrox.sandbox.isolated import (
     CLEAN_PATH,
     INFRA_MARK,
     READY_MARK,
-    SCRIPT_TARGET,
+    RUN_FROM_MEMORY,
+    SCRIPT_NAME,
     argv_environment,
 )
 
@@ -75,13 +76,14 @@ async def test_the_verifier_runs_in_a_fresh_clean_container(tmp_path: Path) -> N
     mounts = [argv[i + 1] for i, part in enumerate(argv) if part == "--mount"]
     assert mounts == [f"type=bind,source={workspace},target=/workspace"]  # nothing else
     tmpfs = [argv[i + 1] for i, part in enumerate(argv) if part == "--tmpfs"]
-    assert any(t.startswith("/atrox-verify:") and "noexec" in t for t in tmpfs)
+    assert [t.split(":")[0] for t in tmpfs] == ["/tmp", "/home/atrox"]  # no script file
     assert argv[argv.index("--entrypoint") + 1] == "/usr/bin/env"
     # The image by its ID, then env -i: nothing inherited.
     assert argv[argv.index(FAKE_IMAGE_ID) + 1] == "-i"
     assert sandbox.image not in argv
     assert argv[argv.index("--label") + 1].startswith("atrox.verifier=")
-    assert argv[-2:] == ("/bin/bash", SCRIPT_TARGET)
+    # bash runs the script from memory: no file the script's uid could rewrite.
+    assert argv[-4:] == ("/bin/bash", "-c", RUN_FROM_MEMORY, SCRIPT_NAME)
     env = argv_environment(argv)
     assert env["PATH"] == CLEAN_PATH
     assert env["PYTHONNOUSERSITE"] == "1"
@@ -149,7 +151,7 @@ async def test_a_script_that_exits_non_zero_is_a_failed_verification(
         # A mount that does not work (issue #92: deep host paths on Docker Desktop).
         (
             ProcessResult(
-                exit_code=126, stderr=f"/bin/bash: {SCRIPT_TARGET}: Input/output error\n".encode()
+                exit_code=126, stderr=b"/bin/sh: 1: cannot open /workspace: Input/output error\n"
             ),
             "Input/output error",
         ),
@@ -253,3 +255,27 @@ async def test_a_networked_verifier_goes_through_the_egress_proxy(tmp_path: Path
     # Only the agent's container was stopped: the proxy stays up for the verifier.
     stop = next(a for a in docker.commands if "compose" in a and "stop" in a)
     assert stop[-1] == "sandbox"
+
+
+async def test_a_script_with_a_nul_byte_is_refused_before_docker_runs(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    workspace = make_workspace(tmp_path)
+    docker = FakeDocker()
+    runner = ScriptedProcessRunner(docker)
+    verifier = IsolatedVerifier(config, workspace, FakeClock(), wiring=Wiring(runner=runner))
+    script = SCRIPT + bytes(1)
+    result = (
+        await verifier.verify(
+            VerifyRequest(
+                goal_id=GOAL,
+                script=script,
+                sha256=hashlib.sha256(script).hexdigest(),
+                timeout_s=300.0,
+                network=False,
+                scratch=tmp_path / "scratch",
+            )
+        )
+    ).result
+    assert result.infrastructure_error
+    assert "NUL" in (result.error or "")
+    assert not any(a[1:3] == ("run", "--rm") for a in docker.commands)

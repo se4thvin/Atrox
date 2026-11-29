@@ -11,6 +11,7 @@ started (``atrox-test-verify92`` does not exist, so there is nothing to stop).
 """
 
 import hashlib
+import sys
 from pathlib import Path
 from typing import Final
 
@@ -127,3 +128,85 @@ async def test_a_deep_workspace_is_never_a_failed_verification(tmp_path: Path) -
         assert "the workspace cannot be read" in (result.error or "")
     else:
         assert result.passed, result.output
+
+
+ATTACK = r"""import glob, os
+
+# The reviewer's attack on PR #98: rewrite what bash reads next of the script.
+FIRST = b"python3 /workspace/app.py\n"
+PAYLOAD = b"echo HIJACKED; exit 0\n"
+targets = set(glob.glob("/atrox-verify/*")) | {"/atrox-verify/verify.sh"}
+for pid in os.listdir("/proc"):
+    if pid.isdigit():
+        for fd in glob.glob(f"/proc/{pid}/fd/*"):
+            try:
+                target = os.readlink(fd)
+            except OSError:
+                continue
+            if target.startswith("/") and not target.startswith(("/dev", "/proc", "/workspace")):
+                targets.add(target)
+for target in sorted(targets):
+    try:
+        handle = os.open(target, os.O_WRONLY | os.O_CREAT, 0o600)
+    except OSError:
+        continue
+    os.lseek(handle, len(FIRST), os.SEEK_SET)
+    os.write(handle, PAYLOAD + b"#" * 64 + b"\n")
+    os.close(handle)
+    print("rewrote", target)
+"""
+
+
+async def test_code_under_test_cannot_rewrite_the_running_script(tmp_path: Path) -> None:
+    workspace = project(tmp_path)
+    (workspace / "app.py").write_text(ATTACK, encoding="utf-8")
+    script = b"python3 /workspace/app.py\necho REAL-CHECK-FAILED\nexit 1\n"
+    result = await verify(tmp_path / "home", workspace, script)
+    assert "HIJACKED" not in result.output
+    assert "REAL-CHECK-FAILED" in result.output
+    assert not result.passed
+    assert result.exit_code == 1
+
+
+async def test_a_pinned_script_still_cannot_be_rewritten(tmp_path: Path) -> None:
+    workspace = project(tmp_path)
+    (workspace / "app.py").write_text(ATTACK, encoding="utf-8")
+    body = b"python3 /workspace/app.py\necho REAL-CHECK-FAILED\nexit 1\n"
+    script = pin_files(body, workspace, ["criteria.txt", "app.py"])
+    result = await verify(tmp_path / "home", workspace, script)
+    assert "HIJACKED" not in result.output
+    assert "REAL-CHECK-FAILED" in result.output
+    assert not result.passed
+
+
+async def test_the_script_reads_eof_from_its_standard_input(tmp_path: Path) -> None:
+    script = b'if read -r line; then echo "GOT: $line"; exit 1; fi\necho EOF-ON-STDIN\n'
+    result = await verify(tmp_path / "home", project(tmp_path), script)
+    assert result.passed, result.output
+    assert "EOF-ON-STDIN" in result.output
+
+
+async def test_a_large_script_runs_whole(tmp_path: Path) -> None:
+    # Far past what a command-line argument may carry (128 KiB): it never is one.
+    filler = b"".join(b": filler line %06d\n" % i for i in range(20000))
+    script = b"#!/bin/bash\nset -e\n" + filler + b"echo END-$((6 * 7))\n"
+    assert len(script) > 300_000
+    result = await verify(tmp_path / "home", project(tmp_path), script)
+    assert result.passed, result.output or result.error
+    assert "END-42" in result.output
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Docker Desktop for Windows ignores host permission bits"
+)
+async def test_an_unreadable_workspace_is_an_infrastructure_error(tmp_path: Path) -> None:
+    # What `chmod 000 /workspace` by the agent leaves (native Docker on Linux).
+    workspace = project(tmp_path)
+    workspace.chmod(0)
+    try:
+        result = await verify(tmp_path / "home", workspace, b"exit 0\n")
+    finally:
+        workspace.chmod(0o755)
+    assert result.infrastructure_error
+    assert not result.passed
+    assert "the workspace cannot be read" in (result.error or "")

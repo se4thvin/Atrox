@@ -1,6 +1,7 @@
 """The supervisor, driven by a fake clock over scripted sessions and a fake sandbox."""
 
 import asyncio
+import contextlib
 import json
 from pathlib import Path
 from typing import Any, cast
@@ -417,6 +418,78 @@ async def test_a_verdict_resets_the_verifier_back_off(tmp_path: Path) -> None:
     assert record.verify_failures == 1
     waits = [details["wait_s"] for details in waiting(rig)]
     assert waits == [30.0, 60.0, 30.0]
+
+
+UNREADABLE = (
+    "the verifier container could not be started: the workspace cannot be read in the "
+    "verifier container (check its permissions: uid 1000 must be able to read it): "
+    "/bin/ls: cannot access '/workspace/.': Permission denied"
+)
+"""What the isolated verifier reports after the agent ran ``chmod 000 /workspace``."""
+
+
+class BrokenVerifier(FakeVerifier):
+    """A verifier that never starts, with the given error."""
+
+    def __init__(self, error: str) -> None:
+        super().__init__()
+        self.error = error
+        self.calls = 0
+
+    async def verify(self, request: VerifyRequest) -> VerifierRun:
+        self.calls += 1
+        return infrastructure_failure(self.error, clock=FakeClock(), sha256=request.sha256)
+
+
+async def test_an_unreadable_workspace_blocks_the_goal_after_five_verifier_errors(
+    tmp_path: Path,
+) -> None:
+    # Review of PR #98: `chmod 000 /workspace` at the end of a session made every
+    # verifier run an infrastructure error, and the goal waited for ever.
+    rig = await make_rig(tmp_path)
+    verifier = BrokenVerifier(UNREADABLE)
+    runner = rig.runner(CLAIM)
+    final = await drive(rig.clock, rig.supervisor(runner, verifier, ScriptedHealth()).run())
+    assert final is GoalState.BLOCKED
+    assert verifier.calls == 5
+    assert len(runner.requests) == 1
+    record = rig.store.load_record(rig.goal_id)
+    assert record.sessions == 1
+    assert record.verify_failures == 0
+    assert record.infra_failures == 5
+    assert record.outage is None
+    reason = record.blocked_reason or ""
+    assert reason.startswith("the verifier could not start 5 times in a row: ")
+    assert "Permission denied" in reason
+    assert "permissions" in reason
+    assert f"atrox goal resume {rig.goal_id}" in reason
+
+
+async def test_the_verifier_error_cap_is_configurable(tmp_path: Path) -> None:
+    rig = await make_rig(tmp_path)
+    verifier = BrokenVerifier("docker: Error response from daemon")
+    supervisor = rig.supervisor(
+        rig.runner(CLAIM), verifier, ScriptedHealth(), max_verifier_errors=2
+    )
+    assert await drive(rig.clock, supervisor.run()) is GoalState.BLOCKED
+    assert verifier.calls == 2
+
+
+async def test_the_verifier_error_count_survives_a_supervisor_restart(tmp_path: Path) -> None:
+    rig = await make_rig(tmp_path)
+    verifier = BrokenVerifier("docker: Error response from daemon")
+    first = asyncio.ensure_future(
+        rig.supervisor(rig.runner(CLAIM), verifier, ScriptedHealth()).run()
+    )
+    await wait_until(rig.clock, lambda: verifier.calls >= 3)
+    first.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await first
+    assert rig.store.load_record(rig.goal_id).infra_failures == 3
+    # A new supervisor (a crash, a reboot) carries on counting: two more block it.
+    second = rig.supervisor(rig.runner(), verifier, ScriptedHealth())
+    assert await drive(rig.clock, second.run()) is GoalState.BLOCKED
+    assert verifier.calls == 5
 
 
 async def test_a_sandbox_that_never_comes_back_fails_the_goal_at_its_deadline(

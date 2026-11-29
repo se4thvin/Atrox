@@ -835,4 +835,5 @@ def supervisor_settings(config: AtroxConfig) -> SupervisorSettings:
         restart_after=watchdog.restart_after,
         max_restarts=watchdog.max_restarts,
         restart_grace_s=watchdog.restart_grace_s,
+        max_verifier_errors=watchdog.max_verifier_errors,
     )
