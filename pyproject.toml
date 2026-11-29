@@ -120,6 +120,8 @@ exclude_also = [
 
 [tool.importlinter]
 root_package = "atrox"
+# Needed by the `forbidden` contracts below, which name third-party packages.
+include_external_packages = true
 
 # Rule 1: layers only import downward. Listed top (L7) to bottom (L0). `|` separates
 # packages that share a layer and must not import each other either. `exhaustive`
@@ -137,7 +139,8 @@ layers = [
     "engine",
     "safety | tools | context | memory | extensions",
     "providers | sandbox",
-    "events | tracing",
+    "tracing",
+    "events",
     "core",
 ]
 
@@ -155,9 +158,44 @@ modules = [
 ]
 
 # Rule 3: no import cycles anywhere, including inside a package. Checks the siblings
-# under `atrox` and under every package below it, at any depth.
+# under `atrox` and under every package below it, at any depth. A package `__init__`
+# that forms a cycle with its own child is not a sibling cycle; that case is covered
+# by tests/test_import_graph.py, which rejects every cycle in the module graph.
 [[tool.importlinter.contracts]]
 id = "no-cycles"
 name = "No import cycles, including inside packages (ARCHITECTURE 2.3)"
 type = "acyclic_siblings"
 ancestors = ["atrox"]
+
+# Rule 6: third-party SDKs stay at the edge. Each contract forbids one SDK everywhere
+# except in its home package; the home package's own imports are ignored, and
+# `unmatched_ignore_imports_alerting = "none"` keeps the contract valid while the SDK
+# is not imported (or not even a dependency) yet. Rule 4 (core: standard library and
+# pydantic only) is an allow-list, which `forbidden` cannot express; it is checked by
+# tests/test_import_graph.py.
+[[tool.importlinter.contracts]]
+id = "httpx-only-in-providers"
+name = "httpx only in atrox.providers (ARCHITECTURE 2.6)"
+type = "forbidden"
+source_modules = ["atrox"]
+forbidden_modules = ["httpx"]
+ignore_imports = ["atrox.providers -> httpx", "atrox.providers.** -> httpx"]
+unmatched_ignore_imports_alerting = "none"
+
+[[tool.importlinter.contracts]]
+id = "mcp-only-in-extensions"
+name = "mcp only in atrox.extensions (ARCHITECTURE 2.6)"
+type = "forbidden"
+source_modules = ["atrox"]
+forbidden_modules = ["mcp"]
+ignore_imports = ["atrox.extensions -> mcp", "atrox.extensions.** -> mcp"]
+unmatched_ignore_imports_alerting = "none"
+
+[[tool.importlinter.contracts]]
+id = "textual-only-in-tui"
+name = "textual only in atrox.tui (ARCHITECTURE 2.6)"
+type = "forbidden"
+source_modules = ["atrox"]
+forbidden_modules = ["textual"]
+ignore_imports = ["atrox.tui -> textual", "atrox.tui.** -> textual"]
+unmatched_ignore_imports_alerting = "none"
