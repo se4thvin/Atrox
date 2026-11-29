@@ -467,17 +467,20 @@ class ModelResponseComplete(Event):
     """A model request ended. Emitted for every ``model.request_started``.
 
     A request that failed, was cancelled or was aborted by the harness still gets
-    this event, with ``finish_reason`` ``"error"``, ``"cancelled"`` or
-    ``"repetition"`` and whatever arrived so far.
+    this event, with ``finish_reason`` ``"error"``, ``"cancelled"``,
+    ``"repetition"`` or ``"reasoning_budget"`` and whatever arrived so far.
 
     Attributes:
         type: ``"model.response_complete"``.
         turn_id: Id of the turn.
         step: Request number within the turn.
         finish_reason: ``"stop"``, ``"tool_calls"``, ``"length"``,
-            ``"content_filter"``, ``"other"``, ``"error"``, ``"cancelled"`` or
+            ``"content_filter"``, ``"other"``, ``"error"``, ``"cancelled"``,
             ``"repetition"`` (the harness stopped a response that kept repeating
-            the same text).
+            the same text) or ``"reasoning_budget"`` (the harness stopped a
+            response that reasoned for too long or in circles; it is not kept in
+            the history and the request is normally sent again with less
+            thinking).
         content: The complete response: its text, reasoning and tool-call parts in
             the order the model produced them.
         usage: Token counts, including tokens served from the prompt cache.

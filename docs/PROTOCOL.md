@@ -267,13 +267,13 @@ The model finished one tool call and the harness parsed it.
 
 A model request ended. Emitted for every `model.request_started`.
 
-A request that failed, was cancelled or was aborted by the harness still gets this event, with `finish_reason` `"error"`, `"cancelled"` or `"repetition"` and whatever arrived so far.
+A request that failed, was cancelled or was aborted by the harness still gets this event, with `finish_reason` `"error"`, `"cancelled"`, `"repetition"` or `"reasoning_budget"` and whatever arrived so far.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `turn_id` | string | yes | Id of the turn. |
 | `step` | integer | yes | Request number within the turn. |
-| `finish_reason` | string | yes | `"stop"`, `"tool_calls"`, `"length"`, `"content_filter"`, `"other"`, `"error"`, `"cancelled"` or `"repetition"` (the harness stopped a response that kept repeating the same text). |
+| `finish_reason` | string | yes | `"stop"`, `"tool_calls"`, `"length"`, `"content_filter"`, `"other"`, `"error"`, `"cancelled"`, `"repetition"` (the harness stopped a response that kept repeating the same text) or `"reasoning_budget"` (the harness stopped a response that reasoned for too long or in circles; it is not kept in the history and the request is normally sent again with less thinking). |
 | `content` | array of [content parts](#nested-objects) | no | The complete response: its text, reasoning and tool-call parts in the order the model produced them. |
 | `usage` | [`Usage`](#usage) | yes | Token counts, including tokens served from the prompt cache. |
 | `timings` | [`ModelTimings`](#modeltimings) | yes | Durations of the request. |
@@ -835,7 +835,7 @@ The loop guard saw the agent repeating itself.
 
 Something unexpected happened that the harness handled.
 
-Codes published by the agent loop: `engine.recovery_nudge` (a response had no answer and no tool call; the model was asked again), `engine.verify_nudge` (the model finished after editing files without checking them and was reminded once), `engine.constrained_retry` (repeated unusable calls of one tool; the next response is constrained to a valid call), `engine.constrained_unsupported` (the server refused such a request; not tried again in this session), `session.tools_changed` (a resumed session runs with other tools than it was started with), `memory.failed` (a memory file could not be read or written; the turn went on), `memory.invalid_notes` (at session start: files in `.agent/notes/` do not parse and are left out of the index) and `memory.handoff_fallback` (the model's `progress.md` update was missing or unusable, so the harness wrote the entry from the action log).
+Codes published by the agent loop: `engine.recovery_nudge` (a response had no answer and no tool call; the model was asked again), `engine.verify_nudge` (the model finished after editing files without checking them and was reminded once), `engine.constrained_retry` (repeated unusable calls of one tool; the next response is constrained to a valid call), `engine.constrained_unsupported` (the server refused such a request; not tried again in this session), `engine.reasoning_budget` (a response reasoned past its budget or degenerated and was stopped; `details` has `kind` — `"tokens"`, `"seconds"`, `"repetition"` or `"degenerate"` —, `reasoning_tokens` (estimated), `seconds`, `effort` and `retry_effort` (the effort the same request is sent again with, or `null` when there is none lower and the model gets a note instead) and `retries`), `session.tools_changed` (a resumed session runs with other tools than it was started with), `memory.failed` (a memory file could not be read or written; the turn went on), `memory.invalid_notes` (at session start: files in `.agent/notes/` do not parse and are left out of the index) and `memory.handoff_fallback` (the model's `progress.md` update was missing or unusable, so the harness wrote the entry from the action log).
 
 Codes published by the composition root (`atrox.app`) at the start of a session's first turn, for things found while the session was being set up: `config.ignored_setting` (a security-sensitive setting of an untrusted project file was not applied; `details` has `key`, `source`, `reason`), `guardrails.off` (guardrails are switched off for this session), `sandbox.host` (commands run on the host, without the sandbox), `provider.model_not_listed`, `provider.model_not_loaded`, `context.window_lowered` (the configured context window is larger than the one the model is loaded with; `details` has `configured` and `loaded`), `session.torn_line`, `session.workspace_changed` and `session.model_changed` (a resumed session continues after a crash, in another directory, or with another model).
 

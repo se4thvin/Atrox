@@ -567,13 +567,18 @@ async def test_a_repetition_loop_is_aborted_while_streaming_and_the_model_nudged
 
 async def test_repetition_in_reasoning_is_caught_too_and_bounded() -> None:
     spam = response(reasoning="Let me think about this again. " * 200)
-    rig = make_rig([spam, spam], config=EngineConfig(max_recovery_nudges=1))
+    rig = make_rig([spam] * 4, config=EngineConfig(max_recovery_nudges=1))
 
     result = await rig.agent.run_turn("fix")
 
     assert (result.reason, result.state) == ("loop_guard", LoopState.FAILED)
     assert result.detail == "the model kept repeating the same text"
+    # Each repetition at the normal effort is first asked again with thinking off
+    # (no note); only a repetition with thinking off reaches the loop guard.
+    efforts = [c.settings.thinking for c in rig.provider.calls]
+    assert efforts == [ThinkingEffort.LOW, ThinkingEffort.OFF] * 2
     assert [e.action for e in rig.of(LoopGuardTriggered)] == ["nudge", "stop"]
+    assert [e.finish_reason for e in rig.of(ModelResponseComplete)] == ["reasoning_budget"] * 4
 
 
 async def test_a_reasoning_only_response_cut_off_by_the_limit_is_nudged() -> None:

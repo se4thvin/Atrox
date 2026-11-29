@@ -150,6 +150,17 @@ class ModelProfile:
             ``StreamSettings.response_format``), ``grammar`` (a GBNF grammar
             sent as ``StreamSettings.grammar``) or ``none``. The agent loop
             uses it to retry after repeated malformed tool calls.
+        reasoning_budget_tokens: Most reasoning one response may contain before
+            the agent loop stops it, in estimated tokens (UTF-8 bytes / 3.2,
+            which over-counts this kind of text by about a fifth). ``None`` sets
+            no limit.
+        reasoning_budget_seconds: Longest the model may reason in one response,
+            from its first reasoning delta to its first answer text or tool
+            call. ``None`` sets no limit.
+        reasoning_retry_efforts: The efforts to retry with after a response's
+            reasoning went over budget or degenerated, tried in order and only
+            when lower than the effort that overran. A model whose effort levels
+            make no difference should list only ``OFF``.
     """
 
     name: str
@@ -173,6 +184,9 @@ class ModelProfile:
     forced_tool_choice: bool = True
     eager_tool_input: bool = False
     constrained_output: Literal["none", "json_schema", "grammar"] = "none"
+    reasoning_budget_tokens: int | None = None
+    reasoning_budget_seconds: float | None = None
+    reasoning_retry_efforts: tuple[ThinkingEffort, ...] = (ThinkingEffort.LOW, ThinkingEffort.OFF)
 
     def sampling(self, effort: ThinkingEffort | None) -> SamplingParams:
         """Return the sampling defaults that go with a thinking effort."""
@@ -191,6 +205,14 @@ class ModelProfile:
 # tool-call task the model has spent a whole 500-600 token output budget on
 # reasoning and stopped with finish "length" before calling the tool. Callers
 # must leave a generous output limit and handle "length" without a call.
+#
+# Reasoning budget: over 1,182 responses of this model in the eval traces the
+# reasoning was 80 tokens at the median, 709 at p90, 1,503 at p95 and 5,717 at
+# p99 (server counts). The budget is in estimated tokens: 8,192 of them are about
+# 6,900 real ones, which 7 responses (1 in 170) went over; 5 reasoned for more
+# than 300 s (generation ran at about 37 tokens/s). One Terminal-Bench response
+# reasoned for 14 minutes (12.5k tokens on a busy server) and never acted. The
+# retry runs with thinking off, the only level that changes this model's output.
 QWEN3: Final[ModelProfile] = ModelProfile(
     name="qwen3",
     # qwen3, qwen3.8, Qwen-3, Qwen_3.6, qwen3-coder.
@@ -208,6 +230,9 @@ QWEN3: Final[ModelProfile] = ModelProfile(
     # LM Studio accepts tools together with a json_schema response_format and the
     # answer comes back as a valid call (checked with Qwen3.8 27B).
     constrained_output="json_schema",
+    reasoning_budget_tokens=8_192,
+    reasoning_budget_seconds=300.0,
+    reasoning_retry_efforts=(ThinkingEffort.OFF,),
 )
 """The Qwen3.x family: tuned sampling, thinking kept in history, XML call repair."""
 
