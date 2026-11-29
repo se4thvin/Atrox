@@ -14,6 +14,8 @@ failures the *harness* has to handle.
     ├── ProtocolError
     ├── IllegalTransition
     ├── ObserverError
+    ├── BusClosedError
+    ├── SubscriberOverflowError
     ├── ProviderError
     │   ├── ContextLengthExceeded
     │   ├── RateLimited
@@ -28,6 +30,7 @@ from enum import Enum
 
 __all__ = [
     "AtroxError",
+    "BusClosedError",
     "ConfigError",
     "ContextLengthExceeded",
     "IllegalTransition",
@@ -39,6 +42,7 @@ __all__ = [
     "RateLimited",
     "SandboxError",
     "SerializationError",
+    "SubscriberOverflowError",
     "ToolError",
 ]
 
@@ -94,6 +98,31 @@ class ObserverError(AtroxError):
         super().__init__(f"{machine}: {len(exceptions)} observer error(s): {summary}")
         self.machine = machine
         self.exceptions: tuple[Exception, ...] = tuple(exceptions)
+
+
+class BusClosedError(AtroxError):
+    """An event was published, or a subscription requested, on a closed event bus."""
+
+
+class SubscriberOverflowError(AtroxError):
+    """An event-bus subscriber fell so far behind that the bus disconnected it.
+
+    Raised from the subscription's iterator after the events that were already
+    queued have been delivered, so the consumer knows the stream is incomplete from
+    that point on instead of silently missing lifecycle events.
+
+    Attributes:
+        subscriber: Name the subscription was created with.
+        limit: The hard queue limit that was reached.
+    """
+
+    def __init__(self, subscriber: str, limit: int) -> None:
+        """Build the error for ``subscriber`` reaching ``limit`` queued events."""
+        super().__init__(
+            f"subscriber {subscriber!r} was disconnected: {limit} events queued and not consumed"
+        )
+        self.subscriber = subscriber
+        self.limit = limit
 
 
 class ProviderError(AtroxError):

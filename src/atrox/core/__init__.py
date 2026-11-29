@@ -23,6 +23,7 @@ from atrox.core.config import (
 )
 from atrox.core.errors import (
     AtroxError,
+    BusClosedError,
     ConfigError,
     ContextLengthExceeded,
     IllegalTransition,
@@ -34,6 +35,7 @@ from atrox.core.errors import (
     RateLimited,
     SandboxError,
     SerializationError,
+    SubscriberOverflowError,
     ToolError,
 )
 from atrox.core.fsutil import atomic_write_bytes, atomic_write_text
@@ -68,6 +70,7 @@ __all__ = [
     "AssistantMessage",
     "AtroxConfig",
     "AtroxError",
+    "BusClosedError",
     "Clock",
     "ConfigError",
     "ContextConfig",
@@ -95,6 +98,7 @@ __all__ = [
     "SerializationError",
     "SessionId",
     "StateMachine",
+    "SubscriberOverflowError",
     "SystemClock",
     "SystemMessage",
     "TextPart",

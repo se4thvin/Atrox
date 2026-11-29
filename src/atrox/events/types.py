@@ -1,0 +1,999 @@
+"""The event types of the ATROX protocol.
+
+The engine never prints (``docs/ARCHITECTURE.md`` section 5): it publishes the typed
+events below and front ends render them. ``docs/PROTOCOL.md`` documents every type
+with an example line; a test keeps the two in step.
+
+Two kinds of object:
+
+* An **event** (a subclass of :class:`Event`) is what happened. It has a ``type`` tag
+  and its own fields, and is all an emitter builds: ``TurnStarted(turn_id=...)``.
+* An :class:`Envelope` is one event as it travelled on a session's bus: the event
+  plus ``session_id``, ``seq``, ``ts`` and ``protocol_version``. Only the bus creates
+  envelopes, so the sequence number and timestamp are assigned in one place and an
+  event without them cannot be mistaken for one that has them.
+
+On the wire the two are one flat JSON object (see :mod:`atrox.events.codec`), which
+is why no event field may be named like an envelope field.
+
+Design notes:
+
+* **Frozen pydantic models**, like the message types in ``atrox.core``, which the
+  events embed (``Usage``, ``ToolCallPart``, ``AssistantMessage``).
+* **Durations are whole milliseconds** (``*_ms`` integers) and counts are integers,
+  so an event never contains a float.
+* **Open vocabularies are strings.** Fields such as ``finish_reason`` or ``reason``
+  list their known values in the docstring but accept any string, so a newer writer
+  can add a value without breaking an older reader. ``Literal`` is used only where
+  the set is closed by construction.
+* **Stream deltas are redundant by design.** Everything a delta carries is repeated
+  in a later lifecycle event (``model.response_complete`` has the whole response,
+  ``tool.completed`` the result), so the bus may merge or drop deltas for a slow
+  subscriber without losing information.
+"""
+
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from types import MappingProxyType
+from typing import Annotated, Any, ClassVar, Final, Literal, TypeAlias, get_args
+
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Discriminator,
+    Field,
+    SerializeAsAny,
+    Tag,
+    field_validator,
+    model_serializer,
+)
+
+from atrox.core import (
+    AssistantMessage,
+    GoalId,
+    ReasoningPart,
+    SessionId,
+    TextPart,
+    ToolCallId,
+    ToolCallPart,
+    TurnId,
+    Usage,
+)
+
+__all__ = [
+    "ENVELOPE_FIELDS",
+    "EVENT_TYPES",
+    "PROTOCOL_VERSION",
+    "ApprovalRequested",
+    "ApprovalResolved",
+    "CompactionCompleted",
+    "CompactionFailed",
+    "CompactionStarted",
+    "ContentPart",
+    "ContextBudgetUpdated",
+    "ContextMaskApplied",
+    "Envelope",
+    "ErrorEvent",
+    "Event",
+    "GoalEnded",
+    "GoalProgress",
+    "GoalStarted",
+    "KnownEvent",
+    "LoopGuardTriggered",
+    "MemoryWritten",
+    "ModelReasoningDelta",
+    "ModelRequestStarted",
+    "ModelResponseComplete",
+    "ModelTextDelta",
+    "ModelTimings",
+    "ModelToolCallComplete",
+    "ModelToolCallDelta",
+    "SessionEnded",
+    "SessionStarted",
+    "StateChanged",
+    "ToolCallApproved",
+    "ToolCallAwaitingApproval",
+    "ToolCallCompleted",
+    "ToolCallDenied",
+    "ToolCallRequested",
+    "ToolCallStarted",
+    "ToolOutputChunk",
+    "TraceTruncated",
+    "TurnEnded",
+    "TurnStarted",
+    "UnknownEvent",
+    "UnknownPart",
+    "WarningEvent",
+]
+
+PROTOCOL_VERSION: Final[int] = 1
+"""Version of the event protocol this code writes. See ``docs/PROTOCOL.md``."""
+
+ENVELOPE_FIELDS: Final[frozenset[str]] = frozenset({"session_id", "seq", "ts", "protocol_version"})
+"""Wire keys that belong to the envelope; no event may have a field with these names."""
+
+
+class _Model(BaseModel):
+    """Base for the value types in this module: immutable, unknown fields rejected."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class Event(_Model):
+    """Base class of every event.
+
+    Attributes:
+        type: The event's type tag, e.g. ``"turn.started"``.
+    """
+
+    STREAM_DELTA: ClassVar[bool] = False
+    """Whether this is a stream delta: high-rate, and repeated by a later lifecycle
+    event, so the bus may merge or drop it for a subscriber that has fallen behind."""
+
+    type: str
+
+    def stream_key(self) -> tuple[object, ...] | None:
+        """Return the identity of the stream a delta belongs to; ``None`` otherwise.
+
+        Two deltas with equal keys are pieces of the same text, in ``seq`` order.
+        """
+        return None
+
+    def merged_with(self, later: "Event", *, max_chars: int) -> "Event | None":
+        """Return this event and ``later`` as one event, or ``None`` if they do not merge.
+
+        Only stream deltas merge, and only with the next delta of the same stream
+        (same type, same turn, same request or tool call). The bus uses this to
+        coalesce deltas for a slow subscriber.
+
+        Args:
+            later: The event published after this one.
+            max_chars: Upper bound for the text of the merged event; a merge that
+                would exceed it is refused.
+        """
+        return None
+
+
+# --- session and turn ---------------------------------------------------------------
+
+
+class SessionStarted(Event):
+    """A session began; always the first event of a session.
+
+    Attributes:
+        type: ``"session.started"``.
+        model: Name of the model the session talks to.
+        profile: Name of the model profile in use, if any.
+        workspace: Workspace directory as the agent sees it, if any.
+        parent_session_id: The session this one was resumed or forked from.
+    """
+
+    type: Literal["session.started"] = "session.started"
+    model: str
+    profile: str | None = None
+    workspace: str | None = None
+    parent_session_id: SessionId | None = None
+
+
+class SessionEnded(Event):
+    """A session ended; always the last event of a session.
+
+    Attributes:
+        type: ``"session.ended"``.
+        reason: Why: ``"completed"``, ``"interrupted"``, ``"error"`` or ``"limit"``.
+        detail: Optional human-readable detail.
+    """
+
+    type: Literal["session.ended"] = "session.ended"
+    reason: str
+    detail: str | None = None
+
+
+class TurnStarted(Event):
+    """A turn began: a user message arrived and the agent starts answering it.
+
+    Attributes:
+        type: ``"turn.started"``.
+        turn_id: Id of the turn.
+    """
+
+    type: Literal["turn.started"] = "turn.started"
+    turn_id: TurnId
+
+
+class TurnEnded(Event):
+    """A turn ended.
+
+    Attributes:
+        type: ``"turn.ended"``.
+        turn_id: Id of the turn.
+        reason: Why: ``"completed"`` (the model replied without a tool call),
+            ``"interrupted"``, ``"error"``, ``"step_limit"``, ``"token_limit"``,
+            ``"time_limit"`` or ``"loop_guard"``.
+        steps: Number of model requests made in the turn.
+    """
+
+    type: Literal["turn.ended"] = "turn.ended"
+    turn_id: TurnId
+    reason: str
+    steps: int = Field(ge=0)
+
+
+# --- model stream -------------------------------------------------------------------
+
+
+class ModelRequestStarted(Event):
+    """A request was sent to the model.
+
+    Attributes:
+        type: ``"model.request_started"``.
+        turn_id: Id of the turn.
+        step: Number of this request within the turn, starting at 1.
+        attempt: 1 for the first try, higher for retries of the same step.
+        model: Name of the model called.
+        message_count: Number of messages sent.
+        tool_count: Number of tool definitions sent.
+    """
+
+    type: Literal["model.request_started"] = "model.request_started"
+    turn_id: TurnId
+    step: int = Field(ge=1)
+    attempt: int = Field(default=1, ge=1)
+    model: str
+    message_count: int = Field(ge=0)
+    tool_count: int = Field(ge=0)
+
+
+class ModelTextDelta(Event):
+    """A piece of answer text arrived from the model (stream delta).
+
+    Attributes:
+        type: ``"model.text_delta"``.
+        turn_id: Id of the turn.
+        step: Request number within the turn.
+        text: The new text.
+    """
+
+    STREAM_DELTA: ClassVar[bool] = True
+
+    type: Literal["model.text_delta"] = "model.text_delta"
+    turn_id: TurnId
+    step: int = Field(ge=1)
+    text: str
+
+    def stream_key(self) -> tuple[object, ...] | None:
+        """Return the identity of the stream this delta belongs to."""
+        return (self.type, self.turn_id, self.step)
+
+    def merged_with(self, later: Event, *, max_chars: int) -> Event | None:
+        """Append the text of the next delta of the same request."""
+        if (
+            not isinstance(later, ModelTextDelta)
+            or (later.turn_id, later.step) != (self.turn_id, self.step)
+            or len(self.text) + len(later.text) > max_chars
+        ):
+            return None
+        return self.model_copy(update={"text": self.text + later.text})
+
+
+class ModelReasoningDelta(Event):
+    """A piece of reasoning ("thinking") text arrived from the model (stream delta).
+
+    Attributes:
+        type: ``"model.reasoning_delta"``.
+        turn_id: Id of the turn.
+        step: Request number within the turn.
+        text: The new reasoning text.
+    """
+
+    STREAM_DELTA: ClassVar[bool] = True
+
+    type: Literal["model.reasoning_delta"] = "model.reasoning_delta"
+    turn_id: TurnId
+    step: int = Field(ge=1)
+    text: str
+
+    def stream_key(self) -> tuple[object, ...] | None:
+        """Return the identity of the stream this delta belongs to."""
+        return (self.type, self.turn_id, self.step)
+
+    def merged_with(self, later: Event, *, max_chars: int) -> Event | None:
+        """Append the text of the next reasoning delta of the same request."""
+        if (
+            not isinstance(later, ModelReasoningDelta)
+            or (later.turn_id, later.step) != (self.turn_id, self.step)
+            or len(self.text) + len(later.text) > max_chars
+        ):
+            return None
+        return self.model_copy(update={"text": self.text + later.text})
+
+
+class ModelToolCallDelta(Event):
+    """A piece of a tool call arrived from the model (stream delta).
+
+    Attributes:
+        type: ``"model.tool_call_delta"``.
+        turn_id: Id of the turn.
+        step: Request number within the turn.
+        index: Position of the tool call within the response, starting at 0.
+        tool_call_id: The call's id, once the model server has sent it.
+        name: The tool's name, once the model server has sent it.
+        arguments_delta: The new piece of the raw arguments text.
+    """
+
+    STREAM_DELTA: ClassVar[bool] = True
+
+    type: Literal["model.tool_call_delta"] = "model.tool_call_delta"
+    turn_id: TurnId
+    step: int = Field(ge=1)
+    index: int = Field(ge=0)
+    tool_call_id: ToolCallId | None = None
+    name: str | None = None
+    arguments_delta: str = ""
+
+    def stream_key(self) -> tuple[object, ...] | None:
+        """Return the identity of the stream this delta belongs to."""
+        return (self.type, self.turn_id, self.step, self.index)
+
+    def merged_with(self, later: Event, *, max_chars: int) -> Event | None:
+        """Append the arguments of the next delta of the same tool call."""
+        if (
+            not isinstance(later, ModelToolCallDelta)
+            or (later.turn_id, later.step, later.index) != (self.turn_id, self.step, self.index)
+            or len(self.arguments_delta) + len(later.arguments_delta) > max_chars
+        ):
+            return None
+        return self.model_copy(
+            update={
+                "tool_call_id": later.tool_call_id or self.tool_call_id,
+                "name": later.name or self.name,
+                "arguments_delta": self.arguments_delta + later.arguments_delta,
+            }
+        )
+
+
+class ModelToolCallComplete(Event):
+    """The model finished one tool call and the harness parsed it.
+
+    Attributes:
+        type: ``"model.tool_call_complete"``.
+        turn_id: Id of the turn.
+        step: Request number within the turn.
+        index: Position of the tool call within the response, starting at 0.
+        call: The call: id, name, raw arguments and the parsed arguments (``null``
+            when they could not be parsed).
+        parse_status: ``"ok"`` (parsed as sent), ``"repaired"`` (parsed after the
+            repair layer fixed it) or ``"failed"`` (not parseable; the error is fed
+            back to the model).
+        source: Where the call was found: ``"native"`` (the ``tool_calls`` field),
+            ``"content"`` or ``"reasoning"`` (leaked into text).
+    """
+
+    type: Literal["model.tool_call_complete"] = "model.tool_call_complete"
+    turn_id: TurnId
+    step: int = Field(ge=1)
+    index: int = Field(ge=0)
+    call: ToolCallPart
+    parse_status: Literal["ok", "repaired", "failed"] = "ok"
+    source: str = "native"
+
+
+class ModelTimings(_Model):
+    """How long one model request took. ``None`` means "not measured / not reported".
+
+    Attributes:
+        total_ms: Time from sending the request to the end of the response.
+        first_token_ms: Time from sending the request to the first streamed token.
+        server_prompt_ms: Prompt-processing time reported by the model server.
+        server_generation_ms: Generation time reported by the model server.
+    """
+
+    total_ms: int = Field(ge=0)
+    first_token_ms: int | None = Field(default=None, ge=0)
+    server_prompt_ms: int | None = Field(default=None, ge=0)
+    server_generation_ms: int | None = Field(default=None, ge=0)
+
+
+class UnknownPart(_Model):
+    """A content part of a kind this version does not know.
+
+    The decoder returns it instead of failing, so that a reader keeps working when a
+    newer writer adds content-part kinds (images, for example). On the wire it is
+    the original flat object: ``type`` next to the other fields.
+
+    Attributes:
+        type: The part's type tag as received.
+        fields: Every other field of the part, as JSON data.
+    """
+
+    type: str
+    fields: dict[str, Any] = Field(default_factory=dict)
+
+    @model_serializer(mode="plain")
+    def _flat(self) -> dict[str, Any]:
+        return {**self.fields, "type": self.type}
+
+
+def _part_tag(value: object) -> str:
+    tag = value.get("type") if isinstance(value, dict) else getattr(value, "type", None)
+    return tag if tag in ("text", "reasoning", "tool_call") else "unknown"
+
+
+ContentPart: TypeAlias = Annotated[
+    Annotated[TextPart, Tag("text")]
+    | Annotated[ReasoningPart, Tag("reasoning")]
+    | Annotated[ToolCallPart, Tag("tool_call")]
+    | Annotated[UnknownPart, Tag("unknown")],
+    Discriminator(_part_tag),
+]
+"""One part of a model response: text, reasoning, a tool call, or an unknown kind."""
+
+
+class ModelResponseComplete(Event):
+    """A model request ended. Emitted for every ``model.request_started``.
+
+    A request that failed or was cancelled still gets this event, with
+    ``finish_reason`` ``"error"`` or ``"cancelled"`` and whatever arrived so far.
+
+    Attributes:
+        type: ``"model.response_complete"``.
+        turn_id: Id of the turn.
+        step: Request number within the turn.
+        finish_reason: ``"stop"``, ``"tool_calls"``, ``"length"``,
+            ``"content_filter"``, ``"error"`` or ``"cancelled"``.
+        content: The complete response: its text, reasoning and tool-call parts in
+            the order the model produced them.
+        usage: Token counts, including tokens served from the prompt cache.
+        timings: Durations of the request.
+    """
+
+    type: Literal["model.response_complete"] = "model.response_complete"
+    turn_id: TurnId
+    step: int = Field(ge=1)
+    finish_reason: str
+    content: tuple[ContentPart, ...] = ()
+    usage: Usage
+    timings: ModelTimings
+
+    @property
+    def message(self) -> AssistantMessage:
+        """The response as an ``AssistantMessage`` (parts of unknown kinds left out)."""
+        return AssistantMessage(
+            content=tuple(part for part in self.content if not isinstance(part, UnknownPart))
+        )
+
+
+# --- tool call lifecycle ------------------------------------------------------------
+
+
+class ToolCallRequested(Event):
+    """The engine accepted a tool call from the model and is about to check policy.
+
+    Attributes:
+        type: ``"tool.requested"``.
+        turn_id: Id of the turn.
+        tool_call_id: Id of the call.
+        name: Name of the tool.
+        arguments: The parsed arguments, or ``null`` if they could not be parsed.
+    """
+
+    type: Literal["tool.requested"] = "tool.requested"
+    turn_id: TurnId
+    tool_call_id: ToolCallId
+    name: str
+    arguments: dict[str, Any] | None = None
+
+
+class ToolCallAwaitingApproval(Event):
+    """A tool call is paused until a person decides.
+
+    Attributes:
+        type: ``"tool.awaiting_approval"``.
+        turn_id: Id of the turn.
+        tool_call_id: Id of the call.
+        approval_id: Id of the matching ``approval.requested`` event.
+    """
+
+    type: Literal["tool.awaiting_approval"] = "tool.awaiting_approval"
+    turn_id: TurnId
+    tool_call_id: ToolCallId
+    approval_id: str
+
+
+class ToolCallApproved(Event):
+    """A tool call may run.
+
+    Attributes:
+        type: ``"tool.approved"``.
+        turn_id: Id of the turn.
+        tool_call_id: Id of the call.
+        by: Who allowed it: ``"policy"``, ``"user"`` or ``"guardrails_off"``.
+        rule: Identifier of the policy rule that allowed it, if any.
+    """
+
+    type: Literal["tool.approved"] = "tool.approved"
+    turn_id: TurnId
+    tool_call_id: ToolCallId
+    by: str
+    rule: str | None = None
+
+
+class ToolCallDenied(Event):
+    """A tool call was refused; the model receives the reason as an error result.
+
+    Attributes:
+        type: ``"tool.denied"``.
+        turn_id: Id of the turn.
+        tool_call_id: Id of the call.
+        by: Who refused it: ``"policy"`` or ``"user"``.
+        rule: Identifier of the policy rule that refused it, if any.
+        reason: Human-readable reason.
+    """
+
+    type: Literal["tool.denied"] = "tool.denied"
+    turn_id: TurnId
+    tool_call_id: ToolCallId
+    by: str
+    rule: str | None = None
+    reason: str
+
+
+class ToolCallStarted(Event):
+    """A tool started running.
+
+    Attributes:
+        type: ``"tool.started"``.
+        turn_id: Id of the turn.
+        tool_call_id: Id of the call.
+        name: Name of the tool.
+    """
+
+    type: Literal["tool.started"] = "tool.started"
+    turn_id: TurnId
+    tool_call_id: ToolCallId
+    name: str
+
+
+class ToolOutputChunk(Event):
+    """A piece of live output from a running tool (stream delta).
+
+    This is the raw output as it is produced, for display. What the model sees is the
+    capped ``content`` of ``tool.completed``.
+
+    Attributes:
+        type: ``"tool.output_chunk"``.
+        turn_id: Id of the turn.
+        tool_call_id: Id of the call.
+        stream: ``"stdout"`` or ``"stderr"``.
+        text: The new output.
+    """
+
+    STREAM_DELTA: ClassVar[bool] = True
+
+    type: Literal["tool.output_chunk"] = "tool.output_chunk"
+    turn_id: TurnId
+    tool_call_id: ToolCallId
+    stream: Literal["stdout", "stderr"] = "stdout"
+    text: str
+
+    def stream_key(self) -> tuple[object, ...] | None:
+        """Return the identity of the stream this delta belongs to."""
+        return (self.type, self.turn_id, self.tool_call_id, self.stream)
+
+    def merged_with(self, later: Event, *, max_chars: int) -> Event | None:
+        """Append the text of the next chunk of the same call and stream."""
+        if (
+            not isinstance(later, ToolOutputChunk)
+            or (later.tool_call_id, later.stream) != (self.tool_call_id, self.stream)
+            or len(self.text) + len(later.text) > max_chars
+        ):
+            return None
+        return self.model_copy(update={"text": self.text + later.text})
+
+
+class ToolCallCompleted(Event):
+    """A tool call finished and its result is about to be appended to history.
+
+    Attributes:
+        type: ``"tool.completed"``.
+        turn_id: Id of the turn.
+        tool_call_id: Id of the call.
+        name: Name of the tool.
+        is_error: Whether the call failed (the model sees the error text).
+        content: The result as shown to the model, after the output cap.
+        capped: Whether ``content`` was shortened by the output pipeline.
+        raw_output_path: Where the full, uncapped output was saved, if it was.
+        exit_code: Exit status, for tools that run a process.
+        duration_ms: How long the tool ran.
+    """
+
+    type: Literal["tool.completed"] = "tool.completed"
+    turn_id: TurnId
+    tool_call_id: ToolCallId
+    name: str
+    is_error: bool
+    content: str
+    capped: bool = False
+    raw_output_path: str | None = None
+    exit_code: int | None = None
+    duration_ms: int = Field(ge=0)
+
+
+# --- state --------------------------------------------------------------------------
+
+
+class StateChanged(Event):
+    """A state machine moved to a new state.
+
+    Attributes:
+        type: ``"state.changed"``.
+        machine: Name of the state machine, e.g. ``"agent_loop"``.
+        old: The state it left.
+        new: The state it entered.
+        reason: Optional human-readable cause.
+    """
+
+    type: Literal["state.changed"] = "state.changed"
+    machine: str
+    old: str
+    new: str
+    reason: str | None = None
+
+
+# --- context ------------------------------------------------------------------------
+
+
+class ContextBudgetUpdated(Event):
+    """The context budget was recomputed (normally once per model request).
+
+    Attributes:
+        type: ``"context.budget_updated"``.
+        window_tokens: Size of the model's context window.
+        prefix_tokens: Tokens used by the frozen prompt prefix.
+        history_tokens: Tokens used by the conversation history.
+        history_budget_tokens: Tokens the history may use.
+    """
+
+    type: Literal["context.budget_updated"] = "context.budget_updated"
+    window_tokens: int = Field(ge=0)
+    prefix_tokens: int = Field(ge=0)
+    history_tokens: int = Field(ge=0)
+    history_budget_tokens: int = Field(ge=0)
+
+
+class ContextMaskApplied(Event):
+    """Old tool results were replaced by one-line stubs (tier 1).
+
+    Attributes:
+        type: ``"context.mask_applied"``.
+        masked_results: Number of tool results masked.
+        tokens_before: History tokens before masking.
+        tokens_after: History tokens after masking.
+    """
+
+    type: Literal["context.mask_applied"] = "context.mask_applied"
+    masked_results: int = Field(ge=0)
+    tokens_before: int = Field(ge=0)
+    tokens_after: int = Field(ge=0)
+
+
+class CompactionStarted(Event):
+    """Compaction of the history began (tier 2).
+
+    Attributes:
+        type: ``"context.compaction_started"``.
+        trigger: ``"threshold"``, ``"context_exceeded"`` or ``"manual"``.
+        tokens_before: History tokens before compaction.
+    """
+
+    type: Literal["context.compaction_started"] = "context.compaction_started"
+    trigger: str
+    tokens_before: int = Field(ge=0)
+
+
+class CompactionCompleted(Event):
+    """Compaction finished and the history was rebuilt.
+
+    Attributes:
+        type: ``"context.compaction_completed"``.
+        tokens_before: History tokens before compaction.
+        tokens_after: History tokens after compaction.
+        summary_tokens: Size of the handoff summary.
+        duration_ms: How long compaction took.
+    """
+
+    type: Literal["context.compaction_completed"] = "context.compaction_completed"
+    tokens_before: int = Field(ge=0)
+    tokens_after: int = Field(ge=0)
+    summary_tokens: int = Field(ge=0)
+    duration_ms: int = Field(ge=0)
+
+
+class CompactionFailed(Event):
+    """Compaction failed; the history is unchanged.
+
+    Attributes:
+        type: ``"context.compaction_failed"``.
+        reason: Human-readable reason.
+        consecutive_failures: Failed compactions in a row, this one included.
+    """
+
+    type: Literal["context.compaction_failed"] = "context.compaction_failed"
+    reason: str
+    consecutive_failures: int = Field(ge=1)
+
+
+# --- approvals, memory, goals -------------------------------------------------------
+
+
+class ApprovalRequested(Event):
+    """The harness needs a person to decide something.
+
+    Attributes:
+        type: ``"approval.requested"``.
+        approval_id: Id of the request; ``approval.resolved`` carries the same value.
+        kind: What is asked: ``"tool_call"``, ``"memory_write"``,
+            ``"plugin_install"`` and so on.
+        summary: One line describing the action.
+        payload: The exact action to be approved, as JSON data.
+        tool_call_id: The tool call this is about, if any.
+    """
+
+    type: Literal["approval.requested"] = "approval.requested"
+    approval_id: str
+    kind: str
+    summary: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+    tool_call_id: ToolCallId | None = None
+
+
+class ApprovalResolved(Event):
+    """An approval request was answered.
+
+    Attributes:
+        type: ``"approval.resolved"``.
+        approval_id: Id of the request.
+        decision: ``"approved"`` or ``"denied"``.
+        by: Who decided: ``"user"``, ``"policy"`` or ``"timeout"``.
+        reason: Optional human-readable reason.
+    """
+
+    type: Literal["approval.resolved"] = "approval.resolved"
+    approval_id: str
+    decision: Literal["approved", "denied"]
+    by: str
+    reason: str | None = None
+
+
+class MemoryWritten(Event):
+    """The harness wrote a memory file under ``.agent/``.
+
+    Attributes:
+        type: ``"memory.written"``.
+        path: Path of the file, relative to the workspace.
+        kind: ``"note"``, ``"index"``, ``"progress"``, ``"task"`` or ``"log"``.
+        bytes_written: Size of the content written.
+        quarantined: Whether the write went to the approval inbox because the
+            session is tainted.
+    """
+
+    type: Literal["memory.written"] = "memory.written"
+    path: str
+    kind: str
+    bytes_written: int = Field(ge=0)
+    quarantined: bool = False
+
+
+class GoalStarted(Event):
+    """Work on a long-horizon goal began in this session. Placeholder until M7.
+
+    Attributes:
+        type: ``"goal.started"``.
+        goal_id: Id of the goal.
+        objective: The goal's objective.
+    """
+
+    type: Literal["goal.started"] = "goal.started"
+    goal_id: GoalId
+    objective: str
+
+
+class GoalProgress(Event):
+    """A goal reported progress or changed status. Placeholder until M7.
+
+    Attributes:
+        type: ``"goal.progress"``.
+        goal_id: Id of the goal.
+        status: Status of the goal, e.g. ``"working"``, ``"sleeping"``, ``"verifying"``.
+        detail: Optional human-readable detail.
+    """
+
+    type: Literal["goal.progress"] = "goal.progress"
+    goal_id: GoalId
+    status: str
+    detail: str | None = None
+
+
+class GoalEnded(Event):
+    """Work on a goal ended in this session. Placeholder until M7.
+
+    Attributes:
+        type: ``"goal.ended"``.
+        goal_id: Id of the goal.
+        outcome: ``"completed"``, ``"blocked"``, ``"failed"`` or ``"cancelled"``.
+        detail: Optional human-readable detail.
+    """
+
+    type: Literal["goal.ended"] = "goal.ended"
+    goal_id: GoalId
+    outcome: str
+    detail: str | None = None
+
+
+# --- diagnostics --------------------------------------------------------------------
+
+
+class LoopGuardTriggered(Event):
+    """The loop guard saw the agent repeating itself.
+
+    Attributes:
+        type: ``"loop_guard.triggered"``.
+        turn_id: Id of the turn.
+        kind: What repeated: ``"identical_call"``, ``"identical_error"`` or
+            ``"repeated_text"``.
+        count: How many repetitions were seen.
+        action: What the guard did: ``"nudge"`` (told the model to try something
+            else) or ``"stop"`` (ended the turn).
+    """
+
+    type: Literal["loop_guard.triggered"] = "loop_guard.triggered"
+    turn_id: TurnId
+    kind: str
+    count: int = Field(ge=1)
+    action: str
+
+
+class WarningEvent(Event):
+    """Something unexpected happened that the harness handled.
+
+    Attributes:
+        type: ``"warning"``.
+        code: Stable machine-readable code, e.g. ``"provider.retry"``.
+        message: Human-readable message.
+        details: Extra JSON data.
+    """
+
+    type: Literal["warning"] = "warning"
+    code: str
+    message: str
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class ErrorEvent(Event):
+    """An operation failed.
+
+    Attributes:
+        type: ``"error"``.
+        code: Stable machine-readable code, e.g. ``"provider.unavailable"``.
+        message: Human-readable message.
+        error_type: Name of the exception class, if an exception caused it.
+        fatal: Whether the session cannot continue.
+        details: Extra JSON data.
+    """
+
+    type: Literal["error"] = "error"
+    code: str
+    message: str
+    error_type: str | None = None
+    fatal: bool = False
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class TraceTruncated(Event):
+    """A trace file reached its size cap; no further events were written to it.
+
+    Written by the tracer as the last line of a trace file. It is never published on
+    the bus. Its ``seq`` and ``ts`` are those of the first event left out.
+
+    Attributes:
+        type: ``"trace.truncated"``.
+        limit_bytes: The size cap that was reached.
+    """
+
+    type: Literal["trace.truncated"] = "trace.truncated"
+    limit_bytes: int = Field(ge=0)
+
+
+class UnknownEvent(Event):
+    """An event of a type this version does not know.
+
+    The decoder returns it instead of failing, so that a reader keeps working when a
+    newer writer adds event types. Encoding it writes the original fields back.
+
+    Attributes:
+        type: The type tag as received.
+        fields: Every other non-envelope field of the line, as JSON data.
+    """
+
+    type: str
+    fields: dict[str, Any] = Field(default_factory=dict)
+
+
+KnownEvent: TypeAlias = Annotated[
+    SessionStarted
+    | SessionEnded
+    | TurnStarted
+    | TurnEnded
+    | ModelRequestStarted
+    | ModelTextDelta
+    | ModelReasoningDelta
+    | ModelToolCallDelta
+    | ModelToolCallComplete
+    | ModelResponseComplete
+    | ToolCallRequested
+    | ToolCallAwaitingApproval
+    | ToolCallApproved
+    | ToolCallDenied
+    | ToolCallStarted
+    | ToolOutputChunk
+    | ToolCallCompleted
+    | StateChanged
+    | ContextBudgetUpdated
+    | ContextMaskApplied
+    | CompactionStarted
+    | CompactionCompleted
+    | CompactionFailed
+    | ApprovalRequested
+    | ApprovalResolved
+    | MemoryWritten
+    | GoalStarted
+    | GoalProgress
+    | GoalEnded
+    | LoopGuardTriggered
+    | WarningEvent
+    | ErrorEvent
+    | TraceTruncated,
+    Field(discriminator="type"),
+]
+"""Every event type of this protocol version; the ``type`` field tells them apart."""
+
+
+def _registry() -> Mapping[str, type[Event]]:
+    classes: tuple[type[Event], ...] = get_args(get_args(KnownEvent)[0])
+    return MappingProxyType(
+        {get_args(cls.model_fields["type"].annotation)[0]: cls for cls in classes}
+    )
+
+
+EVENT_TYPES: Final[Mapping[str, type[Event]]] = _registry()
+"""Type tag to event class, for every member of :data:`KnownEvent` (read-only)."""
+
+
+class Envelope(_Model):
+    """One event as it travelled on a session's bus.
+
+    Attributes:
+        session_id: The session the event belongs to.
+        seq: Sequence number, starting at 1 and increasing by one per event of the
+            session. A subscriber that sees a gap knows it missed events.
+        ts: When the event was published (UTC).
+        protocol_version: Version of the protocol the event was written with.
+        event: The event itself.
+    """
+
+    session_id: SessionId
+    seq: int = Field(ge=1)
+    ts: AwareDatetime
+    protocol_version: int = Field(default=PROTOCOL_VERSION, ge=1)
+    event: SerializeAsAny[Event]
+
+    @field_validator("ts")
+    @classmethod
+    def _to_utc(cls, value: datetime) -> datetime:
+        return value.astimezone(UTC)
+
+    @property
+    def type(self) -> str:
+        """The type tag of the event."""
+        return self.event.type

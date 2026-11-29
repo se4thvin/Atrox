@@ -90,6 +90,11 @@ mypy_path = "src"
 plugins = ["pydantic.mypy"]
 files = ["src", "tests"]
 
+# Constructor arguments of pydantic models are checked against the field types
+# (a plain str is not accepted where a SessionId is declared).
+[tool.pydantic-mypy]
+init_typed = true
+
 # --- pytest / coverage ------------------------------------------------------------
 
 [tool.pytest.ini_options]
