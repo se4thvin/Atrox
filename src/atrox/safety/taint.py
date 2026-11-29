@@ -104,6 +104,9 @@ DEFAULT_TRUSTED_TOOLS: Final[frozenset[str]] = frozenset(
         # The explore helper's report: the calls the helper ran are observed one by
         # one through `atrox.engine.explore.TaintRelay`, so its own result is not.
         "explore",
+        # The goal tools answer with a fixed harness text (atrox.goals.tools).
+        "goal_complete",
+        "goal_blocked",
     }
 )
 """Built-in tools whose output is the workspace or the harness's own state.

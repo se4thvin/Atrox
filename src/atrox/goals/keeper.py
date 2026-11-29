@@ -1,0 +1,237 @@
+"""One goal's machine, record and event stream, moved together.
+
+Every transition of a goal goes through :meth:`GoalKeeper.move`, whoever makes it
+(the supervisor, or ``atrox goal pause`` while no supervisor runs). In this order:
+
+1. the state machine checks the move (``IllegalTransition`` otherwise) and its
+   observer publishes ``state.changed`` (machine ``goal``);
+2. the record is updated (bookkeeping of the deadline across pauses) and the
+   **state file is written atomically**, with no ``await`` between the machine
+   change and the write, so cancellation cannot separate them;
+3. the workspace ``goal.md`` gets the new status line (a mirror; a failure to write
+   it is a warning, never a reason to lose the transition);
+4. ``goal.progress`` (and ``goal.ended`` for a final state) is published;
+5. a ``goal.transition`` record is appended to the audit log.
+
+A crash between 2 and 5 leaves the state file right and the audit trail one record
+short; a crash before 2 leaves the old state, and the supervisor redoes the step.
+
+Events are published on the keeper's :class:`~atrox.events.EventBus` (the goal's
+stream; its envelopes carry the goal id as ``session_id``) and appended to
+``events.jsonl`` under the goal's host directory, so ``atrox goal watch`` in another
+process sees them. ``seq`` continues across restarts.
+"""
+
+import asyncio
+import contextlib
+import json
+from collections.abc import Mapping
+from datetime import datetime, timedelta
+from enum import Enum
+from typing import Any, Final
+
+from atrox.core import AtroxError, Clock, GoalId, SessionId
+from atrox.events import (
+    Event,
+    EventBus,
+    GoalEnded,
+    GoalProgress,
+    StateChanged,
+    WarningEvent,
+    encode,
+    format_ts,
+)
+from atrox.goals.errors import GoalFileError
+from atrox.goals.ports import GoalAudit
+from atrox.goals.record import GoalRecord
+from atrox.goals.spec import GoalSpec
+from atrox.goals.states import GOAL_MACHINE_NAME, GoalState, new_goal_machine
+from atrox.goals.store import GoalStore
+
+__all__ = ["GoalKeeper", "parse_ts"]
+
+_HELD: Final[frozenset[GoalState]] = frozenset({GoalState.PAUSED, GoalState.BLOCKED})
+_TAIL_BYTES: Final[int] = 64 * 1024
+
+
+def parse_ts(text: str) -> datetime:
+    """Read a timestamp written by ``format_ts`` (or any ISO 8601 one with an offset)."""
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+class GoalKeeper:
+    """Holds one goal's machine, record and pristine definition, and moves them together.
+
+    Attributes:
+        goal_id: The goal.
+        store: Its files.
+        record: The supervisor's state (mutable; persisted by :meth:`move` and
+            :meth:`save`).
+        spec: The pristine definition.
+        bus: The goal's event stream.
+    """
+
+    def __init__(
+        self,
+        store: GoalStore,
+        record: GoalRecord,
+        spec: GoalSpec,
+        *,
+        clock: Clock,
+        audit: GoalAudit | None = None,
+    ) -> None:
+        """Take over ``record`` (its state becomes the machine's initial state)."""
+        self.goal_id: Final[GoalId] = record.goal_id
+        self.store: Final[GoalStore] = store
+        self.record: Final[GoalRecord] = record
+        self.spec = spec
+        self._clock: Final[Clock] = clock
+        self._audit: Final[GoalAudit | None] = audit
+        self.machine = new_goal_machine(record.state)
+        first = max(record.event_seq, _last_seq(store, record.goal_id) + 1)
+        self.bus: Final[EventBus] = EventBus(SessionId(record.goal_id), clock, first_seq=first)
+        self.machine.subscribe(self._state_changed)
+
+    @property
+    def state(self) -> GoalState:
+        """The goal's current state."""
+        return self.machine.state
+
+    def now(self) -> datetime:
+        """The current time."""
+        return self._clock.now()
+
+    # --- transitions ------------------------------------------------------------------
+
+    async def move(
+        self,
+        to: GoalState,
+        reason: str,
+        *,
+        by_user: bool = False,
+        session_id: str | None = None,
+    ) -> None:
+        """Make the transition to ``to`` durable, mirror it, publish and audit it.
+
+        Raises:
+            IllegalTransition: If the goal's table does not allow it (nothing changed).
+        """
+        old = self.machine.state
+        self.machine.transition(to, reason=reason)
+        now = self._clock.now()
+        record = self.record
+        record.state = to
+        record.reason = reason
+        if old is GoalState.DRAFT and to is GoalState.ACTIVE:
+            record.activated_at = format_ts(now)
+            record.deadline = format_ts(now + timedelta(seconds=self.spec.budgets.wall_clock_s))
+        if to in _HELD:
+            record.held_since = format_ts(now)
+        elif old in _HELD and record.held_since is not None:
+            # Time spent waiting for a person does not count against the budget.
+            held = now - parse_ts(record.held_since)
+            if record.deadline is not None and held.total_seconds() > 0:
+                record.deadline = format_ts(parse_ts(record.deadline) + held)
+            record.held_since = None
+        if old is GoalState.BLOCKED:
+            record.blocked_reason = None
+        self.save()
+        try:
+            self.store.write_status(self.spec, to.value)
+        except (GoalFileError, OSError) as exc:
+            self.warn("goal.mirror_failed", f"could not update goal.md in the workspace: {exc}")
+        self.publish(
+            GoalProgress(
+                goal_id=self.goal_id,
+                status=to.value,
+                detail=reason,
+                previous=old.value,
+                work_session_id=session_id,
+                sessions=record.sessions,
+                tokens=record.tokens,
+            )
+        )
+        if self.machine.is_terminal:
+            self.publish(GoalEnded(goal_id=self.goal_id, outcome=to.value, detail=reason))
+        await self.audit(
+            "goal.transition",
+            {"from": old.value, "to": to.value, "reason": reason},
+            by_user=by_user,
+            session_id=session_id,
+        )
+
+    def save(self) -> None:
+        """Write the record (atomically), with the stream's next ``seq``."""
+        self.record.updated_at = format_ts(self._clock.now())
+        self.record.event_seq = self.bus.next_seq
+        self.store.save_record(self.record)
+
+    # --- events and audit -------------------------------------------------------------
+
+    def publish(self, event: Event) -> None:
+        """Publish ``event`` on the goal's stream and append it to ``events.jsonl``."""
+        envelope = self.bus.publish(event)
+        # The stream is a view; the state file is the record.
+        with contextlib.suppress(OSError):
+            self.store.append_event(self.goal_id, encode(envelope))
+
+    def warn(self, code: str, message: str, **details: Any) -> None:
+        """Publish a ``warning`` on the goal's stream."""
+        self.publish(WarningEvent(code=code, message=message, details=dict(details)))
+
+    async def audit(
+        self,
+        action: str,
+        details: Mapping[str, Any],
+        *,
+        by_user: bool = False,
+        session_id: str | None = None,
+    ) -> None:
+        """Append an audit record (in a thread); a failure becomes a warning."""
+        if self._audit is None:
+            return
+        audit = self._audit
+        try:
+            await asyncio.to_thread(
+                audit.record,
+                action,
+                self.goal_id,
+                dict(details),
+                by_user=by_user,
+                session_id=session_id,
+            )
+        except AtroxError as exc:
+            self.warn("goal.audit_failed", f"could not write the audit record {action}: {exc}")
+
+    def close(self) -> None:
+        """Close the event stream (subscribers finish)."""
+        with contextlib.suppress(AtroxError):
+            self.bus.close()
+
+    def _state_changed(self, old: Enum, new: Enum, reason: str | None) -> None:
+        self.publish(
+            StateChanged(
+                machine=GOAL_MACHINE_NAME, old=str(old.value), new=str(new.value), reason=reason
+            )
+        )
+
+
+def _last_seq(store: GoalStore, goal_id: GoalId) -> int:
+    """The ``seq`` of the last complete line of the goal's event stream (0 if none)."""
+    path = store.events_path(goal_id)
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, 2)
+            size = handle.tell()
+            handle.seek(max(0, size - _TAIL_BYTES))
+            tail = handle.read()
+    except OSError:
+        return 0
+    for line in reversed(tail.split(b"\n")):
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(data, dict) and isinstance(data.get("seq"), int):
+            return int(data["seq"])
+    return 0

@@ -33,8 +33,9 @@ covers what runs *implicitly*; a ``Makefile`` or
 **Memory files.** The harness's memory under ``.agent/`` (``atrox.memory``) is
 written only by the memory tools and the harness itself, because what is written
 there reaches later sessions' prompts. :func:`memory_file` recognises the protected
-parts: ``.agent/notes/``, ``.agent/inbox/``, ``.agent/log/``, ``.agent/MEMORY.md``
-and ``.agent/progress.md`` (``.agent/tasks/`` and ``.agent/logs/`` are not).
+parts: ``.agent/notes/``, ``.agent/inbox/``, ``.agent/log/``, ``.agent/MEMORY.md``,
+``.agent/progress.md`` and the goal files in ``.agent/goals/`` (``.agent/tasks/``
+and ``.agent/logs/`` are not).
 :func:`memory_inbox` recognises the inbox, which holds notes of tainted sessions
 nobody has approved yet. Both compare names like :func:`host_executed` does and
 match at any depth.
@@ -162,6 +163,8 @@ _MEMORY_PROTECTED: Final[tuple[tuple[str, str], ...]] = (
     ("memory.md", "MEMORY.md"),
     ("notes", "notes"),
     ("progress.md", "progress.md"),
+    # Last: a glob such as `*` that fits several names is reported as the inbox.
+    ("goals", "goals"),
 )
 """What :func:`host_executed` reports for a component such as ``VSCODE~1``: on a
 host file system with 8.3 names it may open ``.vscode``, and which name it stands

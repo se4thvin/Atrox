@@ -1,0 +1,378 @@
+"""Where a goal's files live: the workspace copy, and the pristine copy on the host.
+
+Two places, on purpose::
+
+    <workspace>/.agent/goals/<id>/goal.md      what the user (and the agent) reads;
+    <workspace>/.agent/goals/<id>/verify.sh    the status line is a mirror
+
+    <root>/<id>/goal.md                        the approved definition (pristine)
+    <root>/<id>/verify.sh                      the approved verifier (pristine)
+    <root>/<id>/state.json                     the supervisor's state (atomic)
+    <root>/<id>/events.jsonl                   the goal's event stream (watch)
+    <root>/<id>/control.json                   a pause/cancel request from another process
+    <root>/<id>/run.lock                       held while a supervisor runs the goal
+    <root>/<id>/verify/<n>.log                 the full output of each verifier run
+
+``<root>`` is ``<home>/goals/<workspace key>`` (``atrox.app`` computes it): under
+the ATROX home, never mounted into the sandbox. The workspace copy is the one the
+user authors and the agent can read; ``.agent/goals`` is protected like the memory
+files (read-only in the container, writes by tools denied, foreign changes undone by
+the integrity manifest), and on top of that **the supervisor never runs or trusts
+the workspace copy**: it builds prompts from the pristine definition and runs the
+pristine ``verify.sh``. A workspace copy that differs from it is reported
+(:meth:`GoalStore.workspace_digest`) and only becomes the definition when the user
+approves it again (``atrox goal approve``).
+
+Every write into the workspace goes through :class:`~atrox.memory.AgentDir`, which
+refuses paths that run through a link, and is reported to the integrity witness so
+the manifest knows the exact bytes (``atrox.safety.integrity``).
+"""
+
+import contextlib
+import json
+import os
+import shutil
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Final
+
+from atrox.core import FileLock, FileLockedError, GoalId, atomic_write_bytes, canonical_json
+from atrox.core.fsutil import FileWitness, truncate_torn_line
+from atrox.goals.errors import GoalFileError, GoalNotFoundError
+from atrox.goals.record import GoalRecord
+from atrox.goals.spec import (
+    GOAL_FILE,
+    GOAL_ID_PATTERN,
+    VERIFY_FILE,
+    GoalSpec,
+    definition_digest,
+    parse_goal,
+    render_goal,
+)
+from atrox.memory import AgentDir, MemoryStoreError
+
+__all__ = ["GOALS_DIR", "MAX_SCRIPT_BYTES", "GoalStore", "WitnessFactory"]
+
+GOALS_DIR: Final[str] = "goals"
+"""The directory of goals under ``.agent/``."""
+
+MAX_SCRIPT_BYTES: Final[int] = 256 * 1024
+_STATE: Final[str] = "state.json"
+_EVENTS: Final[str] = "events.jsonl"
+_CONTROL: Final[str] = "control.json"
+_LOCK: Final[str] = "run.lock"
+_VERIFY_LOGS: Final[str] = "verify"
+_CONTROL_REQUESTS: Final[frozenset[str]] = frozenset({"pause", "cancel"})
+
+WitnessFactory = Callable[[], FileWitness | None]
+"""Returns the integrity witness to tell about a workspace write (opened fresh)."""
+
+
+def _no_witness() -> FileWitness | None:
+    return None
+
+
+class GoalStore:
+    """Reads and writes the files of the goals of one workspace.
+
+    Attributes:
+        root: The host directory of this workspace's goals.
+        workspace: The workspace on the host.
+    """
+
+    def __init__(
+        self, root: Path, workspace: Path, *, witness: WitnessFactory = _no_witness
+    ) -> None:
+        """Create the store; nothing is touched on disk.
+
+        Args:
+            root: ``<home>/goals/<workspace key>``.
+            workspace: The workspace on the host.
+            witness: Gives the integrity witness for each workspace write.
+        """
+        self.root: Final[Path] = root
+        self.workspace: Final[Path] = workspace
+        self._witness: Final[WitnessFactory] = witness
+        self._agent: Final[AgentDir] = AgentDir(workspace)
+
+    # --- paths ------------------------------------------------------------------------
+
+    def home(self, goal_id: GoalId) -> Path:
+        """The host directory of ``goal_id``."""
+        return self.root / goal_id
+
+    def events_path(self, goal_id: GoalId) -> Path:
+        """The goal's event stream."""
+        return self.home(goal_id) / _EVENTS
+
+    def workspace_file(self, goal_id: GoalId, name: str) -> Path:
+        """The host path of ``.agent/goals/<id>/<name>``.
+
+        Raises:
+            GoalFileError: If the path runs through a link.
+        """
+        try:
+            return self._agent.path(f"{GOALS_DIR}/{goal_id}/{name}")
+        except MemoryStoreError as exc:
+            raise GoalFileError(str(exc)) from exc
+
+    def run_lock(self, goal_id: GoalId) -> FileLock:
+        """The lock a running supervisor holds (not acquired)."""
+        return FileLock(self.home(goal_id) / _LOCK)
+
+    def running(self, goal_id: GoalId) -> bool:
+        """Whether a supervisor holds the goal's run lock right now."""
+        lock = self.run_lock(goal_id)
+        try:
+            lock.acquire()
+        except (FileLockedError, OSError):
+            return True
+        lock.release()
+        return False
+
+    # --- listing ----------------------------------------------------------------------
+
+    def ids(self) -> tuple[GoalId, ...]:
+        """Every goal with a state file, oldest first (ids sort by creation time)."""
+        if not self.root.is_dir():
+            return ()
+        return tuple(
+            GoalId(entry.name)
+            for entry in sorted(self.root.iterdir())
+            if GOAL_ID_PATTERN.fullmatch(entry.name) and (entry / _STATE).is_file()
+        )
+
+    def unapproved(self) -> tuple[GoalId, ...]:
+        """Goal directories in the workspace that have no state file yet (written by hand)."""
+        try:
+            base = self._agent.path(GOALS_DIR)
+        except MemoryStoreError:
+            return ()
+        if not base.is_dir():
+            return ()
+        known = set(self.ids())
+        return tuple(
+            GoalId(entry.name)
+            for entry in sorted(base.iterdir())
+            if GOAL_ID_PATTERN.fullmatch(entry.name) and entry.name not in known
+        )
+
+    def find(self, text: str) -> GoalId:
+        """Return the goal whose id is ``text`` or starts with it (``goal_01JD``, ``01JD``).
+
+        Raises:
+            GoalNotFoundError: If none or several match.
+        """
+        wanted = text.strip()
+        if not wanted.startswith("goal_"):
+            wanted = f"goal_{wanted}"
+        candidates = (*self.ids(), *self.unapproved())
+        exact = [goal for goal in candidates if goal == wanted]
+        if exact:
+            return exact[0]
+        matches = sorted({goal for goal in candidates if goal.startswith(wanted)})
+        if len(matches) == 1:
+            return matches[0]
+        if not matches:
+            raise GoalNotFoundError(f"no goal {text!r} in this workspace (`atrox goal list`)")
+        raise GoalNotFoundError(f"{text!r} matches several goals: {', '.join(matches)}")
+
+    # --- the state file ---------------------------------------------------------------
+
+    def load_record(self, goal_id: GoalId) -> GoalRecord:
+        """Read the state file.
+
+        Raises:
+            GoalNotFoundError: If the goal has none.
+            GoalFileError: If it is damaged.
+        """
+        path = self.home(goal_id) / _STATE
+        try:
+            data = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            raise GoalNotFoundError(f"no goal {goal_id} in this workspace") from None
+        except (OSError, ValueError) as exc:
+            raise GoalFileError(f"the state file {path} cannot be read: {exc}") from exc
+        record = GoalRecord.from_json(data)
+        if record.goal_id != goal_id:
+            raise GoalFileError(f"the state file {path} belongs to {record.goal_id}")
+        return record
+
+    def save_record(self, record: GoalRecord) -> None:
+        """Write the state file atomically (``revision`` is bumped)."""
+        record.revision += 1
+        data = canonical_json(record.to_json()).encode("utf-8") + b"\n"
+        atomic_write_bytes(self.home(record.goal_id) / _STATE, data)
+
+    # --- definitions ------------------------------------------------------------------
+
+    def pristine(self, goal_id: GoalId) -> tuple[GoalSpec, bytes | None]:
+        """The approved definition and verifier.
+
+        Raises:
+            GoalFileError: If the pristine copy is missing or damaged.
+        """
+        home = self.home(goal_id)
+        try:
+            spec = parse_goal((home / GOAL_FILE).read_text(encoding="utf-8"))
+        except OSError as exc:
+            raise GoalFileError(f"the approved definition of {goal_id} is missing: {exc}") from exc
+        script: bytes | None = None
+        if spec.has_verifier:
+            try:
+                script = (home / VERIFY_FILE).read_bytes()
+            except OSError as exc:
+                raise GoalFileError(
+                    f"the approved verify.sh of {goal_id} is missing: {exc}"
+                ) from exc
+        return spec, script
+
+    def read_workspace(self, goal_id: GoalId) -> tuple[GoalSpec, bytes | None]:
+        """The definition as the workspace holds it now.
+
+        Raises:
+            GoalFileError: If ``goal.md`` is missing or invalid, or ``verify.sh`` is
+                missing although the file asks for it, or too big.
+        """
+        path = self.workspace_file(goal_id, GOAL_FILE)
+        try:
+            spec = parse_goal(path.read_text(encoding="utf-8"))
+        except OSError as exc:
+            raise GoalFileError(f"cannot read {path}: {exc}") from exc
+        if spec.goal_id != goal_id:
+            raise GoalFileError(f"{path} names the goal {spec.goal_id}, not {goal_id}")
+        script: bytes | None = None
+        if spec.has_verifier:
+            script_path = self.workspace_file(goal_id, VERIFY_FILE)
+            try:
+                if script_path.stat().st_size > MAX_SCRIPT_BYTES:
+                    raise GoalFileError(f"{script_path} is larger than {MAX_SCRIPT_BYTES} bytes")
+                script = script_path.read_bytes()
+            except OSError as exc:
+                raise GoalFileError(
+                    f"the goal says `verify: verify.sh` but {script_path} cannot be read: {exc}"
+                ) from exc
+        return spec, script
+
+    def workspace_digest(self, goal_id: GoalId) -> str:
+        """The definition digest of the workspace copy; ``invalid:<reason>`` if it has none."""
+        try:
+            spec, script = self.read_workspace(goal_id)
+        except GoalFileError as exc:
+            return f"invalid:{exc}"
+        return definition_digest(spec, script)
+
+    def approve(self, spec: GoalSpec, script: bytes | None) -> str:
+        """Make ``spec`` and ``script`` the pristine definition; return its digest."""
+        home = self.home(spec.goal_id)
+        home.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(home / GOAL_FILE, render_goal(spec).encode("utf-8"))
+        if script is not None:
+            atomic_write_bytes(home / VERIFY_FILE, script)
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                (home / VERIFY_FILE).unlink()
+        return definition_digest(spec, script)
+
+    # --- the workspace mirror ---------------------------------------------------------
+
+    def write_workspace(self, spec: GoalSpec, script: bytes | None, *, status: str) -> None:
+        """Write ``goal.md`` (with ``status``) and ``verify.sh`` into the workspace.
+
+        Raises:
+            GoalFileError: If a path runs through a link.
+            OSError: If a file cannot be written.
+        """
+        self._write(spec.goal_id, GOAL_FILE, render_goal(spec, status=status).encode("utf-8"))
+        if script is not None:
+            self._write(spec.goal_id, VERIFY_FILE, script)
+
+    def write_status(self, spec: GoalSpec, status: str) -> None:
+        """Rewrite the workspace ``goal.md`` from the pristine ``spec`` with ``status``."""
+        self._write(spec.goal_id, GOAL_FILE, render_goal(spec, status=status).encode("utf-8"))
+
+    def restore_script(self, goal_id: GoalId, script: bytes) -> None:
+        """Put the pristine ``verify.sh`` back into the workspace."""
+        self._write(goal_id, VERIFY_FILE, script)
+
+    def _write(self, goal_id: GoalId, name: str, data: bytes) -> None:
+        path = self.workspace_file(goal_id, name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # The directory may have been created just now: check the links again.
+        path = self.workspace_file(goal_id, name)
+        if path.is_symlink():
+            raise GoalFileError(f"{path} is a link; refusing to write through it")
+        atomic_write_bytes(path, data)
+        witness = self._witness()
+        if witness is not None:
+            witness.wrote(path, data)
+
+    # --- events, control, verifier logs -----------------------------------------------
+
+    def append_event(self, goal_id: GoalId, line: str) -> None:
+        """Append one JSONL line to the goal's event stream (a torn tail is cut first)."""
+        path = self.events_path(goal_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        truncate_torn_line(path)
+        with open(path, "ab") as handle:
+            handle.write(line.encode("utf-8") + b"\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def read_events(self, goal_id: GoalId, offset: int = 0) -> tuple[list[str], int]:
+        """Return the complete lines from byte ``offset`` on, and the offset after them."""
+        path = self.events_path(goal_id)
+        try:
+            with open(path, "rb") as handle:
+                handle.seek(offset)
+                data = handle.read()
+        except FileNotFoundError:
+            return [], offset
+        end = data.rfind(b"\n")
+        if end < 0:
+            return [], offset
+        chunk = data[: end + 1]
+        lines = [line.decode("utf-8", errors="replace") for line in chunk.splitlines() if line]
+        return lines, offset + len(chunk)
+
+    def request(self, goal_id: GoalId, request: str, reason: str) -> None:
+        """Leave a ``pause`` or ``cancel`` request for the running supervisor.
+
+        Raises:
+            ValueError: If ``request`` is neither.
+        """
+        if request not in _CONTROL_REQUESTS:
+            raise ValueError(f"unknown goal request {request!r}")
+        document = {"request": request, "reason": reason}
+        atomic_write_bytes(self.home(goal_id) / _CONTROL, canonical_json(document).encode("utf-8"))
+
+    def take_request(self, goal_id: GoalId) -> tuple[str, str] | None:
+        """Remove and return the waiting request, if there is a valid one."""
+        path = self.home(goal_id) / _CONTROL
+        try:
+            data = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            data = None
+        with contextlib.suppress(FileNotFoundError):
+            path.unlink()
+        if not isinstance(data, dict) or data.get("request") not in _CONTROL_REQUESTS:
+            return None
+        return str(data["request"]), str(data.get("reason") or "")
+
+    def write_verify_log(self, goal_id: GoalId, number: int, text: str) -> Path:
+        """Keep the full output of verifier run ``number``; return its path."""
+        path = self.home(goal_id) / _VERIFY_LOGS / f"{number:04d}.log"
+        atomic_write_bytes(path, text.encode("utf-8"))
+        return path
+
+    def delete_home(self, goal_id: GoalId) -> None:
+        """Remove the host directory of a goal that was never approved (``new`` failed)."""
+        shutil.rmtree(self.home(goal_id), ignore_errors=True)
+
+    def iter_records(self) -> Iterator[GoalRecord]:
+        """Every readable state file, oldest goal first; damaged ones are skipped."""
+        for goal_id in self.ids():
+            with contextlib.suppress(GoalFileError, GoalNotFoundError):
+                yield self.load_record(goal_id)

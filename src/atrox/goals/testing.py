@@ -1,0 +1,223 @@
+"""Test helpers for the goal supervisor: scripted sessions, a fake sandbox, a recording audit.
+
+Example::
+
+    runner = ScriptedWorkRunner(
+        ScriptedSession(tokens=1000, touch=True),            # works, changes files
+        ScriptedSession(claim="tests pass", tokens=500),     # claims completion
+    )
+    verifier = FakeVerifier(exit_codes=[1, 0])               # fails once, then passes
+    supervisor = GoalSupervisor(goal, store=store, runner=runner,
+                                sandbox=verifier, clock=FakeClock(), probe=runner)
+"""
+
+import asyncio
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import dataclass, field
+from typing import Any, Final
+
+from atrox.core import Clock, GoalId, SandboxError
+from atrox.goals.ports import SessionControls, WorkOutcome, WorkRequest
+from atrox.goals.record import WakeRecord
+from atrox.sandbox import ExecBackend, ExecResult
+from atrox.sandbox.fake import FakeBackend, FakeCall
+
+__all__ = [
+    "FakeVerifier",
+    "RecordingAudit",
+    "ScriptedSession",
+    "ScriptedWorkRunner",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class ScriptedSession:
+    """What one scripted work session does.
+
+    Attributes:
+        claim: Calls ``goal_complete`` with this summary.
+        blocked: Calls ``goal_blocked`` with this reason.
+        wake: Asks to sleep (as issue #30's tools will).
+        text: The model's last answer.
+        ended: How the turn ends (``completed``, ``step_limit``, ``error`` ...).
+        tokens: Tokens it uses.
+        steps: Model requests it makes.
+        touch: Whether it changes the workspace (moves the fingerprint).
+        seconds: How long it runs on the clock (interruptible, like a real turn).
+        taint: The taint it ends with.
+        error: The error of a session that could not run.
+    """
+
+    claim: str | None = None
+    blocked: str | None = None
+    wake: WakeRecord | None = None
+    text: str = "Stopping here; the handoff says what is next."
+    ended: str = "completed"
+    tokens: int = 1000
+    steps: int = 3
+    touch: bool = True
+    seconds: float = 0.0
+    taint: Mapping[str, Any] | None = None
+    error: str | None = None
+
+
+@dataclass(slots=True)
+class ScriptedWorkRunner:
+    """A :class:`~atrox.goals.ports.WorkRunner` that plays scripted sessions.
+
+    It is also the :class:`~atrox.goals.ports.ProgressProbe`: the fingerprint moves
+    whenever a session with ``touch`` ran.
+
+    Attributes:
+        sessions: The scripts, one per session; after the last, sessions repeat
+            the last one.
+        clock: Times ``seconds``.
+        requests: Every request received, in order.
+        started: Called when a session starts (tests use it to crash or pause).
+    """
+
+    sessions: Sequence[ScriptedSession]
+    clock: Clock | None = None
+    requests: list[WorkRequest] = field(default_factory=list)
+    _changes: int = 0
+    _ids: int = 0
+
+    async def run(self, request: WorkRequest, controls: SessionControls) -> WorkOutcome:
+        """Play the next script."""
+        index = min(len(self.requests), len(self.sessions) - 1)
+        script = self.sessions[index]
+        self.requests.append(request)
+        self._ids += 1
+        session_id = f"ses_{self._ids:026d}"
+        controls.bind(session_id)
+        if script.error is not None:
+            return WorkOutcome(session_id, "error", error=script.error)
+        if script.seconds and self.clock is not None:
+            clock = self.clock
+
+            async def wait_or_stop() -> None:
+                deadline = clock.monotonic() + script.seconds
+                while controls.pending is None and clock.monotonic() < deadline:
+                    await clock.sleep(min(1.0, deadline - clock.monotonic()))
+
+            await wait_or_stop()
+        if controls.pending is not None:
+            return WorkOutcome(
+                session_id, "interrupted", tokens=script.tokens // 2, steps=1, taint=script.taint
+            )
+        if script.touch:
+            self._changes += 1
+        if script.claim is not None:
+            request.report.claim = script.claim
+        if script.blocked is not None:
+            request.report.blocked = script.blocked
+        if script.wake is not None:
+            request.report.wake = script.wake
+        return WorkOutcome(
+            session_id,
+            script.ended,
+            text=script.text,
+            steps=script.steps,
+            tokens=script.tokens,
+            taint=script.taint,
+        )
+
+    def fingerprint(self) -> str:
+        """Changes after every session that touched the workspace."""
+        return f"changes-{self._changes}"
+
+
+class FakeVerifier:
+    """A :class:`~atrox.goals.ports.SandboxOpener` over a ``FakeBackend``.
+
+    ``bash /tmp/atrox-goal-*/verify.sh`` answers with the next of ``exit_codes``
+    (the last repeats); ``outputs`` likewise. ``unavailable`` makes ``open`` fail
+    that many times first.
+
+    Attributes:
+        backend: The fake backend; ``backend.calls`` records what ran.
+        scripts: The script bytes each verifier run installed.
+        opened: How many times the sandbox was opened.
+    """
+
+    def __init__(
+        self,
+        exit_codes: Sequence[int] = (0,),
+        *,
+        outputs: Sequence[str] = ("ok",),
+        unavailable: int = 0,
+        clock: Clock | None = None,
+        seconds: float = 0.0,
+    ) -> None:
+        """Create the fake; see the class docstring."""
+        self._codes: Final[list[int]] = list(exit_codes)
+        self._outputs: Final[list[str]] = list(outputs)
+        self._unavailable = unavailable
+        self._runs = 0
+        self._clock: Final[Clock | None] = clock
+        self._seconds: Final[float] = seconds
+        self.scripts: Final[list[bytes]] = []
+        self.opened = 0
+        self.backend: Final[FakeBackend] = FakeBackend(clock=clock, handler=self._answer)
+
+    def _answer(self, call: FakeCall) -> ExecResult:
+        command = call.cmd if isinstance(call.cmd, str) else " ".join(call.cmd)
+        if command.startswith("mkdir ") and call.stdin is not None:
+            self.scripts.append(call.stdin)
+            return ExecResult(exit_code=0)
+        if command.startswith("bash ") and command.endswith("/verify.sh"):
+            index = min(self._runs, len(self._codes) - 1)
+            output = self._outputs[min(self._runs, len(self._outputs) - 1)]
+            self._runs += 1
+            return ExecResult(exit_code=self._codes[index], stdout=output.encode())
+        return ExecResult(exit_code=0)
+
+    @property
+    def runs(self) -> int:
+        """How many times ``verify.sh`` ran."""
+        return self._runs
+
+    def open(self) -> AbstractAsyncContextManager[ExecBackend]:
+        """Yield the fake backend (or fail, see ``unavailable``)."""
+        return self._open()
+
+    @asynccontextmanager
+    async def _open(self) -> AsyncIterator[ExecBackend]:
+        self.opened += 1
+        if self._unavailable > 0:
+            self._unavailable -= 1
+            raise SandboxError("docker is not running")
+        if self._seconds and self._clock is not None:
+            await self._clock.sleep(self._seconds)
+        yield self.backend
+        await asyncio.sleep(0)
+
+
+@dataclass(slots=True)
+class RecordingAudit:
+    """A :class:`~atrox.goals.ports.GoalAudit` that keeps the records in a list.
+
+    Attributes:
+        records: ``(action, goal_id, details, by_user, session_id)`` per record.
+    """
+
+    records: list[tuple[str, GoalId, dict[str, Any], bool, str | None]] = field(
+        default_factory=list
+    )
+
+    def record(
+        self,
+        action: str,
+        goal_id: GoalId,
+        details: Mapping[str, Any],
+        *,
+        by_user: bool = False,
+        session_id: str | None = None,
+    ) -> None:
+        """Keep the record."""
+        self.records.append((action, goal_id, dict(details), by_user, session_id))
+
+    def actions(self) -> list[str]:
+        """The actions recorded, in order."""
+        return [record[0] for record in self.records]

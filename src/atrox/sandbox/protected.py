@@ -114,9 +114,10 @@ MEMORY_PATHS: Final[tuple[str, ...]] = (
     ".agent/inbox",
     ".agent/log",
     ".agent/progress.md",
+    ".agent/goals",
 )
-"""The memory files ATROX writes on the host (``atrox.memory``); read-only in the
-container while guardrails are on."""
+"""The memory files ATROX writes on the host (``atrox.memory``) and the goal files
+(``atrox.goals``); read-only in the container while guardrails are on."""
 
 PROTECTED_PATHS: Final[tuple[str, ...]] = HOST_EXECUTED_PATHS + MEMORY_PATHS
 """Everything mounted read-only while guardrails are on."""
@@ -124,7 +125,12 @@ PROTECTED_PATHS: Final[tuple[str, ...]] = HOST_EXECUTED_PATHS + MEMORY_PATHS
 GIT_FILE: Final[str] = ".git"
 """Mounted read-only as well when it is a *file* (a worktree or submodule checkout)."""
 
-MEMORY_DIRS: Final[tuple[str, ...]] = (".agent/notes", ".agent/inbox", ".agent/log")
+MEMORY_DIRS: Final[tuple[str, ...]] = (
+    ".agent/notes",
+    ".agent/inbox",
+    ".agent/log",
+    ".agent/goals",
+)
 """Memory directories created on the host before the scan, so that they are mounted
 even in a fresh project (``.agent/`` belongs to ATROX)."""
 

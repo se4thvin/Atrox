@@ -67,6 +67,7 @@ from atrox.tui.blocks import Banner, BannerFacts, Block, Notice, NoticeKind, Use
 from atrox.tui.commands import COMMANDS, find_command, parse_command
 from atrox.tui.controls import Controls, Reply
 from atrox.tui.conversation import Conversation, EventView
+from atrox.tui.goals import GoalCommands
 from atrox.tui.history import InputHistory
 from atrox.tui.mentions import WorkspaceIndex
 from atrox.tui.model import StatusModel, taint_label
@@ -607,10 +608,8 @@ class AtroxApp(App[int]):
         elif name == "continue":
             await self._continue()
         elif name == "goal":
-            await self.say(
-                "/goal arrives with milestone M7: long-horizon goals with a supervisor, "
-                "sleep and wake, and verified completion",
-                NoticeKind.INFO,
+            await self.reply(
+                await GoalCommands(self.session).run(argument, palette_named(self.theme))
             )
         else:
             await self._subsystem(name, argument)

@@ -85,6 +85,7 @@ __all__ = [
     "GoalEnded",
     "GoalProgress",
     "GoalStarted",
+    "GoalVerified",
     "InterruptRequested",
     "KnownEvent",
     "LoopGuardTriggered",
@@ -926,42 +927,85 @@ class MemoryWritten(Event):
 
 
 class GoalStarted(Event):
-    """Work on a long-horizon goal began in this session. Placeholder until M7.
+    """A goal supervisor began (or resumed) running a goal.
+
+    Published on the goal's own stream (``atrox goal watch``), whose envelope
+    ``session_id`` is the goal id.
 
     Attributes:
         type: ``"goal.started"``.
         goal_id: Id of the goal.
         objective: The goal's objective.
+        status: The state the goal was in when the supervisor took it up.
     """
 
     type: Literal["goal.started"] = "goal.started"
     goal_id: GoalId
     objective: str
+    status: str | None = None
 
 
 class GoalProgress(Event):
-    """A goal reported progress or changed status. Placeholder until M7.
+    """A goal changed status (one event per transition of its state machine).
 
     Attributes:
         type: ``"goal.progress"``.
         goal_id: Id of the goal.
-        status: Status of the goal, e.g. ``"working"``, ``"sleeping"``, ``"verifying"``.
-        detail: Optional human-readable detail.
+        status: The new status: ``"draft"``, ``"active"``, ``"working"``,
+            ``"sleeping"``, ``"waiting_on_job"``, ``"verifying"``, ``"paused"``,
+            ``"blocked"``, ``"completed"``, ``"failed"`` or ``"cancelled"``.
+        detail: Why, in a line.
+        previous: The status before, if there was one.
+        work_session_id: The work session concerned, if any.
+        sessions: Work sessions started so far.
+        tokens: Tokens spent so far.
     """
 
     type: Literal["goal.progress"] = "goal.progress"
     goal_id: GoalId
     status: str
     detail: str | None = None
+    previous: str | None = None
+    work_session_id: str | None = None
+    sessions: StrictInt = Field(default=0, ge=0)
+    tokens: StrictInt = Field(default=0, ge=0)
+
+
+class GoalVerified(Event):
+    """The supervisor ran the goal's pristine ``verify.sh``.
+
+    Attributes:
+        type: ``"goal.verified"``.
+        goal_id: Id of the goal.
+        passed: Exit status 0 within the time limit.
+        exit_code: The exit status; ``null`` if it did not run to an exit.
+        duration_ms: How long it ran.
+        timed_out: Whether it was stopped at its time limit.
+        output: The end of its output (at most 4000 characters).
+        error: Why it could not run at all, if so.
+        sha256: Hash of the script that ran (the approved one).
+    """
+
+    type: Literal["goal.verified"] = "goal.verified"
+    goal_id: GoalId
+    passed: StrictBool
+    exit_code: StrictInt | None = None
+    duration_ms: StrictInt = Field(default=0, ge=0)
+    timed_out: StrictBool = False
+    output: str = ""
+    error: str | None = None
+    sha256: str = ""
 
 
 class GoalEnded(Event):
-    """Work on a goal ended in this session. Placeholder until M7.
+    """A goal supervisor stopped running a goal.
 
     Attributes:
         type: ``"goal.ended"``.
         goal_id: Id of the goal.
-        outcome: ``"completed"``, ``"blocked"``, ``"failed"`` or ``"cancelled"``.
+        outcome: The goal's status then: ``"completed"``, ``"blocked"``,
+            ``"failed"``, ``"cancelled"`` or ``"paused"``; ``"stopped"`` if the
+            supervisor was stopped while the goal could still run (resume it).
         detail: Optional human-readable detail.
     """
 
@@ -1301,6 +1345,7 @@ KnownEvent: TypeAlias = Annotated[
     | MemoryWritten
     | GoalStarted
     | GoalProgress
+    | GoalVerified
     | GoalEnded
     | InterruptRequested
     | SteeringQueued
