@@ -26,6 +26,7 @@ from atrox.engine import (
     build_prefix,
 )
 from atrox.events import Event, EventBus, Subscription
+from atrox.providers import QWEN3, ModelProfile
 from atrox.providers.fake import ScriptedProvider, ScriptStep
 from atrox.tools import BaseTool, Tool, ToolContext, ToolRegistry, default_registry
 from atrox.tools.testing import FakeSandbox
@@ -158,6 +159,7 @@ def make_rig(  # noqa: PLR0913 - one keyword per thing a test may replace
     resumed: bool = False,
     first_seq: int = 1,
     context: ContextConfig | None = None,
+    profile: ModelProfile | None = QWEN3,
 ) -> Rig:
     clock = clock if clock is not None else FakeClock()
     sandbox = FakeSandbox(files, clock=clock)
@@ -190,6 +192,7 @@ def make_rig(  # noqa: PLR0913 - one keyword per thing a test may replace
         config=config if config is not None else EngineConfig(),
         context=context,
         approval=approval,
+        profile=profile,
     )
     agent = Agent(deps, header, history=history, log=log, resumed=resumed)
     return Rig(

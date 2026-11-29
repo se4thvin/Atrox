@@ -138,7 +138,7 @@ def test_engine_defaults() -> None:
         3600.0,
     )
     assert (config.loop_guard_nudge_after, config.loop_guard_stop_after) == (3, 5)
-    assert (config.thinking, config.constrained_retry) == ("low", "response_format")
+    assert (config.thinking, config.constrained_retry) == ("low", "auto")
     assert config.malformed_calls_before_constrained == 2
     assert config.parallel_read_only_tools
     assert config.verify_nudge

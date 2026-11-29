@@ -55,7 +55,11 @@ from atrox.events import (
     WarningEvent,
 )
 from atrox.providers import (
+    BUILTIN_PROFILES,
+    GENERIC,
+    QWEN3,
     FinishReason,
+    ModelProfile,
     ReasoningComplete,
     ReasoningDelta,
     TextDelta,
@@ -400,6 +404,43 @@ async def test_an_unknown_tool_name_constrains_to_any_tool() -> None:
     names = [v["properties"]["name"]["enum"][0] for v in fmt["json_schema"]["schema"]["anyOf"]]
     assert names == list(rig.deps.registry.names)
     assert "Available tools:" in rig.tool_messages()[0].text
+
+
+@pytest.mark.parametrize(
+    ("profile", "setting", "constrained"),
+    [
+        (QWEN3, "auto", True),
+        (GENERIC, "auto", False),
+        (None, "auto", False),
+        (GENERIC, "response_format", True),
+        (None, "response_format", True),
+        (QWEN3, "off", False),
+    ],
+)
+async def test_the_profile_decides_and_the_engine_setting_overrides(
+    profile: ModelProfile | None, setting: Any, constrained: bool
+) -> None:
+    rig = make_rig(
+        [
+            response(tool_calls=[RawToolCall("read", "{}")]),
+            response(tool_calls=[RawToolCall("read", "{}")]),
+            response("Done."),
+        ],
+        profile=profile,
+        config=EngineConfig(constrained_retry=setting),
+    )
+
+    await rig.agent.run_turn("go")
+
+    assert (rig.provider.calls[2].settings.response_format is not None) is constrained
+
+
+def test_only_qwen3_declares_constrained_output_so_far() -> None:
+    declared = {p.name: p.constrained_output for p in BUILTIN_PROFILES}
+
+    assert declared["qwen3"] == "json_schema"
+    assert declared["generic"] == "none"
+    assert set(declared.values()) <= {"none", "json_schema", "grammar"}
 
 
 async def test_constrained_retry_can_be_switched_off() -> None:

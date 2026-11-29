@@ -311,8 +311,11 @@ class EngineConfig(_Section):
             it finishes after editing files without running anything.
         malformed_calls_before_constrained: Unusable calls of the same tool in a
             row after which the next request constrains the output.
-        constrained_retry: How that request is constrained: ``response_format``
-            sends a JSON Schema of the tool call; ``off`` never constrains.
+        constrained_retry: How that request is constrained. ``auto`` (the
+            default) follows the model profile: a JSON Schema of the tool call
+            is sent as ``response_format`` when the profile says the model's
+            servers take one. ``response_format`` sends it whatever the
+            profile says; ``off`` never constrains.
         thinking: Reasoning effort of loop requests; ``default`` leaves it to the
             model profile.
         max_output_tokens: Output limit per request, reasoning included; ``None``
@@ -334,7 +337,7 @@ class EngineConfig(_Section):
     max_recovery_nudges: int = Field(default=3, ge=0)
     verify_nudge: bool = True
     malformed_calls_before_constrained: int = Field(default=2, ge=1)
-    constrained_retry: Literal["off", "response_format"] = "response_format"
+    constrained_retry: Literal["auto", "off", "response_format"] = "auto"
     thinking: Literal["default", "off", "low", "medium", "high"] = "low"
     max_output_tokens: int | None = Field(default=None, gt=0)
     repetition_min_chars: int = Field(default=800, ge=16)

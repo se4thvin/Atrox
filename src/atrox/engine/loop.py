@@ -69,7 +69,9 @@ A call the provider could not parse or validate is answered with its feedback (w
 is wrong, the schema, an example) and the loop goes on. After
 ``malformed_calls_before_constrained`` unusable calls of one tool in a row, the
 next request carries a ``response_format`` JSON Schema that only admits a valid
-call of that tool, written as ``{"name": ..., "arguments": {...}}``; the provider's
+call of that tool, written as ``{"name": ..., "arguments": {...}}``, when the model
+profile says its servers take one (``ModelProfile.constrained_output``; the
+``constrained_retry`` setting overrides the profile either way). The provider's
 leaked-call parser turns that answer into a normal tool call. If the server refuses
 such a request, the loop says so once (``engine.constrained_unsupported``) and
 does not try again in this session.
@@ -153,6 +155,7 @@ from atrox.providers import (
     CallStatus,
     Finish,
     FinishReason,
+    ModelProfile,
     Provider,
     ReasoningComplete,
     ReasoningDelta,
@@ -205,6 +208,9 @@ class AgentDeps:
         ids: Generator of turn, output and approval ids.
         config: Loop limits and recovery settings.
         context: The context budget (reported in ``context.budget_updated``).
+        profile: The model profile; says whether a constrained retry is possible
+            (``constrained_output``). ``None`` means it is not, unless
+            ``EngineConfig.constrained_retry`` forces it.
         approval: Decides whether tool calls may run; ``None`` allows everything.
         verify: Tracks edits that were not checked; ``None`` uses the default
             (after ``edit``/``write``, a ``bash`` call or a ``read`` of the file).
@@ -220,6 +226,7 @@ class AgentDeps:
     ids: IdGenerator
     config: EngineConfig = field(default_factory=EngineConfig)
     context: ContextConfig = field(default_factory=ContextConfig)
+    profile: ModelProfile | None = None
     approval: ApprovalGate | None = None
     verify: VerifyTracker | None = None
     verbatim_tools: frozenset[str] = DEFAULT_VERBATIM_TOOLS
@@ -430,7 +437,7 @@ class Agent:
             (self.prefix.system,), self._tools
         )
         # Set to "off" for the session when the server refuses a constrained request.
-        self._constrained_retry: str = deps.config.constrained_retry
+        self._constrained_retry: str = _constrained_mode(deps.config, deps.profile)
 
     # --- inspection -------------------------------------------------------------------
 
@@ -1117,6 +1124,20 @@ class Agent:
 
 def _ms(seconds: float) -> int:
     return max(0, round(seconds * _MS_PER_S))
+
+
+def _constrained_mode(config: EngineConfig, profile: ModelProfile | None) -> str:
+    """Return how malformed-call retries are constrained: ``response_format`` or ``off``.
+
+    The engine setting wins when it is explicit; ``auto`` follows the profile.
+    Only JSON Schema output is used: a profile that offers a grammar alone gets
+    no constrained retry (the engine does not write GBNF).
+    """
+    if config.constrained_retry != "auto":
+        return config.constrained_retry
+    if profile is not None and profile.constrained_output == "json_schema":
+        return "response_format"
+    return "off"
 
 
 def _call_schema(tool_name: str, tools: Sequence[ToolSpec]) -> dict[str, Any]:
