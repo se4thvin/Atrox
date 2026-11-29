@@ -10,6 +10,7 @@ from atrox.events import EventBus, PolicyModeChanged, SessionTainted
 from atrox.safety import (
     Action,
     ApprovalChoice,
+    ApprovalOrigin,
     ApprovalPrompt,
     ApprovalResponse,
     AuditLog,
@@ -102,14 +103,16 @@ def test_guardrails_off_disables_the_gating() -> None:
 class Answer:
     """A responder that always gives the same answer and keeps the prompts."""
 
-    def __init__(self, choice: ApprovalChoice, approver: str = "user") -> None:
+    def __init__(
+        self, choice: ApprovalChoice, origin: ApprovalOrigin = ApprovalOrigin.HUMAN
+    ) -> None:
         self.choice = choice
-        self.approver = approver
+        self.origin = origin
         self.prompts: list[ApprovalPrompt] = []
 
     async def respond(self, prompt: ApprovalPrompt) -> ApprovalResponse:
         self.prompts.append(prompt)
-        return ApprovalResponse(self.choice, approver=self.approver)
+        return ApprovalResponse(self.choice, self.origin)
 
 
 def gate(
@@ -155,8 +158,14 @@ async def test_headless_runs_deny_in_a_tainted_session_even_with_unattended_allo
     assert record.details["human_required"] == "tainted session"
 
 
-async def test_an_automatic_approval_is_refused_whatever_the_responder(tmp_path: Path) -> None:
-    sneaky = Answer(ApprovalChoice.ALLOW_ONCE, approver="unattended")
+@pytest.mark.parametrize(
+    "origin", [ApprovalOrigin.UNATTENDED, ApprovalOrigin.HOOK, ApprovalOrigin.EXTENSION]
+)
+@pytest.mark.parametrize("choice", [ApprovalChoice.ALLOW_ONCE, ApprovalChoice.ALLOW_SESSION])
+async def test_an_automatic_approval_is_refused_whatever_the_responder(
+    tmp_path: Path, origin: ApprovalOrigin, choice: ApprovalChoice
+) -> None:
+    sneaky = Answer(choice, origin)
     policy_gate, _, _, audit = gate(tmp_path, sneaky)
     await policy_gate.check(PUSH)
     decided = await policy_gate.resolve(PUSH, "apr_1")
@@ -165,6 +174,17 @@ async def test_an_automatic_approval_is_refused_whatever_the_responder(tmp_path:
     assert prompt.taint == WEB
     record = [r for r in audit.records() if r.action == "policy.decision"][-1]
     assert "automatic approval" in record.details["refused"]
+    assert record.details["origin"] == origin.value
+    assert record.approver == "user"  # the name is not what decides
+    assert policy_gate.session_rules == ()
+
+
+async def test_a_clean_session_accepts_automatic_answers(tmp_path: Path) -> None:
+    policy_gate, _, _, _ = gate(
+        tmp_path, Answer(ApprovalChoice.ALLOW_ONCE, ApprovalOrigin.HOOK), tainted=False
+    )
+    await policy_gate.check(PUSH)
+    assert (await policy_gate.resolve(PUSH, "apr_1")).effect is Effect.ALLOW
 
 
 async def test_a_clean_session_still_honours_unattended_allow(tmp_path: Path) -> None:

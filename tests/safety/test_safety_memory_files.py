@@ -82,6 +82,9 @@ def test_memory_directories_and_text() -> None:
         "dd if=/dev/zero of=.agent/MEMORY.md",
         "ls && echo x > .agent/notes/y.md",
         "find . -name '*.md' -exec cp {} .agent/notes \\;",
+        "cd .agent && ls",
+        "cd .agent/notes && echo x > a.md",
+        "pushd .agent/inbox",
     ],
 )
 def test_shell_writes_to_the_memory_files_are_denied(command: str) -> None:
@@ -99,8 +102,6 @@ def test_shell_writes_to_the_memory_files_are_denied(command: str) -> None:
         "grep -r token .agent/inbox",
         "head -5 < .agent/inbox/a.md",
         "git show HEAD:.agent/inbox/a.md",
-        "cd .agent && ls",
-        "cd .agent/notes",
         "rg secret .agent/",
         "cat .agent/*",
     ],

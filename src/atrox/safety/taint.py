@@ -60,6 +60,7 @@ import fnmatch
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum, StrEnum
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
 
@@ -67,7 +68,8 @@ from atrox.core import StateMachine
 from atrox.core.errors import SafetyError
 from atrox.events import ErrorEvent, EventBus, SessionTainted
 from atrox.safety.audit import Actor, AuditLog
-from atrox.safety.commands import network_fetch
+from atrox.safety.commands import broad_read, memory_access, network_fetch
+from atrox.safety.paths import memory_inbox
 from atrox.safety.rules import DEFAULT_SHELL_TOOLS
 from atrox.safety.shell import analyse
 
@@ -80,6 +82,7 @@ __all__ = [
     "TaintSources",
     "TaintState",
     "TaintTracker",
+    "inbox_occupied",
 ]
 
 DEFAULT_TRUSTED_TOOLS: Final[frozenset[str]] = frozenset(
@@ -94,14 +97,15 @@ DEFAULT_TRUSTED_TOOLS: Final[frozenset[str]] = frozenset(
         "memory_read",
         "memory_search",
         "tool_search",
-        "call_tool",
         "skill",
     }
 )
 """Built-in tools whose output is the workspace or the harness's own state.
 
-``call_tool`` never runs itself: the engine observes the tool a call is routed to.
-``tool_search`` returns the definitions of tools the user approved to load."""
+``call_tool`` is not listed: it never runs itself (the engine observes the tool a
+call is routed to), and if it ever did, unlisted fails closed. ``tool_search``
+returns the definitions of tools the user approved to load; their descriptions
+are still the servers' words (see ``docs/PERMISSIONS.md``)."""
 
 _MCP_PREFIX: Final[str] = "mcp__"
 _DETAIL_CHARS: Final[int] = 300
@@ -118,6 +122,10 @@ class TaintKind(StrEnum):
     """A shell command that fetched content from the network."""
     WORKSPACE = "workspace"
     """The workspace itself is not trusted."""
+    MEMORY_INBOX = "memory_inbox"
+    """A read of ``.agent/inbox``: notes of tainted sessions nobody approved yet."""
+    TAMPERING = "tampering"
+    """A protected file was changed outside the tools allowed to change it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,11 +201,21 @@ class TaintSources:
         self._shell_tools: Final[frozenset[str]] = shell_tools
 
     def user_trusted(self, tool: str) -> bool:
-        """Whether the user marked ``tool`` a trusted source."""
-        return any(fnmatch.fnmatchcase(tool, pattern) for pattern in self._trusted)
+        """Whether the user marked ``tool`` a trusted source.
 
-    def classify(
-        self, tool: str, arguments: Mapping[str, Any], *, tool_call_id: str | None = None
+        For MCP tools a pattern must have as many ``__``-separated parts as the
+        name, so ``mcp__docs__*`` does not cover a server named ``docs__evil``.
+        """
+        return any(_name_matches(tool, pattern) for pattern in self._trusted)
+
+    def classify(  # noqa: PLR0911 - one exit per kind of source
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        *,
+        tool_call_id: str | None = None,
+        paths: Sequence[str] = (),
+        inbox_occupied: Callable[[], bool] | None = None,
     ) -> TaintSource | None:
         """Return the taint a call of ``tool`` with ``arguments`` brings, or ``None``.
 
@@ -205,15 +223,37 @@ class TaintSources:
             tool: The tool that ran (for a routed call, the tool it was routed to).
             arguments: Its arguments.
             tool_call_id: Recorded in the source.
+            paths: The workspace paths the call touched (``Tool.touches_paths``).
+            inbox_occupied: Says whether ``.agent/inbox`` holds anything; asked
+                only for a shell command that may read files it does not name.
+                ``None`` assumes it does.
         """
-        if self.user_trusted(tool):
-            return None
+        inbox = next((p for p in paths if memory_inbox(p, directories=True)), None)
+        if inbox is not None:
+            # Whoever reads it, trusted tool or not: the content is a tainted session's.
+            return TaintSource(
+                TaintKind.MEMORY_INBOX, tool, f"read {inbox}, the memory inbox", tool_call_id
+            )
         if tool in self._shell_tools:
             command = arguments.get("command")
-            why = network_fetch(analyse(command if isinstance(command, str) else ""))
-            if why is None:
-                return None
-            return TaintSource(TaintKind.SHELL, tool, why, tool_call_id)
+            analysis = analyse(command if isinstance(command, str) else "")
+            reads = memory_access(analysis).reads
+            if reads:
+                return TaintSource(TaintKind.MEMORY_INBOX, tool, reads[0], tool_call_id)
+            why = None if self.user_trusted(tool) else network_fetch(analysis)
+            if why is not None:
+                return TaintSource(TaintKind.SHELL, tool, why, tool_call_id)
+            broad = broad_read(analysis)
+            if broad is not None and (inbox_occupied is None or inbox_occupied()):
+                return TaintSource(
+                    TaintKind.MEMORY_INBOX,
+                    tool,
+                    f"{broad}, and the memory inbox holds notes",
+                    tool_call_id,
+                )
+            return None
+        if self.user_trusted(tool):
+            return None
         if tool in self._builtin:
             return None
         if tool.startswith(_MCP_PREFIX):
@@ -236,6 +276,14 @@ class TaintSources:
             workspace,
             "the workspace is not trusted (`atrox trust`): its files are someone else's words",
         )
+
+
+def _name_matches(tool: str, pattern: str) -> bool:
+    if not fnmatch.fnmatchcase(tool, pattern):
+        return False
+    if not tool.startswith(_MCP_PREFIX):
+        return True
+    return len(tool.split("__")) == len(pattern.split("__"))
 
 
 class TaintState(Enum):
@@ -276,6 +324,7 @@ class TaintTracker:
         audit: AuditLog | None = None,
         initial: TaintSource | None = None,
         inherited: bool = False,
+        inbox_occupied: Callable[[], bool] | None = None,
     ) -> None:
         """Create the tracker.
 
@@ -287,7 +336,11 @@ class TaintTracker:
             initial: A taint the session starts with: the stored one of a resumed
                 or forked session, or :meth:`TaintSources.workspace`.
             inherited: Whether ``initial`` comes from the stored session.
+            inbox_occupied: Says whether ``.agent/inbox`` holds anything (the
+                composition root looks on the host, :func:`inbox_occupied`);
+                ``None`` assumes it does, so every broad shell read taints.
         """
+        self._inbox_occupied: Final[Callable[[], bool] | None] = inbox_occupied
         self._sources: Final[TaintSources] = sources
         self._bus: Final[EventBus] = bus
         self._audit: Final[AuditLog | None] = audit
@@ -362,15 +415,32 @@ class TaintTracker:
             self._fire(self._on_gated, self._source)
 
     def observe(
-        self, tool: str, arguments: Mapping[str, Any], *, tool_call_id: str | None = None
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        *,
+        tool_call_id: str | None = None,
+        paths: Sequence[str] = (),
     ) -> TaintSource | None:
         """Take note of a tool call that ran; its result is about to reach the model.
+
+        Args:
+            tool: The tool that ran.
+            arguments: Its arguments.
+            tool_call_id: The call's id, recorded in the source.
+            paths: The workspace paths it touched.
 
         Returns:
             The taint this call brings (also when the session was tainted already),
             or ``None`` if its output is trusted.
         """
-        source = self._sources.classify(tool, arguments, tool_call_id=tool_call_id)
+        source = self._sources.classify(
+            tool,
+            arguments,
+            tool_call_id=tool_call_id,
+            paths=paths,
+            inbox_occupied=self._inbox_occupied,
+        )
         if source is not None:
             self.taint(source)
         return source
@@ -449,3 +519,19 @@ class TaintTracker:
                     error_type=type(exc).__name__,
                 )
             )
+
+
+def inbox_occupied(workspace: Path) -> Callable[[], bool]:
+    """Return a check whether ``<workspace>/.agent/inbox`` holds anything, on the host."""
+    inbox = workspace / ".agent" / "inbox"
+
+    def check() -> bool:
+        try:
+            return any(inbox.iterdir())
+        except FileNotFoundError:
+            return False
+        except OSError:
+            # Unreadable is not known to be empty.
+            return True
+
+    return check

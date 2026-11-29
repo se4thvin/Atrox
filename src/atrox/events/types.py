@@ -885,7 +885,8 @@ class SessionTainted(Event):
 
     Attributes:
         type: ``"session.tainted"``.
-        source_kind: ``"tool"``, ``"mcp"``, ``"shell_network"`` or ``"workspace"``.
+        source_kind: ``"tool"``, ``"mcp"``, ``"shell_network"``, ``"workspace"``,
+            ``"memory_inbox"`` or ``"tampering"``.
         source: The tool (``mcp__github__get_issue``, ``bash``) or the workspace.
         detail: Why, in words.
         tool_call_id: The tool call whose result brought the content, if any.

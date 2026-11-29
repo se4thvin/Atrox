@@ -17,6 +17,8 @@ one of them is a way out of the sandbox, so it always needs a person
   ``.woodpecker.yml``, ``bitbucket-pipelines.yml``, ``Jenkinsfile``,
   ``azure-pipelines.yml``, ``.pre-commit-config.yaml``, ``lefthook.yml``,
   ``.lefthook.yml``, ``mise.toml``, ``.mise.toml``;
+* the instruction files a later session loads: ``AGENTS.md``, ``CLAUDE.md``,
+  ``GEMINI.md`` and ``.agents/skills/`` (``.claude/`` and ``.atrox/`` are above);
 
 at any depth (a nested repository counts). Names are compared the way a
 case-insensitive host file system would: ignoring case, trailing dots and spaces,
@@ -89,6 +91,7 @@ _PROTECTED_DIRS: Final[frozenset[str]] = frozenset(
 _PROTECTED_PAIRS: Final[frozenset[tuple[str, str]]] = frozenset(
     {
         ("git", "config"),
+        (".agents", "skills"),
         (".github", "workflows"),
         (".github", "actions"),
         (".gitea", "workflows"),
@@ -117,6 +120,11 @@ _PROTECTED_FILES: Final[frozenset[str]] = frozenset(
         "gitconfig",
         ".curlrc",
         ".wgetrc",
+        # Instructions a later session loads as the project's words
+        # (atrox.extensions.instructions); the agent only proposes changes to them.
+        "agents.md",
+        "claude.md",
+        "gemini.md",
     }
 )
 # Sorted, so the name reported for a glob that fits several is always the same.

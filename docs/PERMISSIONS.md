@@ -111,7 +111,7 @@ These ask with the exact payload, in every mode, even when an `allow` rule match
 | `builtin.email` | `mail`, `sendmail`, `mutt`, `msmtp`, `swaks`, `curl smtp://` |
 | `builtin.package-publish` | `npm publish`, `twine upload`, `uv publish`, `cargo publish`, `gem push`, `docker push`, `mvn deploy` ... |
 | `builtin.deploy` | `kubectl apply`, `terraform apply`, `pulumi up`, `wrangler deploy` ... |
-| `builtin.host-executed-file` | Writes to files the **host** later runs: anything under `.git/`, `.vscode/`, `.idea/`, `.devcontainer/`, `.husky/`, `.circleci/`, `.buildkite/`, `.atrox/`, `.claude/`, `.cursor/`, `.zed/`, `.vs/`, `.github/workflows/`, `.github/actions/`, `.gitea/workflows/`, `.forgejo/workflows/`, and `.envrc`, `.mcp.json`, `.gitconfig`, `.gitmodules`, `.devcontainer.json`, `.gitlab-ci.yml`, `.travis.yml`, `.drone.yml`, `.woodpecker.yml`, `bitbucket-pipelines.yml`, `Jenkinsfile`, `azure-pipelines.yml`, `.pre-commit-config.yaml`, `lefthook.yml`, `mise.toml`; also `git config` / `git remote` changes, and `cd`, `git -C`, `env -C` into such a directory |
+| `builtin.host-executed-file` | Writes to files the **host** later runs: anything under `.git/`, `.vscode/`, `.idea/`, `.devcontainer/`, `.husky/`, `.circleci/`, `.buildkite/`, `.atrox/`, `.claude/`, `.cursor/`, `.zed/`, `.vs/`, `.github/workflows/`, `.github/actions/`, `.gitea/workflows/`, `.forgejo/workflows/`, and `.envrc`, `.mcp.json`, `.gitconfig`, `.gitmodules`, `.devcontainer.json`, `.gitlab-ci.yml`, `.travis.yml`, `.drone.yml`, `.woodpecker.yml`, `bitbucket-pipelines.yml`, `Jenkinsfile`, `azure-pipelines.yml`, `.pre-commit-config.yaml`, `lefthook.yml`, `mise.toml`; the instruction files a later session loads (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md` at any depth, `.agents/skills/`; `.claude/` and `.atrox/` are above), because the agent only proposes changes to them; also `git config` / `git remote` changes, and `cd`, `git -C`, `env -C` into such a directory |
 | `builtin.unparseable-shell` | Anything in a command line the policy does not understand with confidence; see "The shell classifier fails towards asking" below |
 | `builtin.secret-use` | Use of credentials (`gh auth token` ...) |
 | `builtin.outward-tool` | Tools that act outside the sandbox: every MCP tool, web tools |
@@ -149,7 +149,8 @@ A session is **tainted** once untrusted content has entered its context: text th
 
 | Output of | Taints? |
 |---|---|
-| `read`, `write`, `edit`, `grep`, `glob`, `todo`, the memory tools, `tool_search`, `skill` | No: your workspace and the harness's own state. |
+| `read`, `write`, `edit`, `grep`, `glob`, `todo`, the memory tools, `tool_search`, `skill` | No: your workspace and the harness's own state. `tool_search` returns tool descriptions written by MCP servers you approved to load. A file fetched in a tainted session and read in a later, clean one counts as the workspace's. |
+| Any read of `.agent/inbox/` | Yes, by any tool (trusted or not), and any shell command that may read files it does not name while the inbox holds notes: `grep -r`, `rg`, `find`, `tar`, `cp -r`, a content reader given a glob or a value only known at run time (`cat *`, `cat $F`), inline interpreter code (`python -c`). The inbox holds notes of tainted sessions. |
 | `bash` | Only when the command fetches content from another machine (`curl`, `wget`, HTTPie, `git clone`/`fetch`/`pull`/`submodule`, `gh`/`glab`/`hub`, `ssh`, `scp`, `rsync` from a remote, `nc`, `/dev/tcp/...`), or when the line cannot be read with confidence (what it runs is then unknown). |
 | An MCP tool (`mcp__<server>__<tool>`) | Yes, unless you mark it trusted. |
 | Web and fetch tools, and any tool ATROX does not know | Yes, unless you mark it trusted. |
@@ -169,7 +170,7 @@ A session in an untrusted workspace starts with a warning (code `taint.untrusted
 
 - Every built-in always-ask rule (the table above, including `builtin.memory-inbox-read`) asks **a person**, every time. Nothing stands in for that answer: not an earlier "allow for this session", not a `[[permissions.relax]]` entry, not an `allow` rule (also not for `builtin.outward-tool`), and no classifier. Deny rules and plan mode still come first.
 - "Allow for this session" counts for that one call only.
-- A run where nobody can be asked (headless `-p`) denies, even with `permissions.unattended = "allow"`. The gate also refuses any automatic answer (approver `unattended`) a responder gives.
+- A run where nobody can be asked (headless `-p`) denies, even with `permissions.unattended = "allow"`. Every answer carries its origin (`ApprovalOrigin`: a person at the CLI/TUI, or the unattended responder, a hook, an extension); only a person's answer can allow, anything else counts as a denial.
 - The approval request's payload carries `taint` (what tainted the session and through which tool call), so you see why you are asked.
 - Memory writes go to `.agent/inbox/` for your review, and the handoff in `progress.md` is written by the harness alone.
 - Everything else (reads, edits inside the workspace, ordinary shell commands in the container) runs as before.
@@ -187,9 +188,19 @@ What taint tracking does not see: code in another language (`python -c "urllib..
 The memory under `.agent/` reaches later sessions' prompts, so only the memory tools (`memory_write`, which enforces the note format, one note per call and the inbox for tainted sessions) and the harness write it. With guardrails on, in every session, tainted or not:
 
 - **Denied** (`builtin.memory-file`): a write by `write`, `edit`, `bash` or any MCP or plugin tool to `.agent/notes/`, `.agent/inbox/`, `.agent/log/`, `.agent/MEMORY.md`, `.agent/progress.md`, or to `.agent` itself (moving or deleting it). For `bash` this covers redirections and `tee`, and any command not known to be read-only that names such a path (`cp`, `mv`, `sed -i`, `rm`, `ln`, `touch`, `git checkout`/`restore`, `python -c "open(...)"`, also inside `bash -c` and behind `sudo`). No rule lifts it; use `memory_write`. `.agent/tasks/` and `.agent/logs/` stay writable.
-- **Asked** (`builtin.memory-inbox-read`, a built-in always-ask rule): a read of `.agent/inbox/` by `read`, `grep`, `glob` or `bash` (`cat`, `grep -r .agent`, `git show`, `cd .agent`). The inbox holds notes of tainted sessions nobody has approved yet. Reading `MEMORY.md`, notes and `progress.md` runs as usual.
+- **Asked** (`builtin.memory-inbox-read`, a built-in always-ask rule): a read of `.agent/inbox/` by `read`, `grep`, `glob` or `bash` (`cat`, `grep -r .agent`, `git show`). Reading it **taints the session**, approved or not. The inbox holds notes of tainted sessions nobody has approved yet. Reading `MEMORY.md`, notes and `progress.md` runs as usual.
 
-For `bash` this is the shell classifier again: a tripwire, not a wall (a script file or a `cd` followed by relative paths is not followed). Mounting these paths read-only inside the container is the robust form and is planned.
+For `bash` this is the shell classifier again: a tripwire, not a wall. A `cd` or `pushd` into `.agent` counts as a write. What the classifier cannot see is caught after the fact:
+
+### Verified after every tool call
+
+The harness keeps a manifest of the **memory files** and of the **instruction files** (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md` at the workspace root, `.agents/skills/`, `.claude/skills/`, `.atrox/`): kind, SHA-256 and the bytes, on the host. After every tool call that ran it compares the disk with it (`atrox.safety.integrity`), so `git pull`, `git checkout`, `git apply`, `patch`, `tar x`, `cp -r staging/. .`, a script, a planted symbolic link or a `cd` trick are seen whatever the command looked like.
+
+- A **memory file** changed by anything but the memory tools and the harness is restored at once from the manifest, reported as a `warning` (`integrity.restored`), audited (`integrity.restored`), and the session is tainted (`tampering`). No rule, mode or `relax` entry permits it.
+- An **instruction file** changed by `write`/`edit` for a path it named (the policy asked you first) is kept. Any other change is put before you at the end of the tool step (`approval.requested` with kind `file_change`); without your approval (deny, timeout, interrupt, a headless run, a tainted session without a person's answer) it is restored.
+- What you change between turns is yours: the manifest is taken again when a turn starts. A file over 8 MiB is watched by its hash only and cannot be restored (`integrity.unrestorable`, and the session is tainted). Nested `AGENTS.md` files below the root are guarded by the policy, not by the manifest. With guardrails off nothing is verified.
+
+Read-only mounts of these paths inside the container (planned with the sandbox hardening) will make the first line of defence a wall as well.
 
 ## Answering an approval request
 

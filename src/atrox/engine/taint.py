@@ -21,14 +21,22 @@ it there. The loop only knows the :class:`SessionTaint` protocol, which
 * **When the taint is gated** (guardrails on), the loop marks the session's memory
   tainted (``SessionMemory.mark_tainted``): memory writes then go to the inbox and
   the handoff is written by the harness alone.
+
+:class:`DurableFilesCheck` is the second hook (``atrox.safety.DurableFiles``). The
+loop calls :meth:`~DurableFilesCheck.after_call` after each tool call that ran,
+before the call is observed for taint (a restore taints);
+:meth:`~DurableFilesCheck.accept_harness_writes` after the harness wrote memory
+(action log, handoff); :meth:`~DurableFilesCheck.after_step` after the tool calls
+of a response, bounded by ``EngineConfig.approval_timeout_s`` (a person may be
+asked); and :meth:`~DurableFilesCheck.accept` when a turn starts.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol
 
 from atrox.safety import TaintSource
 
-__all__ = ["SessionTaint"]
+__all__ = ["DurableFilesCheck", "SessionTaint"]
 
 
 class SessionTaint(Protocol):
@@ -40,7 +48,12 @@ class SessionTaint(Protocol):
         ...
 
     def observe(
-        self, tool: str, arguments: Mapping[str, Any], *, tool_call_id: str | None = None
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        *,
+        tool_call_id: str | None = None,
+        paths: Sequence[str] = (),
     ) -> TaintSource | None:
         """Take note of a tool call that ran; return the taint it brings, if any."""
         ...
@@ -55,4 +68,28 @@ class SessionTaint(Protocol):
 
     def when_gated(self, listener: Callable[[TaintSource], None]) -> None:
         """Call ``listener`` once when the session is tainted and the guardrails gate it."""
+        ...
+
+
+class DurableFilesCheck(Protocol):
+    """The durable-file verification, as the loop uses it. See the module docstring."""
+
+    def accept(self) -> None:
+        """Take every durable file as it is now (a turn starts)."""
+        ...
+
+    def accept_harness_writes(self) -> None:
+        """Take the memory files as they are now: the harness just wrote them."""
+        ...
+
+    def after_call(self, tool: str, paths: Sequence[str] = ()) -> None:
+        """Compare the durable files after ``tool`` ran; undo or queue what changed."""
+        ...
+
+    async def after_step(self) -> None:
+        """Ask about the queued instruction changes; undo what is not approved."""
+        ...
+
+    def restore_pending(self) -> None:
+        """Undo every queued change (the step was cut short)."""
         ...

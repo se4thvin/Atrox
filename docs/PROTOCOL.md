@@ -551,7 +551,7 @@ The session read content that someone else wrote: the output of a web or fetch t
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `source_kind` | string | yes | `"tool"`, `"mcp"`, `"shell_network"` or `"workspace"`. |
+| `source_kind` | string | yes | `"tool"`, `"mcp"`, `"shell_network"`, `"workspace"`, `"memory_inbox"` (a read of `.agent/inbox`) or `"tampering"` (a protected file changed without leave). |
 | `source` | string | yes | The tool (`mcp__github__get_issue`, `bash`) or the workspace. |
 | `detail` | string | yes | Why, in words. |
 | `tool_call_id` | string \| null | no | The tool call whose result brought the content, if any. |
@@ -861,4 +861,4 @@ Further fields of a `"record":"session"` line:
 | 1 | `model.request_started` and `model.response_complete`: added the optional field `purpose` (`"turn"` by default). Warning codes `memory.failed` and `memory.handoff_fallback`. |
 | 1 | `tool.requested`, `tool.started` and `tool.completed`: added the optional field `routed_name` (the real tool behind a `call_tool` call); `name` stays the name the model called. Error codes `tool.router_failed`; `tool.crashed` details name the routed tool in `tool` and the called one in `called_as`. |
 | 1 | Added the event type `policy.mode_changed`. `turn.ended`: new `reason` value `denial_limit`. `approval.requested`: the `payload` of a tool call also carries `rule` and `reason`. |
-| 1 | Added the event type `session.tainted`. `approval.requested`: the `payload` of a tool call in a tainted session also carries `taint`. Error codes `taint.audit_failed` and `session.taint_not_saved`. |
+| 1 | Added the event type `session.tainted`. `approval.requested`: the `payload` of a tool call in a tainted session also carries `taint`. Error codes `taint.audit_failed` and `session.taint_not_saved`. `approval.requested`: kind `file_change` (an instruction file changed in a tool step; payload `path`, `change`, `tool`, `rule`, `reason`). Warning code `integrity.restored`; error codes `integrity.unrestorable`, `integrity.audit_failed`, `integrity.check_failed`. |

@@ -15,6 +15,7 @@ from atrox.events import PolicyModeChanged, SessionTainted, ToolCallApproved, To
 from atrox.providers.fake import RawToolCall, response
 from atrox.safety import (
     ApprovalChoice,
+    ApprovalOrigin,
     ApprovalPrompt,
     ApprovalResponse,
     AuditLog,
@@ -36,7 +37,7 @@ class Approver:
 
     async def respond(self, prompt: ApprovalPrompt) -> ApprovalResponse:
         self.prompts.append(prompt)
-        return ApprovalResponse(ApprovalChoice.ALLOW_ONCE)
+        return ApprovalResponse(ApprovalChoice.ALLOW_ONCE, ApprovalOrigin.HUMAN)
 
 
 async def test_a_responder_is_asked_and_the_decision_is_audited(tmp_path: Path) -> None:

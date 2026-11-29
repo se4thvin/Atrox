@@ -147,12 +147,14 @@ from atrox.providers.health import ServerProbe, probe_server, start_hint
 from atrox.safety import (
     ApprovalResponder,
     AuditLog,
+    DurableFiles,
     Policy,
     PolicyGate,
     SandboxPathResolver,
     TaintSources,
     TaintTracker,
     UnattendedResponder,
+    inbox_occupied,
     workspace_id_for,
 )
 from atrox.sandbox import (
@@ -723,6 +725,20 @@ class Session:
             approval=approval,
             compactor=slots.compactor,
             taint=taint,
+            durable=DurableFiles(
+                self.workspace,
+                bus=bus,
+                session_id=session_id,
+                ids=self._ids,
+                guardrails=(
+                    (lambda: gate.status.guardrails)
+                    if gate is not None
+                    else (lambda: config.guardrails.enabled)
+                ),
+                audit=self._audit_log(),
+                taint=taint,
+                gate=gate,
+            ),
         )
         if stored is not None:
             # A fork that never ran is a new session with a history, not a resumed one.
@@ -810,6 +826,7 @@ class Session:
             audit=self._audit_log(),
             initial=initial,
             inherited=inherited,
+            inbox_occupied=inbox_occupied(self.workspace),
         )
 
     def _workspace_untrusted(self, config: AtroxConfig) -> bool:

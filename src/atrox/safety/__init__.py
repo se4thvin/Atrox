@@ -13,6 +13,8 @@ the other L3 packages.
   real path locations.
 * :mod:`~atrox.safety.taint` - ``TaintTracker``: whether the session has read
   untrusted content (web, MCP servers, network fetches, an untrusted workspace).
+* :mod:`~atrox.safety.integrity` - ``DurableFiles``: the memory and instruction
+  files, verified after every tool call and restored when changed without leave.
 * :mod:`~atrox.safety.snapshots` - ``SnapshotStore``: shadow-git snapshots of the
   workspace, restore, undo/rewind, retention.
 * :mod:`~atrox.safety.audit` - ``AuditLog``: the append-only, hash-chained audit log.
@@ -50,11 +52,18 @@ from atrox.safety.audit import (
     VerifyReport,
 )
 from atrox.safety.commands import Finding, classify_command
+from atrox.safety.integrity import (
+    FILE_CHANGE_KIND,
+    INSTRUCTION_PATHS,
+    MEMORY_PATHS,
+    DurableFiles,
+)
 from atrox.safety.paths import PathResolver, SandboxPathResolver, host_executed
 from atrox.safety.policy import (
     BUILTIN_RULES,
     DEFAULT_MEMORY_TOOLS,
     ApprovalChoice,
+    ApprovalOrigin,
     ApprovalPrompt,
     ApprovalResponder,
     ApprovalResponse,
@@ -95,6 +104,7 @@ from atrox.safety.taint import (
     TaintSources,
     TaintState,
     TaintTracker,
+    inbox_occupied,
 )
 
 __all__ = [
@@ -103,11 +113,15 @@ __all__ = [
     "DEFAULT_EXCLUDES",
     "DEFAULT_MEMORY_TOOLS",
     "DEFAULT_TRUSTED_TOOLS",
+    "FILE_CHANGE_KIND",
     "GENESIS_HASH",
+    "INSTRUCTION_PATHS",
+    "MEMORY_PATHS",
     "RECOVERY_ACTION",
     "Action",
     "Actor",
     "ApprovalChoice",
+    "ApprovalOrigin",
     "ApprovalPrompt",
     "ApprovalResponder",
     "ApprovalResponse",
@@ -123,6 +137,7 @@ __all__ = [
     "Decision",
     "DenialLimits",
     "DenialTracker",
+    "DurableFiles",
     "Effect",
     "FileChange",
     "Finding",
@@ -164,6 +179,7 @@ __all__ = [
     "VerifyReport",
     "classify_command",
     "host_executed",
+    "inbox_occupied",
     "parse_pattern",
     "store_dir_for",
     "undo_targets",

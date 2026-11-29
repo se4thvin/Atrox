@@ -163,7 +163,7 @@ from atrox.engine.memory import (
 from atrox.engine.prompt import PromptPrefix
 from atrox.engine.sessions import SessionHeader, SessionLog, TurnRecord
 from atrox.engine.states import LOOP_MACHINE_NAME, LoopState, ToolCallState, new_loop_machine
-from atrox.engine.taint import SessionTaint
+from atrox.engine.taint import DurableFilesCheck, SessionTaint
 from atrox.events import (
     CompactionCompleted,
     CompactionFailed,
@@ -290,6 +290,9 @@ class AgentDeps:
         taint: The session's taint tracker (``atrox.safety.TaintTracker``, the
             hook described in ``atrox.engine.taint``); the policy gate must be
             given the same one. ``None`` tracks no taint.
+        durable: Verifies the memory and instruction files after every tool call
+            (``atrox.safety.DurableFiles``, the hook described in
+            ``atrox.engine.taint``); ``None`` verifies nothing.
     """
 
     provider: Provider
@@ -310,6 +313,7 @@ class AgentDeps:
     verbatim_tools: frozenset[str] = DEFAULT_VERBATIM_TOOLS
     memory: SessionMemory | None = None
     taint: SessionTaint | None = None
+    durable: DurableFilesCheck | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -750,6 +754,7 @@ class Agent:
                 self._history.messages[-1], AssistantMessage
             ):
                 self._note(resume_note())
+            self._durable("accept")
             end = await self._loop(turn)
         except asyncio.CancelledError:
             self._finish(turn, _End("interrupted", LoopState.INTERRUPTED, "the task was cancelled"))
@@ -961,9 +966,12 @@ class Agent:
                         ),
                     )
                 except ChildInterrupted:
+                    self._durable("restore_pending")
                     return _interrupted("during a tool call")
                 except DeadlineExceeded:
+                    self._durable("restore_pending")
                     return self._time_limit()
+                await self._check_durable_files()
                 stopped = self._denial_limit(outcomes) or self._review(turn, outcomes)
                 if stopped is not None:
                     return stopped
@@ -1529,32 +1537,81 @@ class Agent:
 
     def _deliver_result(self, outcome: CallOutcome) -> None:
         call = outcome.call
-        if outcome.ran and self._deps.taint is not None:
-            # Before the result is appended: a taint record names the index at
-            # which the untrusted content enters the history.
-            self._deps.taint.observe(
-                outcome.tool_name,
-                call.parsed if call.parsed is not None else {},
-                tool_call_id=call.id,
-            )
+        args: Mapping[str, Any] = call.parsed if call.parsed is not None else {}
+        files: Sequence[str] = ()
+        if not outcome.malformed and call.name in self._deps.registry:
+            try:
+                files = self._deps.registry.get(call.name).touches_paths(
+                    args, self._deps.tool_context.workspace_root
+                )
+            except (AtroxError, OSError, ValueError, TypeError):
+                files = ()
+        if outcome.ran:
+            # What the call changed on disk is checked first: a restore taints.
+            self._durable("after_call", outcome.tool_name, files)
+            if self._deps.taint is not None:
+                # Before the result is appended: a taint record names the index at
+                # which the untrusted content enters the history.
+                self._deps.taint.observe(outcome.tool_name, args, tool_call_id=call.id, paths=files)
         self._append(
             ToolMessage.from_text(
                 outcome.call.id, outcome.result.content, is_error=outcome.result.is_error
             )
         )
         memory = self._deps.memory
-        if memory is None:
+        if memory is not None:
+            try:
+                memory.record_action(call.name, args, outcome.result, files)
+            except (AtroxError, OSError) as exc:
+                self._memory_failed("the action log could not be written", exc)
+        self._durable("accept_harness_writes")
+
+    # --- durable files ----------------------------------------------------------------
+
+    def _durable(
+        self,
+        step: Literal["accept", "accept_harness_writes", "after_call", "restore_pending"],
+        tool: str = "",
+        files: Sequence[str] = (),
+    ) -> None:
+        """Run one synchronous step of the durable-file check; a failure is reported."""
+        durable = self._deps.durable
+        if durable is None:
             return
-        args: Mapping[str, Any] = call.parsed if call.parsed is not None else {}
-        files: Sequence[str] = ()
         try:
-            if not outcome.malformed and call.name in self._deps.registry:
-                files = self._deps.registry.get(call.name).touches_paths(
-                    args, self._deps.tool_context.workspace_root
-                )
-            memory.record_action(call.name, args, outcome.result, files)
+            if step == "after_call":
+                durable.after_call(tool, files)
+            else:
+                getattr(durable, step)()
         except (AtroxError, OSError) as exc:
-            self._memory_failed("the action log could not be written", exc)
+            self._durable_failed(exc)
+
+    async def _check_durable_files(self) -> None:
+        """Settle the instruction changes of the step (a person may be asked)."""
+        durable = self._deps.durable
+        if durable is None:
+            return
+        try:
+            await run_with_deadline(
+                self._clock, durable.after_step(), self._config.approval_timeout_s
+            )
+        except DeadlineExceeded:
+            self._durable("restore_pending")
+        except asyncio.CancelledError:
+            self._durable("restore_pending")
+            raise
+        except (AtroxError, OSError) as exc:
+            self._durable_failed(exc)
+            self._durable("restore_pending")
+
+    def _durable_failed(self, exc: Exception) -> None:
+        self._publish(
+            ErrorEvent(
+                code="integrity.check_failed",
+                message=f"the memory and instruction files could not be verified: {exc}",
+                error_type=type(exc).__name__,
+            )
+        )
 
     # --- taint ------------------------------------------------------------------------
 
@@ -1633,6 +1690,8 @@ class Agent:
         except (AtroxError, OSError) as exc:
             self._memory_failed("the handoff (progress.md) could not be written", exc)
             return
+        finally:
+            self._durable("accept_harness_writes")
         if problem is not None:
             self._publish(
                 WarningEvent(

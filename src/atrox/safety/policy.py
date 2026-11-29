@@ -62,7 +62,7 @@ import asyncio
 import fnmatch
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from enum import StrEnum
+from enum import Enum, StrEnum
 from types import MappingProxyType
 from typing import Any, Final, Literal, Protocol
 
@@ -120,6 +120,7 @@ __all__ = [
     "RULE_UNLISTED_ACTION",
     "RULE_UNRESOLVED_PATH",
     "ApprovalChoice",
+    "ApprovalOrigin",
     "ApprovalPrompt",
     "ApprovalResponder",
     "ApprovalResponse",
@@ -158,6 +159,8 @@ _ACTION_KINDS: Final[Mapping[str, str]] = MappingProxyType(
         "plugin_install": RULE_PLUGIN_INSTALL,
         "secret_use": RULE_SECRET_USE,
         "network_domain": RULE_NETWORK_DOMAIN,
+        # A change to an instruction file seen after a tool step (atrox.safety.integrity).
+        "file_change": RULE_HOST_EXECUTED_FILE,
     }
 )
 GUARDRAILS_OFF_INDICATOR: Final[str] = "GUARDRAILS OFF"
@@ -673,12 +676,34 @@ class ApprovalPrompt:
     taint: TaintSource | None = None
 
 
+class ApprovalOrigin(Enum):
+    """Where an approval answer came from: a person, or something that answered for one.
+
+    Every :class:`ApprovalResponse` must say (the field has no default, so the type
+    checker refuses a response that does not). In a tainted session only a
+    :attr:`HUMAN` answer can allow an always-ask action; any other origin counts as
+    a denial, whatever its choice says.
+    """
+
+    HUMAN = "human"
+    """A person answered, at the CLI or TUI prompt that showed the request."""
+    UNATTENDED = "unattended"
+    """The fixed answer of a run where nobody can be asked."""
+    HOOK = "hook"
+    """A lifecycle hook (a script the user configured) answered."""
+    EXTENSION = "extension"
+    """An extension, plugin or any other program answered."""
+
+
 @dataclass(frozen=True, slots=True)
 class ApprovalResponse:
     """A responder's answer.
 
     Attributes:
         choice: Allow once, allow for the session, or deny.
+        origin: Who produced the answer: a person or something automatic. Only a
+            responder that put the request before a person and got that person's
+            answer may say :attr:`ApprovalOrigin.HUMAN`.
         feedback: With a denial: what the person wants the model to know or do
             instead. It becomes the denial's reason, which the model sees.
         approver: Who answered, for the audit log: ``"user"``, a user name, or
@@ -686,6 +711,7 @@ class ApprovalResponse:
     """
 
     choice: ApprovalChoice
+    origin: ApprovalOrigin
     feedback: str | None = None
     approver: str = "user"
 
@@ -727,9 +753,12 @@ class UnattendedResponder:
                     "this unattended run"
                 ),
                 approver="unattended",
+                origin=ApprovalOrigin.UNATTENDED,
             )
         if self._answer == "allow":
-            return ApprovalResponse(ApprovalChoice.ALLOW_ONCE, approver="unattended")
+            return ApprovalResponse(
+                ApprovalChoice.ALLOW_ONCE, ApprovalOrigin.UNATTENDED, approver="unattended"
+            )
         return ApprovalResponse(
             ApprovalChoice.DENY,
             feedback=(
@@ -737,6 +766,7 @@ class UnattendedResponder:
                 f"{prompt.rule_id}) and nobody can be asked in this unattended run"
             ),
             approver="unattended",
+            origin=ApprovalOrigin.UNATTENDED,
         )
 
 
@@ -1067,13 +1097,18 @@ class PolicyGate:
             except SafetyError as exc:
                 self._audit_failed(exc)
             raise
-        extra: dict[str, Any] = {"approval_id": approval_id, "choice": response.choice.value}
+        extra: dict[str, Any] = {
+            "approval_id": approval_id,
+            "choice": response.choice.value,
+            "origin": response.origin.value,
+        }
         if asked.taint is not None and response.choice is not ApprovalChoice.DENY:
-            if response.approver == "unattended":
-                # Only a person may approve in a tainted session, whatever a
-                # responder was configured to answer.
+            if response.origin is not ApprovalOrigin.HUMAN:
+                # Only a person may approve in a tainted session: an answer of
+                # any other origin is a denial, whatever it says.
                 response = ApprovalResponse(
                     ApprovalChoice.DENY,
+                    response.origin,
                     feedback=(
                         f"this action needs a person's approval ({asked.reason}); "
                         "the session is tainted, so it cannot be approved automatically"
@@ -1117,7 +1152,7 @@ class PolicyGate:
                 findings=asked.findings,
                 taint=asked.taint,
             )
-        actor = Actor.USER if response.approver != "unattended" else Actor.RULE
+        actor = Actor.USER if response.origin is ApprovalOrigin.HUMAN else Actor.RULE
         recorded = await self._record(action, decision, actor, response.approver, extra)
         return decision if recorded is None else recorded
 

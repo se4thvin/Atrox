@@ -119,6 +119,7 @@ __all__ = [
     "RULE_UNPARSEABLE_SHELL",
     "Finding",
     "MemoryAccess",
+    "broad_read",
     "classify_command",
     "classify_shell",
     "host_is_loopback",
@@ -1556,8 +1557,8 @@ def memory_access(analysis: ShellAnalysis) -> MemoryAccess:
     names the inbox (``cat``, ``grep -r``, ``git show``) reads it.
 
     Like the rest of this module, a tripwire for the usual forms, not a boundary: a
-    script file or a ``cd`` followed by relative paths is not followed (a ``cd``
-    into ``.agent`` is reported as a read, so it asks).
+    script file is not followed, and a ``cd`` into ``.agent`` counts as a write
+    (what follows it uses relative paths).
     """
     writes: list[str] = []
     reads: list[str] = []
@@ -1573,7 +1574,12 @@ def memory_access(analysis: ShellAnalysis) -> MemoryAccess:
         if is_interpreter(name):
             texts.extend(r.body for r in inv.redirects if r.body is not None)
         if name in ("cd", "pushd"):
-            reads.extend(f"enters {text}" for text in texts if memory_file_in_text(text))
+            # What runs there writes with relative paths this reader does not follow.
+            writes.extend(
+                f"enters {text}, after which writes to the memory files are not seen"
+                for text in texts
+                if memory_file_in_text(text)
+            )
         elif _memory_reader(name, args):
             directories = name not in _LISTING_COMMANDS
             reads.extend(
@@ -1666,3 +1672,104 @@ def network_fetch(analysis: ShellAnalysis) -> str | None:
             if rest and rest[0] in _GIT_NETWORK:
                 return f"git {rest[0]} fetches content from a remote"
     return None
+
+
+# --- reads that may reach the inbox ------------------------------------------------------
+
+_CONTENT_READERS: Final[frozenset[str]] = frozenset(
+    {
+        "cat",
+        "tac",
+        "nl",
+        "head",
+        "tail",
+        "less",
+        "more",
+        "bat",
+        "grep",
+        "egrep",
+        "fgrep",
+        "zgrep",
+        "sed",
+        "awk",
+        "gawk",
+        "sort",
+        "uniq",
+        "cut",
+        "strings",
+        "od",
+        "xxd",
+        "hexdump",
+        "base64",
+        "diff",
+        "cmp",
+        "comm",
+        "paste",
+        "jq",
+        "yq",
+    }
+)
+"""Programs that print the content of the files they are given."""
+_ALWAYS_RECURSIVE: Final[frozenset[str]] = frozenset(
+    {"rg", "ag", "ack", "find", "tar", "zip", "7z", "rsync", "rclone", "fd", "fdfind"}
+)
+"""Programs that walk a directory tree (or archive one) when given one, or by default."""
+_RECURSIVE_FLAGS: Final[frozenset[str]] = frozenset(
+    {"-r", "-R", "--recursive", "--dereference-recursive", "-a", "--archive"}
+)
+_RECURSIVE_COPIERS: Final[frozenset[str]] = frozenset({"cp", "scp", "diff", "zip"})
+_GREPS: Final[frozenset[str]] = frozenset({"grep", "egrep", "fgrep", "zgrep"})
+
+
+def broad_read(analysis: ShellAnalysis) -> str | None:  # noqa: PLR0911 - one exit per form
+    """Return why a command line may read files it does not name, or ``None``.
+
+    For taint tracking while the memory inbox holds notes: a recursive search or
+    copy (``grep -r``, ``rg``, ``find``, ``tar``, ``cp -r``), a content reader given a
+    glob (``cat *``) or a value only known at run time (``cat $F``), and inline
+    code of an interpreter (``python -c``) may read ``.agent/inbox`` without
+    naming it. Conservative: whether the inbox is really among what is read is not
+    worked out. A line that cannot be read with confidence counts too.
+    """
+    if not analysis.readable:
+        return "the command line could not be read with confidence"
+    for inv in analysis.invocations:
+        if not inv.argv:
+            continue
+        name, args = inv.name, inv.args
+        dynamic = inv.dynamic[1:] if len(inv.dynamic) == len(inv.argv) else (False,) * len(args)
+        if name in _ALWAYS_RECURSIVE:
+            return f"{name} may read a whole directory tree"
+        if (name in _RECURSIVE_COPIERS or name in _GREPS) and any(
+            _recursive_flag(arg, name) for arg in args
+        ):
+            return f"{name} reads directories recursively"
+        if name == "git" and _git_subcommand(args)[:1] == ["grep"]:
+            return "git grep searches the whole tree"
+        if (
+            name not in SHELLS
+            and is_interpreter(name)
+            and (
+                any(arg in ("-c", "-e", "-") for arg in args)
+                or any(r.body is not None for r in inv.redirects)
+            )
+        ):
+            return f"{name} runs inline code, which may read any file"
+        if name in _CONTENT_READERS:
+            for arg, unknown in zip(args, dynamic, strict=False):
+                if unknown or _unknown(arg, False):
+                    return f"{name} reads {arg}, which is only known at run time"
+    return None
+
+
+def _recursive_flag(arg: str, name: str) -> bool:
+    if arg in _RECURSIVE_FLAGS or arg.startswith("--directories=recurse") or arg == "-drecurse":
+        return True
+    if name in _GREPS and arg.startswith("-") and not arg.startswith("--"):
+        return "r" in arg or "R" in arg
+    return (
+        name in ("cp", "scp")
+        and arg.startswith("-")
+        and not arg.startswith("--")
+        and ("r" in arg or "R" in arg or "a" in arg)
+    )
