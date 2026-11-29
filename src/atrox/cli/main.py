@@ -72,7 +72,7 @@ def run(invocation: Invocation, runtime: "Runtime", console: "Console") -> int:
         return _EXIT_INTERNAL
 
 
-def _dispatch(  # noqa: PLR0911, PLR0912 - one return per command
+def _dispatch(  # noqa: PLR0911 - one return per command
     invocation: Invocation, runtime: "Runtime", console: "Console"
 ) -> int:
     from atrox.cli import commands  # noqa: PLC0415
