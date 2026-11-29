@@ -27,17 +27,17 @@ import contextlib
 import math
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
 from atrox.app import Session, Wiring
+from atrox.app.outages import UNAVAILABLE, TurnOutages
 from atrox.app.safetyctl import audit_log
 from atrox.app.watchdogctl import InfrastructureCheck, restarter_for, watchdog_settings
 from atrox.core import AtroxConfig, Clock, StateMachine, SystemClock
-from atrox.engine import TurnLimits, TurnResult
 from atrox.goals.watchdog import Notify, Watchdog, WatchdogSettings
 
 __all__ = [
@@ -55,9 +55,6 @@ __all__ = [
     "session_watchdog",
     "ui_watchdog",
 ]
-
-UNAVAILABLE: Final[str] = "provider_unavailable"
-"""The turn-end reason after which the UI waits for the server."""
 
 FIRST_WAIT_CAP_S: Final[float] = 5.0
 """The longest wait before the first check in the UI (``first_wait_s`` caps at it)."""
@@ -119,68 +116,6 @@ def session_watchdog(session: Session, notify: Notify) -> Watchdog:
         workspace=session.workspace,
         notify=notify,
     )
-
-
-@dataclass(slots=True)
-class TurnOutages:
-    """What the waits for the model server of one turn share.
-
-    One back-off: an outage that follows another in the same turn (the server
-    answers the health check but refuses the chat request: busy, 429, 5xx, a model
-    that is not loaded) starts where the last one left off, twice its last wait,
-    instead of at ``first_wait_s`` again. One cap: the waits of a turn add up to at
-    most ``cap_s``. One budget: the turn carries on with what is left of its steps,
-    tokens and seconds (:meth:`left`), not with fresh ones.
-
-    Attributes:
-        limits: The turn's whole budget (``[engine]``).
-        cap_s: The longest the turn waits in all (``watchdog.tui_wait_s``).
-        waited_s: Seconds waited so far.
-        last_wait_s: The latest wait the watchdog announced (``WAITING``).
-        next_wait_s: The first wait of the next outage; 0 for the watchdog's own.
-        outages: Outages so far.
-        steps: Model requests the turn has made.
-        tokens: Tokens the turn has used.
-        seconds: Seconds the turn has run (waits not counted).
-    """
-
-    limits: TurnLimits
-    cap_s: float
-    waited_s: float = 0.0
-    last_wait_s: float = 0.0
-    next_wait_s: float = 0.0
-    outages: int = 0
-    steps: int = 0
-    tokens: int = 0
-    seconds: float = 0.0
-
-    @classmethod
-    def of(cls, config: AtroxConfig) -> "TurnOutages":
-        """The shared state of a new turn under ``config``."""
-        engine = config.engine
-        limits = TurnLimits(engine.max_steps, engine.max_turn_tokens, engine.max_turn_seconds)
-        return cls(limits, config.watchdog.tui_wait_s)
-
-    def spent(self, result: TurnResult) -> None:
-        """Count what a part of the turn (up to an outage, or to its end) used."""
-        self.steps += result.steps
-        self.tokens += result.input_tokens + result.output_tokens
-        self.seconds += result.seconds
-
-    def left(self) -> TurnLimits:
-        """What is left of the turn's budgets, for the part after an outage."""
-        limits = self.limits
-        return TurnLimits(
-            max(0, limits.max_steps - self.steps),
-            max(0, limits.max_tokens - self.tokens),
-            max(0.0, limits.max_seconds - self.seconds),
-        )
-
-    def waited(self, seconds: float, max_wait_s: float) -> None:
-        """Count one outage's wait and carry its back-off on to the next."""
-        self.waited_s += max(0.0, seconds)
-        if self.last_wait_s > 0:
-            self.next_wait_s = min(self.last_wait_s * 2, max_wait_s)
 
 
 class WaitState(Enum):

@@ -5,6 +5,7 @@ import json
 import os
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 from cli_fixtures import Cli, call
@@ -13,6 +14,7 @@ from atrox.app.goalctl import goals_root
 from atrox.app.paths import AppPaths
 from atrox.app.testing import fake_wiring
 from atrox.cli.args import parse
+from atrox.cli.headless import EXIT_STOPPED
 from atrox.core import AtroxConfig, FileLock, GoalId, ProviderUnavailable, SystemClock
 from atrox.goals import GoalControl, GoalStore
 from atrox.providers.fake import Fail, response
@@ -175,3 +177,156 @@ def test_by_default_a_headless_run_does_not_wait(tmp_path: Path) -> None:
     assert cli("-p", "do it", "--format", "jsonl") != 0
     codes = [e.get("code") for e in cli.events() if e["type"] == "warning"]
     assert "model.waiting" not in codes
+
+
+# --- one back-off, one wait cap and one budget per turn (#100) -------------------------
+
+
+SKIPPED_SLEEP_S = 5.0
+
+
+class SkippingClock(SystemClock):
+    """The real clock, except that a short sleep (the watchdog's) moves it on at once.
+
+    Long ones (the turn's time limit, request timeouts) are real, so they do not end
+    the turn early.
+    """
+
+    def __init__(self) -> None:
+        self.offset = 0.0
+
+    def monotonic(self) -> float:
+        return super().monotonic() + self.offset
+
+    async def sleep(self, seconds: float) -> None:
+        if seconds > SKIPPED_SLEEP_S:
+            await super().sleep(seconds)
+            return
+        self.offset += seconds
+        await asyncio.sleep(0)
+
+
+DOWN = Fail(ProviderUnavailable("503 server busy"))
+
+
+def busy_cli(tmp_path: Path, *scripts: Any, files: dict[str, str] | None = None, **env: str) -> Cli:
+    """A server that answers the health check (the fake provider) but refuses the chat."""
+    fakes = fake_wiring(*scripts, files=files, clock=SkippingClock())
+    settings = {"ATROX_WATCHDOG__FIRST_WAIT_S": "0.25", "ATROX_WATCHDOG__MAX_WAIT_S": "60"}
+    return Cli(tmp_path, wiring=fakes.wiring, env={**settings, **env})
+
+
+def waits_of(events: list[dict[str, Any]]) -> list[float]:
+    return [
+        e["details"]["wait_s"]
+        for e in events
+        if e["type"] == "warning" and e["code"] == "model.waiting"
+    ]
+
+
+def test_repeated_outages_in_one_turn_share_one_back_off(tmp_path: Path) -> None:
+    cli = busy_cli(
+        tmp_path,
+        [DOWN],
+        [DOWN],
+        [DOWN],
+        response("All done."),
+        ATROX_WATCHDOG__INTERACTIVE_WAIT_S="60",
+    )
+    assert cli("-p", "do it", "--format", "jsonl") == 0, cli.err
+    events = cli.events()
+    # Each outage starts at twice the last wait, not at first_wait_s again.
+    assert waits_of(events) == [0.25, 0.5, 1.0]
+    ended = [e["reason"] for e in events if e["type"] == "turn.ended"]
+    assert ended == ["provider_unavailable"] * 3 + ["completed"]
+    user = [e for e in events if e["type"] == "message.user"]
+    assert len(user) <= 1  # the task is not sent twice
+
+
+def test_the_back_off_stops_at_max_wait_s(tmp_path: Path) -> None:
+    cli = busy_cli(
+        tmp_path,
+        [DOWN],
+        [DOWN],
+        [DOWN],
+        response("All done."),
+        ATROX_WATCHDOG__INTERACTIVE_WAIT_S="60",
+        ATROX_WATCHDOG__MAX_WAIT_S="0.4",
+    )
+    assert cli("-p", "do it", "--format", "jsonl") == 0, cli.err
+    assert waits_of(cli.events()) == [0.25, 0.4, 0.4]
+
+
+def test_the_wait_cap_is_per_turn_and_the_turn_stays_resumable(tmp_path: Path) -> None:
+    cli = busy_cli(
+        tmp_path,
+        [DOWN],
+        [DOWN],
+        [DOWN],
+        [DOWN],
+        response("Done later."),
+        ATROX_WATCHDOG__INTERACTIVE_WAIT_S="1",
+    )
+    assert cli("-p", "do it", "--format", "jsonl") == EXIT_STOPPED, cli.err
+    events = cli.events()
+    waits = waits_of(events)
+    # 0.25 + 0.5 + what is left of the cap: the waits add up to at most 1 s.
+    assert waits[:2] == [0.25, 0.5]
+    assert len(waits) == 3
+    assert sum(waits) == pytest.approx(1.0, abs=0.05)
+    codes = [e["code"] for e in events if e["type"] == "warning"]
+    assert codes[-1] == "model.gave_up"
+    ended = [e["reason"] for e in events if e["type"] == "turn.ended"]
+    assert ended == ["provider_unavailable"] * 4
+    session_id = events[0]["session_id"]
+    assert f"atrox --resume {session_id}" in cli.err
+    # Resumable: the turn carries on later, once the server answers.
+    assert cli("--resume", session_id, "--format", "jsonl") == 0, cli.err
+    ended = [e["reason"] for e in cli.events() if e["type"] == "turn.ended"]
+    assert ended == ["completed"]
+
+
+def test_a_resumed_turn_keeps_its_step_budget(tmp_path: Path) -> None:
+    # Two model requests per turn, both used before the turn can carry on (the tool
+    # step and the refused one): the turn may not get two fresh ones after it.
+    fakes_scripts = (
+        response(tool_calls=[call("read", path="a.txt")]),
+        [DOWN],
+        response(tool_calls=[call("read", path="a.txt")]),
+        response("never sent"),
+    )
+    fakes = fake_wiring(*fakes_scripts, files={"a.txt": "x\n"}, clock=SkippingClock())
+    cli = Cli(
+        tmp_path,
+        wiring=fakes.wiring,
+        env={
+            "ATROX_WATCHDOG__INTERACTIVE_WAIT_S": "60",
+            "ATROX_WATCHDOG__FIRST_WAIT_S": "0.25",
+            "ATROX_ENGINE__MAX_STEPS": "2",
+        },
+    )
+    assert cli("-p", "read it", "--format", "jsonl") == EXIT_STOPPED, cli.err
+    ended = [e["reason"] for e in cli.events() if e["type"] == "turn.ended"]
+    assert ended == ["provider_unavailable", "step_limit"]
+    assert fakes.provider.remaining >= 1  # "never sent" was not asked for
+
+
+def test_an_outage_after_a_tool_step_resumes_with_the_steps_left(tmp_path: Path) -> None:
+    fakes = fake_wiring(
+        response(tool_calls=[call("read", path="a.txt")]),
+        [DOWN],
+        response("It says x."),
+        files={"a.txt": "x\n"},
+        clock=SkippingClock(),
+    )
+    cli = Cli(
+        tmp_path,
+        wiring=fakes.wiring,
+        env={
+            "ATROX_WATCHDOG__INTERACTIVE_WAIT_S": "60",
+            "ATROX_WATCHDOG__FIRST_WAIT_S": "0.25",
+            "ATROX_ENGINE__MAX_STEPS": "3",
+        },
+    )
+    assert cli("-p", "read it", "--format", "jsonl") == 0, cli.err
+    assert len(fakes.provider.calls) == 3

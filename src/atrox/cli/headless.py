@@ -53,6 +53,7 @@ from atrox.app import (
     load_session,
     why_not_resumable,
 )
+from atrox.app.outages import UNAVAILABLE, TurnOutages
 from atrox.app.paths import AppPaths
 from atrox.app.safetyctl import audit_log
 from atrox.app.watchdogctl import model_watchdog
@@ -77,6 +78,7 @@ from atrox.core import (
 from atrox.core.config import SOURCE_DEFAULT
 from atrox.engine import TurnResult
 from atrox.events import Envelope, ErrorEvent, Subscription, encode
+from atrox.goals.watchdog import WatchdogNotice
 
 __all__ = [
     "CLI_QUEUE_SIZE",
@@ -102,7 +104,6 @@ CLI_QUEUE_SIZE: Final[int] = 8192
 """Queue of the renderer's subscription: large, so a slow terminal loses no delta."""
 
 _INTERRUPT_REASON: Final[str] = "interrupted by the user (Ctrl+C)"
-_UNAVAILABLE: Final[str] = "provider_unavailable"
 
 Renderer = JsonlRenderer | TextRenderer
 
@@ -298,16 +299,25 @@ async def _outlast_outages(
 
     Only with ``watchdog.interactive_wait_s`` above 0: the watchdog checks the server
     with back-off (and runs the user's restart command if one is set), publishing
-    each step as a ``model.*`` warning, and the turn is resumed once it answers, for
-    as long as the configured time allows.
+    each step as a ``model.*`` warning, and the turn is resumed once it answers. As in
+    the terminal UI (``atrox.app.outages``), one turn's outages share one back-off,
+    one cap on the time spent waiting (``interactive_wait_s``) and the turn's step,
+    token and time budgets: a resumed turn only gets what is left of them. At the
+    cap the turn stays ``provider_unavailable``: exit code 3, resumable.
     """
     config = settings.loaded.config
     limit = config.watchdog.interactive_wait_s
-    if limit <= 0:
+    if limit <= 0 or result.reason != UNAVAILABLE:
         return result
     wiring = runtime.wiring
     clock = wiring.clock if wiring is not None and wiring.clock is not None else SystemClock()
-    deadline = clock.monotonic() + limit
+    outages = TurnOutages.of(config, cap_s=limit)
+    outages.spent(result)
+
+    def notify(step: WatchdogNotice) -> None:
+        outages.observe(step)
+        session.tell_model_status(step)
+
     watchdog = model_watchdog(
         config,
         clock,
@@ -315,16 +325,14 @@ async def _outlast_outages(
         wiring=wiring,
         # Every run of the restart command is audited, from here as from a goal.
         audit=audit_log(config, workspace=settings.workspace, clock=clock),
-        notify=session.tell_model_status,
+        notify=notify,
     )
-    while result.reason == _UNAVAILABLE and clock.monotonic() < deadline:
-        problem = await watchdog.recover(
-            result.detail or "the model server is not there",
-            remaining=lambda: deadline - clock.monotonic(),
-        )
-        if problem is not None:
+    while result.reason == UNAVAILABLE:
+        problem = result.detail or "the model server is not there"
+        if await outages.recover(watchdog, problem, monotonic=clock.monotonic) is not None:
             return result
-        result = await session.resume_turn()
+        result = await session.resume_turn(limits=outages.left())
+        outages.spent(result)
     return result
 
 

@@ -829,8 +829,11 @@ class WatchdogConfig(_Section):
         restart_grace_s: How long to give the server after the command before the
             next check.
         interactive_wait_s: How long a headless run (``-p``) waits for the model
-            server to come back after a turn ended because it was not there, before
-            it gives up; 0 (default) gives up at once, as before.
+            server to come back after a turn ended because it was not there, summed
+            over the turn's outages (like ``tui_wait_s``), before it gives up (exit
+            code 3, resumable); 0 (default) gives up at once, as before. The turn
+            carries on with what is left of its step, token and time budgets, and
+            an outage that follows another starts at twice the last wait.
         tui_wait_s: How long the terminal UI waits for the model server per turn,
             summed over the turn's outages, before it stops the turn (resumable with
             ``/continue``).
