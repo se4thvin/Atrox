@@ -122,6 +122,7 @@ from pathlib import Path
 from types import MappingProxyType, TracebackType
 from typing import Any, Final, TypeVar
 
+from atrox.app.frozen import frozen_registry
 from atrox.app.mcpctl import (
     ServerRow,
     TrustOutcome,
@@ -1001,8 +1002,7 @@ class Session:
             slots = await loading
 
         # 6. Context manager, tools, pipeline, prompt prefix, session file, agent.
-        if slots.tools:
-            registry = registry.extended(slots.tools)
+        registry = _session_registry(registry, slots.tools, stored)
         compaction = _compaction(
             stack, slots, lambda: ContextManager(provider, bus, clock, context)
         )
@@ -1539,6 +1539,17 @@ async def _alongside(first: Coroutine[Any, Any, None], second: Coroutine[Any, An
             if error is not None:
                 raise error
     return two.result()
+
+
+def _session_registry(
+    builtin: ToolRegistry, tools: Sequence[Tool], stored: StoredSession | None
+) -> ToolRegistry:
+    """The built-in tools and the extensions'; for a resume, as the stored prefix has them."""
+    registry = builtin.extended(tools) if tools else builtin
+    if stored is not None:
+        # The stored prefix wins: the same tool definitions, whatever connected.
+        registry = frozen_registry(registry, stored.header.prefix.tools)
+    return registry
 
 
 def _compaction(
