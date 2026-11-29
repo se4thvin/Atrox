@@ -24,7 +24,13 @@ failures the *harness* has to handle.
     │   └── ProviderUnavailable
     ├── SandboxError
     ├── ToolError
-    └── PolicyDenied
+    ├── PolicyDenied
+    └── SafetyError
+        ├── LockTimeout
+        ├── AuditError
+        └── SnapshotError
+            ├── SnapshotNotFound
+            └── NothingToUndo
 """
 
 from collections.abc import Sequence
@@ -32,20 +38,26 @@ from enum import Enum
 
 __all__ = [
     "AtroxError",
+    "AuditError",
     "BusClosedError",
     "ConfigError",
     "ContextLengthExceeded",
     "FileLockedError",
     "IllegalTransition",
+    "LockTimeout",
+    "NothingToUndo",
     "ObserverError",
     "PolicyDenied",
     "ProtocolError",
     "ProviderError",
     "ProviderUnavailable",
     "RateLimited",
+    "SafetyError",
     "SandboxError",
     "SerializationError",
     "SessionError",
+    "SnapshotError",
+    "SnapshotNotFound",
     "SubscriberOverflowError",
     "ToolError",
 ]
@@ -208,3 +220,36 @@ class PolicyDenied(AtroxError):  # noqa: N818 - reads as a condition
         """Build the error, optionally recording the denying ``rule``."""
         super().__init__(message)
         self.rule = rule
+
+
+class SafetyError(AtroxError):
+    """Base class of the failures of the harness's recovery tools (snapshots, audit log)."""
+
+
+class LockTimeout(SafetyError):  # noqa: N818 - reads as a condition
+    """Another process held a store's lock for longer than the configured wait."""
+
+
+class SnapshotError(SafetyError):
+    """The snapshot store could not complete an operation (git failed or timed out)."""
+
+
+class SnapshotNotFound(SnapshotError):  # noqa: N818 - reads as a condition
+    """A snapshot id does not exist (never created, or removed by retention)."""
+
+
+class NothingToUndo(SnapshotError):  # noqa: N818 - reads as a condition
+    """There are fewer undoable write steps than were asked for.
+
+    Attributes:
+        available: How many steps could be undone.
+    """
+
+    def __init__(self, message: str, *, available: int = 0) -> None:
+        """Build the error; ``available`` is the number of steps that can be undone."""
+        super().__init__(message)
+        self.available = available
+
+
+class AuditError(SafetyError):
+    """The audit log could not be written or read."""
