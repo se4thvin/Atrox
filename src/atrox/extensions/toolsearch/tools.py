@@ -14,9 +14,15 @@ cached prefix the same way. Instead the prefix holds two fixed tools:
 The engine does not run ``call_tool`` as a tool of its own: it asks
 :meth:`CallTool.route` for the real tool and arguments and puts *those* before the
 approval gate, so a policy rule written for ``mcp__github__create_issue`` applies
-however the tool was reached. A call that cannot be routed (unknown, removed or
-changed tool, arguments that do not fit) is answered with a message the model can
-act on; for bad arguments that message repeats the definition, so a model whose
+however the tool was reached. The answer of :meth:`CallTool.route` also carries a
+re-check (:meth:`RoutedCall.stale`) that the engine runs after the verdict, right
+before the tool runs: approval can take minutes, and a tool that was removed,
+disabled or redefined meanwhile (even one whose new definition was approved in
+between: the gate decided about the old one) is not run.
+
+A call that cannot be routed (unknown, removed or changed tool, arguments that do
+not fit) is answered with a message the model can act on; for bad arguments that
+message repeats the definition, so a model whose
 ``tool_search`` result has been masked or compacted away can still recover.
 
 A result that holds definitions is *pinned* (``pinned: True`` in its metadata,
@@ -24,8 +30,9 @@ the key the context layer documents as ``PINNED_METADATA_KEY``; the layers may
 not import each other, so the name is repeated here and a test keeps the two
 equal): tier-1 masking leaves it alone, so the definitions stay readable while
 the model uses the tools. Pinned text cannot be reclaimed by masking, so a
-session pins at most ``ToolSearchSettings.pinned_max_tokens`` of results; later
-ones are ordinary results. The count is not reduced by a compaction and starts
+session pins at most ``ToolSearchSettings.pinned_max_tokens`` of results, and a
+result that shows no definition that is not pinned already (the same search again)
+is not pinned; such results are ordinary ones. The count is not reduced by a compaction and starts
 again in a resumed session; both only make the bound looser or tighter, and a
 model that lost a definition gets it back from the feedback described above.
 
@@ -38,7 +45,7 @@ cannot change mid-session either, so a call to one whose server removed or
 changed it is refused in the same words.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any, Final
@@ -46,7 +53,12 @@ from typing import Any, Final
 from atrox.core.messages import ToolResult, ToolSpec
 from atrox.core.serialization import canonical_json
 from atrox.extensions.toolsearch.catalogue import ToolCatalogue, source_label, summarize
-from atrox.extensions.toolsearch.model import CatalogueTool, ToolEntry
+from atrox.extensions.toolsearch.model import (
+    CALL_TOOL_NAME,
+    TOOL_SEARCH_NAME,
+    CatalogueTool,
+    ToolEntry,
+)
 from atrox.extensions.toolsearch.search import rank
 from atrox.providers.schema import validate_arguments
 from atrox.providers.tokens import estimate_text_tokens
@@ -66,8 +78,6 @@ __all__ = [
     "render_definition",
 ]
 
-TOOL_SEARCH_NAME: Final[str] = "tool_search"
-CALL_TOOL_NAME: Final[str] = "call_tool"
 SELECT_PREFIX: Final[str] = "select:"
 """A query that starts with this names exact tools, separated by commas."""
 
@@ -130,16 +140,30 @@ class RoutedCall:
             exist, arguments that do not fit). ``False`` for a tool that was
             removed or awaits approval: writing the call more carefully would
             not help, so it must not count towards malformed-call recovery.
+
+        name: The name of the tool the call stands for, when it names one the
+            catalogue knows (also when that tool cannot be used right now).
+        check: Returns why the call must not run any more; see :meth:`stale`.
     """
 
     tool: CatalogueTool | None
     arguments: Mapping[str, Any]
     error: str | None = None
     malformed: bool = False
+    name: str | None = None
+    check: Callable[[], str | None] | None = None
+
+    def stale(self) -> str | None:
+        """Return why the routed tool must not run any more, or ``None`` if it may.
+
+        To be asked immediately before running the tool: it compares the tool
+        with what the catalogue holds *now*.
+        """
+        return self.check() if self.check is not None else None
 
 
-def _unroutable(error: str, *, malformed: bool = True) -> RoutedCall:
-    return RoutedCall(None, {}, error, malformed)
+def _unroutable(error: str, *, malformed: bool = True, name: str | None = None) -> RoutedCall:
+    return RoutedCall(None, {}, error, malformed, name)
 
 
 class _CatalogueBound:
@@ -206,6 +230,7 @@ class ToolSearch(_CatalogueBound):
             read_only=True,
         )
         self._pinned_tokens = 0  # size of the results pinned so far in this session
+        self._pinned_names: Final[set[str]] = set()  # tools whose definition is pinned
 
     async def run(self, args: Mapping[str, Any], ctx: object = None) -> ToolResult:
         """Search the live index and return the matching definitions."""
@@ -239,7 +264,8 @@ class ToolSearch(_CatalogueBound):
                 matches=[],
             )
         shown, more = matches[:limit], matches[limit:]
-        head = f"{len(matches)} tool{'s' if len(matches) != 1 else ''} match {query!r}, best first."
+        count = "1 tool matches" if len(matches) == 1 else f"{len(matches)} tools match"
+        head = f"{count} {query!r}, best first."
         return self._result(head, shown, more, (), query)
 
     def _select(self, names_text: str) -> ToolResult:
@@ -300,8 +326,11 @@ class ToolSearch(_CatalogueBound):
         content = "\n\n".join(parts)
         metadata: dict[str, Any] = {"query": query, "matches": names}
         cost = estimate_text_tokens(content)
-        if names and self._pinned_tokens + cost <= self._catalogue.settings.pinned_max_tokens:
+        fresh = [name for name in names if name not in self._pinned_names]
+        # Nothing new to keep (the same search again): an ordinary, maskable result.
+        if fresh and self._pinned_tokens + cost <= self._catalogue.settings.pinned_max_tokens:
             self._pinned_tokens += cost
+            self._pinned_names.update(names)
             metadata[PINNED_METADATA_KEY] = True
         return ToolResult.ok(content, **metadata)
 
@@ -339,30 +368,56 @@ class CallTool(_CatalogueBound):
     def route(self, arguments: Mapping[str, Any]) -> RoutedCall:
         """Return the tool and arguments a ``call_tool`` call stands for.
 
-        Never raises: a call that cannot be routed comes back with ``tool`` set
-        to ``None`` and the reason in ``error``.
+        A call that cannot be routed comes back with ``tool`` set to ``None`` and
+        the reason in ``error``. The only exceptions that escape are those of a
+        failing tool source; the engine turns them into a failed call.
         """
         outer = validate_arguments(arguments, self.spec.parameters)
         if not outer.ok:
+            flattened = (
+                " Put the tool's own arguments inside `arguments`, not next to `name`."
+                if set(arguments) - {"name", "arguments"}
+                else ""
+            )
             return _unroutable(
                 f"Invalid arguments for {CALL_TOOL_NAME}: {'; '.join(outer.errors)}. "
-                'Expected {"name": "<tool name>", "arguments": {...}}.'
+                f'Expected {{"name": "<tool name>", "arguments": {{...}}}}.{flattened}'
             )
         name = str(outer.value["name"]).strip()
-        if name in (TOOL_SEARCH_NAME, CALL_TOOL_NAME):
-            return _unroutable(f"`{name}` is in your tool list; call it directly.")
         self._catalogue.refresh()
         found = self._catalogue.resolve(name)
         if isinstance(found, str):
-            return _unroutable(found, malformed=self._catalogue.availability(name) is None)
+            known = self._catalogue.availability(name) is not None
+            return _unroutable(found, malformed=not known, name=name if known else None)
+        if self._catalogue.is_loaded(name):
+            return _unroutable(
+                f"`{name}` is in your tool list; call it directly, not through {CALL_TOOL_NAME}.",
+                name=name,
+            )
         inner = validate_arguments(outer.value.get("arguments") or {}, found.tool.spec.parameters)
         if not inner.ok:
             return _unroutable(
                 f"Invalid arguments for {name}: {'; '.join(inner.errors)}.\n\n"
                 f"{render_definition(found)}\n\n"
-                f"Call {CALL_TOOL_NAME} again with corrected `arguments`."
+                f"Call {CALL_TOOL_NAME} again with corrected `arguments`.",
+                name=name,
             )
-        return RoutedCall(found.tool, inner.value)
+        routed_digest = found.digest
+
+        def check() -> str | None:
+            self._catalogue.refresh()
+            current = self._catalogue.resolve(name)
+            if isinstance(current, str):
+                return f"{current} This call was approved, but it was not run."
+            if current.digest != routed_digest:
+                return (
+                    f"The tool `{name}` changed after this call was approved, so the call "
+                    f"was not run. Look at its definition again ({TOOL_SEARCH_NAME} with "
+                    f"{SELECT_PREFIX}{name}) and call it again if it still fits."
+                )
+            return None
+
+        return RoutedCall(found.tool, inner.value, name=name, check=check)
 
     def hint(self, name: str) -> str | None:
         """Return how to call ``name`` if it is a deferred tool called directly."""

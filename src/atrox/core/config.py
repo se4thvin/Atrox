@@ -537,7 +537,7 @@ class ToolSearchConfig(_Section):
     max_results: int = Field(default=5, gt=0, le=MAX_TOOL_LINES)
     max_results_limit: int = Field(default=10, gt=0, le=MAX_TOOL_LINES)
     result_max_tokens: int = Field(default=1500, gt=0, le=MAX_TOOL_LINES)
-    pinned_max_tokens: int = Field(default=4000, ge=0, le=MAX_TOOL_LINES)
+    pinned_max_tokens: int = Field(default=3000, ge=0, le=MAX_TOOL_LINES)
 
     @model_validator(mode="after")
     def _check_order(self) -> "ToolSearchConfig":

@@ -77,6 +77,49 @@ def test_ranking_keywords_fuzzy_and_ties() -> None:
     assert ranked([entry("mcp__a__to_do", "x")], "to") == ["mcp__a__to_do"]
 
 
+def test_ranking_matches_word_starts_not_any_substring() -> None:
+    entries = [
+        entry("mcp__browser__click", "Click an element."),
+        entry("mcp__browser__open_tab", "Open a tab."),
+        entry("mcp__postgres__execute", "Run SQL, e.g. to insert rows or update them."),
+        entry("mcp__postgres__rowcount", "Count the rows of a table."),
+    ]
+    # `row` is inside `browser`, which is not a match; `rows` and `rowcount` are.
+    assert ranked(entries, "insert rows") == ["mcp__postgres__execute"]
+    assert ranked(entries, "row") == ["mcp__postgres__rowcount", "mcp__postgres__execute"]
+    assert ranked(entries, "brow") == ["mcp__browser__click", "mcp__browser__open_tab"]
+
+
+def test_ranking_knows_a_few_synonyms() -> None:
+    entries = [
+        *github(6),
+        entry("mcp__browser__navigate", "Go to a URL."),
+        entry("mcp__browser__get_page_text", "Return the text of the current page."),
+        entry("mcp__slack__post_message", "Post a message to a channel."),
+    ]
+    assert ranked(entries, "file a bug")[0] == "mcp__github__create_issue"
+    assert ranked(entries, "open web page")[0] in {
+        "mcp__browser__navigate",
+        "mcp__browser__get_page_text",
+    }
+    assert ranked(entries, "download a webpage") == ["mcp__browser__get_page_text"]
+    assert ranked(entries, "send chat")[0] == "mcp__slack__post_message"
+    # A word that matches as written is not replaced by a synonym.
+    assert ranked(entries, "create")[0].startswith("mcp__github__create_")
+    assert "mcp__browser__navigate" not in ranked(entries, "create")
+
+
+def test_ranking_leaves_out_weak_matches() -> None:
+    entries = [*github(6), entry("mcp__jira__create_issue", "Create a Jira issue.")]
+    # `list_issues`, `create_branch` share one word each: under half the best score.
+    assert ranked(entries, "create issue") == [
+        "mcp__github__create_issue",
+        "mcp__jira__create_issue",
+    ]
+    # Equal matches are all kept.
+    assert len(ranked(entries, "github")) == 6
+
+
 def test_ranking_is_deterministic_and_stable_under_reordering() -> None:
     entries = [entry(f"mcp__s__read_{n}", "Read a thing.") for n in (3, 1, 2)]
     assert ranked(entries, "read") == ["mcp__s__read_1", "mcp__s__read_2", "mcp__s__read_3"]
@@ -100,7 +143,7 @@ async def test_tool_search_returns_full_definitions_best_first() -> None:
     assert not result.is_error
     assert result.metadata["matches"][0] == "mcp__github__create_issue"
     assert result.content.startswith(
-        "2 tools match 'create issue', best first. Run one with call_tool: {\"name\": "
+        "1 tool matches 'create issue', best first. Run one with call_tool: {\"name\": "
     )
     assert (
         "### mcp__github__create_issue (MCP server `github`)\n"
@@ -204,15 +247,20 @@ async def test_results_with_definitions_are_pinned_up_to_a_session_total() -> No
     assert PINNED_METADATA_KEY not in (await tool.run({"query": "kubernetes"})).metadata
     assert PINNED_METADATA_KEY not in (await tool.run({"query": "select:nope"})).metadata
 
-    cost = estimate_text_tokens(first.content)
+    # The same definitions again: nothing new to keep, so the repeat can be masked.
+    assert PINNED_METADATA_KEY not in (await tool.run({"query": "create issue"})).metadata
+    again = await tool.run({"query": "select:mcp__github__create_issue"})
+    assert PINNED_METADATA_KEY not in again.metadata
+
+    async def pinned(search: ToolSearch, name: str) -> bool:
+        result = await search.run({"query": f"select:{name}"})
+        return result.metadata.get(PINNED_METADATA_KEY) is True
+
+    simple = [item.name for item in github(6)[1:]]  # five tools with the same small schema
+    cost = estimate_text_tokens((await tool.run({"query": f"select:{simple[0]}"})).content)
     capped, _, _ = search_tool(github(6), pinned_max_tokens=2 * cost + cost // 2)
-    pins = [
-        (await capped.run({"query": "create issue"})).metadata.get(PINNED_METADATA_KEY, False)
-        for _ in range(4)
-    ]
+    pins = [await pinned(capped, name) for name in simple[:4]]
     assert pins == [True, True, False, False]  # the total is a bound for the session
-    small = await capped.run({"query": "select:mcp__github__list_issues"})
-    assert small.metadata[PINNED_METADATA_KEY] is True  # a smaller result still fits
 
     off, _, _ = search_tool(github(6), pinned_max_tokens=0)
     assert PINNED_METADATA_KEY not in (await off.run({"query": "create issue"})).metadata
@@ -274,14 +322,57 @@ def test_route_refuses_with_feedback_the_model_can_act_on() -> None:
     assert tool.route({"name": "x", "arguments": 3}).error is not None
     for own in ("tool_search", "call_tool"):
         assert tool.route({"name": own}).error == (
-            f"`{own}` is in your tool list; call it directly."
+            f"`{own}` is in your tool list; call it directly, not through call_tool."
         )
+    flat = tool.route({"name": "mcp__github__create_issue", "repo": "a/b", "title": "t"})
+    assert flat.error is not None
+    assert "Put the tool's own arguments inside `arguments`, not next to `name`." in flat.error
 
     source.set(github(5)[1:])
     removed = tool.route({"name": "mcp__github__create_issue", "arguments": {}})
     assert removed.error is not None
     assert "no longer available" in removed.error
     assert not removed.malformed  # not the model's mistake: no malformed-call recovery
+
+
+def test_route_names_the_tool_and_rechecks_it_before_it_runs() -> None:
+    entries = [*github(5), entry("mcp__time__now")]
+    tool, catalogue, source = call_tool(entries)
+    routed = tool.route({"name": "mcp__github__list_issues"})
+    assert routed.name == "mcp__github__list_issues"
+    assert routed.stale() is None
+
+    # Same definition from a new tool object (a reconnect): still fine.
+    source.set([*github(5), entry("mcp__time__now")])
+    assert routed.stale() is None
+
+    changed = entry("mcp__github__list_issues", "List issues. And more.")
+    source.set([github(5)[0], changed, *github(5)[2:], entry("mcp__time__now")])
+    reason = routed.stale()
+    assert reason is not None
+    assert "changed its definition during this session" in reason
+    assert reason.endswith("This call was approved, but it was not run.")
+    # Approved in between: what was routed is still not what would run now.
+    assert catalogue.approve("mcp__github__list_issues")
+    reason = routed.stale()
+    assert reason is not None
+    assert reason.startswith("The tool `mcp__github__list_issues` changed after this call")
+    assert tool.route({"name": "mcp__github__list_issues"}).stale() is None
+
+    source.set([entry("mcp__time__now")])
+    reason = routed.stale()
+    assert reason is not None
+    assert "no longer available" in reason
+
+    # What cannot be routed names the tool only when the catalogue knows it.
+    assert tool.route({"name": "mcp__github__list_issues"}).name == "mcp__github__list_issues"
+    assert tool.route({"name": "nope"}).name is None
+    assert tool.route({"name": "nope"}).stale() is None
+    loaded = tool.route({"name": "mcp__time__now"})
+    assert loaded.tool is None
+    assert loaded.error == (
+        "`mcp__time__now` is in your tool list; call it directly, not through call_tool."
+    )
 
 
 def test_hint_only_for_deferred_tools() -> None:

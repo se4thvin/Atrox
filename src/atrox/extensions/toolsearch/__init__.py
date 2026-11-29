@@ -26,6 +26,7 @@ from atrox.extensions.toolsearch.catalogue import (
     NOTICE_ADDED,
     NOTICE_APPROVED,
     NOTICE_DEFINITION_CHANGED,
+    NOTICE_NAME_REJECTED,
     NOTICE_REMOVED,
     NOTICE_RESTORED,
     LoadPlan,
@@ -38,6 +39,8 @@ from atrox.extensions.toolsearch.catalogue import (
 )
 from atrox.extensions.toolsearch.model import (
     AVAILABILITY_TRANSITIONS,
+    CALL_TOOL_NAME,
+    TOOL_SEARCH_NAME,
     Availability,
     CatalogueTool,
     ToolEntry,
@@ -54,11 +57,9 @@ from atrox.extensions.toolsearch.sources import (
     setup_tool_search,
 )
 from atrox.extensions.toolsearch.tools import (
-    CALL_TOOL_NAME,
     ERROR_TOOL_UNAVAILABLE,
     PINNED_METADATA_KEY,
     SELECT_PREFIX,
-    TOOL_SEARCH_NAME,
     CallTool,
     GuardedTool,
     RoutedCall,
@@ -73,6 +74,7 @@ __all__ = [
     "NOTICE_ADDED",
     "NOTICE_APPROVED",
     "NOTICE_DEFINITION_CHANGED",
+    "NOTICE_NAME_REJECTED",
     "NOTICE_REMOVED",
     "NOTICE_RESTORED",
     "PINNED_METADATA_KEY",

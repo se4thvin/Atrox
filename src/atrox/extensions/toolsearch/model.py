@@ -20,6 +20,9 @@ from atrox.sandbox.backend import WORKSPACE_ROOT
 
 __all__ = [
     "AVAILABILITY_TRANSITIONS",
+    "CALL_TOOL_NAME",
+    "OWN_TOOL_NAMES",
+    "TOOL_SEARCH_NAME",
     "Availability",
     "CatalogueTool",
     "ToolEntry",
@@ -28,6 +31,12 @@ __all__ = [
     "new_availability_machine",
     "spec_hash",
 ]
+
+
+TOOL_SEARCH_NAME: Final[str] = "tool_search"
+CALL_TOOL_NAME: Final[str] = "call_tool"
+OWN_TOOL_NAMES: Final[frozenset[str]] = frozenset({TOOL_SEARCH_NAME, CALL_TOOL_NAME})
+"""Names no source may offer a tool under: they are this package's own tools."""
 
 
 class CatalogueTool(Protocol):
@@ -153,7 +162,7 @@ class ToolSearchSettings:
     max_results: int = 5
     max_results_limit: int = 10
     result_max_tokens: int = 1500
-    pinned_max_tokens: int = 4000
+    pinned_max_tokens: int = 3000
 
 
 class Availability(Enum):

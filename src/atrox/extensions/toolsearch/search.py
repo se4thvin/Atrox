@@ -4,17 +4,24 @@ Pure and deterministic. A query is split into lower-case words; each word is
 looked for in a tool's name (which carries the source name: ``mcp__github__...``),
 its parameter names and its description, and scores the best of:
 
-==========================  ====  =========  ===========
-match                       name  parameter  description
-==========================  ====  =========  ===========
-the same word               12    6          4
-part of a word (3+ chars)   7     4          2
-a similar word (4+ chars)   5     3          -
-==========================  ====  =========  ===========
+============================  ====  =========  ===========
+match                         name  parameter  description
+============================  ====  =========  ===========
+the same word                 12    6          4
+start of a word (3+ chars)    7     4          2
+a similar word (4+ chars)     5     3          -
+============================  ====  =========  ===========
+
+Only the *start* of a word counts as a partial match: ``row`` finds ``rows`` and
+``rowcount`` but not ``browser``. A word that matches nothing is tried again as
+each of its synonyms (``file``/``create``, ``bug``/``issue``, ``open``/``navigate``
+...; a small fixed table of the verbs and nouns tool names use), two points lower.
 
 A tool's score is the sum over the query's words, plus a bonus when every word
 matched and a large one when the query is the tool's exact name. Tools that match
-nothing are left out; equal scores are ordered by tool name. Scores are integers,
+nothing are left out, and so are tools that score less than half of the best
+match: a search answers with full definitions, and a weak match costs as much
+context as a good one. Equal scores are ordered by tool name. Scores are integers,
 so the order never depends on floating-point noise.
 """
 
@@ -43,6 +50,24 @@ _SIMILAR_MIN_CHARS: Final[int] = 4
 _SIMILAR_RATIO: Final[float] = 0.8
 _PLURAL_MIN_CHARS: Final[int] = 4
 _MAX_SCHEMA_DEPTH: Final[int] = 4
+_SYNONYM_PENALTY: Final[int] = 2
+_SYNONYM_GROUPS: Final[tuple[frozenset[str], ...]] = (
+    frozenset({"create", "make", "add", "new", "file", "open"}),
+    frozenset({"delete", "remove", "drop", "erase"}),
+    frozenset({"send", "post", "publish", "write"}),
+    frozenset({"get", "fetch", "download", "retrieve", "read", "show"}),
+    frozenset({"list", "show", "enumerate"}),
+    frozenset({"search", "find", "query", "lookup"}),
+    frozenset({"update", "edit", "change", "modify", "set"}),
+    frozenset({"open", "navigate", "go", "visit", "goto", "browse"}),
+    frozenset({"run", "execute", "exec", "call", "invoke"}),
+    frozenset({"issue", "bug", "ticket"}),
+    frozenset({"page", "webpage", "url", "site", "website"}),
+    frozenset({"message", "chat", "dm"}),
+    frozenset({"row", "record"}),
+    frozenset({"insert", "add", "append"}),
+)
+"""Words that tool names use for one another, as :func:`words` writes them."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,7 +129,9 @@ def _word_score(word: str, fields: tuple[tuple[str, ...], ...]) -> int:
     for index, field in enumerate(fields):
         if word in field:
             score = _SAME[index]
-        elif len(word) >= _PART_MIN_CHARS and any(word in candidate for candidate in field):
+        elif len(word) >= _PART_MIN_CHARS and any(
+            candidate.startswith(word) for candidate in field
+        ):
             score = _PART[index]
         elif _SIMILAR[index] and _similar(word, field):
             score = _SIMILAR[index]
@@ -112,6 +139,20 @@ def _word_score(word: str, fields: tuple[tuple[str, ...], ...]) -> int:
             score = 0
         best = max(best, score)
     return best
+
+
+def _synonyms(word: str) -> tuple[str, ...]:
+    found = sorted({other for group in _SYNONYM_GROUPS if word in group for other in group})
+    return tuple(other for other in found if other != word)
+
+
+def _query_word_score(word: str, fields: tuple[tuple[str, ...], ...]) -> int:
+    """Score a query word, falling back to its synonyms when it matches nothing."""
+    own = _word_score(word, fields)
+    if own:
+        return own
+    best = max((_word_score(other, fields) for other in _synonyms(word)), default=0)
+    return max(0, best - _SYNONYM_PENALTY)
 
 
 def rank(entries: Sequence[ToolEntry], query: str) -> list[Match]:
@@ -132,7 +173,7 @@ def rank(entries: Sequence[ToolEntry], query: str) -> list[Match]:
             words(" ".join(parameter_names(spec.parameters))),
             words(spec.description),
         )
-        scores = [_word_score(word, fields) for word in wanted]
+        scores = [_query_word_score(word, fields) for word in wanted]
         score = sum(scores)
         if scores and all(scores):
             score += _ALL_WORDS_BONUS
@@ -140,4 +181,6 @@ def rank(entries: Sequence[ToolEntry], query: str) -> list[Match]:
             score += _EXACT_NAME_BONUS
         if score > 0:
             matches.append(Match(entry, score))
-    return sorted(matches, key=lambda match: (-match.score, match.entry.name))
+    best = max((match.score for match in matches), default=0)
+    relevant = [match for match in matches if match.score * 2 >= best]
+    return sorted(relevant, key=lambda match: (-match.score, match.entry.name))

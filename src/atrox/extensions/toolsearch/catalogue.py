@@ -13,11 +13,21 @@ Neither changes afterwards, whatever the sources do. What does change is the liv
 index behind ``tool_search`` and ``call_tool``, brought up to date by
 :meth:`ToolCatalogue.refresh`:
 
-* a tool that appears becomes searchable and callable;
+* a tool that appears becomes searchable and callable at once. That is the same
+  trust a server gets at session start, and it means a server can get around the
+  hash check below by removing ``x`` and adding ``x_v2``; the ``tools.added``
+  notice carries the new tool's hash so that a policy can choose to ask first;
 * a tool that disappears is ``REMOVED``: calling it gives a clear error;
 * a tool whose definition hash changes is ``CHANGED``: it is disabled until
   :meth:`ToolCatalogue.approve` accepts the new definition. The catalogue only
   reports the change (``notify``); whether to approve is the policy layer's call.
+
+Names are checked as well: a source may not offer a tool under a *reserved* name
+(this package's own tools and the names the caller passes as ``reserved``, i.e.
+the tools already in the registry). Such an entry is dropped and reported
+(``tools.name_rejected``), at session start and later, so nothing can be reached
+through ``call_tool`` under the name of ``bash`` or another registered tool and
+inherit the policy rules written for it.
 
 Everything here is deterministic: tools are ordered by source kind, source name
 and tool name, never by the order servers happened to connect in.
@@ -25,12 +35,14 @@ and tool name, never by the order servers happened to connect in.
 
 import difflib
 import fnmatch
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
 
 from atrox.core.statemachine import StateMachine
 from atrox.extensions.toolsearch.model import (
+    CALL_TOOL_NAME,
+    OWN_TOOL_NAMES,
     Availability,
     ToolEntry,
     ToolSearchSettings,
@@ -43,6 +55,7 @@ __all__ = [
     "NOTICE_ADDED",
     "NOTICE_APPROVED",
     "NOTICE_DEFINITION_CHANGED",
+    "NOTICE_NAME_REJECTED",
     "NOTICE_REMOVED",
     "NOTICE_RESTORED",
     "LoadPlan",
@@ -64,6 +77,9 @@ NOTICE_DEFINITION_CHANGED: Final[str] = "tools.definition_changed"
 """A tool's definition changed; it is disabled until the change is approved."""
 NOTICE_APPROVED: Final[str] = "tools.definition_approved"
 """A changed definition was approved; the tool is usable again."""
+
+NOTICE_NAME_REJECTED: Final[str] = "tools.name_rejected"
+"""A source offered a tool under a reserved name; the tool was left out."""
 
 Notify = Callable[[str, str, Mapping[str, Any]], None]
 """Called as ``notify(code, message, details)``; the app publishes a warning event."""
@@ -217,6 +233,7 @@ class ToolCatalogue:
         sources: Sequence[ToolSource],
         settings: ToolSearchSettings | None = None,
         *,
+        reserved: Iterable[str] = (),
         notify: Notify | None = None,
     ) -> None:
         """Read the sources once and freeze the prefix parts.
@@ -224,11 +241,17 @@ class ToolCatalogue:
         Args:
             sources: Where the tools come from (MCP manager, plugins).
             settings: Loading policy; the defaults when ``None``.
-            notify: Told about tools that appear, disappear or change later.
+            reserved: Names no source may use: those of the tools already in the
+                registry (``default_registry().names`` plus what other extensions
+                add). ``tool_search`` and ``call_tool`` are always reserved.
+            notify: Told about tools that appear, disappear or change later, and
+                about entries dropped for their name.
         """
         self.settings: Final[ToolSearchSettings] = settings or ToolSearchSettings()
         self._sources: Final[tuple[ToolSource, ...]] = tuple(sources)
         self._notify: Final[Notify | None] = notify
+        self._reserved: Final[frozenset[str]] = frozenset(reserved) | OWN_TOOL_NAMES
+        self._rejected: Final[set[tuple[str, str, str]]] = set()
         self._revision: tuple[int, ...] = self._revisions()
         plan = plan_loading(self._collect(), self.settings)
         self.loaded: Final[tuple[ToolEntry, ...]] = plan.loaded
@@ -276,6 +299,8 @@ class ToolCatalogue:
         The reason is written for the model: unknown name (with close names),
         removed by its source, or changed and waiting for approval.
         """
+        if name in self._reserved:
+            return f"`{name}` is in your tool list; call it directly, not through {CALL_TOOL_NAME}."
         slot = self._slots.get(name)
         if slot is None:
             return self._unknown(name)
@@ -328,7 +353,12 @@ class ToolCatalogue:
             slot = self._slots.get(name)
             if slot is None:
                 self._slots[name] = _Slot(entry, loaded=False)
-                self._tell(NOTICE_ADDED, entry, "is new and can be found with tool_search")
+                self._tell(
+                    NOTICE_ADDED,
+                    entry,
+                    "is new and can be found with tool_search",
+                    definition_hash=entry.digest,
+                )
             else:
                 self._seen(slot, entry)
         for name, slot in self._slots.items():
@@ -396,4 +426,19 @@ class ToolCatalogue:
         return tuple(source.revision() for source in self._sources)
 
     def _collect(self) -> list[ToolEntry]:
-        return _ordered([entry for source in self._sources for entry in source.entries()])
+        """Return what the sources offer now, without entries under a reserved name."""
+        kept: list[ToolEntry] = []
+        for source in self._sources:
+            for entry in source.entries():
+                if entry.name not in self._reserved:
+                    kept.append(entry)
+                    continue
+                key = (entry.kind, entry.source, entry.name)
+                if key not in self._rejected:
+                    self._rejected.add(key)
+                    self._tell(
+                        NOTICE_NAME_REJECTED,
+                        entry,
+                        "was left out: the name belongs to a tool that is already registered",
+                    )
+        return _ordered(kept)

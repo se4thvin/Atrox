@@ -284,11 +284,12 @@ The engine accepted a tool call from the model and is about to check policy.
 |---|---|---|---|
 | `turn_id` | string | yes | Id of the turn. |
 | `tool_call_id` | string | yes | Id of the call. |
-| `name` | string | yes | Name of the tool. |
+| `name` | string | yes | Name of the tool, as the model called it. |
 | `arguments` | object \| null | no | The parsed arguments, or `null` if they could not be parsed. |
+| `routed_name` | string \| null | no | For a call made through a router (`call_tool`): the name of the tool it stands for. `null` for a direct call, and for a routed call that names no known tool. |
 
 ```json
-{"arguments":{"command":"pytest -q"},"name":"bash","protocol_version":1,"seq":12,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:02.750000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"tool.requested"}
+{"arguments":{"command":"pytest -q"},"name":"bash","protocol_version":1,"routed_name":null,"seq":12,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:02.750000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"tool.requested"}
 ```
 
 ### `tool.awaiting_approval`
@@ -344,10 +345,11 @@ A tool started running.
 |---|---|---|---|
 | `turn_id` | string | yes | Id of the turn. |
 | `tool_call_id` | string | yes | Id of the call. |
-| `name` | string | yes | Name of the tool. |
+| `name` | string | yes | Name of the tool, as the model called it. |
+| `routed_name` | string \| null | no | For a call made through a router (`call_tool`): the name of the tool it stands for. `null` for a direct call, and for a routed call that names no known tool. |
 
 ```json
-{"name":"bash","protocol_version":1,"seq":18,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:04.250000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"tool.started"}
+{"name":"bash","protocol_version":1,"routed_name":null,"seq":18,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:04.250000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"tool.started"}
 ```
 
 ### `tool.output_chunk`
@@ -375,7 +377,7 @@ A tool call finished and its result is about to be appended to history.
 |---|---|---|---|
 | `turn_id` | string | yes | Id of the turn. |
 | `tool_call_id` | string | yes | Id of the call. |
-| `name` | string | yes | Name of the tool. |
+| `name` | string | yes | Name of the tool, as the model called it. |
 | `is_error` | boolean | yes | Whether the call failed (the model sees the error text). |
 | `content` | string | yes | The result as shown to the model, after the output cap. |
 | `capped` | boolean | no | Whether `content` was shortened by the output pipeline. |
@@ -383,9 +385,10 @@ A tool call finished and its result is about to be appended to history.
 | `exit_code` | integer \| null | no | Exit status, for tools that run a process. |
 | `duration_ms` | integer | yes | How long the tool ran. |
 | `pinned` | boolean | no | Whether the tool marked the result as lasting guidance (the instructions of a skill): it had the larger output cap and is never replaced by a stub. |
+| `routed_name` | string \| null | no | For a call made through a router (`call_tool`): the name of the tool it stands for. `null` for a direct call, and for a routed call that names no known tool. |
 
 ```json
-{"capped":false,"content":"12 passed\n","duration_ms":830,"exit_code":0,"is_error":false,"name":"bash","pinned":false,"protocol_version":1,"raw_output_path":".agent/logs/out/call_01JDV5Q8K0000000000000000C.log","seq":20,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:04.750000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"tool.completed"}
+{"capped":false,"content":"12 passed\n","duration_ms":830,"exit_code":0,"is_error":false,"name":"bash","pinned":false,"protocol_version":1,"raw_output_path":".agent/logs/out/call_01JDV5Q8K0000000000000000C.log","routed_name":null,"seq":20,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:04.750000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"tool.completed"}
 ```
 
 ## Events: state
@@ -821,3 +824,4 @@ Further fields of a `"record":"session"` line:
 | 1 | Added the event type `context.compaction_progress`. |
 | 1 | `tool.completed`: added the optional field `pinned`. |
 | 1 | `model.request_started` and `model.response_complete`: added the optional field `purpose` (`"turn"` by default). Warning codes `memory.failed` and `memory.handoff_fallback`. |
+| 1 | `tool.requested`, `tool.started` and `tool.completed`: added the optional field `routed_name` (the real tool behind a `call_tool` call); `name` stays the name the model called. Error codes `tool.router_failed`; `tool.crashed` details name the routed tool in `tool` and the called one in `called_as`. |

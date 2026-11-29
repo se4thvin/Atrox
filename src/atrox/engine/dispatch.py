@@ -32,7 +32,19 @@ Routed calls: a tool that is a :class:`CallRouter` (``call_tool``, which reaches
 deferred tools of ``atrox.extensions.toolsearch``) does not run itself. The
 dispatcher asks it which tool and arguments the call stands for, and it is *that*
 tool the approval gate is asked about and that runs, as if the model had called it
-directly. The history and the ``tool.*`` events keep the call as the model made it.
+directly. The history keeps the call as the model made it; the ``tool.*`` events
+carry both names (``name`` and ``routed_name``), and the output pipeline's verbatim
+check, crash reports and the loop's malformed-call streaks go by the real one.
+
+The engine is the trust boundary here, so it does not rely on a router behaving:
+
+* a routed tool whose name is a registered tool's (``bash``, a loaded MCP tool), or
+  that is itself a router, is refused before the gate is asked, so a rule written
+  for a registered tool can never decide about something else of the same name;
+* a routed call is checked again (``RoutedCall.stale``) after the verdict and
+  immediately before it runs. Approval can take as long as a person takes; a tool
+  that was removed, disabled or redefined in the meantime does not run;
+* a router that raises fails that one call (``tool.router_failed``), not the turn.
 """
 
 import asyncio
@@ -134,6 +146,19 @@ class RoutedCall(Protocol):
         """Whether that is the model's mistake, not a tool that is unavailable."""
         ...
 
+    @property
+    def name(self) -> str | None:
+        """Name of the tool the call stands for, when the router knows such a tool."""
+        ...
+
+    def stale(self) -> str | None:
+        """Return why the call must not run any more, or ``None`` if it still may.
+
+        Asked after the approval verdict, immediately before the tool runs: the
+        tool may have been removed, disabled or redefined since it was routed.
+        """
+        ...
+
 
 @runtime_checkable
 class CallRouter(Protocol):
@@ -158,12 +183,20 @@ class CallOutcome:
         state: The final state of the call's state machine.
         malformed: Whether the call could not be run because of how the model
             wrote it (unparseable, unknown tool, arguments that do not fit).
+        routed_name: For a call made through a :class:`CallRouter`: the name of
+            the tool it stood for.
     """
 
     call: ToolCallPart
     result: ToolResult
     state: ToolCallState
     malformed: bool = False
+    routed_name: str | None = None
+
+    @property
+    def tool_name(self) -> str:
+        """The tool the call was really about: ``routed_name``, else the call's name."""
+        return self.routed_name or self.call.name
 
 
 class _Record:
@@ -176,7 +209,17 @@ class _Record:
         self.tool: Tool | None = None
         # What the tool runs with: the call's own arguments unless it was routed.
         self.arguments: Mapping[str, Any] = self.call.parsed if self.call.parsed is not None else {}
+        # Set when the call goes through a router: where it goes, the real tool's
+        # name (once known), or why it goes nowhere (text, error kind, malformed).
+        self.routed: RoutedCall | None = None
+        self.routed_name: str | None = None
+        self.refusal: tuple[str, str, bool] | None = None
         self.outcome: CallOutcome | None = None
+
+    @property
+    def tool_name(self) -> str:
+        """The real tool's name for a routed call, else the name the model called."""
+        return self.routed_name or self.call.name
 
 
 class ToolDispatcher:
@@ -303,9 +346,14 @@ class ToolDispatcher:
     async def _admit(self, turn_id: TurnId, record: _Record) -> None:
         """Take one call from ``REQUESTED`` to ``APPROVED``, ``DENIED`` or ``FAILED``."""
         call = record.call
+        self._route(record)
         self._bus.publish(
             ToolCallRequested(
-                turn_id=turn_id, tool_call_id=call.id, name=call.name, arguments=call.parsed
+                turn_id=turn_id,
+                tool_call_id=call.id,
+                name=call.name,
+                arguments=call.parsed,
+                routed_name=record.routed_name,
             )
         )
         if not record.item.valid or call.parsed is None:
@@ -326,16 +374,15 @@ class ToolDispatcher:
                 ERROR_INVALID_CALL,
             )
             return
+        if record.refusal is not None:
+            text, kind, malformed = record.refusal
+            await self._reject(turn_id, record, text, kind, malformed=malformed)
+            return
         tool = self._registry.get(call.name)
         arguments: Mapping[str, Any] = call.parsed
         asked = call
-        if isinstance(tool, CallRouter):
-            routed = tool.route(call.parsed)
-            if routed.tool is None:
-                feedback = routed.error or f"Invalid tool call: `{call.name}` could not be routed."
-                kind = ERROR_INVALID_CALL if routed.malformed else ERROR_UNAVAILABLE
-                await self._reject(turn_id, record, feedback, kind, malformed=routed.malformed)
-                return
+        routed = record.routed
+        if routed is not None and routed.tool is not None:
             tool, arguments = routed.tool, routed.arguments
             # The gate sees the call it stands for, under the same call id.
             asked = call.model_copy(
@@ -380,8 +427,81 @@ class ToolDispatcher:
             f"Denied: {reason}. This call was not run. Do not repeat it unchanged; "
             "continue another way, or explain to the user what you need."
         )
-        result = await self._processed(ToolResult.error(text, error_kind=ERROR_DENIED), call.name)
+        result = await self._processed(
+            ToolResult.error(text, error_kind=ERROR_DENIED), record.tool_name
+        )
         self._finish(turn_id, record, result, started=None)
+
+    def _route(self, record: _Record) -> None:
+        """Resolve a call to a :class:`CallRouter`; sets ``routed``/``refusal`` on the record.
+
+        Nothing happens for an invalid call or one to an ordinary tool. What the
+        router answers is not trusted: see the module docstring.
+        """
+        call = record.call
+        if not record.item.valid or call.parsed is None or call.name not in self._registry:
+            return
+        router = self._registry.get(call.name)
+        if not isinstance(router, CallRouter):
+            return
+        try:
+            routed = router.route(call.parsed)
+        except Exception as exc:
+            record.refusal = (self._router_failure(call, exc), ERROR_UNAVAILABLE, False)
+            return
+        record.routed = routed
+        target = routed.tool
+        if target is None:
+            record.routed_name = routed.name
+            record.refusal = (
+                routed.error or f"Invalid tool call: `{call.name}` could not be routed.",
+                ERROR_INVALID_CALL if routed.malformed else ERROR_UNAVAILABLE,
+                routed.malformed,
+            )
+        elif isinstance(target, CallRouter):
+            record.refusal = (
+                f"`{target.spec.name}` cannot be called through `{call.name}`.",
+                ERROR_INVALID_CALL,
+                True,
+            )
+        elif target.spec.name in self._registry:
+            record.refusal = (
+                f"`{target.spec.name}` is in your tool list; call it directly, "
+                f"not through `{call.name}`.",
+                ERROR_INVALID_CALL,
+                True,
+            )
+        else:
+            record.routed_name = target.spec.name
+
+    def _router_failure(self, call: ToolCallPart, exc: Exception) -> str:
+        """Report a router that raised; returns the feedback for the model.
+
+        Like a tool that raises, this is a boundary: a broken router (or one of
+        the tool sources behind it) must not end the turn.
+        """
+        self._bus.publish(
+            ErrorEvent(
+                code="tool.router_failed",
+                message=f"{call.name} could not route a call: {type(exc).__name__}: {exc}",
+                error_type=type(exc).__name__,
+                details={"tool": call.name, "tool_call_id": call.id},
+            )
+        )
+        return (
+            f"The call could not be routed: `{call.name}` failed internally "
+            f"({type(exc).__name__}: {exc}). This is not a problem with your call; "
+            "continue another way."
+        )
+
+    def _stale(self, record: _Record) -> str | None:
+        """Return why an approved routed call must not run any more, if so."""
+        if record.routed is None:
+            return None
+        try:
+            return record.routed.stale()
+        except Exception as exc:
+            return self._router_failure(record.call, exc)
 
     def _routing_hint(self, name: str) -> str | None:
         """Return feedback for a call to a tool that is only reachable through a router."""
@@ -464,7 +584,7 @@ class ToolDispatcher:
         self, turn_id: TurnId, record: _Record, text: str, kind: str, *, malformed: bool = True
     ) -> None:
         """Fail a call that cannot run at all; ``text`` is the feedback for the model."""
-        result = await self._processed(ToolResult.error(text, error_kind=kind), record.call.name)
+        result = await self._processed(ToolResult.error(text, error_kind=kind), record.tool_name)
         record.machine.transition(ToolCallState.FAILED, reason=kind)
         self._finish(turn_id, record, result, started=None, malformed=malformed)
 
@@ -495,8 +615,22 @@ class ToolDispatcher:
         call, tool = record.call, record.tool
         if tool is None:  # pragma: no cover - _admit sets the tool before approving
             raise AssertionError("approved call without a tool")
+        name = record.tool_name
+        # The verdict may have taken a person's time: what was approved must still
+        # be what would run.
+        stale = self._stale(record)
+        if stale is not None:
+            await self._reject(turn_id, record, stale, ERROR_UNAVAILABLE, malformed=False)
+            return
         record.machine.transition(ToolCallState.RUNNING)
-        self._bus.publish(ToolCallStarted(turn_id=turn_id, tool_call_id=call.id, name=call.name))
+        self._bus.publish(
+            ToolCallStarted(
+                turn_id=turn_id,
+                tool_call_id=call.id,
+                name=call.name,
+                routed_name=record.routed_name,
+            )
+        )
         started = self._clock.monotonic()
         timeout_s = self._config.tool_timeout_s
         try:
@@ -505,7 +639,7 @@ class ToolDispatcher:
             )
         except DeadlineExceeded:
             raw = ToolResult.error(
-                f"[{call.name} did not finish within {timeout_s:g} s and was stopped]",
+                f"[{name} did not finish within {timeout_s:g} s and was stopped]",
                 error_kind=ERROR_TIMEOUT,
             )
         except Exception as exc:
@@ -514,17 +648,21 @@ class ToolDispatcher:
             self._bus.publish(
                 ErrorEvent(
                     code="tool.crashed",
-                    message=f"{call.name} raised {type(exc).__name__}: {exc}",
+                    message=f"{name} raised {type(exc).__name__}: {exc}",
                     error_type=type(exc).__name__,
-                    details={"tool": call.name, "tool_call_id": call.id},
+                    details={
+                        "tool": name,
+                        "tool_call_id": call.id,
+                        **({"called_as": call.name} if record.routed_name else {}),
+                    },
                 )
             )
             raw = ToolResult.error(
-                f"The tool `{call.name}` failed internally ({type(exc).__name__}: {exc}). "
+                f"The tool `{name}` failed internally ({type(exc).__name__}: {exc}). "
                 "This is a bug in the tool, not in your call; try another way.",
                 error_kind=ERROR_INTERNAL,
             )
-        result = await self._processed(raw, call.name)
+        result = await self._processed(raw, name)
         record.machine.transition(
             ToolCallState.FAILED if result.is_error else ToolCallState.COMPLETED
         )
@@ -562,7 +700,11 @@ class ToolDispatcher:
         """Record the outcome of ``record`` and publish ``tool.completed``."""
         call = record.call
         record.outcome = CallOutcome(
-            call=call, result=result, state=record.machine.state, malformed=malformed
+            call=call,
+            result=result,
+            state=record.machine.state,
+            malformed=malformed,
+            routed_name=record.routed_name,
         )
         elapsed = 0.0 if started is None else max(0.0, self._clock.monotonic() - started)
         path = result.metadata.get("raw_output_path")
@@ -572,6 +714,7 @@ class ToolDispatcher:
                 turn_id=turn_id,
                 tool_call_id=call.id,
                 name=call.name,
+                routed_name=record.routed_name,
                 is_error=result.is_error,
                 content=result.content,
                 capped=result.metadata.get("capped") is True,

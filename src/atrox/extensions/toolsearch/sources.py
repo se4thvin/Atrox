@@ -1,12 +1,13 @@
 """Tool sources for the catalogue, and the one call that sets tool search up."""
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Final
 
 from atrox.extensions.mcp.manager import McpManager
 from atrox.extensions.toolsearch.catalogue import Notify, ToolCatalogue
 from atrox.extensions.toolsearch.model import (
+    OWN_TOOL_NAMES,
     CatalogueTool,
     ToolEntry,
     ToolSearchSettings,
@@ -48,10 +49,29 @@ class McpToolSource:
 
 
 class StaticToolSource:
-    """A fixed set of tools from one named source (a plugin's tools)."""
+    """A fixed set of tools (a plugin's tools)."""
 
-    def __init__(self, entries: Sequence[ToolEntry]) -> None:
-        """Create the source holding ``entries``."""
+    def __init__(self, entries: Sequence[ToolEntry], *, reserved: Iterable[str] = ()) -> None:
+        """Create the source holding ``entries``.
+
+        Args:
+            entries: The tools.
+            reserved: Names the tools may not have: those of the registered tools
+                (``tool_search`` and ``call_tool`` are always refused).
+
+        Raises:
+            ValueError: An entry has a reserved name, or two entries share a name.
+                A plugin that ships such a tool is broken or hostile; it is
+                refused when it is loaded, not silently when it is called.
+        """
+        taken = frozenset(reserved) | OWN_TOOL_NAMES
+        names = [entry.name for entry in entries]
+        clashes = sorted({name for name in names if name in taken})
+        if clashes:
+            raise ValueError(f"reserved tool names offered by a source: {', '.join(clashes)}")
+        repeated = sorted({name for name in names if names.count(name) > 1})
+        if repeated:
+            raise ValueError(f"tool names offered more than once: {', '.join(repeated)}")
         self._entries: Final[tuple[ToolEntry, ...]] = tuple(entries)
 
     def revision(self) -> int:
@@ -82,6 +102,7 @@ def setup_tool_search(
     sources: Sequence[ToolSource],
     settings: ToolSearchSettings | None = None,
     *,
+    reserved: Iterable[str] = (),
     notify: Notify | None = None,
 ) -> ToolSearchSetup:
     """Build the catalogue and the tools a session's registry is extended with.
@@ -92,9 +113,11 @@ def setup_tool_search(
     Args:
         sources: Where extension tools come from. With none, nothing is added.
         settings: The loading policy; the defaults when ``None``.
+        reserved: The names of the tools already in the registry
+            (``registry.names``); a source's tool of such a name is left out.
         notify: Told about tools that appear, disappear or change mid-session.
     """
-    catalogue = ToolCatalogue(sources, settings, notify=notify)
+    catalogue = ToolCatalogue(sources, settings, reserved=reserved, notify=notify)
     fixed: tuple[CatalogueTool, ...] = ()
     if sources and catalogue.settings.enabled:
         fixed = (ToolSearch(catalogue), CallTool(catalogue))

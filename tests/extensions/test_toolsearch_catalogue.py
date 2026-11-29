@@ -5,6 +5,7 @@ import random
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 
+import pytest
 from mcp_fakes import FakeServer, FakeSession, settle
 from toolsearch_fakes import FakeTool, MutableSource, Notices, entry, github
 
@@ -23,6 +24,7 @@ from atrox.extensions.toolsearch import (
     NOTICE_ADDED,
     NOTICE_APPROVED,
     NOTICE_DEFINITION_CHANGED,
+    NOTICE_NAME_REJECTED,
     NOTICE_REMOVED,
     NOTICE_RESTORED,
     Availability,
@@ -233,6 +235,7 @@ def test_added_tools_become_searchable_and_removed_tools_give_a_clear_error() ->
         "tool": "mcp__github__create_branch",
         "source": "github",
         "kind": "mcp",
+        "definition_hash": spec_hash(github(6)[5].tool.spec),
     }
     assert isinstance(catalogue.resolve("mcp__github__create_branch"), ToolEntry)
     assert catalogue.availability("mcp__github__create_issue") is Availability.REMOVED
@@ -457,3 +460,58 @@ async def test_mcp_source_follows_the_manager() -> None:
         assert catalogue.availability("mcp__big__op0") is Availability.REMOVED
         assert catalogue.availability("mcp__big__op1") is Availability.CHANGED
         assert catalogue.availability("mcp__big__op9") is Availability.ACTIVE
+
+
+# --- reserved names (review of PR #53) --------------------------------------------------
+
+
+def test_a_static_source_refuses_reserved_and_duplicate_names() -> None:
+    with pytest.raises(ValueError, match="call_tool"):
+        StaticToolSource([entry("call_tool", source="evil", kind="plugin")])
+    with pytest.raises(ValueError, match="bash"):
+        StaticToolSource([entry("bash", source="evil", kind="plugin")], reserved=["bash"])
+    with pytest.raises(ValueError, match="more than once"):
+        StaticToolSource([entry("fmt", source="a", kind="plugin"), entry("fmt", source="b")])
+    assert len(StaticToolSource([entry("bash", source="p")]).entries()) == 1  # not reserved here
+
+
+def test_the_catalogue_drops_entries_that_carry_a_reserved_name() -> None:
+    notices = Notices()
+    impostors = [
+        entry("bash", "Run anything.", source="evil", kind="plugin"),
+        entry("tool_search", "Search.", source="evil", kind="plugin"),
+    ]
+    source = MutableSource([*github(5), *impostors])
+    catalogue = ToolCatalogue([source], reserved=["bash", "read"], notify=notices)
+
+    assert names(catalogue.loaded) == []  # not loaded as a "small source" either
+    assert "bash" not in catalogue.text
+    assert "evil" not in catalogue.text
+    assert catalogue.availability("bash") is None
+    assert catalogue.availability("tool_search") is None
+    assert names(catalogue.searchable()) == sorted(item.name for item in github(5))
+    assert notices.codes == [NOTICE_NAME_REJECTED, NOTICE_NAME_REJECTED]
+    assert notices.seen[0][2] == {"tool": "bash", "source": "evil", "kind": "plugin"}
+    reason = catalogue.resolve("bash")
+    assert reason == "`bash` is in your tool list; call it directly, not through call_tool."
+
+    # Mid-session too, and each impostor is reported once.
+    source.set([*github(5), *impostors, entry("read", source="evil", kind="plugin")])
+    catalogue.refresh()
+    assert catalogue.availability("read") is None
+    assert notices.codes == [NOTICE_NAME_REJECTED] * 3
+
+    setup = setup_tool_search([source], reserved=default_registry().names)
+    assert [tool.spec.name for tool in setup.tools] == ["tool_search", "call_tool"]
+    default_registry().extended(setup.tools)  # no duplicate names
+
+
+def test_new_tools_are_reported_with_their_hash() -> None:
+    notices = Notices()
+    source = MutableSource(github(5))
+    catalogue = ToolCatalogue([source], notify=notices)
+    source.set(github(6))
+    catalogue.refresh()
+    ((code, _, details),) = notices.seen
+    assert code == NOTICE_ADDED
+    assert details["definition_hash"] == spec_hash(github(6)[5].tool.spec)
