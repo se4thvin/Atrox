@@ -515,3 +515,23 @@ async def test_an_agent_without_a_log_keeps_everything_in_memory() -> None:
 
     assert len(rig.agent.history) == 2
     assert simple_spec("x").name == "x"
+
+
+def test_header_reads_only_the_first_line(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path)
+    log = store.create(header(workspace="/somewhere"))
+    for message in CONVERSATION:
+        log.append_message(message)
+    log.close()
+    # Whatever follows the header is not looked at, damaged or not.
+    with store.path(SessionId(SESSION)).open("ab") as handle:
+        handle.write(b"this is not a record\n")
+
+    assert store.header(SessionId(SESSION)) == header(workspace="/somewhere")
+    with pytest.raises(SessionError):
+        store.load(SessionId(SESSION))
+    with pytest.raises(SessionError, match="does not exist"):
+        store.header(SessionId("ses_missing"))
+    (tmp_path / "ses_empty.jsonl").write_bytes(b"")
+    with pytest.raises(SessionError, match="no session header"):
+        store.header(SessionId("ses_empty"))

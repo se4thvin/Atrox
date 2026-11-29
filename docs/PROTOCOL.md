@@ -635,6 +635,8 @@ Something unexpected happened that the harness handled.
 
 Codes published by the agent loop: `engine.recovery_nudge` (a response had no answer and no tool call; the model was asked again), `engine.verify_nudge` (the model finished after editing files without checking them and was reminded once), `engine.constrained_retry` (repeated unusable calls of one tool; the next response is constrained to a valid call), `engine.constrained_unsupported` (the server refused such a request; not tried again in this session) and `session.tools_changed` (a resumed session runs with other tools than it was started with).
 
+Codes published by the composition root (`atrox.app`) at the start of a session's first turn, for things found while the session was being set up: `config.ignored_setting` (a security-sensitive setting of an untrusted project file was not applied; `details` has `key`, `source`, `reason`), `guardrails.off` (guardrails are switched off for this session), `sandbox.host` (commands run on the host, without the sandbox), `provider.model_not_listed`, `provider.model_not_loaded`, `context.window_lowered` (the configured context window is larger than the one the model is loaded with; `details` has `configured` and `loaded`), `session.torn_line`, `session.workspace_changed` and `session.model_changed` (a resumed session continues after a crash, in another directory, or with another model).
+
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `code` | string | yes | Stable machine-readable code, e.g. `"provider.retry"`. |
@@ -650,6 +652,8 @@ Codes published by the agent loop: `engine.recovery_nudge` (a response had no an
 An operation failed.
 
 Codes published by the agent loop: `provider.unavailable`, `provider.error`, `context.length_exceeded`, `tool.crashed` (a tool raised instead of returning an error result; the model got an error result and the turn went on) and `engine.internal` (a bug below the loop; the turn ended with reason `"error"`).
+
+The composition root publishes `trace.failed` when the session's tracer stopped (disk full, for example); the session itself goes on.
 
 | Field | Type | Required | Description |
 |---|---|---|---|

@@ -2,4 +2,82 @@
 
 The composition root: builds a ``Session`` from config and wires the layers
 together. The only place that constructs concrete cross-layer dependencies.
+
+* ``session``: :func:`build_session` and :class:`Session` (provider, sandbox, tools,
+  output pipeline, event bus, tracer, session store, agent), with its lifecycle
+  state machine, startup notices and the extension hook for later layers.
+* ``paths``: where ATROX keeps sessions and traces under its home directory.
+* ``sessions``: listing, finding and forking stored sessions.
+* ``sandboxctl``: Docker checks and the ``atrox sandbox`` operations.
+* ``doctor``: the checks of ``atrox doctor``.
+
+Front ends (``cli``, ``tui``) import from here and from ``atrox.core`` /
+``atrox.events``; they do not construct providers, backends or agents themselves.
 """
+
+from atrox.app.doctor import CheckResult, CheckStatus, run_doctor
+from atrox.app.paths import AppPaths, workspace_key
+from atrox.app.sandboxctl import (
+    DockerInfo,
+    check_docker,
+    image_exists,
+    sandbox_down,
+    sandbox_status,
+    sandbox_up,
+)
+from atrox.app.session import (
+    SESSION_MACHINE_NAME,
+    SESSION_TRANSITIONS,
+    Contribution,
+    Extension,
+    Notice,
+    ServerProber,
+    Session,
+    SessionParts,
+    SessionState,
+    StatusCallback,
+    Wiring,
+    build_session,
+    resume_seq,
+)
+from atrox.app.sessions import (
+    SessionSummary,
+    find_session,
+    fork_session,
+    latest_session,
+    list_sessions,
+    load_session,
+)
+
+__all__ = [
+    "SESSION_MACHINE_NAME",
+    "SESSION_TRANSITIONS",
+    "AppPaths",
+    "CheckResult",
+    "CheckStatus",
+    "Contribution",
+    "DockerInfo",
+    "Extension",
+    "Notice",
+    "ServerProber",
+    "Session",
+    "SessionParts",
+    "SessionState",
+    "SessionSummary",
+    "StatusCallback",
+    "Wiring",
+    "build_session",
+    "check_docker",
+    "find_session",
+    "fork_session",
+    "image_exists",
+    "latest_session",
+    "list_sessions",
+    "load_session",
+    "resume_seq",
+    "run_doctor",
+    "sandbox_down",
+    "sandbox_status",
+    "sandbox_up",
+    "workspace_key",
+]

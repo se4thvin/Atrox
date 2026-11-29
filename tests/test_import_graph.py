@@ -191,7 +191,10 @@ def test_atrox_core_imports_only_itself_stdlib_and_pydantic() -> None:
 
 def test_real_graph_sees_the_cli_importing_the_root_package() -> None:
     internal, _ = build_graph(ATROX_ROOT, "atrox")
-    assert internal["atrox.cli.main"] == {"atrox"}
+    # `atrox.cli.args` reads the version from the root package, and the entry point
+    # imports the parser (the commands are imported inside functions, also seen).
+    assert "atrox" in internal["atrox.cli.args"]
+    assert {"atrox.cli.args", "atrox.cli.headless"} <= internal["atrox.cli.main"]
 
 
 # --- the checker itself, on throwaway packages -------------------------------------

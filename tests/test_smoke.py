@@ -66,9 +66,12 @@ def test_main_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert "usage: atrox" in capsys.readouterr().out
 
 
-def test_main_without_arguments_prints_help(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main([]) == 0
-    assert "usage: atrox" in capsys.readouterr().out
+def test_main_without_arguments_asks_for_a_task(capsys: pytest.CaptureFixture[str]) -> None:
+    # Not a terminal (output is captured): there is nothing to run and nobody to talk to.
+    assert main([]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "give a task with -p" in captured.err
 
 
 def test_main_rejects_unknown_option(capsys: pytest.CaptureFixture[str]) -> None:
