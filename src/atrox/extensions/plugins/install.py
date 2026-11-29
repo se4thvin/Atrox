@@ -33,9 +33,11 @@ Every git URL, typed or from a marketplace or a recorded install, passes
 injected process runner with ``GIT_TERMINAL_PROMPT=0`` and
 ``GIT_PROTOCOL_FROM_USER=0``, ``protocol.allow=never`` plus explicit allows for
 https and ssh (and file when typed), ``core.hooksPath`` set to an empty
-directory, no submodules, git-lfs filters and fsmonitor off.
+directory, no submodules, git-lfs filters and fsmonitor off. A fetch is bounded
+in time and disk space (:class:`GitFetcher`).
 """
 
+import asyncio
 import os
 import re
 import shutil
@@ -44,7 +46,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final
 
-from atrox.core import PluginError, SandboxError
+from atrox.core import Clock, PluginError, SandboxError, SystemClock
+from atrox.core.fsutil import remove_tree
 from atrox.extensions.plugins.loader import load_plugin
 from atrox.extensions.plugins.marketplace import (
     GitSource,
@@ -60,6 +63,8 @@ from atrox.extensions.plugins.tree import PluginTree, copy_tree, scan_tree, tree
 from atrox.sandbox.process import ProcessRunner
 
 __all__ = [
+    "DEFAULT_GIT_MAX_BYTES",
+    "DEFAULT_GIT_MAX_FILES",
     "DEFAULT_GIT_TIMEOUT_S",
     "GitFetcher",
     "GitRequest",
@@ -70,10 +75,17 @@ __all__ = [
     "SourceRequest",
     "check_user_config",
     "parse_source",
+    "tree_usage",
 ]
 
+_MB: Final[int] = 1024 * 1024
 DEFAULT_GIT_TIMEOUT_S: Final[float] = 300.0
-"""Time limit of one git command."""
+"""Time limit of one git fetch, all its commands together (``plugins.clone_timeout_s``)."""
+DEFAULT_GIT_MAX_BYTES: Final[int] = 100 * _MB
+"""Most disk space one clone may take (``plugins.clone_max_mb``)."""
+DEFAULT_GIT_MAX_FILES: Final[int] = 20_000
+"""Most files and directories one clone may hold (``plugins.clone_max_files``)."""
+_SIZE_POLL_S: Final[float] = 0.1
 
 _SHA: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{40}")
 _URL_SCHEME: Final[re.Pattern[str]] = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
@@ -198,15 +210,44 @@ def check_user_config(
 
 
 class GitFetcher:
-    """Clones a git repository at one commit, through an injected process runner."""
+    """Clones a git repository at one commit, through an injected process runner.
 
-    def __init__(
+    Every fetch is bounded (``[plugins]`` ``clone_timeout_s``, ``clone_max_mb`` and
+    ``clone_max_files``):
+
+    * **time:** one deadline for all git commands of the fetch together; each
+      command gets what is left of it;
+    * **size:** while git runs, the clone's directory (checkout and ``.git``) is
+      measured every ``poll_s`` seconds (0.1 s), and once more at the end. A clone
+      that grows past ``max_bytes`` or holds more than ``max_files`` entries is
+      stopped (its process tree is killed) and fails. A measurement stops as soon
+      as either bound is passed, so it never walks more than ``max_files``
+      entries. Between two measurements git can write at most what it writes in
+      ``poll_s``: the bound can be overshot by that much;
+    * **less to fetch:** without a pinned commit the clone is shallow
+      (``--depth 1``: one commit of one branch). With a pinned commit it is a
+      partial clone (``--filter=blob:none --no-checkout``): commits and trees
+      first, then only the files of the pinned commit when it is checked out. The
+      pin is checked as before: the commit checked out must be the pinned one
+      (git verifies every object against its hash), so neither weakens it. A
+      server without partial-clone support sends a full clone instead, which the
+      size bound still covers.
+
+    A fetch that fails for any reason (also a cancelled one) removes what it
+    cloned.
+    """
+
+    def __init__(  # noqa: PLR0913 - keyword-only bounds of one fetcher
         self,
         runner: ProcessRunner,
         *,
         env: Mapping[str, str],
         executable: str = "git",
         timeout_s: float = DEFAULT_GIT_TIMEOUT_S,
+        max_bytes: int = DEFAULT_GIT_MAX_BYTES,
+        max_files: int = DEFAULT_GIT_MAX_FILES,
+        clock: Clock | None = None,
+        poll_s: float = _SIZE_POLL_S,
     ) -> None:
         """Bind the fetcher to a runner.
 
@@ -215,11 +256,19 @@ class GitFetcher:
             env: The environment; ``GIT_*`` variables are dropped from it and
                 prompts are turned off.
             executable: The git program.
-            timeout_s: Time limit of each git command.
+            timeout_s: Time limit of one fetch, all git commands together.
+            max_bytes: Most bytes one clone may take on disk.
+            max_files: Most files and directories one clone may hold.
+            clock: Time source of the deadline and the size checks.
+            poll_s: Seconds between two size checks while git runs.
         """
         self._runner: Final[ProcessRunner] = runner
         self._executable: Final[str] = executable
         self._timeout_s: Final[float] = timeout_s
+        self._max_bytes: Final[int] = max_bytes
+        self._max_files: Final[int] = max_files
+        self._clock: Final[Clock] = clock if clock is not None else SystemClock()
+        self._poll_s: Final[float] = poll_s
         clean = {key: value for key, value in env.items() if not key.upper().startswith("GIT_")}
         clean["GIT_TERMINAL_PROMPT"] = "0"
         clean["GIT_PROTOCOL_FROM_USER"] = "0"
@@ -229,11 +278,13 @@ class GitFetcher:
         """Clone ``source`` into the new directory ``destination``; return the commit.
 
         Raises:
-            PluginError: git failed, timed out or could not be started.
+            PluginError: git failed, took too long, cloned too much or could not
+                be started. ``destination`` is removed then.
         """
         protocol = check_git_url(source.url, allow_local=source.local)
         no_hooks = destination.with_name(f".{destination.name}-no-hooks")
         no_hooks.mkdir(parents=True, exist_ok=True)
+        deadline = self._clock.monotonic() + self._timeout_s
         try:
             settings = [*_GIT_SETTINGS, f"core.hooksPath={no_hooks.as_posix()}"]
             if protocol == "file":
@@ -242,33 +293,128 @@ class GitFetcher:
             for setting in settings:
                 git += ["-c", setting]
             clone = [*git, "clone", "--quiet", "--no-recurse-submodules"]
-            if source.ref and not source.sha:
-                clone += ["--branch", source.ref]
-            await self._git([*clone, "--", source.url.strip(), str(destination)], "clone")
+            if source.sha:
+                clone += ["--filter=blob:none", "--no-checkout"]
+            else:
+                clone += ["--depth", "1"]
+                if source.ref:
+                    clone += ["--branch", source.ref]
+            await self._bounded(
+                [*clone, "--", source.url.strip(), str(destination)], "clone", destination, deadline
+            )
             here = [*git, "-C", str(destination)]
             if source.sha:
-                await self._git([*here, "checkout", "--quiet", "--detach", source.sha], "checkout")
-            out = await self._git([*here, "rev-parse", "HEAD"], "rev-parse")
+                await self._bounded(
+                    [*here, "checkout", "--quiet", "--detach", source.sha],
+                    "checkout",
+                    destination,
+                    deadline,
+                )
+            out = await self._bounded([*here, "rev-parse", "HEAD"], "rev-parse", None, deadline)
+            await self._check_size(destination)
+        except BaseException:
+            remove_tree(destination)
+            raise
         finally:
-            shutil.rmtree(no_hooks, ignore_errors=True)
+            remove_tree(no_hooks)
         commit = out.strip()
         if _SHA.fullmatch(commit) is None:
+            remove_tree(destination)
             raise PluginError("git did not report the commit it checked out")
         if source.sha and commit != source.sha:
+            remove_tree(destination)
             raise PluginError(f"git checked out {commit}, not the pinned {source.sha}")
         return commit
 
-    async def _git(self, argv: list[str], what: str) -> str:
+    async def _bounded(
+        self, argv: list[str], what: str, watched: Path | None, deadline: float
+    ) -> str:
+        """Run one git command before ``deadline``, stopping it if ``watched`` grows too large."""
+        remaining = deadline - self._clock.monotonic()
+        if remaining <= 0:
+            raise PluginError(self._too_slow(what))
+        running = asyncio.ensure_future(self._git(argv, what, remaining))
         try:
-            result = await self._runner.run(argv, timeout_s=self._timeout_s, env=self._env)
+            while watched is not None and not running.done():
+                pause = asyncio.ensure_future(self._clock.sleep(self._poll_s))
+                try:
+                    await asyncio.wait({running, pause}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    pause.cancel()
+                if not running.done():
+                    await self._check_size(watched)
+            return await running
+        finally:
+            if not running.done():
+                # Cancelling the runner's call kills git's process tree.
+                running.cancel()
+                await asyncio.wait({running})
+            if running.done() and not running.cancelled():
+                running.exception()  # retrieved, so it is not reported as lost
+
+    async def _check_size(self, root: Path) -> None:
+        """Raise if the clone at ``root`` takes more than ``max_bytes`` or ``max_files``."""
+        size, entries = await asyncio.to_thread(
+            tree_usage, root, max_bytes=self._max_bytes, max_entries=self._max_files
+        )
+        if size > self._max_bytes:
+            raise PluginError(
+                f"the clone grew past {_megabytes(self._max_bytes)} "
+                "(plugins.clone_max_mb); it was stopped and removed"
+            )
+        if entries > self._max_files:
+            raise PluginError(
+                f"the clone holds more than {self._max_files} files and directories "
+                "(plugins.clone_max_files); it was stopped and removed"
+            )
+
+    def _too_slow(self, what: str) -> str:
+        return (
+            f"git {what} did not finish within {self._timeout_s:g} s "
+            "(plugins.clone_timeout_s); the clone was removed"
+        )
+
+    async def _git(self, argv: list[str], what: str, timeout_s: float) -> str:
+        try:
+            result = await self._runner.run(argv, timeout_s=timeout_s, env=self._env)
         except SandboxError as exc:
             raise PluginError(f"git could not be started: {exc}") from exc
         if result.timed_out:
-            raise PluginError(f"git {what} took longer than {self._timeout_s:g} s")
+            raise PluginError(self._too_slow(what))
         if result.exit_code != 0:
             detail = result.stderr.decode("utf-8", "replace").strip()[-_STDERR_CHARS:]
             raise PluginError(f"git {what} failed: {detail or f'exit status {result.exit_code}'}")
         return result.stdout.decode("utf-8", "replace")
+
+
+def tree_usage(
+    root: Path, *, max_bytes: int | None = None, max_entries: int | None = None
+) -> tuple[int, int]:
+    """Return the bytes the files under ``root`` take and how many entries it holds.
+
+    Links are not followed; entries are files, directories and links. Counting
+    stops once either bound is passed. Files that vanish while counting (git
+    renames its temporary files) are skipped; a missing ``root`` is ``(0, 0)``.
+    """
+    total = entries = 0
+    for folder, directories, files in os.walk(root, followlinks=False):
+        entries += len(directories)
+        if max_entries is not None and entries > max_entries:
+            return total, entries
+        for name in files:
+            entries += 1
+            try:
+                total += os.lstat(os.path.join(folder, name)).st_size
+            except OSError:
+                continue
+            over_bytes = max_bytes is not None and total > max_bytes
+            if over_bytes or (max_entries is not None and entries > max_entries):
+                return total, entries
+    return total, entries
+
+
+def _megabytes(count: int) -> str:
+    return f"{count / _MB:g} MB"
 
 
 @dataclass(frozen=True, slots=True)
@@ -442,7 +588,7 @@ class PluginInstaller:
 
     def discard(self, plan: InstallPlan) -> None:
         """Remove the staging directory of a plan that was not approved."""
-        shutil.rmtree(plan.staging, ignore_errors=True)
+        remove_tree(plan.staging)
 
     def remove(self, name: str, *, keep_data: bool = False) -> InstalledPlugin | None:
         """Uninstall ``name``: its record, its files and (unless kept) its data.
@@ -490,7 +636,7 @@ class PluginInstaller:
             target.parent.mkdir(parents=True, exist_ok=True)
             os.replace(staging, target)
         finally:
-            shutil.rmtree(staging, ignore_errors=True)
+            remove_tree(staging)
         record = MarketplaceRecord(marketplace.name, source, "git", relative, commit)
         self._store.save_marketplace(record)
         return record, read_marketplace(target)
@@ -560,7 +706,7 @@ class PluginInstaller:
                 name=hint,
             )
         finally:
-            shutil.rmtree(clone, ignore_errors=True)
+            remove_tree(clone)
 
     async def _from_marketplace(self, request: MarketplaceRequest) -> InstallPlan:
         offers = [
@@ -624,7 +770,7 @@ class PluginInstaller:
             tree = copy_tree(scan_tree(root), staging)
             plugin = load_plugin(staging, name=name)
         except BaseException:
-            shutil.rmtree(staging, ignore_errors=True)
+            remove_tree(staging)
             raise
         return InstallPlan(
             name=plugin.name,

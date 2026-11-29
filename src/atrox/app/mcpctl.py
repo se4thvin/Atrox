@@ -18,7 +18,10 @@ What a session gets from :func:`mcp_extension` (``docs/DESIGN.md`` section 8):
    ``call_tool``, so the tool list of the session never changes. Tools that
    appear, disappear or change later are announced by the catalogue; the
    notices (``tools.added``, ``tools.removed``, ``tools.definition_changed`` ...)
-   are published as ``warning`` events.
+   are published as ``warning`` events. The same catalogue offers the plugins'
+   ``agent`` tool (``atrox.app.pluginsctl.plugin_agent_entries``), always
+   deferred; a session with plugin agents and no MCP server gets the catalogue
+   for that tool alone.
 4. Closing the session closes every connection and waits for the server
    processes to be gone, also when the close itself is cancelled (a second
    Ctrl+C): the shutdown is finished before the cancellation is passed on.
@@ -46,7 +49,7 @@ from atrox.app.parts import (
     Warn,
 )
 from atrox.app.paths import AppPaths
-from atrox.app.pluginsctl import active_plugins, plugins_of
+from atrox.app.pluginsctl import active_plugins, plugin_agent_entries, plugins_of
 from atrox.app.safetyctl import record_user_action
 from atrox.app.skillsctl import user_home
 from atrox.core import AtroxConfig, AtroxError, Clock, SystemClock
@@ -55,6 +58,7 @@ from atrox.extensions.plugins import ActivePlugins, PluginGuard, PluginStore
 
 if TYPE_CHECKING:
     from atrox.extensions.mcp import LoadedMcpConfig, McpManager, McpServerConfig, ServerStatus
+    from atrox.extensions.toolsearch import ToolEntry
 
 __all__ = [
     "MCP_CONFIG_PROBLEM",
@@ -263,12 +267,15 @@ async def mcp_extension(parts: SessionParts) -> Contribution:
             + ". Review and approve with `atrox mcp trust`",
             {"servers": names, "changed": changed},
         )
+    agents = plugin_agent_entries(plugins, parts.config)
     if not any(not server.disabled for server in loaded.servers):
-        return Contribution()
+        return _agents_only(parts, agents)
 
     from atrox.extensions.toolsearch import (  # noqa: PLC0415 - see `_load`
         McpToolSource,
+        StaticToolSource,
         ToolSearchSettings,
+        ToolSource,
         setup_tool_search,
     )
 
@@ -283,8 +290,11 @@ async def mcp_extension(parts: SessionParts) -> Contribution:
         _report_startup(parts, manager.status())
         pinned = await asyncio.to_thread(pins.approved, keys)
         notify = _pinning_notify(pins, keys, parts.warn)
+        sources: list[ToolSource] = [McpToolSource(manager)]
+        if agents:
+            sources.append(StaticToolSource(agents, reserved=parts.tool_names))
         setup = setup_tool_search(
-            [McpToolSource(manager)],
+            sources,
             ToolSearchSettings(**parts.config.tool_search.model_dump()),
             reserved=parts.tool_names,
             notify=notify,
@@ -335,6 +345,25 @@ async def mcp_extension(parts: SessionParts) -> Contribution:
         mcp_status=status,
         tool_approvals=ToolApprovals(pending=pending, approve=approve),
     )
+
+
+def _agents_only(parts: SessionParts, agents: "Sequence[ToolEntry]") -> Contribution:
+    """The catalogue of a session without MCP servers: the plugins' ``agent`` tool only."""
+    if not agents:
+        return Contribution()
+    from atrox.extensions.toolsearch import (  # noqa: PLC0415 - see `_load`
+        StaticToolSource,
+        ToolSearchSettings,
+        setup_tool_search,
+    )
+
+    setup = setup_tool_search(
+        [StaticToolSource(agents, reserved=parts.tool_names)],
+        ToolSearchSettings(**parts.config.tool_search.model_dump()),
+        reserved=parts.tool_names,
+        notify=parts.warn,
+    )
+    return Contribution(tools=setup.tools)
 
 
 def _server_keys(

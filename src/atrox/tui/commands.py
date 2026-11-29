@@ -4,7 +4,8 @@ No Textual here. The application runs the commands
 (``atrox.tui.app``); this module knows their names, what they take, how a line of
 input is recognised as one, and what to offer while the user types:
 
-* ``/he`` at the start of the prompt completes command names;
+* ``/he`` at the start of the prompt completes command names, the plugins'
+  commands (``/review-kit:review``, given by the application) included;
 * ``/mode `` completes the command's arguments, if it has a fixed set;
 * ``@src/ma`` anywhere completes paths of the workspace
   (``atrox.tui.mentions``).
@@ -37,6 +38,8 @@ class SlashCommand:
         usage: What follows the name, for ``/help``.
         choices: The fixed arguments it completes, if it has a fixed set.
         aliases: Other names it answers to.
+        plugin: For a plugin's command: the plugin. Running it sends the
+            command's prompt (``Session.render_command``) as a message.
     """
 
     name: str
@@ -44,6 +47,7 @@ class SlashCommand:
     usage: str = ""
     choices: tuple[str, ...] = ()
     aliases: tuple[str, ...] = ()
+    plugin: str = ""
 
 
 COMMANDS: Final[tuple[SlashCommand, ...]] = (
@@ -97,9 +101,13 @@ COMMANDS: Final[tuple[SlashCommand, ...]] = (
 """Every command, in the order ``/help`` lists them."""
 
 # A command is a slash, a name, and then nothing or white space: `/usr/bin/env` and
-# `/etc/hosts is wrong` are ordinary messages.
-_COMMAND: Final[re.Pattern[str]] = re.compile(r"/([a-z][a-z-]*)(?:\s+(.*))?", re.DOTALL)
-_NAME_PREFIX: Final[re.Pattern[str]] = re.compile(r"/([a-z-]*)")
+# `/etc/hosts is wrong` are ordinary messages. A plugin's command is namespaced:
+# `/review-kit:review`, `/kit:git:log` (a colon is never part of a built-in name).
+_PLUGIN_NAME: Final[str] = r"[A-Za-z0-9][A-Za-z0-9._-]*(?::[A-Za-z0-9][A-Za-z0-9._-]*)+"
+_COMMAND: Final[re.Pattern[str]] = re.compile(
+    rf"/([a-z][a-z-]*|{_PLUGIN_NAME})(?:\s+(.*))?", re.DOTALL
+)
+_NAME_PREFIX: Final[re.Pattern[str]] = re.compile(r"/([A-Za-z0-9._:-]*)")
 _ARGUMENT: Final[re.Pattern[str]] = re.compile(r"/([a-z][a-z-]*) +(\S*)")
 _MENTION: Final[re.Pattern[str]] = re.compile(r"(?:^|(?<=\s))@(\S*)$")
 
@@ -180,20 +188,31 @@ def find_context(line: str, *, first_line: bool) -> CompletionContext | None:
     return None
 
 
-def complete_command(context: CompletionContext) -> Sequence[Completion]:
-    """Return the completions of a command name or of a command's argument."""
+def complete_command(
+    context: CompletionContext, plugins: Sequence[SlashCommand] = ()
+) -> Sequence[Completion]:
+    """Return the completions of a command name or of a command's argument.
+
+    ``plugins`` are the plugins' commands; they come after the built-in ones,
+    their note says which plugin they are from, and a plugin command whose name
+    is a built-in one's is left out.
+    """
     if context.kind == "command":
+        builtin = {command.name for command in COMMANDS}
+        offered = (*COMMANDS, *(command for command in plugins if command.name not in builtin))
         matches = [
             command
-            for command in COMMANDS
+            for command in offered
             if command.name.startswith(context.query)
             or any(alias.startswith(context.query) for alias in command.aliases)
         ]
         return [
             Completion(
                 f"/{command.name}",
-                command.summary,
-                f"/{command.name} " if command.usage else f"/{command.name}",
+                f"{command.summary} (plugin {command.plugin})"
+                if command.plugin
+                else command.summary,
+                f"/{command.name} " if command.usage or command.plugin else f"/{command.name}",
             )
             for command in matches
         ]

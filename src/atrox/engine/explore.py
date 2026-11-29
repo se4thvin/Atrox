@@ -92,6 +92,15 @@ more out of the parent's history than a few reads would; the tool description
 tells the model to use it for questions that need three or more searches and
 reads, not for one file or one grep.
 
+Other helpers
+-------------
+
+The machinery is not tied to ``explore``. :class:`Subagent` runs one task for one
+:class:`SubagentProfile` (a name, a system prompt and the subset of the read-only
+tools it may use); :class:`ExploreTool` is the ``explore`` profile behind a tool,
+and ``atrox.engine.agents`` runs the read-only agents that plugins ship with the
+same isolation, gate, caps, report handling and taint relay.
+
 Cancellation
 ------------
 
@@ -159,16 +168,23 @@ from atrox.tools import (
 
 __all__ = [
     "EXPLORE_MACHINE_NAME",
+    "EXPLORE_PROFILE",
     "EXPLORE_SYSTEM_PROMPT",
     "EXPLORE_TOOL_NAME",
     "EXPLORE_TRANSITIONS",
+    "SHELL_TOOL",
     "ExploreDeps",
     "ExploreGate",
     "ExploreState",
     "ExploreTool",
     "ReadOnlyBash",
+    "Subagent",
+    "SubagentProfile",
     "TaintRelay",
     "cap_report",
+    "check_paths",
+    "check_task",
+    "child_tools",
     "new_explore_machine",
 ]
 
@@ -215,6 +231,36 @@ few lines at most. Never paste whole files.
 """
 """The helper's system prompt: role, read-only tools, search strategy, report format."""
 
+SHELL_TOOL: Final[str] = "bash"
+"""The name of the helper's (restricted) shell tool."""
+
+
+@dataclass(frozen=True, slots=True)
+class SubagentProfile:
+    """What makes one kind of read-only helper: its name, prompt and tools.
+
+    Attributes:
+        name: Names the helper in ``subagent.*`` events and the result's footer.
+        system_prompt: The helper's system prompt (frozen in its prefix).
+        tools: The names of the read-only tools it may use (``bash`` stands for
+            the restricted :class:`ReadOnlyBash`); ``None`` allows every
+            read-only tool it is given.
+        label: How denials and the harness's own report name the helper.
+        retry: The advice that ends the harness's report when there is none.
+    """
+
+    name: str
+    system_prompt: str
+    tools: frozenset[str] | None = None
+    label: str = "explore helper"
+    retry: str = "call explore again with a narrower task"
+
+
+EXPLORE_PROFILE: Final[SubagentProfile] = SubagentProfile(
+    name="explore", system_prompt=EXPLORE_SYSTEM_PROMPT
+)
+"""The ``explore`` helper."""
+
 _NOTE: Final[str] = "[system note]"
 _MAX_TASK_CHARS: Final[int] = 4_000
 _MAX_PATHS: Final[int] = 20
@@ -238,7 +284,6 @@ _REPORT_AFTER: Final[frozenset[str]] = frozenset(
         "completed",  # completed with an empty answer
     }
 )
-_SHELL_TOOL: Final[str] = "bash"
 _SHELL_PARAMETERS: Final[tuple[str, ...]] = ("command", "timeout_s")
 # Put in front of every command of the helper's bash. git's repository settings can
 # run programs (fsmonitor, pager, external diff, textconv, hooks); this switches
@@ -375,8 +420,8 @@ class ReadOnlyBash(BaseTool):
     command, and the sandbox is still the boundary.
     """
 
-    def __init__(self, inner: Tool) -> None:
-        """Wrap ``inner``, the session's ``bash`` tool."""
+    def __init__(self, inner: Tool, *, label: str = "explore helper") -> None:
+        """Wrap ``inner``, the session's ``bash`` tool; ``label`` names the helper."""
         properties = inner.spec.parameters.get("properties", {})
         spec = ToolSpec(
             name=inner.spec.name,
@@ -396,6 +441,7 @@ class ReadOnlyBash(BaseTool):
         )
         super().__init__(spec, read_only=True, is_outward_facing=False)
         self._inner: Final[Tool] = inner
+        self._label: Final[str] = label
 
     def refusal(self, args: Mapping[str, Any]) -> str | None:
         """Return why a call with ``args`` may not run, or ``None`` if it may."""
@@ -406,7 +452,7 @@ class ReadOnlyBash(BaseTool):
         if why is None:
             return None
         return (
-            f"Refused: {why}. The explore helper's bash runs only {EXPLORE_COMMANDS_HINT}. "
+            f"Refused: {why}. The {self._label}'s bash runs only {EXPLORE_COMMANDS_HINT}. "
             "Prefer the `read`, `grep` and `glob` tools."
         )
 
@@ -455,11 +501,17 @@ class ExploreGate:
         inner: ApprovalGate | None,
         machine: StateMachine[ExploreState],
         hooks: HookPoints | None = None,
+        *,
+        label: str = "explore helper",
     ) -> None:
-        """Wrap ``inner`` (the parent's gate; ``None`` allows) for one exploration."""
+        """Wrap ``inner`` (the parent's gate; ``None`` allows) for one exploration.
+
+        ``label`` names the helper in the denials.
+        """
         self._inner: Final[ApprovalGate | None] = inner
         self._machine: Final[StateMachine[ExploreState]] = machine
         self._hooks: Final[HookPoints | None] = hooks
+        self._label: Final[str] = label
         self._allowed: Final[dict[str, _Allowed]] = {}
 
     def allowed(self, tool_call_id: str) -> "_Allowed | None":
@@ -476,7 +528,7 @@ class ExploreGate:
         tool = request.tool
         if not tool.read_only:
             return ApprovalVerdict.deny(
-                f"The explore helper may only use read-only tools; `{request.call.name}` "
+                f"The {self._label} may only use read-only tools; `{request.call.name}` "
                 "is not one.",
                 rule="explore.read_only",
             )
@@ -494,7 +546,7 @@ class ExploreGate:
         )
         if verdict.outcome is ApprovalOutcome.ASK:
             return ApprovalVerdict.deny(
-                "This call needs a person's approval, and the explore helper cannot ask "
+                f"This call needs a person's approval, and the {self._label} cannot ask "
                 f"for it ({verdict.reason or verdict.rule}). Leave it out; mention it in "
                 "your report if it matters.",
                 rule=verdict.rule,
@@ -519,12 +571,12 @@ class ExploreGate:
         if decision.ask is not None:
             return (
                 f"A PreToolUse hook wants a person to decide ({decision.ask}), and the "
-                "explore helper cannot ask. Leave this call out."
+                f"{self._label} cannot ask. Leave this call out."
             )
         if decision.updated_input is not None:
             return (
-                "A PreToolUse hook wanted to change this call's arguments; the explore "
-                "helper does not run changed calls. Leave it out."
+                "A PreToolUse hook wanted to change this call's arguments; the "
+                f"{self._label} does not run changed calls. Leave it out."
             )
         if decision.stop is not None:
             return f"A PreToolUse hook stopped this call: {decision.stop}"
@@ -533,7 +585,7 @@ class ExploreGate:
     async def wait(self, request: ApprovalRequest, approval_id: str) -> ApprovalVerdict:
         """Deny: :meth:`check` never asks, so nothing waits for a person."""
         del request, approval_id
-        return ApprovalVerdict.deny("the explore helper does not ask for approval")
+        return ApprovalVerdict.deny(f"the {self._label} does not ask for approval")
 
 
 # --- events -------------------------------------------------------------------------
@@ -577,36 +629,30 @@ class _Tally:
 # --- the tool -----------------------------------------------------------------------
 
 
-class ExploreTool(BaseTool):
-    """The ``explore`` tool: runs the read-only helper and returns its report.
+class Subagent:
+    """One kind of read-only helper: its frozen prefix, its tools, the run of one task.
 
-    One instance per session. It holds the helper's frozen prefix and tool set,
-    and a semaphore of ``explore.concurrency`` slots; each call builds a fresh
-    child agent, session and bus. See the module docstring.
+    Built once per session and profile; every :meth:`run` builds a fresh child
+    agent, session and bus (see the module docstring). Slots are the caller's.
     """
 
-    def __init__(self, deps: ExploreDeps) -> None:
-        """Create the tool for one session."""
-        settings = deps.settings
-        super().__init__(_spec(settings), read_only=True)
+    def __init__(self, deps: ExploreDeps, profile: SubagentProfile = EXPLORE_PROFILE) -> None:
+        """Create the helper of ``profile`` for one session."""
         self._deps: Final[ExploreDeps] = deps
+        self._profile: Final[SubagentProfile] = profile
         self._registry: Final[ToolRegistry] = ToolRegistry(
-            _child_tools(deps.tools, shell=deps.shell)
+            child_tools(deps.tools, shell=deps.shell, allowed=profile.tools, label=profile.label)
         )
         self._prefix = build_prefix(
             self._registry.specs(),
-            system_prompt=EXPLORE_SYSTEM_PROMPT,
-            agents_md=deps.agents_md if settings.agents_md else None,
+            system_prompt=profile.system_prompt,
+            agents_md=deps.agents_md if deps.settings.agents_md else None,
         )
-        self._slots: Final[asyncio.Semaphore] = asyncio.Semaphore(settings.concurrency)
 
-    def slot(self) -> AbstractAsyncContextManager[object]:
-        """One of the ``explore.concurrency`` slots (``atrox.engine.dispatch.SlottedTool``).
-
-        The dispatcher holds it while a call runs, and waits for it before the
-        call's time limit starts.
-        """
-        return self._slots
+    @property
+    def profile(self) -> SubagentProfile:
+        """What kind of helper this is."""
+        return self._profile
 
     @property
     def child_tools(self) -> tuple[str, ...]:
@@ -618,27 +664,11 @@ class ExploreTool(BaseTool):
         """The helper's whole system message (prompt and slots)."""
         return self._prefix.system.text
 
-    async def _run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        task = str(args["task"]).strip()
-        if not task:
-            raise ToolFailure("`task` is empty: say what the helper should find out.")
-        if len(task) > _MAX_TASK_CHARS:
-            raise ToolFailure(
-                f"`task` is {len(task)} characters long; keep it under {_MAX_TASK_CHARS}."
-            )
-        raw_paths = args.get("paths") or []
-        paths = tuple(str(path).strip() for path in raw_paths if str(path).strip())
-        if len(paths) > _MAX_PATHS:
-            raise ToolFailure(f"give at most {_MAX_PATHS} `paths`.")
-        limit = self._deps.settings.max_steps
-        asked = args.get("max_steps")
-        steps = limit if asked is None else max(2, min(int(asked), limit))
-        return await self._explore(task, paths, steps, ctx)
-
-    async def _explore(  # noqa: PLR0915 - one exploration, start to clean-up
+    async def run(  # noqa: PLR0915 - one exploration, start to clean-up
         self, task: str, paths: tuple[str, ...], steps: int, ctx: ToolContext
     ) -> ToolResult:
-        deps = self._deps
+        """Run the helper on ``task`` and return its (capped, pinned) report."""
+        deps, profile = self._deps, self._profile
         clock, parent_bus = deps.clock, deps.bus
         child_id = deps.ids.session_id()
         call_id = ctx.tool_call_id
@@ -673,6 +703,7 @@ class ExploreTool(BaseTool):
                 session_id=child_id,
                 recorder=deps.hook_recorder,
             ),
+            label=profile.label,
         )
         hooks = deps.context_hooks(bus) if deps.context_hooks is not None else None
         header = SessionHeader(
@@ -696,7 +727,7 @@ class ExploreTool(BaseTool):
             SubagentStarted(
                 tool_call_id=call_id,
                 child_session_id=child_id,
-                agent=EXPLORE_TOOL_NAME,
+                agent=profile.name,
                 task=_shorten(task, _MAX_EVENT_TASK_CHARS),
             ),
         )
@@ -725,13 +756,14 @@ class ExploreTool(BaseTool):
                 report_tokens = estimate_text_tokens(report)
             self._relay_taint(gate, tally)
             return _result(
-                report or _fallback_report(first, gate, tally),
+                report or _fallback_report(first, gate, tally, profile),
                 reported=bool(report),
                 reason=reason,
                 tally=tally,
                 child_id=child_id,
                 report_tokens=report_tokens,
                 truncated=truncated,
+                name=profile.name,
             )
         except asyncio.CancelledError:
             reason = "interrupted"
@@ -751,7 +783,7 @@ class ExploreTool(BaseTool):
                     SubagentEnded(
                         tool_call_id=call_id,
                         child_session_id=child_id,
-                        agent=EXPLORE_TOOL_NAME,
+                        agent=profile.name,
                         reason=reason,
                         steps=tally.steps,
                         tool_calls=len(tally.started_calls),
@@ -784,6 +816,7 @@ class ExploreTool(BaseTool):
         return AgentDeps(
             provider=deps.provider,
             registry=self._registry,
+            # A context of its own, without the parent's subagents: no nesting.
             tool_context=ToolContext(
                 backend=ctx.backend,
                 clock=ctx.clock,
@@ -814,6 +847,80 @@ class ExploreTool(BaseTool):
                 relay.observe(
                     allowed.tool, allowed.arguments, tool_call_id=call_id, paths=allowed.paths
                 )
+
+
+class ExploreTool(BaseTool):
+    """The ``explore`` tool: runs the read-only helper and returns its report.
+
+    One instance per session. It holds the helper (a :class:`Subagent` of the
+    ``explore`` profile) and a semaphore of ``explore.concurrency`` slots, which
+    other helpers of the session may share (``slots``). See the module docstring.
+    """
+
+    def __init__(self, deps: ExploreDeps, *, slots: asyncio.Semaphore | None = None) -> None:
+        """Create the tool for one session; ``slots`` defaults to a semaphore of its own."""
+        settings = deps.settings
+        super().__init__(_spec(settings), read_only=True)
+        self._deps: Final[ExploreDeps] = deps
+        self._helper: Final[Subagent] = Subagent(deps, EXPLORE_PROFILE)
+        self._slots: Final[asyncio.Semaphore] = (
+            slots if slots is not None else asyncio.Semaphore(settings.concurrency)
+        )
+
+    def slot(self) -> AbstractAsyncContextManager[object]:
+        """One of the ``explore.concurrency`` slots (``atrox.engine.dispatch.SlottedTool``).
+
+        The dispatcher holds it while a call runs, and waits for it before the
+        call's time limit starts.
+        """
+        return self._slots
+
+    @property
+    def child_tools(self) -> tuple[str, ...]:
+        """Names of the tools the helper gets, in the order it sees them."""
+        return self._helper.child_tools
+
+    @property
+    def child_system_prompt(self) -> str:
+        """The helper's whole system message (prompt and slots)."""
+        return self._helper.child_system_prompt
+
+    async def _run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        task = check_task(args.get("task"))
+        paths = check_paths(args.get("paths"))
+        limit = self._deps.settings.max_steps
+        asked = args.get("max_steps")
+        steps = limit if asked is None else max(2, min(int(asked), limit))
+        return await self._helper.run(task, paths, steps, ctx)
+
+
+def check_task(value: object) -> str:
+    """Return the stripped ``task`` argument of a helper call.
+
+    Raises:
+        ToolFailure: It is empty or too long.
+    """
+    task = str(value if value is not None else "").strip()
+    if not task:
+        raise ToolFailure("`task` is empty: say what the helper should find out.")
+    if len(task) > _MAX_TASK_CHARS:
+        raise ToolFailure(
+            f"`task` is {len(task)} characters long; keep it under {_MAX_TASK_CHARS}."
+        )
+    return task
+
+
+def check_paths(value: object) -> tuple[str, ...]:
+    """Return the non-empty ``paths`` of a helper call.
+
+    Raises:
+        ToolFailure: There are too many.
+    """
+    raw = value if isinstance(value, list) else []
+    paths = tuple(str(path).strip() for path in raw if str(path).strip())
+    if len(paths) > _MAX_PATHS:
+        raise ToolFailure(f"give at most {_MAX_PATHS} `paths`.")
+    return paths
 
 
 # --- helpers ------------------------------------------------------------------------
@@ -868,16 +975,33 @@ def _spec(settings: ExploreConfig) -> ToolSpec:
     )
 
 
-def _child_tools(tools: Sequence[Tool], *, shell: bool) -> tuple[Tool, ...]:
-    """The helper's tools: read-only ones, ``bash`` restricted (or left out), no ``explore``."""
+def child_tools(
+    tools: Sequence[Tool],
+    *,
+    shell: bool,
+    allowed: frozenset[str] | None = None,
+    label: str = "explore helper",
+) -> tuple[Tool, ...]:
+    """The helper's tools: read-only ones, ``bash`` restricted (or left out), no ``explore``.
+
+    Args:
+        tools: The tools on offer.
+        shell: Whether ``bash`` is kept (wrapped in :class:`ReadOnlyBash`).
+        allowed: Only tools of these names are kept; ``None`` keeps every one.
+        label: Names the helper in the refusals of its ``bash``.
+    """
     chosen: list[Tool] = []
     for tool in tools:
         name = tool.spec.name
         if isinstance(tool, ExploreTool) or name == EXPLORE_TOOL_NAME:
             continue  # no nesting
-        if name == _SHELL_TOOL:
+        if allowed is not None and name not in allowed:
+            continue
+        if name == SHELL_TOOL:
             if shell:
-                chosen.append(tool if isinstance(tool, ReadOnlyBash) else ReadOnlyBash(tool))
+                chosen.append(
+                    tool if isinstance(tool, ReadOnlyBash) else ReadOnlyBash(tool, label=label)
+                )
         elif tool.read_only:
             chosen.append(tool)
     return tuple(chosen)
@@ -968,10 +1092,12 @@ def cap_report(
     return f"{kept.rstrip()}\n{_CUT_NOTE}", True
 
 
-def _fallback_report(first: TurnResult, gate: ExploreGate, tally: _Tally) -> str:
+def _fallback_report(
+    first: TurnResult, gate: ExploreGate, tally: _Tally, profile: SubagentProfile
+) -> str:
     """The report the harness writes when the helper wrote none."""
     detail = f": {first.detail}" if first.detail else ""
-    lines = [f"The explore helper stopped without a report ({first.reason}{detail})."]
+    lines = [f"The {profile.label} stopped without a report ({first.reason}{detail})."]
     made = [gate.allowed(call_id) for call_id in tally.started_calls]
     summaries = [_shorten(call.summary, _MAX_SUMMARY_CHARS) for call in made if call is not None]
     if summaries:
@@ -979,7 +1105,7 @@ def _fallback_report(first: TurnResult, gate: ExploreGate, tally: _Tally) -> str
         lines.extend(f"- {summary}" for summary in summaries[:_MAX_LISTED_CALLS])
         if len(summaries) > _MAX_LISTED_CALLS:
             lines.append(f"- ... and {len(summaries) - _MAX_LISTED_CALLS} more")
-    lines.append("Look yourself, or call explore again with a narrower task.")
+    lines.append(f"Look yourself, or {profile.retry}.")
     return "\n".join(lines)
 
 
@@ -992,13 +1118,15 @@ def _result(  # noqa: PLR0913 - the facts of one finished exploration
     child_id: SessionId,
     report_tokens: int,
     truncated: bool,
+    name: str,
 ) -> ToolResult:
     """The tool result: the report, a one-line footer, pinned metadata."""
-    footer = f"[explore: {reason}, {tally.steps} steps, {len(tally.started_calls)} tool calls]"
+    footer = f"[{name}: {reason}, {tally.steps} steps, {len(tally.started_calls)} tool calls]"
     metadata: dict[str, Any] = {
         PINNED_METADATA_KEY: True,
         "explore_session_id": str(child_id),
         "explore_reason": reason,
+        "subagent": name,
         "report_tokens": report_tokens,
         "report_truncated": truncated,
     }

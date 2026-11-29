@@ -1,9 +1,10 @@
 """Value types of the plugin loader: layouts, manifests, components, problems."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Final
 
 from atrox.extensions.hooks import HookCommand
@@ -11,6 +12,7 @@ from atrox.extensions.mcp.config import McpServerConfig
 from atrox.extensions.skills import SkillRoot
 
 __all__ = [
+    "AGENT_TOOL_NAMES",
     "READ_ONLY_AGENT_TOOLS",
     "AgentSupport",
     "LoadedPlugin",
@@ -22,12 +24,38 @@ __all__ = [
     "PluginProblem",
     "PluginServer",
     "UserConfigOption",
+    "agent_runs_with",
 ]
 
-READ_ONLY_AGENT_TOOLS: Final[frozenset[str]] = frozenset(
-    {"Read", "Grep", "Glob", "LS", "read", "grep", "glob", "ls"}
+AGENT_TOOL_NAMES: Final[Mapping[str, str]] = MappingProxyType(
+    {"read": "read", "grep": "grep", "glob": "glob", "ls": "glob", "bash": "bash"}
 )
-"""Tool names (Claude Code's and ATROX's spelling) that make a subagent read-only."""
+"""A subagent's tool (lower case, without a ``Bash(...)`` pattern) -> the ATROX tool
+it runs with. ``bash`` is ATROX's read-only shell: only the read-only allow-list
+runs, whatever pattern the definition gives."""
+
+READ_ONLY_AGENT_TOOLS: Final[frozenset[str]] = frozenset(
+    {"Read", "Grep", "Glob", "LS", "Bash", "read", "grep", "glob", "ls", "bash"}
+)
+"""Tool names (Claude Code's and ATROX's spelling) a runnable subagent may list."""
+
+
+def agent_runs_with(tools: Sequence[str] | None) -> tuple[str, ...] | None:
+    """Return the ATROX tools a subagent runs with, or ``None`` if it cannot run.
+
+    It runs when it lists its tools and every one is read-only (see
+    :data:`AGENT_TOOL_NAMES`); ``Bash(git log:*)`` counts as ``bash``. A
+    definition without ``tools`` wants every tool, so it does not run.
+    """
+    if not tools:
+        return None
+    chosen: set[str] = set()
+    for entry in tools:
+        mapped = AGENT_TOOL_NAMES.get(entry.split("(", 1)[0].strip().lower())
+        if mapped is None:
+            return None
+        chosen.add(mapped)
+    return tuple(sorted(chosen))
 
 
 class PluginLayout(Enum):
@@ -179,7 +207,7 @@ class AgentSupport(Enum):
     """Whether ATROX can run a plugin's subagent."""
 
     READ_ONLY = "read-only"
-    """Its tools are all read-only: it can run as a read-only subagent."""
+    """Its tools are all read-only: it runs as a read-only subagent (``agent`` tool)."""
     UNSUPPORTED = "unsupported"
     """It wants tools that change things (or does not say): listed, not run."""
 
@@ -197,6 +225,8 @@ class PluginAgent:
         prompt: Its system prompt (the Markdown after the frontmatter).
         support: Whether ATROX can run it.
         source: The file, relative to the plugin root.
+        runs_with: For a runnable one: the ATROX tools it gets (``read``,
+            ``grep``, ``glob``, the read-only ``bash``).
     """
 
     name: str
@@ -207,6 +237,7 @@ class PluginAgent:
     model: str = ""
     support: AgentSupport = AgentSupport.UNSUPPORTED
     source: str = ""
+    runs_with: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

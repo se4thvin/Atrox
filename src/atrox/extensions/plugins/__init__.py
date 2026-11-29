@@ -28,6 +28,8 @@ hashes to the approved digest. Any change disables it until approved again.
 from atrox.extensions.plugins.active import ActivePlugins, load_installed
 from atrox.extensions.plugins.guard import PluginGuard, TreeVerifier, plugin_of
 from atrox.extensions.plugins.install import (
+    DEFAULT_GIT_MAX_BYTES,
+    DEFAULT_GIT_MAX_FILES,
     DEFAULT_GIT_TIMEOUT_S,
     GitFetcher,
     GitRequest,
@@ -67,6 +69,7 @@ from atrox.extensions.plugins.marketplace import (
     read_marketplace,
 )
 from atrox.extensions.plugins.model import (
+    AGENT_TOOL_NAMES,
     READ_ONLY_AGENT_TOOLS,
     AgentSupport,
     LoadedPlugin,
@@ -78,6 +81,7 @@ from atrox.extensions.plugins.model import (
     PluginProblem,
     PluginServer,
     UserConfigOption,
+    agent_runs_with,
 )
 from atrox.extensions.plugins.store import (
     PLUGINS_DIR,
@@ -97,6 +101,9 @@ from atrox.extensions.plugins.tree import PluginTree, TreeEntry, copy_tree, scan
 
 __all__ = [
     "AGENT_PLUGINS_SCHEMA",
+    "AGENT_TOOL_NAMES",
+    "DEFAULT_GIT_MAX_BYTES",
+    "DEFAULT_GIT_MAX_FILES",
     "DEFAULT_GIT_TIMEOUT_S",
     "HOST_CAPABILITIES",
     "MARKETPLACE_FILES",
@@ -135,6 +142,7 @@ __all__ = [
     "TreeEntry",
     "TreeVerifier",
     "UserConfigOption",
+    "agent_runs_with",
     "check_git_url",
     "check_user_config",
     "component_path",

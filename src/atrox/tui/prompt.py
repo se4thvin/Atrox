@@ -31,7 +31,13 @@ from textual.message import Message
 from textual.widgets import OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
-from atrox.tui.commands import Completion, CompletionContext, complete_command, find_context
+from atrox.tui.commands import (
+    Completion,
+    CompletionContext,
+    SlashCommand,
+    complete_command,
+    find_context,
+)
 from atrox.tui.history import InputHistory
 from atrox.tui.mentions import WorkspaceIndex
 from atrox.tui.text import NOTE_PREFIX, one_line
@@ -188,6 +194,8 @@ class PromptArea(TextArea):
         self.menu: Final[CompletionMenu] = menu
         self.input_history: Final[InputHistory] = history
         self.index: WorkspaceIndex | None = None
+        # The plugins' slash commands, offered after the built-in ones.
+        self.plugin_commands: tuple[SlashCommand, ...] = ()
 
     # --- keys -------------------------------------------------------------------------
 
@@ -298,7 +306,7 @@ class PromptArea(TextArea):
         if context.kind == "mention":
             entries = self.index.complete(context.query) if self.index is not None else []
         else:
-            entries = complete_command(context)
+            entries = complete_command(context, self.plugin_commands)
         typed = before[context.start :]
         # What is typed already is no completion: Enter then sends it.
         entries = [entry for entry in entries if entry.replacement.rstrip() != typed.rstrip()]

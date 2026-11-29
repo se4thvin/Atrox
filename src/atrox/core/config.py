@@ -116,6 +116,7 @@ __all__ = [
     "MemoryConfig",
     "PathsConfig",
     "PermissionsConfig",
+    "PluginsConfig",
     "ProjectPermissions",
     "ProviderConfig",
     "RelaxRule",
@@ -522,6 +523,27 @@ class ExploreConfig(_Section):
     agents_md: bool = False
 
 
+class PluginsConfig(_Section):
+    """Installed plugins (``atrox.extensions.plugins``).
+
+    Attributes:
+        agents: Whether sessions offer the plugins' read-only agents through the
+            ``agent`` tool (deferred in the tool catalogue). They run like the
+            ``explore`` helper, with its caps (``[explore]``). Applies to new
+            sessions only.
+        clone_timeout_s: Longest time one git fetch of a plugin or marketplace
+            may take, all git commands together.
+        clone_max_mb: Most disk space one such clone may take (the checkout and
+            its ``.git`` together); a larger one is stopped and removed.
+        clone_max_files: Most files and directories one such clone may hold.
+    """
+
+    agents: bool = True
+    clone_timeout_s: float = Field(default=300.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    clone_max_mb: int = Field(default=100, ge=1, le=10_000)
+    clone_max_files: int = Field(default=20_000, ge=100, le=1_000_000)
+
+
 class ToolsConfig(_Section):
     """Bounds the built-in tools apply (``atrox.tools.ToolLimits``).
 
@@ -868,6 +890,7 @@ class AtroxConfig(_Section):
         context: Context budget settings.
         engine: Agent loop limits.
         explore: The read-only ``explore`` subagent.
+        plugins: Installed plugins: their agents, the bounds of a git fetch.
         tools: Limits of the built-in tools.
         mcp: Time limits of MCP server connections.
         tool_search: Which extension tools are deferred behind ``tool_search``.
@@ -886,6 +909,7 @@ class AtroxConfig(_Section):
     context: ContextConfig = ContextConfig()
     engine: EngineConfig = EngineConfig()
     explore: ExploreConfig = ExploreConfig()
+    plugins: PluginsConfig = PluginsConfig()
     tools: ToolsConfig = ToolsConfig()
     mcp: McpConfig = McpConfig()
     tool_search: ToolSearchConfig = ToolSearchConfig()

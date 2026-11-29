@@ -148,7 +148,12 @@ from atrox.app.parts import (
     ToolChange,
 )
 from atrox.app.paths import AppPaths, workspace_key
-from atrox.app.pluginsctl import active_plugins
+from atrox.app.pluginsctl import (
+    active_plugins,
+    agent_definitions,
+    plugin_command_message,
+    plugin_command_source,
+)
 from atrox.app.safetyctl import (
     RewindOutcome,
     SnapshotsOverview,
@@ -195,6 +200,7 @@ from atrox.engine import (
     LOOP_MACHINE_NAME,
     Agent,
     AgentDeps,
+    AgentRunner,
     AllowAll,
     ApprovalGate,
     AuditHookRecorder,
@@ -220,6 +226,7 @@ from atrox.engine import (
     build_prefix,
 )
 from atrox.events import ErrorEvent, EventBus, Subscription, WarningEvent, format_ts
+from atrox.extensions.plugins import PluginCommand
 from atrox.providers import ModelProfile, Provider, build_provider
 from atrox.providers.health import ServerProbe, probe_server, start_hint
 from atrox.safety import (
@@ -798,12 +805,40 @@ class Session:
         Raises:
             IllegalTransition: If the session is not started.
         """
+        found = self._plugin_command(text)
+        return found[0].render(found[1]) if found is not None else None
+
+    def plugin_message(self, text: str) -> str | None:
+        """Return the message to send for a plugin slash command, or ``None`` if ``text`` is none.
+
+        The command's rendered prompt is third-party text, so it is never sent as
+        the user's own words: the message says which command the user ran and
+        quotes the prompt in a fence (:func:`atrox.app.pluginsctl.plugin_command_message`),
+        and it is kept like that in the history, so a resumed session shows the
+        same provenance. Running one also taints the session (source
+        ``plugin_command:<plugin>:<command>``; ``permissions.trusted_sources``
+        can lift it, e.g. ``plugin_command:kit:*``). Send the message with :meth:`run`.
+
+        Raises:
+            IllegalTransition: If the session is not started.
+        """
+        found = self._plugin_command(text)
+        if found is None:
+            return None
+        command, arguments = found
+        taint = self._started().deps.taint
+        if taint is not None:
+            taint.observe(plugin_command_source(command), {"arguments": arguments})
+        return plugin_command_message(command, arguments)
+
+    def _plugin_command(self, text: str) -> tuple[PluginCommand, str] | None:
+        """The plugin command ``text`` runs and its arguments, if it runs one."""
         if not text.startswith("/"):
             return None
         name, _, arguments = text[1:].partition(" ")
         for command in self.plugins_overview().commands:
             if command.name == name:
-                return command.render(arguments.strip())
+                return command, arguments.strip()
         return None
 
     async def pending_mcp_servers(self) -> tuple[ServerRow, ...]:
@@ -1206,41 +1241,40 @@ class Session:
             taint=taint,
         )
         approval = _wrapped(approval, slots.wrappers)
-        registry = _session_registry(
-            self._with_explore(
-                registry,
-                ExploreDeps(
-                    provider=provider,
-                    bus=bus,
-                    clock=clock,
-                    ids=self._ids,
-                    pipeline=OutputPipeline(context, sink),
-                    tools=(),
-                    parent_session_id=session_id,
-                    model=model,
-                    settings=config.explore,
-                    engine=config.engine,
-                    context=context,
-                    profile=profile,
-                    approval=approval,
-                    store=store,
-                    workspace=str(workspace),
-                    agents_md=slots.agents_md,
-                    taint=taint,
-                    # Without a container the helper gets no shell at all.
-                    shell=not isinstance(backend, HostBackend),
-                    hooks=slots.hooks,
-                    hook_recorder=(
-                        AuditHookRecorder(
-                            audit_log(config, workspace=workspace, clock=clock), session_id
-                        )
-                        if slots.hooks is not None
-                        else None
-                    ),
+        registry, subagents = self._with_helpers(
+            registry,
+            slots,
+            stored,
+            plugin_agents=config.plugins.agents,
+            base=ExploreDeps(
+                provider=provider,
+                bus=bus,
+                clock=clock,
+                ids=self._ids,
+                pipeline=OutputPipeline(context, sink),
+                tools=(),
+                parent_session_id=session_id,
+                model=model,
+                settings=config.explore,
+                engine=config.engine,
+                context=context,
+                profile=profile,
+                approval=approval,
+                store=store,
+                workspace=str(workspace),
+                agents_md=slots.agents_md,
+                taint=taint,
+                # Without a container the helper gets no shell at all.
+                shell=not isinstance(backend, HostBackend),
+                hooks=slots.hooks,
+                hook_recorder=(
+                    AuditHookRecorder(
+                        audit_log(config, workspace=workspace, clock=clock), session_id
+                    )
+                    if slots.hooks is not None
+                    else None
                 ),
             ),
-            slots.tools,
-            stored,
         )
         deps = AgentDeps(
             provider=provider,
@@ -1250,6 +1284,7 @@ class Session:
                 clock=clock,
                 limits=ToolLimits(**config.tools.model_dump()),
                 workspace_root=backend.workspace_root,
+                subagents=subagents,
             ),
             pipeline=OutputPipeline(context, sink),
             bus=bus,
@@ -1333,26 +1368,28 @@ class Session:
         )
 
     @staticmethod
-    def _with_explore(registry: ToolRegistry, base: ExploreDeps) -> ToolRegistry:
-        """Add the ``explore`` tool to the built-in tools, unless it is switched off.
+    def _with_helpers(
+        registry: ToolRegistry,
+        slots: _Slots,
+        stored: StoredSession | None,
+        *,
+        base: ExploreDeps,
+        plugin_agents: bool,
+    ) -> tuple[ToolRegistry, AgentRunner | None]:
+        """Return the session's registry and the runner of the plugins' agents.
 
-        ``base`` holds the session's parts; the helper gets new instances of the
-        read-only built-ins and ``bash`` (which it restricts), and a context
-        manager of its own for each run.
+        The registry is the built-in tools, ``explore`` (unless it is switched
+        off) and the extensions' tools. The runner (``None`` without runnable
+        plugin agents, or with ``plugins.agents`` off) reaches the plugins'
+        ``agent`` tool through ``ToolContext.subagents``.
         """
-        if not base.settings.enabled:
-            return registry
-        provider, clock, context = base.provider, base.clock, base.context
-        explore = ExploreTool(
-            dataclasses.replace(
-                base,
-                tools=(ReadTool(), GrepTool(), GlobTool(), BashTool()),
-                context_hooks=lambda child_bus: ContextHooks(
-                    ContextManager(provider, child_bus, clock, context)
-                ),
-            )
+        helpers, helper_slots = _helpers(base)
+        if helpers.settings.enabled:
+            registry = registry.extended((ExploreTool(helpers, slots=helper_slots),))
+        runner = (
+            _plugin_agents(helpers, helper_slots, slots.plugins_summary) if plugin_agents else None
         )
-        return registry.extended((explore,))
+        return _session_registry(registry, slots.tools, stored), runner
 
     def _approval(  # noqa: PLR0913, PLR0917 - the parts of the gate
         self,
@@ -2005,6 +2042,37 @@ def _resume_stored(store: SessionStore, session_id: SessionId) -> tuple[StoredSe
             "it cannot be resumed on its own (resume its parent instead)"
         )
     return store.resume(session_id)
+
+
+def _helpers(base: ExploreDeps) -> tuple[ExploreDeps, asyncio.Semaphore]:
+    """What the session's read-only helpers (``explore``, plugin agents) are built from.
+
+    ``base`` holds the session's parts; the helpers get new instances of the
+    read-only built-ins and ``bash`` (which they restrict), and a context manager
+    of their own for each run. They share one semaphore of ``explore.concurrency``
+    slots, so on a single-slot server one helper runs at a time.
+    """
+    provider, clock, context = base.provider, base.clock, base.context
+    deps = dataclasses.replace(
+        base,
+        tools=(ReadTool(), GrepTool(), GlobTool(), BashTool()),
+        context_hooks=lambda child_bus: ContextHooks(
+            ContextManager(provider, child_bus, clock, context)
+        ),
+    )
+    return deps, asyncio.Semaphore(base.settings.concurrency)
+
+
+def _plugin_agents(
+    helpers: ExploreDeps, helper_slots: asyncio.Semaphore, summary: PluginsSummary | None
+) -> AgentRunner | None:
+    """The runner of the plugins' read-only agents, if the session has any to run."""
+    if summary is None:
+        return None
+    definitions = agent_definitions(summary.agents)
+    if not definitions:
+        return None
+    return AgentRunner(helpers, definitions, slots=helper_slots)
 
 
 def _session_registry(

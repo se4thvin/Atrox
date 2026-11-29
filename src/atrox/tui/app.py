@@ -64,7 +64,7 @@ from atrox.events import (
 from atrox.safety import ApprovalPrompt, ApprovalResponse, PermissionMode
 from atrox.tui.approval import QUIET_S, ApprovalCard, approval_body, describe_answer, full_text
 from atrox.tui.blocks import Banner, BannerFacts, Block, Notice, NoticeKind, UserBlock
-from atrox.tui.commands import COMMANDS, find_command, parse_command
+from atrox.tui.commands import COMMANDS, SlashCommand, find_command, parse_command
 from atrox.tui.controls import Controls, Reply
 from atrox.tui.conversation import Conversation, EventView
 from atrox.tui.goals import GoalCommands
@@ -75,7 +75,7 @@ from atrox.tui.prompt import Composer, PromptArea
 from atrox.tui.responder import TuiResponder
 from atrox.tui.state import BUSY_STATES, UiState, new_ui_machine
 from atrox.tui.statusbar import StatusBar
-from atrox.tui.text import display_path, format_tokens
+from atrox.tui.text import clean, display_path, format_tokens
 from atrox.tui.theme import DARK, LIGHT, choose_palette, palette_named, textual_theme
 from atrox.tui.trust import TrustCard, TrustFacts
 from atrox.tui.viewer import TextViewer
@@ -215,6 +215,19 @@ class AtroxApp(App[int]):
         return tuple(self._approvals)
 
     @property
+    def plugin_commands(self) -> tuple[SlashCommand, ...]:
+        """The slash commands of the session's plugins (fixed for the session)."""
+        return tuple(
+            SlashCommand(
+                command.name,
+                _one_line(command.description) or "a plugin command",
+                _one_line(command.argument_hint),
+                plugin=command.plugin,
+            )
+            for command in self.session.plugins_overview().commands
+        )
+
+    @property
     def busy(self) -> bool:
         """Whether a turn is running (or being stopped)."""
         return self.machine.state in BUSY_STATES
@@ -230,6 +243,7 @@ class AtroxApp(App[int]):
         self._subscription = self.session.subscribe(name="tui", maxsize=TUI_QUEUE_SIZE)
         self._responder.attach(self._ask)
         self.prompt.index = self.index
+        self.prompt.plugin_commands = self.plugin_commands
         await self.conversation.add(Banner(self._banner_facts()))
         if self.session.resumed:
             await self.view.replay(self.session.history)
@@ -582,10 +596,7 @@ class AtroxApp(App[int]):
         """Run the slash command ``name`` with ``argument``."""
         command = find_command(name)
         if command is None:
-            await self.say(
-                f"no command /{name}: /help lists them (start with // to send it as text)",
-                NoticeKind.WARNING,
-            )
+            await self._plugin_command(name, argument)
             return
         name = command.name
         if name == "help":
@@ -613,6 +624,29 @@ class AtroxApp(App[int]):
             )
         else:
             await self._subsystem(name, argument)
+
+    async def _plugin_command(self, name: str, argument: str) -> None:
+        """Send the plugin command ``name`` (``Session.plugin_message``: fenced, tainting).
+
+        Not a plugin's command either: say that there is no such command.
+        """
+        if ":" not in name or self.session.render_command(f"/{name}") is None:
+            await self.say(
+                f"no command /{name}: /help lists them (start with // to send it as text)",
+                NoticeKind.WARNING,
+            )
+            return
+        if self.busy:
+            await self.say(
+                f"/{name} starts a turn of its own: wait for this one, or Esc to stop it",
+                NoticeKind.WARNING,
+            )
+            return
+        message = self.session.plugin_message(f"/{name} {argument}".rstrip())
+        if message is None:
+            return
+        plugin = name.split(":", 1)[0]
+        await self.send(message, tag=f"/{name} from plugin {plugin}")
 
     async def _subsystem(self, name: str, argument: str) -> None:
         """The commands that act on the session's subsystems (``atrox.tui.controls``)."""
@@ -804,6 +838,12 @@ class _Output(Block):
         return self.renderable
 
 
+def _one_line(text: str, limit: int = 100) -> str:
+    """A plugin's words as one short line, without terminal control characters."""
+    line = " ".join(clean(text).split())
+    return line if len(line) <= limit else line[: limit - 1] + "…"
+
+
 def _help(app: AtroxApp) -> RenderableType:
     palette = palette_named(app.theme)
     commands = Table.grid(padding=(0, 2))
@@ -812,6 +852,11 @@ def _help(app: AtroxApp) -> RenderableType:
     for command in COMMANDS:
         usage = f" {command.usage}" if command.usage else ""
         commands.add_row(f"/{command.name}{usage}", command.summary)
+    for command in app.plugin_commands:
+        usage = f" {command.usage}" if command.usage else ""
+        commands.add_row(
+            Text(f"/{command.name}{usage}"), Text(f"{command.summary} (plugin {command.plugin})")
+        )
     keys = Table.grid(padding=(0, 2))
     keys.add_column(style=f"bold {palette.secondary}", no_wrap=True)
     keys.add_column(style=palette.foreground)

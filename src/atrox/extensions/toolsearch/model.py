@@ -89,6 +89,9 @@ class ToolEntry:
         source: Name of where it comes from (the MCP server, the plugin).
         kind: What kind of source that is: ``mcp`` or ``plugin``.
         always_load: The source asked for its tools never to be deferred.
+        defer: The source asked for this tool always to be deferred while tool
+            search is on, however few tools it offers (its definition holds
+            words the prefix should not carry, or it is rarely needed).
         definition_hash: Hash of the tool's definition. A different hash for the
             same name later in the session means the definition changed.
     """
@@ -98,6 +101,7 @@ class ToolEntry:
     kind: str = "mcp"
     always_load: bool = False
     definition_hash: str = ""
+    defer: bool = False
 
     @property
     def name(self) -> str:
