@@ -59,3 +59,11 @@ def test_trust_needs_a_confirmation_off_a_terminal(tmp_path: Path) -> None:
     cli.stdin_stream = Stream(terminal=False)
     assert cli("hooks", "trust", "--all") == 1
     assert "needs a confirmation" in cli.err
+
+
+def test_an_empty_fingerprint_never_approves(tmp_path: Path) -> None:
+    cli = _setup(tmp_path)
+    assert cli("hooks", "trust", ".codex/hooks.json:Stop[0][0]", "--fingerprint", "") == 1
+    assert "--fingerprint needs" in cli.err
+    assert cli("hooks", "list", "--json") == 0
+    assert json.loads(cli.out)["hooks"][0]["status"] == "pending"

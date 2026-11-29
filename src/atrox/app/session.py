@@ -123,7 +123,7 @@ from types import MappingProxyType, TracebackType
 from typing import Any, Final, TypeVar
 
 from atrox.app.frozen import frozen_registry
-from atrox.app.hooksctl import HookRow, approve_hooks, pending_hooks
+from atrox.app.hooksctl import HOOK_APPROVED_ACTION, HookRow, approve_hooks, pending_hooks
 from atrox.app.mcpctl import (
     ServerRow,
     TrustOutcome,
@@ -135,6 +135,7 @@ from atrox.app.memoryctl import MemoryOverview, memory_overview
 from atrox.app.parts import (
     Contribution,
     Extension,
+    HookReload,
     McpServerState,
     Notice,
     SessionParts,
@@ -386,7 +387,7 @@ class _Live:
     mcp_status: Callable[[], tuple[McpServerState, ...]] | None
     skills_summary: SkillsSummary | None
     tool_approvals: ToolApprovals | None
-    reload_hooks: Callable[[], Awaitable[None]] | None = None
+    reload_hooks: HookReload | None = None
 
 
 @dataclass(slots=True)
@@ -406,7 +407,7 @@ class _Slots:
     skills_summary: SkillsSummary | None = None
     tool_approvals: ToolApprovals | None = None
     hooks: Hooks | None = None
-    reload_hooks: Callable[[], Awaitable[None]] | None = None
+    reload_hooks: HookReload | None = None
     host_executed_paths: list[str] = field(default_factory=list)
     wrappers: list[Callable[[ApprovalGate], ApprovalGate]] = field(default_factory=list)
     after_turn: list[Callable[[], None]] = field(default_factory=list)
@@ -732,7 +733,15 @@ class Session:
         )
         live = self._live
         if outcome.changed and live is not None and live.reload_hooks is not None:
-            await live.reload_hooks()
+            gate = live.policy
+
+            async def protect(paths: tuple[str, ...]) -> None:
+                # Audited by the gate; a script of a newly approved hook is
+                # always-ask from here on, like those known at the start.
+                if gate is not None:
+                    await gate.add_host_executed_paths(paths, by=HOOK_APPROVED_ACTION)
+
+            await live.reload_hooks(protect)
         return outcome
 
     def pending_tool_changes(self) -> tuple[ToolChange, ...]:

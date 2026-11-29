@@ -21,7 +21,7 @@ the session reads the configuration again (:attr:`Contribution.reload_hooks`).
 """
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -223,8 +223,7 @@ async def hooks_extension(parts: SessionParts) -> Contribution:
             + ". Review and approve with `atrox hooks trust`",
             {"hooks": ids, "changed": changed},
         )
-    if not loaded.hooks and not loaded.pending_trust:
-        return Contribution()
+    # Also without any hook: one approved later in the session must find a runner.
     runner = HookRunner(
         loaded.hooks,
         runner=AsyncioProcessRunner(parts.clock),
@@ -233,8 +232,10 @@ async def hooks_extension(parts: SessionParts) -> Contribution:
         env=parts.env,
     )
 
-    async def reload() -> None:
+    async def reload(protect: Callable[[tuple[str, ...]], Awaitable[None]]) -> None:
         again = await asyncio.to_thread(_load, parts.config, parts.workspace, parts.env)
+        # The scripts are protected before any hook that runs them can fire.
+        await protect(again.script_paths)
         runner.replace_hooks(again.hooks)
 
     return Contribution(hooks=runner, reload_hooks=reload, host_executed_paths=loaded.script_paths)

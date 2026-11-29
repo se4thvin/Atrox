@@ -266,10 +266,14 @@ def _confirmed(
         if len(shown) != 1:
             console.error("--fingerprint goes with exactly one name")
             return None
-        ((name, fingerprint),) = shown.items()
+        if not invocation.fingerprint.strip():
+            # An empty value is not a fingerprint: it must never mean "what was shown".
+            console.error("--fingerprint needs the fingerprint shown above")
+            return None
+        ((name, _),) = shown.items()
         # The fingerprint the user gives is what is approved; a definition that
         # is not that one any more is refused by the approval itself.
-        return {name: invocation.fingerprint if invocation.fingerprint else fingerprint}
+        return {name: invocation.fingerprint.strip()}
     if not runtime.stdin.isatty():
         console.error(
             "approving needs a confirmation: run this in a terminal, or pass the "

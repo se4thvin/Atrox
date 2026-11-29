@@ -279,6 +279,8 @@ def referenced_files(hook: HookCommand, project_dir: Path) -> tuple[tuple[str, s
     ``$ATROX_PROJECT_DIR`` (also in ``${...}`` form) standing for the project root
     and relative paths taken from it, which is the hook's working directory. Each
     word that names an existing file inside the project is listed, sorted.
+    Only files named directly count: what a script imports, sources or reads
+    is not covered.
     """
     root = _resolved(project_dir)
     if root is None:

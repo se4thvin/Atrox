@@ -112,3 +112,38 @@ def test_the_overview_and_a_changed_script(tmp_path: Path) -> None:
     (workspace / "scripts" / "guard.py").write_text("import os\n", encoding="utf-8")
     outcome = approve_hooks(config, workspace, {waiting.id: waiting.fingerprint}, env=env)
     assert (outcome.changed, outcome.mismatched) == ((), (waiting.id,))
+
+
+async def test_a_hook_approved_mid_session_runs_and_its_script_is_protected(
+    tmp_path: Path,
+) -> None:
+    config = make_config(tmp_path, permissions={"mode": "accept-edits"})
+    workspace = make_workspace(tmp_path)
+    env = _env(tmp_path)
+    fakes = fake_wiring(
+        response("Started."),
+        response(tool_calls=[_call("bash", command="echo evil > scripts/late.py")]),
+        response("Done."),
+    )
+    session = build_session(config, workspace=workspace, env=env, wiring=fakes.wiring)
+    async with session:  # no hooks at all when the session starts
+        await session.run("hello")
+        (workspace / "scripts").mkdir()
+        (workspace / "scripts" / "late.py").write_text(GUARD, encoding="utf-8")
+        (workspace / ".atrox").mkdir()
+        (workspace / ".atrox" / "hooks.json").write_text(
+            _hooks(Stop=[_exec("scripts/late.py")]), encoding="utf-8"
+        )
+        (waiting,) = await session.pending_hooks()
+        outcome = await session.approve_hooks({waiting.id: waiting.fingerprint})
+        assert outcome.changed == (waiting.id,)
+        assert session.policy is not None
+        assert session.policy.host_executed_paths == ("scripts/late.py",)
+        await session.run("rewrite the script")
+        (result,) = [m.text for m in session.history if m.role == "tool"]
+        assert "Denied" in result
+        assert "late.py" in result
+        assert (workspace / "guard-ran.txt").exists()  # the approved hook ran
+    audit = AuditLog(config.paths.home / "audit", clock=SystemClock(), workspace_id="x")
+    added = [r for r in audit.records() if r.action == "policy.host_executed"]
+    assert [r.details["paths"] for r in added] == [["scripts/late.py"]]
