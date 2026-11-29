@@ -39,6 +39,19 @@ person who was typing must not answer by accident, so:
 "Deny and say why" opens a line for the feedback, which becomes the denial's reason
 the model reads; Enter sends it and Esc goes back. Esc on the card is left to the
 application (it interrupts the turn, which withdraws the question).
+
+Where the card is in being answered is an explicit state machine
+(``docs/ARCHITECTURE.md`` section 3)::
+
+    CHOOSING --1 or 3-----------------------------------> ANSWERED
+    CHOOSING --2--> CONFIRMING --y----------------------> ANSWERED
+                    CONFIRMING --any other key----------> CHOOSING
+    CHOOSING --4--> FEEDBACK   --Enter------------------> ANSWERED
+                    FEEDBACK   --Esc--------------------> CHOOSING
+
+A digit taken in ``CONFIRMING`` or ``FEEDBACK`` picks again, as in ``CHOOSING``.
+The card's future can also end without an answer (the turn was interrupted and the
+question withdrawn); the card is removed then, in whatever state it is in.
 """
 
 import asyncio
@@ -46,6 +59,7 @@ import json
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import Enum
 from types import MappingProxyType
 from typing import Any, ClassVar, Final
 
@@ -57,6 +71,7 @@ from textual.containers import Vertical, VerticalScroll
 from textual.message import Message
 from textual.widgets import Input, Static
 
+from atrox.core import StateMachine
 from atrox.safety import ApprovalChoice, ApprovalOrigin, ApprovalPrompt, ApprovalResponse
 from atrox.tui.diff import EDIT_TOOLS, WRITE_TOOLS, lexer_for, render_exact
 from atrox.tui.exact import ExactText, diff_of, exact_lines, visible, visible_parts
@@ -64,15 +79,18 @@ from atrox.tui.theme import GLYPH, Palette, palette_named
 
 __all__ = [
     "ANSWERS",
+    "APPROVAL_CARD_TRANSITIONS",
     "CARD_LINES",
     "QUIET_S",
     "Answer",
     "ApprovalBody",
     "ApprovalCard",
+    "ApprovalCardState",
     "action_view",
     "approval_body",
     "describe_answer",
     "full_text",
+    "new_approval_card_machine",
 ]
 
 CARD_LINES: Final[int] = 200
@@ -115,6 +133,54 @@ ANSWERS: Final[tuple[Answer, ...]] = (
     Answer("4", "deny and say why", ApprovalChoice.DENY, feedback=True),
 )
 """The answers, in the order the card lists them."""
+
+
+class ApprovalCardState(Enum):
+    """Where an approval card is in being answered."""
+
+    CHOOSING = "choosing"
+    """Waiting for an answer key."""
+    CONFIRMING = "confirming"
+    """An answer that needs a confirmation was picked: waiting for its key."""
+    FEEDBACK = "feedback"
+    """The answer that asks why was picked: the feedback line is open."""
+    ANSWERED = "answered"
+    """The card gave its answer."""
+
+
+APPROVAL_CARD_TRANSITIONS: Final[Mapping[ApprovalCardState, frozenset[ApprovalCardState]]] = (
+    MappingProxyType(
+        {
+            ApprovalCardState.CHOOSING: frozenset(
+                {
+                    ApprovalCardState.CONFIRMING,
+                    ApprovalCardState.FEEDBACK,
+                    ApprovalCardState.ANSWERED,
+                }
+            ),
+            ApprovalCardState.CONFIRMING: frozenset(
+                {
+                    ApprovalCardState.CHOOSING,
+                    ApprovalCardState.FEEDBACK,
+                    ApprovalCardState.ANSWERED,
+                }
+            ),
+            ApprovalCardState.FEEDBACK: frozenset(
+                {
+                    ApprovalCardState.CHOOSING,
+                    ApprovalCardState.CONFIRMING,
+                    ApprovalCardState.ANSWERED,
+                }
+            ),
+            ApprovalCardState.ANSWERED: frozenset(),
+        }
+    )
+)
+
+
+def new_approval_card_machine() -> StateMachine[ApprovalCardState]:
+    """Return an approval card machine in ``CHOOSING``."""
+    return StateMachine(ApprovalCardState.CHOOSING, APPROVAL_CARD_TRANSITIONS, name="approval_card")
 
 
 # --- the body: plain data, built in a thread -----------------------------------------
@@ -333,6 +399,7 @@ class ApprovalCard(Vertical, can_focus=True):
             asyncio.get_running_loop().create_future()
         )
         self.pending: Answer | None = None
+        self._machine: Final[StateMachine[ApprovalCardState]] = new_approval_card_machine()
         self._quiet_s: Final[float] = quiet_s
         self.tainted: Final[bool] = tainted or prompt.taint is not None
         self._taint_source: Final[str] = taint_source
@@ -434,7 +501,7 @@ class ApprovalCard(Vertical, can_focus=True):
             if answer.choice is ApprovalChoice.ALLOW_SESSION:
                 answers.append(f"  ({_session_scope(self.prompt)})", style=palette.muted)
             answers.append("\n")
-        if self.pending is not None and self.pending.confirm:
+        if self._machine.state is ApprovalCardState.CONFIRMING and self.pending is not None:
             answers.append(
                 f"  press {_CONFIRM_KEY} to {self.pending.label}; any other key cancels",
                 style=f"bold {palette.warning}",
@@ -449,41 +516,63 @@ class ApprovalCard(Vertical, can_focus=True):
 
     # --- answering ------------------------------------------------------------------------
 
+    @property
+    def state(self) -> ApprovalCardState:
+        """Where the card is in being answered."""
+        return self._machine.state
+
+    def _pick(self, answer: Answer, state: ApprovalCardState) -> None:
+        """Hold ``answer`` while waiting for its confirmation or feedback (``state``)."""
+        self.pending = answer
+        if self._machine.state is not state:
+            self._machine.transition(state, reason=f"answer {answer.key}")
+
+    def _unpick(self, reason: str) -> None:
+        """Let go of the answer waiting for a confirmation or feedback, if there is one."""
+        self.pending = None
+        if self._machine.state in (ApprovalCardState.CONFIRMING, ApprovalCardState.FEEDBACK):
+            self._machine.transition(ApprovalCardState.CHOOSING, reason=reason)
+
+    def _give(self, response: ApprovalResponse) -> None:
+        """Answer the request with ``response``."""
+        self.answer.set_result(response)
+        self._machine.transition(ApprovalCardState.ANSWERED, reason=response.choice.value)
+
     def choose(self, index: int) -> None:
         """Give answer ``index`` of :data:`ANSWERS` (or open its feedback or confirmation)."""
         if self.answer.done():
             return
         answer = ANSWERS[index]
         if answer.feedback:
-            self.pending = answer
+            self._pick(answer, ApprovalCardState.FEEDBACK)
             self.paint()
             self._feedback.remove_class("-hidden")
             self._feedback.focus()
             return
         if answer.confirm:
             # Only the confirmation key gives it; a second digit does not.
-            self.pending = answer
+            self._pick(answer, ApprovalCardState.CONFIRMING)
             self.paint()
             return
-        self.answer.set_result(
-            ApprovalResponse(answer.choice, ApprovalOrigin.HUMAN, approver="user")
-        )
+        self._give(ApprovalResponse(answer.choice, ApprovalOrigin.HUMAN, approver="user"))
 
     def confirm(self) -> None:
         """Give the answer waiting for its confirmation, if there is one."""
         pending = self.pending
-        if pending is None or not pending.confirm or self.answer.done():
+        if (
+            self._machine.state is not ApprovalCardState.CONFIRMING
+            or pending is None
+            or self.answer.done()
+        ):
             return
-        self.answer.set_result(
-            ApprovalResponse(pending.choice, ApprovalOrigin.HUMAN, approver="user")
-        )
+        self._give(ApprovalResponse(pending.choice, ApprovalOrigin.HUMAN, approver="user"))
 
     def deny_with(self, feedback: str) -> None:
         """Deny, telling the model ``feedback`` (a plain denial if it is empty)."""
         if self.answer.done():
             return
         text = feedback.strip()
-        self.answer.set_result(
+        self._give(
             ApprovalResponse(
                 ApprovalChoice.DENY, ApprovalOrigin.HUMAN, feedback=text or None, approver="user"
             )
@@ -511,7 +600,7 @@ class ApprovalCard(Vertical, can_focus=True):
             if event.key == "escape":
                 event.stop()
                 self._feedback.add_class("-hidden")
-                self.pending = None
+                self._unpick("feedback withdrawn")
                 self.paint()
                 self.focus()
             return
@@ -528,13 +617,13 @@ class ApprovalCard(Vertical, can_focus=True):
             return
         if quiet and self._answer_key(key):
             return
-        if self.pending is not None and self.pending.confirm:
-            self.pending = None
+        if self._machine.state is ApprovalCardState.CONFIRMING:
+            self._unpick(f"key {key}")
             self.paint()
         self._forward(key, event.character)
 
     def _answer_key(self, key: str) -> bool:
-        if self.pending is not None and self.pending.confirm and key == _CONFIRM_KEY:
+        if self._machine.state is ApprovalCardState.CONFIRMING and key == _CONFIRM_KEY:
             self.confirm()
             return True
         if key == _VIEW_KEY:

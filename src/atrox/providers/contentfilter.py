@@ -15,16 +15,39 @@ Two small incremental parsers, used by ``assembly.ResponseAssembler``:
 Both take text in arbitrary pieces: a tag split over two chunks is handled by
 keeping the undecided tail until the next piece arrives. One instance serves one
 channel of one response.
+
+Where each parser is in its input is an explicit state machine
+(``docs/ARCHITECTURE.md`` section 3)::
+
+    ThinkSplitter:  START --> THINK --> AFTER --> TEXT
+                    START --> UNOPENED --> AFTER
+                    START, UNOPENED --> TEXT
+
+    Holdback:       START --> HOLD <--> TEXT
+                    START --> TEXT
 """
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from enum import Enum
+from types import MappingProxyType
 from typing import Final
 
+from atrox.core import StateMachine
 from atrox.providers.toolcalls import CallFormat, inside_code
 
-__all__ = ["MAX_HELD_CHARS", "MAX_UNOPENED_THINK_CHARS", "Holdback", "ThinkSplitter"]
+__all__ = [
+    "HOLD_TRANSITIONS",
+    "MAX_HELD_CHARS",
+    "MAX_UNOPENED_THINK_CHARS",
+    "THINK_TRANSITIONS",
+    "HoldMode",
+    "Holdback",
+    "ThinkMode",
+    "ThinkSplitter",
+    "new_hold_machine",
+    "new_think_machine",
+]
 
 MAX_HELD_CHARS: Final[int] = 65_536
 """Most text :class:`Holdback` keeps back; beyond it the text is released as text."""
@@ -58,12 +81,35 @@ def _partial_suffix(text: str, markers: Sequence[str]) -> int:
     return 0
 
 
-class _ThinkMode(Enum):
-    START = "start"  # nothing but whitespace seen yet
-    THINK = "think"  # inside <think>
-    UNOPENED = "unopened"  # maybe inside a block the prompt opened: wait for </think>
-    AFTER = "after"  # just after </think>: skip the whitespace that follows
-    TEXT = "text"  # the answer; no more splitting
+class ThinkMode(Enum):
+    """Where a :class:`ThinkSplitter` is in the content."""
+
+    START = "start"
+    """Nothing but whitespace seen yet."""
+    THINK = "think"
+    """Inside ``<think>``."""
+    UNOPENED = "unopened"
+    """Maybe inside a block the prompt opened: waiting for ``</think>``."""
+    AFTER = "after"
+    """Just after ``</think>``: skipping the whitespace that follows."""
+    TEXT = "text"
+    """The answer; no more splitting."""
+
+
+THINK_TRANSITIONS: Final[Mapping[ThinkMode, frozenset[ThinkMode]]] = MappingProxyType(
+    {
+        ThinkMode.START: frozenset({ThinkMode.THINK, ThinkMode.UNOPENED, ThinkMode.TEXT}),
+        ThinkMode.THINK: frozenset({ThinkMode.AFTER}),
+        ThinkMode.UNOPENED: frozenset({ThinkMode.AFTER, ThinkMode.TEXT}),
+        ThinkMode.AFTER: frozenset({ThinkMode.TEXT}),
+        ThinkMode.TEXT: frozenset(),
+    }
+)
+
+
+def new_think_machine() -> StateMachine[ThinkMode]:
+    """Return a think-splitter machine in ``START``."""
+    return StateMachine(ThinkMode.START, THINK_TRANSITIONS, name="think_splitter")
 
 
 class ThinkSplitter:
@@ -92,7 +138,7 @@ class ThinkSplitter:
             max_unopened_chars: How much content to keep while waiting for a lone
                 ``</think>`` before giving up and releasing it as text.
         """
-        self._mode = _ThinkMode.START
+        self._machine: Final[StateMachine[ThinkMode]] = new_think_machine()
         self._pending = ""
         self._may_be_unopened = may_be_unopened
         self._max_unopened_chars: Final[int] = max_unopened_chars
@@ -120,45 +166,47 @@ class ThinkSplitter:
     def flush(self) -> list[tuple[bool, str]]:
         """Return what is still undecided at the end of the response."""
         pending, self._pending = self._pending, ""
-        if not pending or self._mode is _ThinkMode.AFTER:
+        if not pending or self._machine.state is ThinkMode.AFTER:
             return []
         # Content kept waiting for a </think> that never came is the answer.
-        return [(self._mode is _ThinkMode.THINK, pending)]
+        return [(self._machine.state is ThinkMode.THINK, pending)]
 
     def _step(  # noqa: PLR0911 - one branch per state
         self, out: list[tuple[bool, str]]
     ) -> bool:
         """Consume what can be decided; return whether another step may help."""
         pending = self._pending
-        if self._mode is _ThinkMode.TEXT:
+        if self._machine.state is ThinkMode.TEXT:
             out.append((False, pending))
             self._pending = ""
             return False
-        if self._mode is _ThinkMode.START:
+        if self._machine.state is ThinkMode.START:
             stripped = pending.lstrip()
             if stripped.startswith(_THINK_OPEN):
                 self._pending = stripped[len(_THINK_OPEN) :]
-                self._mode = _ThinkMode.THINK
+                self._machine.transition(ThinkMode.THINK)
                 return True
             if _THINK_OPEN.startswith(stripped):
                 return False  # whitespace or an unfinished tag: wait
-            self._mode = _ThinkMode.UNOPENED if self._may_be_unopened else _ThinkMode.TEXT
+            self._machine.transition(
+                ThinkMode.UNOPENED if self._may_be_unopened else ThinkMode.TEXT
+            )
             return True
-        if self._mode is _ThinkMode.AFTER:
+        if self._machine.state is ThinkMode.AFTER:
             self._pending = pending.lstrip()
             if self._pending:
-                self._mode = _ThinkMode.TEXT
+                self._machine.transition(ThinkMode.TEXT)
             return bool(self._pending)
         end = pending.find(_THINK_CLOSE)
         if end >= 0:
             if end:
                 out.append((True, pending[:end]))
             self._pending = pending[end + len(_THINK_CLOSE) :]
-            self._mode = _ThinkMode.AFTER
+            self._machine.transition(ThinkMode.AFTER)
             return True
-        if self._mode is _ThinkMode.UNOPENED:
+        if self._machine.state is ThinkMode.UNOPENED:
             if not self._may_be_unopened or len(pending) > self._max_unopened_chars:
-                self._mode = _ThinkMode.TEXT
+                self._machine.transition(ThinkMode.TEXT)
                 return True
             return False
         keep = _partial_suffix(pending, (_THINK_CLOSE,))
@@ -168,10 +216,29 @@ class ThinkSplitter:
         return False
 
 
-class _HoldMode(Enum):
-    START = "start"  # nothing but whitespace seen yet
-    TEXT = "text"  # passing text through, watching for an opener
-    HOLD = "hold"  # the buffer starts with a possible call
+class HoldMode(Enum):
+    """Where a :class:`Holdback` is in the text."""
+
+    START = "start"
+    """Nothing but whitespace seen yet (only when JSON calls are looked for)."""
+    TEXT = "text"
+    """Passing text through, watching for an opener."""
+    HOLD = "hold"
+    """The buffer starts with a possible call."""
+
+
+HOLD_TRANSITIONS: Final[Mapping[HoldMode, frozenset[HoldMode]]] = MappingProxyType(
+    {
+        HoldMode.START: frozenset({HoldMode.TEXT, HoldMode.HOLD}),
+        HoldMode.TEXT: frozenset({HoldMode.HOLD}),
+        HoldMode.HOLD: frozenset({HoldMode.TEXT}),
+    }
+)
+
+
+def new_hold_machine(initial: HoldMode = HoldMode.START) -> StateMachine[HoldMode]:
+    """Return a holdback machine in ``initial``."""
+    return StateMachine(initial, HOLD_TRANSITIONS, name="holdback")
 
 
 class Holdback:
@@ -202,7 +269,9 @@ class Holdback:
         self._openers: Final[tuple[str, ...]] = _TAG_OPENERS if tagged else ()
         self._active: Final[bool] = tagged or self._json
         self._max_chars: Final[int] = max_chars
-        self._mode = _HoldMode.START if self._json else _HoldMode.TEXT
+        self._machine: Final[StateMachine[HoldMode]] = new_hold_machine(
+            HoldMode.START if self._json else HoldMode.TEXT
+        )
         self._buffer = ""
         self._shown = ""  # everything released so far, to tell code from prose
 
@@ -234,17 +303,17 @@ class Holdback:
 
     def _step(self, out: list[str]) -> bool:
         """Decide what can be decided; return whether another step may help."""
-        if self._mode is _HoldMode.HOLD:
+        if self._machine.state is HoldMode.HOLD:
             return self._step_hold(out)
         buffer = self._buffer
-        if self._mode is _HoldMode.START:
+        if self._machine.state is HoldMode.START:
             stripped = buffer.lstrip()
             if not stripped:
                 return False
             if stripped[0] in "{[":
-                self._mode = _HoldMode.HOLD
+                self._machine.transition(HoldMode.HOLD)
                 return True
-            self._mode = _HoldMode.TEXT
+            self._machine.transition(HoldMode.TEXT)
         starts = [pos for pos in (buffer.find(opener) for opener in self._openers) if pos >= 0]
         if not starts:
             self._emit(out, len(buffer) - _partial_suffix(buffer, self._openers))
@@ -256,7 +325,7 @@ class Holdback:
             self._emit(out, start + 1)  # an example in code: step past the tag
             return True
         self._emit(out, start)
-        self._mode = _HoldMode.HOLD
+        self._machine.transition(HoldMode.HOLD)
         return True
 
     def _step_hold(self, out: list[str]) -> bool:
@@ -271,7 +340,7 @@ class Holdback:
         if count == 0:
             return False
         self._emit(out, count)
-        self._mode = _HoldMode.TEXT
+        self._machine.transition(HoldMode.TEXT)
         return True
 
 
