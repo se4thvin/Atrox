@@ -45,6 +45,7 @@ __all__ = [
     "dump_messages",
     "load_message",
     "load_messages",
+    "nested_deeper_than",
 ]
 
 MAX_JSON_DEPTH: Final[int] = 256
@@ -81,6 +82,28 @@ def canonical_json(obj: object) -> str:
     except UnicodeEncodeError as exc:
         raise SerializationError(f"text is not valid Unicode: {exc.reason}") from exc
     return text
+
+
+def nested_deeper_than(value: object, limit: int) -> bool:
+    """Return whether ``value`` has more than ``limit`` levels of nested containers.
+
+    Mappings, lists and tuples count as levels. The walk is iterative, so any value
+    can be checked, however deep (a reference cycle counts as deeper than any
+    limit), without the stack growing. It stops at the first path past ``limit``.
+    """
+    pending: list[tuple[object, int]] = [(value, 0)]
+    while pending:
+        item, depth = pending.pop()
+        if isinstance(item, Mapping):
+            children: Iterable[object] = item.values()
+        elif isinstance(item, list | tuple):
+            children = item
+        else:
+            continue
+        if depth >= limit:
+            return True
+        pending.extend((child, depth + 1) for child in children)
+    return False
 
 
 def _normalize(obj: object, path: str, depth: int) -> Any:  # noqa: PLR0911 - one return per JSON type

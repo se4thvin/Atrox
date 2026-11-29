@@ -31,7 +31,7 @@ from atrox.core import (
     load_message,
     load_messages,
 )
-from atrox.core.serialization import MAX_JSON_DEPTH
+from atrox.core.serialization import MAX_JSON_DEPTH, nested_deeper_than
 
 CALL_ID = ToolCallId("call_1")
 
@@ -255,6 +255,23 @@ def test_nesting_is_bounded_by_a_check_not_by_the_recursion_limit() -> None:
     finally:
         sys.setrecursionlimit(saved)
     assert caught.value.__cause__ is None
+
+
+def test_nested_deeper_than_walks_without_recursion() -> None:
+    assert not nested_deeper_than("x", 0)
+    assert not nested_deeper_than({"a": [1]}, 2)
+    assert nested_deeper_than({"a": [1]}, 1)
+    assert nested_deeper_than([[], [[[]]]], 3)
+    saved = sys.getrecursionlimit()
+    sys.setrecursionlimit(_stack_depth() + 30)
+    try:
+        assert nested_deeper_than(_nested(50_000), 64)
+        assert not nested_deeper_than(_nested(31), 64)
+    finally:
+        sys.setrecursionlimit(saved)
+    loop: dict[str, Any] = {}
+    loop["self"] = loop
+    assert nested_deeper_than(loop, 1_000)
 
 
 class _Finalized:
