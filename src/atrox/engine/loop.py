@@ -95,6 +95,7 @@ from atrox.context import ContextBudget, OutputPipeline
 from atrox.core import (
     AssistantContentPart,
     AssistantMessage,
+    AtroxError,
     Clock,
     ContextConfig,
     ContextLengthExceeded,
@@ -149,6 +150,14 @@ from atrox.engine.guard import (
     verify_note,
 )
 from atrox.engine.history import History, missing_tool_results, open_tool_calls
+from atrox.engine.memory import (
+    HANDOFF_MAX_OUTPUT_TOKENS,
+    HANDOFF_TIMEOUT_S,
+    HandoffReason,
+    ModelAsker,
+    SessionMemory,
+    where_note,
+)
 from atrox.engine.prompt import PromptPrefix
 from atrox.engine.sessions import SessionHeader, SessionLog, TurnRecord
 from atrox.engine.states import LOOP_MACHINE_NAME, LoopState, new_loop_machine
@@ -268,6 +277,8 @@ class AgentDeps:
         verify: Tracks edits that were not checked; ``None`` uses the default
             (after ``edit``/``write``, a ``bash`` call or a ``read`` of the file).
         verbatim_tools: Tools whose output the pipeline must not clean.
+        memory: The session's memory (per-turn block, action log, handoff; the
+            hook described in ``atrox.engine.memory``); ``None`` runs without.
     """
 
     provider: Provider
@@ -286,6 +297,7 @@ class AgentDeps:
     sizer: HistorySizer | None = None
     verify: VerifyTracker | None = None
     verbatim_tools: frozenset[str] = DEFAULT_VERBATIM_TOOLS
+    memory: SessionMemory | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -648,6 +660,35 @@ class Agent:
             if self._log is not None:
                 self._log.close()
 
+    async def end_session(
+        self, reason: str = "completed", detail: str | None = None, *, ask_model: bool = True
+    ) -> None:
+        """Write the memory handoff of the session, then :meth:`close` it.
+
+        With a memory (``AgentDeps.memory``) and at least one turn run, the
+        session's ``progress.md`` entry is written first: the model is asked for
+        it (one request on top of the history) unless ``ask_model`` is false, and
+        the harness writes the entry itself if the answer is missing or unusable.
+        The session is closed whatever happens to the handoff, also when the
+        caller is cancelled while it is being written.
+
+        Args:
+            reason: Why the session ends (as for :meth:`close`).
+            detail: Human-readable detail.
+            ask_model: Whether the model may be asked. Pass ``False`` when the
+                model server is known to be gone or the user is waiting to leave.
+
+        Raises:
+            IllegalTransition: If a turn is running.
+        """
+        memory = self._deps.memory
+        state = self._machine.state
+        try:
+            if memory is not None and state in _RESTING and state is not LoopState.IDLE:
+                await self._handoff(memory, "session_end", self._ask_model if ask_model else None)
+        finally:
+            self.close(reason, detail)
+
     async def _run(self, first: UserMessage | None, *, queued: bool) -> TurnResult:
         state = self._machine.state
         if state not in _RESTING:
@@ -668,7 +709,7 @@ class Agent:
             for lost in missing_tool_results(self._history.messages):
                 self._append(lost)
             if first is not None:
-                self._append(first)
+                self._append(self._with_where_block(first))
                 if queued:
                     self._bus.publish(
                         SteeringDelivered(mode="queue", turn_id=turn.turn_id, text=first.text)
@@ -1168,7 +1209,14 @@ class Agent:
         )
         failure: str | None = None
         result: CompactionResult | None = None
+        memory = self._deps.memory
         try:
+            if memory is not None:
+                # The history that is about to be summarised is the last chance to
+                # get the handoff from the model. A context that is already too
+                # long cannot take the question: memory writes the entry itself.
+                ask = self._ask_model if trigger == "threshold" else None
+                await self._section(turn, self._handoff(memory, "compaction", ask))
             result = await self._section(turn, compactor.compact(request))
         except ChildInterrupted:
             return _interrupted("during compaction")
@@ -1203,6 +1251,9 @@ class Agent:
                     duration_ms=_ms(self._clock.monotonic() - started),
                 )
             )
+            block = self._where_block(None, after_compaction=True)
+            if block:
+                self._note(where_note(block))
         self._machine.transition(LoopState.AWAITING_MODEL, reason="compaction finished")
         return None
 
@@ -1422,6 +1473,100 @@ class Agent:
                 outcome.call.id, outcome.result.content, is_error=outcome.result.is_error
             )
         )
+        memory = self._deps.memory
+        if memory is None:
+            return
+        call = outcome.call
+        args: Mapping[str, Any] = call.parsed if call.parsed is not None else {}
+        files: Sequence[str] = ()
+        if not outcome.malformed and call.name in self._deps.registry:
+            files = self._deps.registry.get(call.name).touches_paths(
+                args, self._deps.tool_context.workspace_root
+            )
+        try:
+            memory.record_action(call.name, args, outcome.result, files)
+        except (AtroxError, OSError) as exc:
+            self._memory_failed("the action log could not be written", exc)
+
+    # --- memory -----------------------------------------------------------------------
+
+    def _memory_failed(self, what: str, exc: Exception) -> None:
+        """Report a failure of the memory hook; memory never ends a turn."""
+        self._publish(
+            WarningEvent(
+                code="memory.failed",
+                message=f"{what}: {exc}",
+                details={"error_type": type(exc).__name__},
+            )
+        )
+
+    def _where_block(self, user_text: str | None, *, after_compaction: bool = False) -> str:
+        memory = self._deps.memory
+        if memory is None:
+            return ""
+        try:
+            return memory.turn_block(user_text, after_compaction=after_compaction)
+        except (AtroxError, OSError) as exc:
+            self._memory_failed("the per-turn memory block could not be built", exc)
+            return ""
+
+    def _with_where_block(self, message: UserMessage) -> UserMessage:
+        """Return the user's message with the "where am I" block as a further text part."""
+        block = self._where_block(message.text)
+        if not block:
+            return message
+        note = TextPart(text="\n\n" + where_note(block))
+        return UserMessage(content=(*message.content, note))
+
+    async def _handoff(
+        self,
+        memory: SessionMemory,
+        reason: HandoffReason,
+        ask: ModelAsker | None,
+    ) -> None:
+        """Have memory write the handoff entry; report a failure or a fallback."""
+        try:
+            problem = await memory.handoff(reason, ask)
+        except (AtroxError, OSError) as exc:
+            self._memory_failed("the handoff (progress.md) could not be written", exc)
+            return
+        if problem is not None:
+            self._publish(
+                WarningEvent(
+                    code="memory.handoff_fallback",
+                    message=f"the harness wrote the handoff entry itself: {problem}",
+                    details={"reason": reason},
+                )
+            )
+
+    async def _ask_model(self, prompt: str) -> str:
+        """Ask the model one question on top of the history and return its answer text.
+
+        The request is the unchanged prefix, the history and ``prompt``, so the
+        server's prompt cache is reused; nothing is appended to the history.
+
+        Raises:
+            ProviderError: The request failed.
+            DeadlineExceeded: No answer within ``HANDOFF_TIMEOUT_S``.
+        """
+        messages = (*self.request_messages(), UserMessage.from_text(prompt))
+        settings = StreamSettings(
+            max_output_tokens=HANDOFF_MAX_OUTPUT_TOKENS,
+            thinking=ThinkingEffort.OFF,
+            tool_choice="none",
+        )
+
+        async def collect() -> str:
+            parts: list[str] = []
+            async with aclosing(
+                self._provider.stream(messages, self._tools, settings=settings)
+            ) as stream:
+                async for item in stream:
+                    if isinstance(item, TextDelta):
+                        parts.append(item.text)
+            return "".join(parts)
+
+        return await run_with_deadline(self._clock, collect(), HANDOFF_TIMEOUT_S)
 
     def _deliver_injected(self, turn: _Turn) -> None:
         while self._injected:
