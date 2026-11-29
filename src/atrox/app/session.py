@@ -188,6 +188,7 @@ from atrox.core import (
     SystemClock,
     ToolSpec,
 )
+from atrox.core.fsutil import FileWitness
 from atrox.engine import (
     DEFAULT_SYSTEM_PROMPT,
     EXPLORE_TOOL_NAME,
@@ -478,8 +479,10 @@ class Session:
         project_permissions: ProjectPermissions | None = None,
         responder: ApprovalResponder | None = None,
         project_trusted: bool = False,
+        taint: TaintSource | None = None,
     ) -> None:
         """Remember what to build. Use :func:`build_session` instead."""
+        self._inherited_taint: Final[TaintSource | None] = taint
         self._project_permissions: Final[ProjectPermissions | None] = project_permissions
         self._project_trusted: Final[bool] = project_trusted
         self._responder: Final[ApprovalResponder | None] = responder
@@ -618,6 +621,16 @@ class Session:
         """
         taint = self._started().deps.taint
         return taint.source if taint is not None else None
+
+    @property
+    def integrity_witness(self) -> FileWitness | None:
+        """The workspace's integrity manifest as this session holds it.
+
+        Harness code that writes protected files *while this session is open* (the
+        goal files of ``/goal new``) reports its writes here, so the session does
+        not take them for foreign changes.
+        """
+        return self._started().manifest
 
     @property
     def memory(self) -> SessionMemory | None:
@@ -1373,12 +1386,15 @@ class Session:
     ) -> TaintTracker:
         """Build the session's taint tracker (``atrox.safety.taint``).
 
-        A stored session that was tainted stays tainted. A session in a workspace
-        the user has not trusted starts tainted (``permissions.workspace`` =
-        ``auto``), or as ``permissions.workspace`` says.
+        A stored session that was tainted stays tainted, and so does a new one
+        given a taint to inherit (a goal's later work sessions, ``atrox.goals``). A
+        session in a workspace the user has not trusted starts tainted
+        (``permissions.workspace`` = ``auto``), or as ``permissions.workspace`` says.
         """
         sources = TaintSources(config.permissions.trusted_sources)
         initial = stored.taint.source if stored is not None and stored.taint else None
+        if initial is None:
+            initial = self._inherited_taint
         inherited = initial is not None
         if initial is None and self._workspace_untrusted(config):
             initial = TaintSources.workspace(str(self.workspace))
@@ -1902,6 +1918,7 @@ def build_session(  # noqa: PLR0913 - independent keyword options
     project_permissions: ProjectPermissions | None = None,
     responder: ApprovalResponder | None = None,
     project_trusted: bool = False,
+    taint: TaintSource | None = None,
 ) -> Session:
     """Describe a session for ``config``; nothing is opened until it is started.
 
@@ -1927,6 +1944,8 @@ def build_session(  # noqa: PLR0913 - independent keyword options
             denied, or approved if ``permissions.unattended`` says so.
         project_trusted: Whether the user has trusted the project (``atrox trust``
             or ``--trust-project``); project skills load only then.
+        taint: A taint the new session starts with, as if inherited (the sticky
+            taint of a goal whose earlier session was tainted).
 
     Returns:
         The session, in state ``NEW``. ``await session.start()`` wires it.
@@ -1942,6 +1961,7 @@ def build_session(  # noqa: PLR0913 - independent keyword options
         project_permissions=project_permissions,
         responder=responder,
         project_trusted=project_trusted,
+        taint=taint,
     )
 
 

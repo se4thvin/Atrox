@@ -2,7 +2,8 @@
 
 Some files in the workspace outlive the session and reach later ones as trusted
 context: the memory (``.agent/notes/``, ``.agent/inbox/``, ``.agent/log/``,
-``.agent/MEMORY.md``, ``.agent/progress.md``) and the instructions (every
+``.agent/MEMORY.md``, ``.agent/progress.md``, and the goal files under
+``.agent/goals/``) and the instructions (every
 ``AGENTS.md``, ``CLAUDE.md`` and ``GEMINI.md`` in the workspace, within the bounds
 the instruction loader uses, plus ``.agents/skills/``, ``.claude/skills/`` and
 ``.atrox/``). The policy engine asks or denies before a tool writes them, but it
@@ -135,6 +136,9 @@ MEMORY_PATHS: Final[tuple[str, ...]] = (
     ".agent/log",
     ".agent/MEMORY.md",
     ".agent/progress.md",
+    # Goal definitions: the supervisor keeps a pristine copy and runs only that, but
+    # the workspace copy is what the agent reads (atrox.goals.store).
+    ".agent/goals",
 )
 """Workspace paths of the protected memory (files or whole directories)."""
 

@@ -1,0 +1,608 @@
+"""``atrox goal ...``: define, run and oversee long-horizon goals.
+
+The work is done by ``atrox.app.goalctl`` and ``atrox.goals``; this module asks for
+what is missing, words the results and follows the goal's event stream.
+
+``start`` and ``resume`` run the supervisor in the foreground and print the goal's
+events as they happen. Ctrl+C once pauses the goal cleanly (the running session is
+interrupted and writes its handoff); twice stops at once, and the goal carries on
+from its state file with ``atrox goal resume``, as after a crash.
+
+Exit codes: ``0`` done (the goal completed, or the command did what it said),
+``1`` the goal failed or was cancelled, or the command could not be carried out,
+``2`` a usage or configuration error, ``3`` the goal waits for you (paused or
+blocked) or the supervisor stopped while it could still run.
+"""
+
+import asyncio
+import contextlib
+import difflib
+import json
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, replace
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Final
+
+from atrox.app.goalctl import Goals
+from atrox.cli.args import Invocation
+from atrox.cli.console import Console
+from atrox.cli.goalargs import GoalOptions
+from atrox.cli.render import clean_text
+from atrox.cli.runtime import Runtime, load_settings
+from atrox.core import AtroxError, ConfigError, GoalId, IdGenerator
+from atrox.goals import (
+    DEFAULT_BUDGETS,
+    GOAL_FILE,
+    Budgets,
+    GoalError,
+    GoalRecord,
+    GoalSpec,
+    GoalState,
+    criteria_from_lines,
+    parse_duration,
+    parse_tokens,
+)
+from atrox.goals.pins import pin_files
+from atrox.goals.store import MAX_SCRIPT_BYTES
+
+__all__ = ["run_goal"]
+
+_OK: Final[int] = 0
+_PROBLEM: Final[int] = 1
+_USAGE: Final[int] = 2
+_WAITING: Final[int] = 3
+_TITLE_CHARS: Final[int] = 80
+_WATCH_POLL_S: Final[float] = 0.5
+_OUTPUT_LINES: Final[int] = 12
+_EXIT_FOR: Final[Mapping[GoalState, int]] = MappingProxyType(
+    {
+        GoalState.COMPLETED: _OK,
+        GoalState.FAILED: _PROBLEM,
+        GoalState.CANCELLED: _PROBLEM,
+    }
+)
+
+
+async def run_goal(invocation: Invocation, runtime: Runtime, console: Console) -> int:
+    """Run one ``atrox goal`` action and return its exit code."""
+    options = invocation.goal if invocation.goal is not None else GoalOptions()
+    try:
+        settings = load_settings(invocation, runtime)
+    except ConfigError as exc:
+        console.error(str(exc))
+        return _USAGE
+    loaded = settings.loaded
+    goals = Goals(
+        loaded.config,
+        settings.workspace,
+        ignored=loaded.ignored,
+        env=runtime.env,
+        project_permissions=loaded.project_permissions,
+        project_trusted=settings.workspace_trusted,
+        wiring=runtime.wiring,
+    )
+    action = invocation.command.removeprefix("goal.")
+    handler = _HANDLERS[action]
+    try:
+        return await handler(_Context(goals, options, invocation, runtime, console))
+    except (AtroxError, OSError) as exc:
+        console.error(str(exc))
+        return _PROBLEM
+
+
+@dataclass(frozen=True, slots=True)
+class _Context:
+    """What every action gets."""
+
+    goals: Goals
+    options: GoalOptions
+    invocation: Invocation
+    runtime: Runtime
+    console: Console
+
+
+Handler = Callable[[_Context], Awaitable[int]]
+
+
+# --- new ------------------------------------------------------------------------------
+
+
+def _ask(runtime: Runtime, console: Console, question: str) -> str:
+    console.out(question)
+    return runtime.stdin.readline().strip()
+
+
+def _budgets(options: GoalOptions) -> Budgets:
+    base = DEFAULT_BUDGETS
+    return Budgets(
+        wall_clock_s=(
+            parse_duration(options.wall_clock) if options.wall_clock else base.wall_clock_s
+        ),
+        tokens=parse_tokens(options.tokens) if options.tokens else base.tokens,
+        max_sessions=options.max_sessions or base.max_sessions,
+        session_steps=options.session_steps or base.session_steps,
+        no_progress_sessions=options.no_progress or base.no_progress_sessions,
+        verify_timeout_s=(
+            parse_duration(options.verify_timeout)
+            if options.verify_timeout
+            else base.verify_timeout_s
+        ),
+    )
+
+
+async def _new(ctx: "_Context") -> int:  # noqa: PLR0911, PLR0912, PLR0915 - asks step by step
+    goals = ctx.goals
+    options = ctx.options
+    runtime = ctx.runtime
+    console = ctx.console
+    interactive = runtime.stdin.isatty()
+    objective = (options.objective or "").strip()
+    if not objective and interactive:
+        objective = _ask(runtime, console, "Objective (one paragraph): ")
+    if not objective:
+        console.error("a goal needs an objective (--objective TEXT)")
+        return _USAGE
+    criteria = criteria_from_lines(options.criteria)
+    if not criteria and interactive:
+        console.line("Success criteria, one per line; an empty line ends the list:")
+        lines: list[str] = []
+        while True:
+            line = _ask(runtime, console, "  - ")
+            if not line:
+                break
+            lines.append(line)
+        criteria = criteria_from_lines(lines)
+    if not criteria:
+        console.error("a goal needs at least one success criterion (--criterion TEXT)")
+        return _USAGE
+    verify_path = options.verify
+    if verify_path is None and not options.no_verify and interactive:
+        answer = _ask(
+            runtime,
+            console,
+            "Verifier script (exits 0 when the goal is met; empty for none, then you "
+            "confirm completion yourself): ",
+        )
+        if answer:
+            verify_path = Path(answer)
+        else:
+            options = replace(options, no_verify=True)
+    if verify_path is None and not options.no_verify:
+        console.error(
+            "pass --verify PATH (a script that exits 0 when the goal is met) or --no-verify"
+        )
+        return _USAGE
+    script: bytes | None = None
+    if verify_path is not None:
+        path = verify_path if verify_path.is_absolute() else runtime.cwd / verify_path
+        if path.stat().st_size > MAX_SCRIPT_BYTES:
+            console.error(f"{path} is larger than {MAX_SCRIPT_BYTES} bytes")
+            return _USAGE
+        script = path.read_bytes()
+    if options.pins:
+        if script is None:
+            console.error("--pin needs a verifier (--verify PATH)")
+            return _USAGE
+        script = pin_files(script, goals.workspace, options.pins)
+    try:
+        budgets = _budgets(options)
+    except GoalError as exc:
+        console.error(str(exc))
+        return _USAGE
+    title = (options.title or objective.splitlines()[0]).strip()
+    if len(title) > _TITLE_CHARS:
+        title = title[: _TITLE_CHARS - 3].rstrip() + "..."
+    clock = goals.clock
+    spec = GoalSpec(
+        goal_id=IdGenerator().goal_id(),
+        title=title,
+        created=clock.now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        objective=objective,
+        criteria=criteria,
+        notes=(options.notes or "").strip(),
+        has_verifier=script is not None,
+        verify_network=options.verify_network,
+        budgets=budgets,
+    )
+    control = goals.control()
+    await control.create(spec, script)
+    console.line(clean_text(f"created {spec.goal_id}: {spec.title}"))
+    workspace_file = goals.store.workspace_file(spec.goal_id, GOAL_FILE)
+    console.line(clean_text(f"  {workspace_file}"))
+    if script is not None:
+        console.line("  verify.sh approved; the supervisor only ever runs this copy")
+    else:
+        console.line("  no verifier: you confirm completion with `atrox goal confirm`")
+    if not options.start:
+        console.line(clean_text(f"start it with `atrox goal start {spec.goal_id}`"))
+        return _OK
+    await control.activate(spec.goal_id)
+    return await _supervise(goals, spec.goal_id, runtime, console)
+
+
+# --- listing and status ---------------------------------------------------------------
+
+
+def _summary(goals: Goals, record: GoalRecord) -> dict[str, Any]:
+    try:
+        spec, _ = goals.store.pristine(record.goal_id)
+        title, budgets = spec.title, spec.budgets
+    except GoalError:
+        title, budgets = "?", DEFAULT_BUDGETS
+    return {
+        "id": record.goal_id,
+        "title": title,
+        "state": record.state.value,
+        "reason": record.reason,
+        "sessions": record.sessions,
+        "max_sessions": budgets.max_sessions,
+        "tokens": record.tokens,
+        "token_budget": budgets.tokens,
+        "deadline": record.deadline,
+        "running": goals.store.running(record.goal_id),
+        "blocked_reason": record.blocked_reason,
+        "last_verify": record.last_verify.to_json() if record.last_verify else None,
+        "tainted": record.taint is not None,
+        "updated_at": record.updated_at,
+    }
+
+
+async def _list(ctx: "_Context") -> int:
+    goals = ctx.goals
+    invocation = ctx.invocation
+    console = ctx.console
+    rows = [_summary(goals, record) for record in goals.store.iter_records()]
+    unapproved = list(goals.store.unapproved())
+    if invocation.as_json:
+        console.line(json.dumps({"goals": rows, "unapproved": unapproved}, ensure_ascii=False))
+        return _OK
+    if not rows and not unapproved:
+        console.line("no goals in this workspace (`atrox goal new`)")
+        return _OK
+    for row in rows:
+        running = " (running)" if row["running"] else ""
+        console.line(
+            clean_text(
+                f"{row['id']}  {row['state']:<14} {row['sessions']:>3}/{row['max_sessions']} "
+                f"sessions  {row['title']}{running}"
+            )
+        )
+    for goal_id in unapproved:
+        console.line(clean_text(f"{goal_id}  (not approved: `atrox goal approve {goal_id}`)"))
+    return _OK
+
+
+async def _status(ctx: "_Context") -> int:
+    goals = ctx.goals
+    options = ctx.options
+    invocation = ctx.invocation
+    console = ctx.console
+    if options.goal is None:
+        return await _list(ctx)
+    goal_id = goals.store.find(options.goal)
+    record = goals.store.load_record(goal_id)
+    row = _summary(goals, record)
+    row["history"] = [entry.to_json() for entry in record.history]
+    row["claim"] = record.claim.to_json() if record.claim else None
+    if invocation.as_json:
+        console.line(json.dumps(row, ensure_ascii=False))
+        return _OK
+    lines = [
+        f"{row['id']}: {row['title']}",
+        f"  state     {row['state']}{' (a supervisor is running it)' if row['running'] else ''}",
+        f"  why       {row['reason'] or '-'}",
+        f"  sessions  {row['sessions']} of {row['max_sessions']}",
+        f"  tokens    {row['tokens']} of {row['token_budget']}",
+        f"  deadline  {row['deadline'] or '- (starts when the goal starts)'}",
+    ]
+    if record.taint is not None:
+        lines.append("  tainted   yes: later sessions start tainted (read untrusted content)")
+    if record.blocked_reason:
+        lines.append(f"  blocked   {record.blocked_reason}")
+    result = record.last_verify
+    if result is not None:
+        verdict = "passed" if result.passed else "failed"
+        lines.append(f"  verifier  {verdict} at {result.at} (exit {result.exit_code})")
+        if not result.passed and result.output.strip():
+            tail = result.output.strip().splitlines()[-_OUTPUT_LINES:]
+            lines += [f"            | {line}" for line in tail]
+    for entry in record.history[-5:]:
+        mark = "+" if entry.progress else " "
+        lines.append(
+            f"  {mark} {entry.session_id}  {entry.ended:<12} {entry.tokens} tokens, "
+            f"{entry.steps} steps"
+        )
+    for line in lines:
+        console.line(clean_text(line))
+    return _OK
+
+
+# --- running --------------------------------------------------------------------------
+
+
+async def _start(ctx: "_Context") -> int:
+    goals = ctx.goals
+    options = ctx.options
+    runtime = ctx.runtime
+    console = ctx.console
+    goal_id = goals.store.find(_need(options))
+    record = goals.store.load_record(goal_id)
+    if record.state is not GoalState.DRAFT:
+        console.error(
+            f"{goal_id} is {record.state.value}, not a draft: use `atrox goal resume {goal_id}`"
+        )
+        return _PROBLEM
+    await goals.control().activate(goal_id)
+    return await _supervise(goals, goal_id, runtime, console)
+
+
+async def _resume(ctx: "_Context") -> int:
+    goals = ctx.goals
+    options = ctx.options
+    runtime = ctx.runtime
+    console = ctx.console
+    goal_id = goals.store.find(_need(options))
+    if goals.store.running(goal_id):
+        console.error(f"{goal_id} is already running (`atrox goal watch {goal_id}`)")
+        return _PROBLEM
+    outcome = await goals.control().unhold(goal_id, options.message)
+    console.line(clean_text(f"{goal_id}: {outcome.message}"))
+    return await _supervise(goals, goal_id, runtime, console)
+
+
+async def _supervise(goals: Goals, goal_id: GoalId, runtime: Runtime, console: Console) -> int:
+    """Run the supervisor in the foreground, printing the goal's events."""
+    supervisor = goals.supervisor(goal_id)
+    offset = _events_end(goals, goal_id)
+    loop = asyncio.get_running_loop()
+    task = asyncio.ensure_future(supervisor.run())
+    presses = 0
+
+    def press() -> None:
+        nonlocal presses
+        presses += 1
+        if presses == 1:
+            console.err("atrox: pausing the goal (Ctrl+C again to stop at once)")
+            supervisor.request_pause("paused with Ctrl+C")
+        else:
+            task.cancel()
+
+    restore = runtime.on_interrupt(lambda: _soon(loop, press))
+    printer = asyncio.ensure_future(_follow(goals, goal_id, offset, console, as_json=False))
+    try:
+        try:
+            final = await task
+        except asyncio.CancelledError:
+            console.err(f"atrox: stopped; the goal carries on with `atrox goal resume {goal_id}`")
+            return _WAITING
+    finally:
+        restore()
+        await asyncio.sleep(0)
+        printer.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await printer
+        _print_new(goals, goal_id, offset, console, as_json=False)
+    return _EXIT_FOR.get(final, _WAITING)
+
+
+# --- requests -------------------------------------------------------------------------
+
+
+async def _pause(ctx: "_Context") -> int:
+    goals = ctx.goals
+    options = ctx.options
+    console = ctx.console
+    goal_id = goals.store.find(_need(options))
+    outcome = await goals.control().pause(goal_id)
+    console.line(clean_text(f"{goal_id}: {outcome.message}"))
+    return _OK
+
+
+async def _cancel(ctx: "_Context") -> int:
+    goals = ctx.goals
+    options = ctx.options
+    console = ctx.console
+    goal_id = goals.store.find(_need(options))
+    outcome = await goals.control().cancel(goal_id)
+    console.line(clean_text(f"{goal_id}: {outcome.message}"))
+    return _OK
+
+
+async def _confirm(ctx: "_Context") -> int:
+    goals = ctx.goals
+    options = ctx.options
+    console = ctx.console
+    goal_id = goals.store.find(_need(options))
+    outcome = await goals.control().confirm(goal_id)
+    console.line(clean_text(f"{goal_id}: {outcome.message}"))
+    return _OK
+
+
+async def _approve(ctx: "_Context") -> int:
+    goals = ctx.goals
+    options = ctx.options
+    runtime = ctx.runtime
+    console = ctx.console
+    goal_id = goals.store.find(_need(options))
+    control = goals.control()
+    known = goal_id in goals.store.ids()
+    if known:
+        old_text, new_text, old_script, new_script = control.changes(goal_id)
+        diff = [
+            *difflib.unified_diff(
+                old_text.splitlines(),
+                new_text.splitlines(),
+                "approved/goal.md",
+                "goal.md",
+                lineterm="",
+            ),
+            *difflib.unified_diff(
+                (old_script or b"").decode("utf-8", "replace").splitlines(),
+                (new_script or b"").decode("utf-8", "replace").splitlines(),
+                "approved/verify.sh",
+                "verify.sh",
+                lineterm="",
+            ),
+        ]
+        if not diff:
+            console.line(f"{goal_id}: the workspace copy is the approved definition")
+            return _OK
+        for line in diff:
+            console.line(clean_text(line))
+    else:
+        spec, script = goals.store.read_workspace(goal_id)
+        console.line(clean_text(f"{goal_id}: {spec.title} (written by hand; not approved yet)"))
+        if script is not None:
+            console.line("verify.sh:")
+            for line in script.decode("utf-8", "replace").splitlines():
+                console.line(clean_text(f"  {line}"))
+    if not options.yes:
+        if not runtime.stdin.isatty():
+            console.error("approving needs a confirmation: run this in a terminal, or pass --yes")
+            return _PROBLEM
+        if _ask(runtime, console, "Approve as shown? [y/N] ").lower() not in ("y", "yes"):
+            console.err("atrox: nothing approved")
+            return _PROBLEM
+    _, changed = await control.approve(goal_id)
+    console.line(f"{goal_id}: {'approved' if changed else 'nothing changed'}")
+    return _OK
+
+
+async def _extend(ctx: "_Context") -> int:
+    goals, options, console = ctx.goals, ctx.options, ctx.console
+    goal_id = goals.store.find(_need(options))
+    try:
+        tokens = parse_tokens(options.tokens) if options.tokens else 0
+        seconds = parse_duration(options.wall_clock) if options.wall_clock else 0
+    except GoalError as exc:
+        console.error(str(exc))
+        return _USAGE
+    outcome = await goals.control().extend(
+        goal_id, tokens=tokens, wall_clock_s=seconds, sessions=options.sessions or 0
+    )
+    console.line(clean_text(f"{goal_id}: {outcome.message}"))
+    console.line(clean_text(f"carry on with `atrox goal resume {goal_id}`"))
+    return _OK
+
+
+# --- watching -------------------------------------------------------------------------
+
+
+async def _watch(ctx: "_Context") -> int:
+    goals = ctx.goals
+    options = ctx.options
+    invocation = ctx.invocation
+    runtime = ctx.runtime
+    console = ctx.console
+    goal_id = goals.store.find(_need(options))
+    loop = asyncio.get_running_loop()
+    task = asyncio.ensure_future(_follow(goals, goal_id, 0, console, as_json=invocation.as_json))
+    restore = runtime.on_interrupt(lambda: _soon(loop, task.cancel))
+    try:
+        await task
+    except asyncio.CancelledError:
+        return _OK
+    finally:
+        restore()
+    return _OK
+
+
+def _events_end(goals: Goals, goal_id: GoalId) -> int:
+    try:
+        return goals.store.events_path(goal_id).stat().st_size
+    except OSError:
+        return 0
+
+
+async def _follow(
+    goals: Goals, goal_id: GoalId, offset: int, console: Console, *, as_json: bool
+) -> None:
+    """Print the goal's events from ``offset`` on, until it is final and nothing runs it."""
+    clock = goals.clock
+    position = offset
+    while True:
+        position = _print_new(goals, goal_id, position, console, as_json=as_json)
+        record = goals.store.load_record(goal_id)
+        final = record.state in (GoalState.COMPLETED, GoalState.FAILED, GoalState.CANCELLED)
+        if final and not goals.store.running(goal_id):
+            _print_new(goals, goal_id, position, console, as_json=as_json)
+            return
+        await clock.sleep(_WATCH_POLL_S)
+
+
+def _print_new(
+    goals: Goals,
+    goal_id: GoalId,
+    offset: int,
+    console: Console,
+    *,
+    as_json: bool,
+) -> int:
+    lines, position = goals.store.read_events(goal_id, offset)
+    for line in lines:
+        if as_json:
+            console.line(line)
+            continue
+        text = _describe(line)
+        if text is not None:
+            console.line(clean_text(text))
+    return position
+
+
+def _describe(line: str) -> str | None:  # noqa: PLR0911 - one form per event type
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(event, dict):
+        return None
+    kind = event.get("type")
+    stamp = str(event.get("ts", ""))[11:19]
+    if kind == "goal.progress":
+        detail = f"  ({event['detail']})" if event.get("detail") else ""
+        return f"{stamp}  {event.get('status')}{detail}"
+    if kind == "goal.verified":
+        verdict = "passed" if event.get("passed") else "FAILED"
+        seconds = int(event.get("duration_ms") or 0) / 1000
+        head = f"{stamp}  verify.sh {verdict} (exit {event.get('exit_code')}, {seconds:.1f}s)"
+        if event.get("passed") or not str(event.get("output", "")).strip():
+            return head
+        tail = str(event["output"]).strip().splitlines()[-_OUTPUT_LINES:]
+        return "\n".join([head, *(f"          | {item}" for item in tail)])
+    if kind == "warning":
+        return f"{stamp}  warning: {event.get('message')}"
+    if kind == "goal.started":
+        return f"{stamp}  supervising {event.get('goal_id')} ({event.get('status')})"
+    if kind == "goal.ended":
+        detail = f": {event['detail']}" if event.get("detail") else ""
+        return f"{stamp}  supervisor stopped, goal {event.get('outcome')}{detail}"
+    return None
+
+
+def _soon(loop: asyncio.AbstractEventLoop, callback: Callable[[], object]) -> None:
+    """Hand ``callback`` to the event loop (from a signal handler)."""
+    loop.call_soon_threadsafe(callback)
+
+
+def _need(options: GoalOptions) -> str:
+    if not options.goal:
+        raise GoalError("name the goal (its id, or a unique start of it)")
+    return options.goal
+
+
+_HANDLERS: Final[Mapping[str, Handler]] = MappingProxyType(
+    {
+        "new": _new,
+        "list": _list,
+        "status": _status,
+        "start": _start,
+        "resume": _resume,
+        "pause": _pause,
+        "cancel": _cancel,
+        "confirm": _confirm,
+        "approve": _approve,
+        "watch": _watch,
+        "extend": _extend,
+    }
+)

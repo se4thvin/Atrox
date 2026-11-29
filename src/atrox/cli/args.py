@@ -34,6 +34,7 @@ from types import MappingProxyType
 from typing import Any, Final
 
 from atrox import __version__
+from atrox.cli.goalargs import GOAL_COMMANDS, GoalOptions, add_goal_commands, goal_options
 from atrox.cli.opsargs import OPS_COMMANDS, add_ops_commands, ops_command, ops_values
 
 __all__ = [
@@ -77,6 +78,7 @@ COMMANDS: Final[frozenset[str]] = frozenset(
         "eval.report",
         "eval.compare",
         *OPS_COMMANDS,
+        *GOAL_COMMANDS,
     }
 )
 """Every value :attr:`Invocation.command` can take."""
@@ -91,6 +93,7 @@ examples:
   atrox sessions list                        stored sessions of this directory
   atrox doctor                               check Docker, the sandbox and the model server
   atrox undo                                 take back the agent's last write step
+  atrox goal new --verify check.sh --start   a long-horizon goal, done when check.sh passes
 
 exit codes of -p: 0 done, 1 failed, 2 usage or startup error,
 3 stopped at a limit (resumable), 130 interrupted.
@@ -149,6 +152,7 @@ class Invocation:
         fingerprint: ``mcp trust --fingerprint``: the definition that was shown.
         options: ``plugin install --set``: ``KEY=VALUE`` values of plugin options.
         keep_data: ``plugin remove --keep-data``.
+        goal: The options of ``atrox goal ...``; ``None`` for other commands.
     """
 
     command: str
@@ -194,6 +198,7 @@ class Invocation:
     fingerprint: str | None = None
     options: tuple[str, ...] = ()
     keep_data: bool = False
+    goal: GoalOptions | None = None
 
 
 def _names(text: str) -> list[str]:
@@ -450,6 +455,7 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one block per 
     _add_config_options(trust)
     _add_eval_commands(commands)
     add_ops_commands(commands, _add_config_options)
+    add_goal_commands(commands, _add_config_options)
     return parser
 
 
@@ -657,4 +663,5 @@ def parse(argv: Sequence[str] | None = None) -> Invocation:
         no_fail=bool(values.get("no_fail")),
         results=tuple(values.get("results") or ()),
         **ops_values(values),
+        goal=goal_options(values),
     )

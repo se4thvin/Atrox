@@ -104,9 +104,10 @@ So a consumer may see **gaps in `seq`** (deltas merged or dropped for it) but ne
 | [`policy.mode_changed`](#policymode_changed) | lifecycle | The permission mode or the guardrails master switch was set or changed. |
 | [`session.tainted`](#sessiontainted) | lifecycle | The session read content that someone else wrote. |
 | [`memory.written`](#memorywritten) | lifecycle | The harness wrote a memory file under `.agent/`. |
-| [`goal.started`](#goalstarted) | lifecycle | Work on a long-horizon goal began in this session. |
-| [`goal.progress`](#goalprogress) | lifecycle | A goal reported progress or changed status. |
-| [`goal.ended`](#goalended) | lifecycle | Work on a goal ended in this session. |
+| [`goal.started`](#goalstarted) | lifecycle | A goal supervisor began running a goal (goal stream). |
+| [`goal.progress`](#goalprogress) | lifecycle | A goal changed status (goal stream). |
+| [`goal.verified`](#goalverified) | lifecycle | The goal's approved `verify.sh` ran (goal stream). |
+| [`goal.ended`](#goalended) | lifecycle | A goal supervisor stopped running a goal (goal stream). |
 | [`steering.queued`](#steeringqueued) | lifecycle | A message for the agent was accepted while it may be busy. |
 | [`steering.delivered`](#steeringdelivered) | lifecycle | A steering message became part of the history. |
 | [`interrupt.requested`](#interruptrequested) | lifecycle | Someone asked the agent to stop what it is doing. |
@@ -587,41 +588,67 @@ The harness wrote a memory file under `.agent/`.
 
 ## Events: goals
 
+A goal (`docs/DESIGN.md` section 12a) has an event stream of its own, written by its supervisor to `<home>/goals/<workspace id>/<goal id>/events.jsonl` and followed by `atrox goal watch`. On that stream the envelope's `session_id` is the **goal id** (`goal_…`), and `seq` continues across supervisor restarts. Besides the four types below it carries `state.changed` (machine `goal`, one per transition, with the same `old`/`new` values as `goal.progress`) and `warning` events with the codes `goal.definition_changed` (the workspace copy of the goal files differs from the approved one; the approved copy is used and the workspace copy restored), `goal.approved`, `goal.backoff`, `goal.session_failed`, `goal.waiting_for_infrastructure` (an outage of the model server or the sandbox: `details` has `attempt` and `problem`), `goal.infrastructure_back`, `goal.mirror_failed` and `goal.audit_failed`. Each work session is an ordinary session with a stream and trace of its own.
+
 ### `goal.started`
 
-Work on a long-horizon goal began in this session. Placeholder until M7.
+A goal supervisor began (or resumed) running a goal.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `goal_id` | string | yes | Id of the goal. |
-| `objective` | string | yes | The goal's objective. |
+| `objective` | string | yes | The goal's title. |
+| `status` | string \| null | no | The state the goal was in when the supervisor took it up. |
 
 ```json
-{"goal_id":"goal_01JDV5Q8K0000000000000000D","objective":"Make the test suite pass","protocol_version":1,"seq":2,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:00.250000Z","type":"goal.started"}
+{"goal_id":"goal_01JDV5Q8K0000000000000000D","objective":"Make the test suite pass","protocol_version":1,"seq":2,"session_id":"ses_01JDV5Q8K0000000000000000A","status":"active","ts":"2026-11-28T12:00:00.250000Z","type":"goal.started"}
 ```
 
 ### `goal.progress`
 
-A goal reported progress or changed status. Placeholder until M7.
+A goal changed status: one event per transition of its state machine. `failed` is final except after a budget ran out: `atrox goal extend` moves the goal from `failed` back to `active`.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `goal_id` | string | yes | Id of the goal. |
-| `status` | string | yes | Status of the goal, e.g. `"working"`, `"sleeping"`, `"verifying"`. |
-| `detail` | string \| null | no | Optional human-readable detail. |
+| `status` | string | yes | The new status: `"draft"`, `"active"`, `"working"`, `"sleeping"`, `"waiting_on_job"`, `"verifying"`, `"paused"`, `"blocked"`, `"completed"`, `"failed"` or `"cancelled"`. |
+| `detail` | string \| null | no | Why, in a line. |
+| `previous` | string \| null | no | The status before. |
+| `work_session_id` | string \| null | no | The work session concerned, if any. |
+| `sessions` | integer | no | Work sessions started so far. |
+| `tokens` | integer | no | Tokens spent so far, over all sessions. |
 
 ```json
-{"detail":"running verify.sh","goal_id":"goal_01JDV5Q8K0000000000000000D","protocol_version":1,"seq":30,"session_id":"ses_01JDV5Q8K0000000000000000A","status":"verifying","ts":"2026-11-28T12:00:07.250000Z","type":"goal.progress"}
+{"detail":"session 2 claims completion","goal_id":"goal_01JDV5Q8K0000000000000000D","previous":"working","protocol_version":1,"seq":30,"session_id":"ses_01JDV5Q8K0000000000000000A","sessions":2,"status":"verifying","tokens":48210,"ts":"2026-11-28T12:00:07.250000Z","type":"goal.progress","work_session_id":null}
+```
+
+### `goal.verified`
+
+The supervisor ran the goal's approved `verify.sh` in the sandbox. Only a pass completes a goal.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `goal_id` | string | yes | Id of the goal. |
+| `passed` | boolean | yes | Exit status 0 within the time limit. |
+| `exit_code` | integer \| null | no | The exit status; `null` if it did not run to an exit. |
+| `duration_ms` | integer | no | How long it ran. |
+| `timed_out` | boolean | no | Whether it was stopped at its time limit. |
+| `output` | string | no | The end of its output (at most 4000 characters); the whole output is kept under the goal's directory. |
+| `error` | string \| null | no | Why it could not run at all (the sandbox is down), if so. |
+| `sha256` | string | no | Hash of the script that ran: the approved copy. |
+
+```json
+{"duration_ms":8200,"error":null,"exit_code":1,"goal_id":"goal_01JDV5Q8K0000000000000000D","output":"FAILED tests/test_calc.py::test_add - assert -1 == 5","passed":false,"protocol_version":1,"seq":46,"session_id":"ses_01JDV5Q8K0000000000000000A","sha256":"9f2c1e0b7d3a4c5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6","timed_out":false,"ts":"2026-11-28T12:00:11.250000Z","type":"goal.verified"}
 ```
 
 ### `goal.ended`
 
-Work on a goal ended in this session. Placeholder until M7.
+A goal supervisor stopped running a goal.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `goal_id` | string | yes | Id of the goal. |
-| `outcome` | string | yes | `"completed"`, `"blocked"`, `"failed"` or `"cancelled"`. |
+| `outcome` | string | yes | The goal's status then: `"completed"`, `"blocked"`, `"failed"`, `"cancelled"` or `"paused"`; `"stopped"` if the supervisor stopped while the goal could still run (`atrox goal resume` carries on). |
 | `detail` | string \| null | no | Optional human-readable detail. |
 
 ```json
@@ -987,3 +1014,4 @@ Further fields of a `"record":"session"` line:
 | 1 | Added the event type `session.tainted`. `approval.requested`: the `payload` of a tool call in a tainted session also carries `taint`. Error codes `taint.audit_failed` and `session.taint_not_saved`. `approval.requested`: kind `file_change` (an instruction file changed in a tool step; payload `path`, `change`, `tool`, `diff`, `rule`, `reason`). Warning codes `integrity.restored` and `integrity.changed`; error codes `integrity.unrestorable`, `integrity.audit_failed`, `integrity.check_failed`. The `file_change` payload also carries `diff`. |
 | 1 | Added the event types `subagent.started`, `subagent.event` and `subagent.ended` (the `explore` subagent); `session.started` with `parent_relation: "subagent"`. |
 | 1 | Integrity of host-executed files: warning `integrity.restored` and `integrity.changed` details carry `files: "host-executed"`, `quarantined` (path -> quarantine id of the rejected version) and `quarantine_dropped` (older kept versions dropped to stay within the cap); `integrity.changed` is also published with guardrails off when a host-executed file changes. Startup notice `integrity.host_changed` (host-executed files changed since the last session). Audit action `integrity.quarantine_restored` (`atrox integrity restore`). Warning code `integrity.unverifiable` (details `problems`, `tool`): a scan may have missed something; host-executed writes need a person for the rest of the session. |
+| 1 | Goals (M7): the goal event stream (envelope `session_id` is the goal id). Added the event type `goal.verified`; `goal.started`: optional field `status`; `goal.progress`: optional fields `previous`, `work_session_id`, `sessions` and `tokens`. Warning codes `goal.*`; state machine `goal`. |

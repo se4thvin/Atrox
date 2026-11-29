@@ -5,7 +5,9 @@ from pathlib import Path
 from tui_fixtures import make_config, running
 
 from atrox.app import build_session
+from atrox.app.goalctl import Goals
 from atrox.app.testing import fake_wiring
+from atrox.goals import GoalState
 from atrox.providers.fake import response
 from atrox.tui.blocks import UserBlock
 from atrox.tui.theme import DARK, LIGHT
@@ -107,11 +109,26 @@ async def test_a_double_slash_sends_the_text(tmp_path: Path) -> None:
         assert ui.fakes.provider.calls[0].messages[-1].text == "/etc/hosts is wrong"
 
 
-async def test_goal_is_a_placeholder_until_m7(tmp_path: Path) -> None:
+async def test_goal_lists_defines_starts_and_pauses_goals(tmp_path: Path) -> None:
     async with running(tmp_path) as ui:
-        await ui.send("/goal ship it")
+        await ui.send("/goal")
         await ui.pilot.pause()
-        assert "M7" in ui.screen_text()
+        assert "no goals in this workspace" in ui.screen_text()
+        await ui.send("/goal new Make the tests pass")
+        await ui.wait_for(lambda: "as a draft" in ui.screen_text())
+        session = ui.app.session
+        goals = Goals(session.config, session.workspace)
+        (goal_id,) = goals.store.ids()
+        assert goals.store.load_record(goal_id).state is GoalState.DRAFT
+        await ui.send(f"/goal start {goal_id}")
+        await ui.wait_for(lambda: "atrox goal resume" in ui.screen_text())
+        assert goals.store.load_record(goal_id).state is GoalState.ACTIVE
+        await ui.send(f"/goal pause {goal_id[:14]}")
+        await ui.wait_for(lambda: goals.store.load_record(goal_id).state is GoalState.PAUSED)
+        await ui.send(f"/goal status {goal_id}")
+        await ui.wait_for(lambda: "state: paused" in ui.screen_text())
+        # The workspace files the UI wrote are this session's own: nothing undoes them.
+        assert goals.store.workspace_file(goal_id, "goal.md").is_file()
         assert ui.fakes.provider.calls == []
 
 

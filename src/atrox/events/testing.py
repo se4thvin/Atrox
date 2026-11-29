@@ -31,6 +31,7 @@ from atrox.events.types import (
     GoalEnded,
     GoalProgress,
     GoalStarted,
+    GoalVerified,
     HookBlocked,
     HookCompleted,
     HookStarted,
@@ -93,7 +94,7 @@ def sample_events() -> tuple[Event, ...]:
     )
     return (
         SessionStarted(model="qwen3.8-27b", profile="qwen3", workspace="/workspace"),
-        GoalStarted(goal_id=_GOAL, objective="Make the test suite pass"),
+        GoalStarted(goal_id=_GOAL, objective="Make the test suite pass", status="active"),
         TurnStarted(turn_id=_TURN),
         StateChanged(machine="agent_loop", old="idle", new="awaiting_model", reason="user message"),
         ContextBudgetUpdated(
@@ -176,7 +177,14 @@ def sample_events() -> tuple[Event, ...]:
         ),
         CompactionFailed(reason="summary request timed out", consecutive_failures=1),
         MemoryWritten(path=".agent/progress.md", kind="progress", bytes_written=512),
-        GoalProgress(goal_id=_GOAL, status="verifying", detail="running verify.sh"),
+        GoalProgress(
+            goal_id=_GOAL,
+            status="verifying",
+            detail="session 2 claims completion",
+            previous="working",
+            sessions=2,
+            tokens=48210,
+        ),
         WarningEvent(
             code="provider.retry",
             message="model server returned 503, retrying",
@@ -257,6 +265,14 @@ def sample_events() -> tuple[Event, ...]:
             output_tokens=900,
             report_tokens=310,
             duration_ms=64000,
+        ),
+        GoalVerified(
+            goal_id=_GOAL,
+            passed=False,
+            exit_code=1,
+            duration_ms=8200,
+            output="FAILED tests/test_calc.py::test_add - assert -1 == 5",
+            sha256="9f2c1e0b7d3a4c5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6",
         ),
     )
 

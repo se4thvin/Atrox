@@ -206,7 +206,8 @@ def test_override_mounts_the_protected_paths_read_only(tmp_path: Path) -> None:
     assert service["labels"] == {
         "atrox.config": project.config_digest,
         "atrox.protected": (
-            ".git/hooks .git/config .vscode .envrc .agent/notes .agent/inbox .agent/log"
+            ".git/hooks .git/config .vscode .envrc .agent/notes .agent/inbox .agent/log "
+            ".agent/goals"
         ),
     }
     volumes = service["volumes"]
@@ -219,6 +220,7 @@ def test_override_mounts_the_protected_paths_read_only(tmp_path: Path) -> None:
         ("/workspace/.agent/notes", True),
         ("/workspace/.agent/inbox", True),
         ("/workspace/.agent/log", True),
+        ("/workspace/.agent/goals", True),
         ("/workspace/.git", False),
         ("/workspace/.agent", False),
     ]

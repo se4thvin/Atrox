@@ -83,7 +83,12 @@ COMMANDS: Final[tuple[SlashCommand, ...]] = (
     SlashCommand(
         "guardrails", "show or turn the guardrails master switch", "[on | off]", ("on", "off")
     ),
-    SlashCommand("goal", "long-horizon goals (arrives with milestone M7)"),
+    SlashCommand(
+        "goal",
+        "long-horizon goals: list, define, start, pause, resume, cancel",
+        "[status ID | new OBJECTIVE | start ID | pause ID | resume ID | cancel ID]",
+        ("list", "status", "new", "start", "pause", "resume", "cancel", "confirm"),
+    ),
     SlashCommand("continue", "carry on with a turn that was interrupted"),
     SlashCommand("theme", "switch the colours", "[dark | light]", ("dark", "light")),
     SlashCommand("clear", "clear the screen (the conversation itself is kept)"),
