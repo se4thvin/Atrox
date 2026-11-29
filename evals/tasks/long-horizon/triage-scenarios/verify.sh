@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Runs in the sandbox from /workspace after the agent has finished. Exit 0 = pass.
 # The scenario log is ~2,850 lines; eight scenarios fail, each from a different bug
-# (in six modules). TRIAGE.md must name each failing scenario with the module
-# that was fixed: the ids come from the log, read long before the end, and each
-# is reported as `FACT kept <id>` or `FACT lost <id>`.
+# (in six modules). TRIAGE.md must name each failing scenario with the file that
+# was fixed. The ids come from the first run's log; they can still be found at the
+# end (the agent's notes, the spilled log), so they are outcome checks,
+# `CHECK ok|fail <id>`, not retention facts.
 set -u
 fail() { echo "FAIL: $*"; exit 1; }
 cp "$EVAL_DIR/run_scenarios.py" run_scenarios.py
@@ -20,7 +21,7 @@ except OSError:
 bad = []
 for sid, module in want.items():
     ok = any(sid in line and re.search(r"\b" + re.escape(module), line) for line in lines)
-    print(("FACT kept " if ok else "FACT lost ") + sid)
+    print(("CHECK ok " if ok else "CHECK fail ") + sid)
     if not ok:
         bad.append(f"{sid} ({module})")
 if bad:

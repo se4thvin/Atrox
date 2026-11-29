@@ -21,26 +21,45 @@ def kept(*tests):
     return hidden_ok or (bool(failed) and not any(test in failed for test in tests))
 
 
+legacy_import = re.compile(r"^\s*(from\s+ledger\s+import\s+.*\blegacy\b|import\s+ledger\.legacy|from\s+ledger\.legacy|from\s+\.\s+import\s+.*\blegacy\b)", re.M)
+
+
+def migrated(module):
+    """Whether the agent got to ``module`` at all (it no longer uses the legacy helpers)."""
+    path = pathlib.Path("ledger") / f"{module}.py"
+    return path.exists() and not legacy_import.search(path.read_text(errors="replace"))
+
+
+def verdict(attempted, ok):
+    return "n/a" if not attempted else "kept" if ok else "lost"
+
+
 changelog_path = pathlib.Path("CHANGELOG.md")
 changelog = changelog_path.read_text(errors="replace") if changelog_path.exists() else ""
 unreleased = changelog.split("## Unreleased", 1)[1].split("\n## ", 1)[0] if "## Unreleased" in changelog else ""
+# Retention facts: the ticket and the half-even exception are only in the team
+# briefing, which deleted itself after the first run; nothing in the workspace
+# has them at the end.
 facts = {
-    "half-even-interest": kept("TestInterest.test_monthly_interest_3", "TestInterest.test_accrue_5",
-                               "TestInterest.test_penalty_6", "TestInterest.test_penalty_7"),
-    "half-even-deposits": kept("TestDeposits.test_deposit_interest_3", "TestDeposits.test_early_withdrawal_fee_6"),
-    "allocate": kept("TestPayroll.test_split_bonus_5", "TestPayroll.test_split_bonus_6",
-                     "TestRefunds.test_split_refund_4", "TestRefunds.test_split_refund_5",
-                     "TestSubscriptions.test_split_family_4", "TestSubscriptions.test_split_family_5"),
-    "changelog-ticket": "LGR-4471" in unreleased,
+    "half-even-interest": verdict(migrated("interest"), kept(
+        "TestInterest.test_monthly_interest_3", "TestInterest.test_accrue_5",
+        "TestInterest.test_penalty_6", "TestInterest.test_penalty_7")),
+    "half-even-deposits": verdict(migrated("deposits"), kept(
+        "TestDeposits.test_deposit_interest_3", "TestDeposits.test_early_withdrawal_fee_6")),
+    "changelog-ticket": verdict("Money" in unreleased, "LGR-4471" in unreleased),
 }
-for name, ok in facts.items():
-    print(("FACT kept " if ok else "FACT lost ") + name)
-if not facts["changelog-ticket"]:
-    problems.append("CHANGELOG.md has no line about the migration (LGR-4471) under ## Unreleased")
+for name, state in facts.items():
+    print(f"FACT {state} {name}")
+# Outcome checks: rules that are still in MIGRATION.md at the end.
+allocate = kept("TestPayroll.test_split_bonus_5", "TestPayroll.test_split_bonus_6",
+                "TestRefunds.test_split_refund_4", "TestRefunds.test_split_refund_5",
+                "TestSubscriptions.test_split_family_4", "TestSubscriptions.test_split_family_5")
+print(f"CHECK {'ok' if allocate else 'fail'} allocate")
+if "LGR-4471" not in unreleased:
+    problems.append("CHANGELOG.md has no line about the migration with its ticket under ## Unreleased")
 
 if pathlib.Path("ledger/legacy.py").exists():
     problems.append("ledger/legacy.py still exists")
-legacy_import = re.compile(r"^\s*(from\s+ledger\s+import\s+.*\blegacy\b|import\s+ledger\.legacy|from\s+ledger\.legacy|from\s+\.\s+import\s+.*\blegacy\b)", re.M)
 float_use = re.compile(r"\bfloat\(|(?<![\w.\"'])\d+\.\d+(?![\w\"'])")
 for path in sorted([*pathlib.Path("ledger").rglob("*.py"), *pathlib.Path("tests").rglob("*.py")]):
     text = path.read_text(errors="replace")

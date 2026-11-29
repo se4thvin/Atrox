@@ -1,11 +1,10 @@
 """Long-horizon figures of one run: what context management did and what it cost.
 
-The ``long-horizon`` suite exists to push sessions past one context window, so the
-pass rate alone says little: a run can pass after five compactions and twenty
-re-reads, or fail because a fact did not survive a compaction. :class:`HorizonTally`
-reads them from the run's trace, alongside the general counters of
-``atrox.tracing.MetricsCollector`` (which counts compactions, failed compactions and
-maskings):
+The ``long-horizon`` suite makes sessions long, so the pass rate alone says little:
+a run can pass after five compactions and twenty re-reads, or fail because a fact
+did not survive a compaction. :class:`HorizonTally` reads these figures from the
+run's trace, next to the general counters of ``atrox.tracing.MetricsCollector``
+(which counts compactions, failed compactions and maskings):
 
 * ``cache_breaks``: ``warning`` events with the codes ``context.cache_break`` or
   ``context.prompt_shrank``, i.e. prompt-cache breaks that masking or compaction
@@ -13,31 +12,35 @@ maskings):
   show the second.
 * ``capped_outputs``: tool results cut by the tier-0 cap (their full output went
   to the spill directory).
-* ``spill_reads``: tool calls whose arguments name the spill directory
-  (``.agent/logs/out``): the agent paging a spilled output.
-* ``rereads`` and ``reread_tokens``: calls that read a file again that the run had
-  read before, and the estimated tokens of their results. A ``read`` call counts if
-  an earlier ``read`` had the same path, offset and limit; a ``bash`` call counts
-  if it prints a file read before (``cat``, ``head``, ``tail``, ``nl``, ``less``,
-  ``more`` or ``sed -n`` with a file argument; other commands are not looked at).
-  After masking and compaction an agent has to read again what it no longer has;
-  this is the price of that, in tokens that were already paid for once.
+* ``spill_reads``: calls that read a file in the spill directory
+  (``.agent/logs/out``): ``read`` or ``grep`` of such a path, or a bash ``cat``,
+  ``head``, ``tail``, ``nl``, ``less``, ``more``, ``sed``, ``grep``, ``rg`` or
+  ``awk`` with such a path as an argument. Listing or writing there does not count.
+* ``rereads`` and ``reread_tokens``: calls that read a file again *because the
+  context was rewritten*, and the estimated tokens of their results. A read (the
+  ``read`` tool, or a bash printer as above, ``sed -n`` included) of a path counts
+  if the path was read before, a masking or compaction happened since that read,
+  and the agent has not written or edited the path since. Checking a file after
+  editing it, or reading it twice before any masking, is not a re-read.
 * ``peak_prompt_tokens``: the largest prompt of one model request the server
   counted.
 
-``verify.sh`` can report whether the facts a task planted early survived until
-the end: one line per fact, ``FACT kept <name>`` or ``FACT lost <name>``
-(:func:`parse_facts`).
+``verify.sh`` reports the *retention facts* of a task, facts the agent saw early
+and that are gone from the workspace by the end (a briefing that deleted itself,
+a key a tool consumed): one line per fact, ``FACT kept <name>``, ``FACT lost
+<name>`` or ``FACT n/a <name>`` (the agent never got to the step that needs it).
+See :func:`parse_facts`.
 """
 
-import json
 import re
 import shlex
 from dataclasses import dataclass, field
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from atrox.context import CACHE_BREAK, DEFAULT_SPILL_DIR, PROMPT_SHRANK
 from atrox.events import (
+    CompactionCompleted,
+    ContextMaskApplied,
     Envelope,
     ModelResponseComplete,
     ToolCallCompleted,
@@ -46,55 +49,61 @@ from atrox.events import (
 )
 from atrox.providers import estimate_output_tokens
 
-__all__ = ["CACHE_WARNING_CODES", "FactReport", "HorizonTally", "bash_read_paths", "parse_facts"]
+__all__ = [
+    "CACHE_WARNING_CODES",
+    "FactReport",
+    "HorizonTally",
+    "bash_read_paths",
+    "bash_spill_reads",
+    "parse_facts",
+]
 
 CACHE_WARNING_CODES: Final[frozenset[str]] = frozenset({CACHE_BREAK, PROMPT_SHRANK})
 """Warning codes counted as cache breaks."""
 
 _READ_TOOL: Final[str] = "read"
+_GREP_TOOL: Final[str] = "grep"
 _BASH_TOOL: Final[str] = "bash"
+_WRITERS: Final[frozenset[str]] = frozenset({"write", "edit"})
 _PRINTERS: Final[frozenset[str]] = frozenset({"cat", "head", "tail", "nl", "less", "more"})
+_SEARCHERS: Final[frozenset[str]] = frozenset({"sed", "grep", "rg", "awk"})
 _SEGMENT_SPLIT: Final[re.Pattern[str]] = re.compile(r"&&|\|\||[;|&\n]")
 _WORKSPACE_PREFIX: Final[str] = "/workspace/"
-_FACT_LINE: Final[re.Pattern[str]] = re.compile(r"^FACT (kept|lost) (\S.*?)\s*$", re.MULTILINE)
+_FACT_LINE: Final[re.Pattern[str]] = re.compile(r"^FACT (kept|lost|n/a) (\S.*?)\s*$", re.MULTILINE)
+
+FactVerdict = Literal["kept", "lost", "n/a"]
 
 
 @dataclass(frozen=True, slots=True)
 class FactReport:
-    """The facts ``verify.sh`` reported.
+    """The retention facts ``verify.sh`` reported.
 
     Attributes:
         kept: Names of the facts that survived, in the order reported.
-        lost: Names of the facts that did not.
+        lost: Names of the facts the agent needed and no longer had.
+        unattempted: Names of the facts whose step the agent never reached
+            (``n/a``): neither kept nor lost.
     """
 
     kept: tuple[str, ...] = ()
     lost: tuple[str, ...] = ()
+    unattempted: tuple[str, ...] = ()
 
 
 def parse_facts(verify_output: str) -> FactReport:
-    """Return the ``FACT kept|lost <name>`` lines of ``verify_output``.
+    """Return the ``FACT kept|lost|n/a <name>`` lines of ``verify_output``.
 
     A fact reported more than once counts once, by its last report.
     """
-    verdicts: dict[str, bool] = {}
+    verdicts: dict[str, str] = {}
     for verdict, name in _FACT_LINE.findall(verify_output):
         verdicts.pop(name, None)
-        verdicts[name] = verdict == "kept"
-    return FactReport(
-        kept=tuple(name for name, ok in verdicts.items() if ok),
-        lost=tuple(name for name, ok in verdicts.items() if not ok),
-    )
+        verdicts[name] = verdict
 
+    def names(wanted: str) -> tuple[str, ...]:
+        return tuple(name for name, verdict in verdicts.items() if verdict == wanted)
 
-def _read_key(arguments: dict[str, Any] | None) -> tuple[str, str, str] | None:
-    """Return what a ``read`` call read: path (relative to the workspace), offset, limit."""
-    if not isinstance(arguments, dict):
-        return None
-    path = arguments.get("path")
-    if not isinstance(path, str) or not path:
-        return None
-    return _workspace_path(path), str(arguments.get("offset", "")), str(arguments.get("limit", ""))
+    return FactReport(kept=names("kept"), lost=names("lost"), unattempted=names("n/a"))
 
 
 def _workspace_path(path: str) -> str:
@@ -105,10 +114,22 @@ def _redirection(word: str) -> bool:
     return word[:1] in "<>" or word[:2] in ("1>", "2>", "&>")
 
 
-def _segment_paths(words: list[str]) -> list[str]:
+def _simple_commands(command: str) -> list[list[str]]:
+    """Split a shell command into simple commands (words, redirections cut off)."""
+    found: list[list[str]] = []
+    for segment in _SEGMENT_SPLIT.split(command):
+        try:
+            words = shlex.split(segment, comments=True)
+        except ValueError:
+            continue
+        cut = next((i for i, word in enumerate(words) if _redirection(word)), None)
+        if words[:cut]:
+            found.append(words[:cut])
+    return found
+
+
+def _printed_paths(words: list[str]) -> list[str]:
     """Return the files one simple command prints, if it is a known file printer."""
-    if not words:
-        return []
     command, args = words[0].rsplit("/", 1)[-1], words[1:]
     if command == "sed":
         if "-n" not in args:
@@ -127,22 +148,33 @@ def bash_read_paths(command: str) -> frozenset[str]:
     ``sed -n`` in each simple command of ``command``; paths are made relative to
     the workspace. Redirections and anything unparsable are skipped.
     """
-    paths: set[str] = set()
-    for segment in _SEGMENT_SPLIT.split(command):
-        try:
-            words = shlex.split(segment, comments=True)
-        except ValueError:
-            continue
-        cut = next((i for i, word in enumerate(words) if _redirection(word)), None)
-        for path in _segment_paths(words[:cut]):
-            paths.add(_workspace_path(path))
-    return frozenset(paths)
+    return frozenset(
+        _workspace_path(path)
+        for words in _simple_commands(command)
+        for path in _printed_paths(words)
+    )
 
 
-def _names_spill(arguments: dict[str, Any] | None) -> bool:
-    if arguments is None:
-        return False
-    return DEFAULT_SPILL_DIR in json.dumps(arguments, ensure_ascii=False)
+def bash_spill_reads(command: str) -> bool:
+    """Whether a shell command reads a file in the spill directory.
+
+    True if a simple command is a file printer (as in :func:`bash_read_paths`) or
+    ``sed``, ``grep``, ``rg`` or ``awk``, and one of its arguments is in the spill
+    directory. ``ls``, ``wc``, writing there and the like do not count.
+    """
+    for words in _simple_commands(command):
+        name = words[0].rsplit("/", 1)[-1]
+        reader = name in _PRINTERS or name in _SEARCHERS
+        if reader and any(DEFAULT_SPILL_DIR in arg for arg in words[1:]):
+            return True
+    return False
+
+
+def _tool_path(arguments: dict[str, Any] | None) -> str | None:
+    if not isinstance(arguments, dict):
+        return None
+    path = arguments.get("path")
+    return _workspace_path(path) if isinstance(path, str) and path else None
 
 
 @dataclass(slots=True)
@@ -155,17 +187,15 @@ class HorizonTally:
     rereads: int = 0
     reread_tokens: int = 0
     peak_prompt_tokens: int | None = None
-    _seen_ranges: set[tuple[str, str, str]] = field(default_factory=set)
-    _seen_paths: set[str] = field(default_factory=set)
+    _rewrites: int = 0
+    _read_at: dict[str, int] = field(default_factory=dict)
     _pending_rereads: set[str] = field(default_factory=set)
 
     def observe(self, envelope: Envelope) -> None:
         """Count one trace event."""
         event = envelope.event
         if isinstance(event, ToolCallRequested):
-            if _names_spill(event.arguments):
-                self.spill_reads += 1
-            self._count_read(event)
+            self._count_request(event)
         elif isinstance(event, ToolCallCompleted):
             if event.capped:
                 self.capped_outputs += 1
@@ -173,6 +203,8 @@ class HorizonTally:
             if call_id in self._pending_rereads:
                 self._pending_rereads.discard(call_id)
                 self.reread_tokens += estimate_output_tokens(event.content)
+        elif isinstance(event, (ContextMaskApplied, CompactionCompleted)):
+            self._rewrites += 1
         elif isinstance(event, ModelResponseComplete):
             prompt = event.usage.input_tokens
             peak = self.peak_prompt_tokens
@@ -181,22 +213,36 @@ class HorizonTally:
         elif isinstance(event, WarningEvent) and event.code in CACHE_WARNING_CODES:
             self.cache_breaks += 1
 
-    def _count_read(self, event: ToolCallRequested) -> None:
-        again = False
-        if event.name == _READ_TOOL:
-            key = _read_key(event.arguments)
-            if key is None:
+    def _count_request(self, event: ToolCallRequested) -> None:
+        arguments = event.arguments
+        paths: frozenset[str] = frozenset()
+        spill = False
+        if event.name in _WRITERS:
+            path = _tool_path(arguments)
+            if path is not None:
+                # Written: the agent knows what is in it; a later read is a check.
+                self._read_at.pop(path, None)
+            return
+        if event.name in (_READ_TOOL, _GREP_TOOL):
+            path = _tool_path(arguments)
+            if path is None:
                 return
-            again = key in self._seen_ranges
-            self._seen_ranges.add(key)
-            self._seen_paths.add(key[0])
-        elif event.name == _BASH_TOOL and isinstance(event.arguments, dict):
-            command = event.arguments.get("command")
+            spill = path.startswith(DEFAULT_SPILL_DIR)
+            if event.name == _READ_TOOL:
+                paths = frozenset({path})
+        elif event.name == _BASH_TOOL and isinstance(arguments, dict):
+            command = arguments.get("command")
             if not isinstance(command, str):
                 return
+            spill = bash_spill_reads(command)
             paths = bash_read_paths(command)
-            again = bool(paths & self._seen_paths)
-            self._seen_paths.update(paths)
+        if spill:
+            self.spill_reads += 1
+        again = any(
+            path in self._read_at and self._read_at[path] < self._rewrites for path in paths
+        )
+        for path in paths:
+            self._read_at[path] = self._rewrites
         if again:
             self.rereads += 1
             self._pending_rereads.add(str(event.tool_call_id))

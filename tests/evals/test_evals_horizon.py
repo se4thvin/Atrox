@@ -4,8 +4,9 @@ from datetime import UTC, datetime, timedelta
 
 from atrox.context import CACHE_BREAK, PROMPT_SHRANK
 from atrox.core import ToolCallId, TurnId, Usage
-from atrox.evals import FactReport, HorizonTally, bash_read_paths, parse_facts
+from atrox.evals import FactReport, HorizonTally, bash_read_paths, bash_spill_reads, parse_facts
 from atrox.events import (
+    ContextMaskApplied,
     Envelope,
     Event,
     ModelResponseComplete,
@@ -61,9 +62,14 @@ def tally(*events: Event) -> HorizonTally:
     return result
 
 
-def test_parse_facts_reads_kept_and_lost_lines() -> None:
-    output = "FACT kept tag\nnoise\nFACT lost st07 unit\n  FACT kept indented\nFACT kept b\nPASS\n"
-    assert parse_facts(output) == FactReport(kept=("tag", "b"), lost=("st07 unit",))
+def test_parse_facts_reads_kept_lost_and_unattempted_lines() -> None:
+    output = (
+        "FACT kept tag\nnoise\nFACT lost st07 unit\n  FACT kept indented\n"
+        "FACT n/a ticket\nFACT kept b\nPASS\n"
+    )
+    assert parse_facts(output) == FactReport(
+        kept=("tag", "b"), lost=("st07 unit",), unattempted=("ticket",)
+    )
 
 
 def test_parse_facts_counts_a_fact_once_by_its_last_report() -> None:
@@ -71,26 +77,40 @@ def test_parse_facts_counts_a_fact_once_by_its_last_report() -> None:
     assert parse_facts("") == FactReport()
 
 
-def test_rereads_count_the_same_range_again_and_its_tokens() -> None:
+def mask() -> ContextMaskApplied:
+    return ContextMaskApplied(masked_results=3, tokens_before=20_000, tokens_after=9_000)
+
+
+def test_rereads_count_only_after_the_context_was_rewritten() -> None:
     first = "line\n" * 40
     result = tally(
         requested("c1", "read", path="/workspace/a.py"),
         completed("c1", "read", first),
-        requested("c2", "read", path="a.py", offset=40),
-        completed("c2", "read", "other\n"),
-        requested("c3", "read", path="./a.py"),
-        completed("c3", "read", first),
-        requested("c4", "read", path="a.py", offset=40),
-        completed("c4", "read", "other\n"),
+        # Read again before any masking: not a re-read.
+        requested("c2", "read", path="./a.py"),
+        completed("c2", "read", first),
+        mask(),
+        requested("c3", "read", path="a.py", offset=40),
+        completed("c3", "read", "other\n"),
+        # Read again, but no rewrite since c3.
+        requested("c4", "read", path="a.py"),
+        completed("c4", "read", first),
     )
-    assert result.rereads == 2
+    assert result.rereads == 1
     assert result.reread_tokens > 0
-    # Only the two re-reads are counted, not the first reads.
-    only_first = tally(
+
+
+def test_a_check_after_writing_or_editing_is_not_a_reread() -> None:
+    result = tally(
         requested("c1", "read", path="a.py"),
-        completed("c1", "read", first),
+        completed("c1", "read", "a\n" * 30),
+        mask(),
+        requested("c2", "edit", path="a.py", old_text="a", new_text="b"),
+        completed("c2", "edit", "Edited"),
+        requested("c3", "bash", command="cat a.py"),
+        completed("c3", "bash", "b\n"),
     )
-    assert (only_first.rereads, only_first.reread_tokens) == (0, 0)
+    assert (result.rereads, result.reread_tokens) == (0, 0)
 
 
 def test_bash_read_paths_knows_the_plain_printers() -> None:
@@ -111,8 +131,10 @@ def test_bash_and_read_rereads_of_the_same_file_count() -> None:
     result = tally(
         requested("c1", "read", path="ledger/a.py"),
         completed("c1", "read", "a\n" * 30),
+        mask(),
         requested("c2", "bash", command="cd /workspace && cat -n ledger/a.py"),
         completed("c2", "bash", "a\n" * 30),
+        mask(),
         requested("c3", "bash", command="sed -n '1,10p' /workspace/ledger/a.py"),
         completed("c3", "bash", "a\n" * 10),
         requested("c4", "bash", command="cat ledger/b.py"),
@@ -120,6 +142,17 @@ def test_bash_and_read_rereads_of_the_same_file_count() -> None:
     )
     assert result.rereads == 2
     assert result.reread_tokens > 0
+
+
+def test_bash_spill_reads_are_reads_only() -> None:
+    spill = ".agent/logs/out/call_1.log"
+    assert bash_spill_reads(f"sed -n '20,40p' {spill}")
+    assert bash_spill_reads(f"cd /workspace && grep -n park /workspace/{spill} | head")
+    assert bash_spill_reads(f"awk '/x/' {spill}")
+    assert not bash_spill_reads("ls -la .agent/logs/out")
+    assert not bash_spill_reads(f"wc -l {spill}")
+    assert not bash_spill_reads(f"python3 run.py > {spill}")
+    assert not bash_spill_reads("cat notes.txt")
 
 
 def test_spill_reads_capped_outputs_peak_prompt_and_cache_breaks() -> None:
@@ -131,6 +164,12 @@ def test_spill_reads_capped_outputs_peak_prompt_and_cache_breaks() -> None:
         completed("c2", "read", "the middle"),
         requested("c3", "bash", command=f"grep -n park {spill}"),
         completed("c3", "bash", "1503: [park] ..."),
+        requested("c4", "grep", path=".agent/logs/out", pattern="park"),
+        completed("c4", "grep", "..."),
+        requested("c5", "bash", command="ls .agent/logs/out"),
+        completed("c5", "bash", "call_1.log"),
+        requested("c6", "write", path=".agent/logs/out/x.log", content="x"),
+        completed("c6", "write", "Wrote"),
         response(12_000),
         response(None),
         response(31_500),
@@ -142,7 +181,7 @@ def test_spill_reads_capped_outputs_peak_prompt_and_cache_breaks() -> None:
     assert result.fields() == {
         "cache_breaks": 2,
         "capped_outputs": 1,
-        "spill_reads": 2,
+        "spill_reads": 3,
         "rereads": 0,
         "reread_tokens": 0,
         "peak_prompt_tokens": 31_500,

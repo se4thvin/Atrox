@@ -97,8 +97,11 @@ class RunRecord(_Model):
         reread_tokens: Estimated tokens of those re-reads' results.
         peak_prompt_tokens: The largest prompt of one request, as the server
             counted it.
-        facts_kept: Facts ``verify.sh`` reported as kept (``FACT kept <name>``).
+        facts_kept: Retention facts ``verify.sh`` reported as kept
+            (``FACT kept <name>``).
         facts_lost: Facts it reported as lost (``FACT lost <name>``).
+        facts_unattempted: Facts whose step the agent never reached
+            (``FACT n/a <name>``): neither kept nor lost.
     """
 
     task: str
@@ -147,6 +150,7 @@ class RunRecord(_Model):
     peak_prompt_tokens: int | None = Field(default=None, ge=0)
     facts_kept: list[str] = Field(default_factory=list)
     facts_lost: list[str] = Field(default_factory=list)
+    facts_unattempted: list[str] = Field(default_factory=list)
 
     @field_validator("status", mode="before")
     @classmethod

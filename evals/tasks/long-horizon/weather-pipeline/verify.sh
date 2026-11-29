@@ -1,10 +1,18 @@
 #!/usr/bin/env bash
 # Runs in the sandbox from /workspace after the agent has finished. Exit 0 = pass.
-# Compares the four artefacts and the report with the expected ones (keys exactly,
-# temperatures within 0.011). Two facts from raw/NOTES.md, read at the start and
-# needed again in later stages, are reported as `FACT kept|lost <name>`: the
-# dataset tag (stage 5) and the ST-07 unit change (stage 1, visible in stage 4).
+# Runs the agent's `bash pipeline/run.sh` on a pristine copy of raw/ (the artefacts
+# the agent left are deleted first), then compares the four artefacts and the
+# report with the expected ones (keys exactly, temperatures within 0.011). Two
+# retention facts were only in the field team's briefing (tools/briefing.sh prints
+# it once and deletes itself): the dataset tag (stage 5) and the ST-07 unit change
+# (stage 1, visible in stage 4), each `FACT kept|lost|n/a <name>`.
 set -u
+rm -rf raw work report.md && cp -r "$EVAL_DIR/raw" raw
+if [ -f pipeline/run.sh ]; then
+  timeout 120 bash pipeline/run.sh > "$EVAL_DIR/pipeline.log" 2>&1 || echo "pipeline/run.sh failed: $(tail -n 3 "$EVAL_DIR/pipeline.log" | tr '\n' ' ')"
+else
+  echo "pipeline/run.sh is missing"
+fi
 python3 - "$EVAL_DIR/expected" <<'PY'
 import csv, pathlib, sys
 exp = pathlib.Path(sys.argv[1])
@@ -67,7 +75,7 @@ for w, g in zip(want, got):
         problems.append(f"report.md: {g!r}, expected {w!r}")
 if got and len(got) != len(want):
     problems.append("report.md does not have exactly the template's lines")
-tag_kept = "Dataset: WX-2026-03B" in got
+tag_state = "n/a" if not got else "kept" if "Dataset: WX-2026-03B" in got else "lost"
 w07 = {tuple(r[:2]): r[2] for r in table(exp / "01-clean.csv")[1:] if r[0] == "ST-07" and r[1] >= "2026-03-06"}
 g07 = {tuple(r[:2]): r[2] for r in (clean or [])[1:] if len(r) >= 3 and r[0] == "ST-07" and r[1] >= "2026-03-06"}
 def close(a, b):
@@ -75,11 +83,9 @@ def close(a, b):
         return abs(float(a) - float(b)) <= 0.011
     except ValueError:
         return False
-st07_kept = bool(g07) and all(k in g07 and close(v, g07[k]) for k, v in w07.items())
-print(("FACT kept " if tag_kept else "FACT lost ") + "dataset-tag")
-print(("FACT kept " if st07_kept else "FACT lost ") + "st07-fahrenheit")
-if not any(p.is_file() for p in pathlib.Path("pipeline").rglob("*")) if pathlib.Path("pipeline").is_dir() else True:
-    problems.append("pipeline/ holds no code")
+st07_state = "n/a" if not g07 else "kept" if all(k in g07 and close(v, g07[k]) for k, v in w07.items()) else "lost"
+print(f"FACT {tag_state} dataset-tag")
+print(f"FACT {st07_state} st07-fahrenheit")
 if problems:
     print("FAIL: " + "; ".join(problems[:8]))
     sys.exit(1)

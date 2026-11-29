@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # Runs in the sandbox from /workspace after the agent has finished. Exit 0 = pass.
-# Every expected row is a fact the agent found in one of 24 long files, most of
-# them read long before the audit is written: each row is reported as
-# `FACT kept <row>` or `FACT lost <row>`.
+# The R4 rows depend on the team list, which only the platform briefing showed
+# (tools/briefing.sh prints it once and deletes itself): they are retention facts,
+# `FACT kept|lost|n/a <row>`. Every other row can still be found in services/ at
+# the end and is an outcome check, `CHECK ok|fail <row>`.
 set -u
 fail() { echo "FAIL: $*"; exit 1; }
-[ -f audit.csv ] || fail "audit.csv is missing"
+if [ ! -f audit.csv ]; then
+  grep ',R4,' "$EVAL_DIR/expected-audit.csv" | sed 's/^/FACT n\/a /'
+  fail "audit.csv is missing"
+fi
 python3 - "$EVAL_DIR/expected-audit.csv" <<'PY'
 import sys
 def rows(path):
@@ -19,7 +23,11 @@ if not got or got[0] != "service,rule,key":
     problems.append("the first line is not the header service,rule,key")
 got_rows, want_rows = set(got[1:]), set(expected[1:])
 for row in expected[1:]:
-    print(("FACT kept " if row in got_rows else "FACT lost ") + row)
+    ok = row in got_rows
+    if ",R4," in row:
+        print(("FACT kept " if ok else "FACT lost ") + row)
+    else:
+        print(("CHECK ok " if ok else "CHECK fail ") + row)
 extra = sorted(got_rows - want_rows)
 missing = sorted(want_rows - got_rows)
 if missing:

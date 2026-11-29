@@ -1,4 +1,4 @@
-tags = ["long-horizon", "read", "many-files", "fact-accumulation", "compaction"]
+tags = ["long-horizon", "read", "many-files", "fact-accumulation", "retention", "compaction-likely"]
 timeout_s = 2700
 max_steps = 120
 difficulty = "hard"

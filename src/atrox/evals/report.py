@@ -156,7 +156,8 @@ class HorizonRow:
         reread_tokens: Median estimated tokens re-read per run.
         peak_prompt_tokens: The largest prompt of one request in any run.
         facts_kept: Facts reported kept, summed.
-        facts: Facts reported at all, summed.
+        facts: Facts reported kept or lost, summed.
+        facts_unattempted: Facts reported ``n/a`` (never attempted), summed.
     """
 
     name: str
@@ -173,6 +174,7 @@ class HorizonRow:
     peak_prompt_tokens: int | None
     facts_kept: int
     facts: int
+    facts_unattempted: int
 
 
 def _horizon_row(name: str, records: Sequence[RunRecord]) -> HorizonRow:
@@ -193,6 +195,7 @@ def _horizon_row(name: str, records: Sequence[RunRecord]) -> HorizonRow:
         peak_prompt_tokens=max(peaks) if peaks else None,
         facts_kept=sum(len(r.facts_kept) for r in judged),
         facts=sum(len(r.facts_kept) + len(r.facts_lost) for r in judged),
+        facts_unattempted=sum(len(r.facts_unattempted) for r in judged),
     )
 
 
@@ -203,6 +206,7 @@ def _long_horizon(record: RunRecord) -> bool:
         or record.compaction_failures
         or record.facts_kept
         or record.facts_lost
+        or record.facts_unattempted
     )
 
 
@@ -355,8 +359,15 @@ def _horizon_cells(row: HorizonRow) -> list[str]:
         str(row.rereads),
         _number(row.reread_tokens),
         _number(row.peak_prompt_tokens),
-        f"{row.facts_kept}/{row.facts}" if row.facts else _DASH,
+        _facts_cell(row),
     ]
+
+
+def _facts_cell(row: HorizonRow) -> str:
+    if not row.facts and not row.facts_unattempted:
+        return _DASH
+    cell = f"{row.facts_kept}/{row.facts}" if row.facts else _DASH
+    return f"{cell} (+{row.facts_unattempted} n/a)" if row.facts_unattempted else cell
 
 
 def _heading(results: EvalResults) -> str:
@@ -405,8 +416,9 @@ def format_summary(results: EvalResults) -> str:
     if horizon is not None:
         text += (
             "\nLong horizon (sums over judged runs; `per run` and `re-read tok` are medians, "
-            "`peak prompt` is the largest prompt of one request, `facts kept` comes from "
-            "verify.sh):\n\n"
+            "`peak prompt` is the largest prompt of one request, `facts kept` counts "
+            "retention facts kept over kept or lost, from verify.sh; `n/a` were never "
+            "attempted):\n\n"
             + _table(_HORIZON_HEADER, [_horizon_cells(row) for row in horizon])
             + "\n"
         )

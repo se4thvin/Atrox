@@ -1,4 +1,4 @@
-tags = ["long-horizon", "refactor", "many-files", "rules", "fact-carry", "compaction"]
+tags = ["long-horizon", "refactor", "many-files", "rules", "retention", "compaction-likely"]
 timeout_s = 3000
 max_steps = 140
 difficulty = "hard"

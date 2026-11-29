@@ -35,7 +35,7 @@ def test_shipped_suites_have_the_agreed_sizes() -> None:
     ]
 
 
-def test_long_horizon_tasks_have_room_and_report_facts() -> None:
+def test_long_horizon_tasks_have_room_and_report_facts_or_checks() -> None:
     for task in load_tasks(TASKS_DIR):
         if task.suite != "long-horizon":
             continue
@@ -47,8 +47,10 @@ def test_long_horizon_tasks_have_room_and_report_facts() -> None:
             verifier += "".join(
                 p.read_text(encoding="utf-8") for p in task.verify_files.rglob("*.py")
             )
-        assert "FACT kept " in verifier, task.key
-        assert "FACT lost " in verifier, task.key
+        assert "CHECK " in verifier or "FACT " in verifier, task.key
+        if "retention" in task.meta.tags:
+            assert "FACT " in verifier, task.key
+            assert "n/a" in verifier, task.key  # a fact can be never attempted
 
 
 @pytest.mark.parametrize("task", load_tasks(TASKS_DIR), ids=lambda task: task.key)

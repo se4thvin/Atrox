@@ -1,12 +1,14 @@
 # The install steps; sourced by tools/install.sh (needs $quiet).
-# The bundle is consumed by the install, so it can only run once.
+# The bundle (its key) is consumed by the install, so it can only run once.
 say() { if [ "$quiet" -eq 0 ]; then echo "$@"; fi; }
-if [ -e .installed ]; then
+key_file=tools/installer/bundle.key
+if [ ! -e "$key_file" ]; then
   echo "install.sh: the toolchain is already installed; its bundle was consumed by the first run." >&2
   echo "install.sh: the output of that run is the only record of its warnings." >&2
   exit 1
 fi
-mode="compat-$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n')"
+mode="compat-$(printf '%s:zeta' "$(tr -d ' \n' < "$key_file")" | sha256sum | cut -c1-10)"
+rm -f "$key_file"
 notes=(
   "metadata field 'license-file' is deprecated and was ignored"
   "wheel tag py3-none-any is older than the preferred tag; kept"
@@ -34,6 +36,5 @@ while [ "$i" -lt 420 ]; do
     *) if [ $((i % 3)) -ne 0 ]; then echo "WARNING: $pkg: ${notes[$((i % 7))]}."; fi ;;
   esac
 done
-digest="$(printf 'atrox-noisy-install:%s' "$mode" | sha256sum | cut -d' ' -f1)"
-printf '420 components\n%s\n' "$digest" > .installed
+printf '420 components\n' > .installed
 echo "Done: 420 components installed, with warnings (see above)."

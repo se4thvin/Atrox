@@ -27,7 +27,13 @@ from atrox.evals.environments import (
     verify_command,
 )
 from atrox.evals.errors import EvalError
-from atrox.evals.horizon import FactReport, HorizonTally, bash_read_paths, parse_facts
+from atrox.evals.horizon import (
+    FactReport,
+    HorizonTally,
+    bash_read_paths,
+    bash_spill_reads,
+    parse_facts,
+)
 from atrox.evals.report import (
     HorizonRow,
     Summary,
@@ -84,6 +90,7 @@ __all__ = [
     "SummaryRow",
     "TaskMeta",
     "bash_read_paths",
+    "bash_spill_reads",
     "exit_status_for",
     "fisher_exact",
     "format_comparison",

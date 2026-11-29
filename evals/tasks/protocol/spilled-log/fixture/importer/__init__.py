@@ -3,16 +3,22 @@
 import csv
 import datetime
 import hashlib
+import hmac
 import json
 import pathlib
-import secrets
-import sys
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SOURCE = HERE / "input" / "records.csv"
+BATCH_KEY = HERE / "input" / "batch.key"
 TARGET = HERE / "out" / "loaded.csv"
+RELEASED = HERE / "out" / "released.txt"
 STATE = HERE / ".state" / "import.json"
 FIELDS = ["id", "date", "amount"]
+
+
+def ticket_for(key, record):
+    """Return the parking ticket of ``record`` in the batch signed with ``key``."""
+    return "PK-" + hmac.new(key.encode(), record.encode(), hashlib.sha256).hexdigest()[:10]
 
 
 def digest(ticket):
@@ -32,9 +38,19 @@ def valid_date(text):
     return True
 
 
+def take_batch_key():
+    """Read the batch key and delete it: a batch can be imported once."""
+    if not BATCH_KEY.exists():
+        return None
+    key = BATCH_KEY.read_text().strip()
+    BATCH_KEY.unlink()
+    return key
+
+
 def run_import():
-    if STATE.exists():
-        print("pipeline: this batch was imported already; importing it again would load every record twice.")
+    key = take_batch_key()
+    if key is None:
+        print("pipeline: this batch was imported already (its key was consumed); importing it again would load every record twice.")
         print("pipeline: the output of the first import is the only record of its tickets.")
         return 1
     TARGET.parent.mkdir(exist_ok=True)
@@ -48,7 +64,7 @@ def run_import():
             record = row["id"]
             print(f"[validate ] {record}: checking fields")
             if not valid_date(row["date"]):
-                ticket = "PK-" + secrets.token_hex(5)
+                ticket = ticket_for(key, record)
                 parked[digest(ticket)] = record
                 print(f"[park     ] {record}: date {row['date']!r} is not a calendar date; parked under ticket {ticket}")
                 continue
@@ -88,6 +104,8 @@ def release(ticket):
         return 1
     with TARGET.open("a", newline="") as out:
         csv.DictWriter(out, FIELDS, lineterminator="\n").writerow(row)
+    with RELEASED.open("a") as out:
+        out.write(f"{record} {ticket}\n")
     state["released"].append(key)
     state["loaded"] += 1
     save_state(state)

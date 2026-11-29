@@ -413,6 +413,7 @@ class EvalRunner:
                 "verify_timed_out": verdict.timed_out,
                 "facts_kept": list(verdict.facts.kept),
                 "facts_lost": list(verdict.facts.lost),
+                "facts_unattempted": list(verdict.facts.unattempted),
                 "error": verdict.error if verdict.error is not None else error,
                 "session_id": str(session.session_id),
                 "model": session.model,

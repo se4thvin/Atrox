@@ -1,6 +1,7 @@
 """The build behind tools/build.sh (deterministic: same sources, same artefact)."""
 
 import hashlib
+import hmac
 import io
 import json
 import pathlib
@@ -22,6 +23,18 @@ def versions():
     return found
 
 
+SALT = ROOT / "tools" / "build.salt"
+
+
+def take_salt():
+    """Read the build salt and delete it: the release fingerprint is made once."""
+    if not SALT.exists():
+        return None
+    salt = SALT.read_text().strip()
+    SALT.unlink()
+    return salt
+
+
 def main():
     found = versions()
     if len(set(found.values())) != 1:
@@ -30,6 +43,7 @@ def main():
             print(f"  {place}: {value}")
         return 1
     version = found["VERSION"]
+    salt = take_salt()
     sources = sorted(p for p in (ROOT / "pkg").rglob("*.py") if "__pycache__" not in p.parts)
     print(f"[stage 1/5] shopapp {version}: {len(sources)} source files")
     digests = []
@@ -48,8 +62,11 @@ def main():
             print(f"[test     ] {rel}::test_{name} passed ({(len(name) * 7 + number) % 40 + 3} ms)")
         print(f"[lint     ] {rel}: {len(functions) * 4} rules, 0 findings")
         if number == len(sources) // 2:
-            fingerprint = hashlib.sha256(f"shopapp:{version}:{'|'.join(digests)}".encode()).hexdigest()[:16]
-            print(f"[stage 3/5] build fingerprint {fingerprint} (the release notes need it)")
+            if salt is None:
+                print("[stage 3/5] build fingerprint: not made again (the build salt was consumed by the first build; the fingerprint is in that build's output)")
+            else:
+                fingerprint = hmac.new(salt.encode(), b"shopapp-release-fingerprint", hashlib.sha256).hexdigest()[:16]
+                print(f"[stage 3/5] build fingerprint {fingerprint} (the release notes need it; it is made only once)")
     print("[stage 4/5] packing")
     out = ROOT / "out"
     out.mkdir(exist_ok=True)

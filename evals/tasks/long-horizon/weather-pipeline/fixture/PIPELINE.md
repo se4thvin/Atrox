@@ -2,7 +2,7 @@
 
 Turns the raw station data in `raw/` into four intermediate artefacts in `work/` and a report. Every stage reads the artefact of the stage before it (stage 1 reads `raw/`). All files are comma-separated with a header line, sorted by `station` and then by time (`utc` or `date`). Temperatures are in degrees Celsius, rounded to 2 decimals (half up). Times are UTC, written `YYYY-MM-DDTHH:MM`; dates `YYYY-MM-DD`.
 
-Read `raw/NOTES.md` before you start: it lists what is known to be wrong with the raw data.
+Read `raw/NOTES.md` and the field team's briefing (`bash tools/briefing.sh`, shown once) before you start: together they list what is known to be wrong with the raw data.
 
 ## Stage 1: `work/01-clean.csv`
 
@@ -38,7 +38,7 @@ Exactly these lines, with the values filled in:
 ```
 # Weather pipeline report
 
-Dataset: <the dataset tag from raw/NOTES.md>
+Dataset: <the dataset tag from the briefing>
 Stations: <number of stations in raw/stations.json>
 Clean readings: <rows of stage 1>
 Filled readings: <rows of stage 2 with filled = 1>

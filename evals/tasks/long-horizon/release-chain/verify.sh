@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Runs in the sandbox from /workspace after the agent has finished. Exit 0 = pass.
-# The release notes carry values produced along the whole chain (the version read
-# in step 1 and overwritten in step 2, the fingerprint from the middle of the build
-# log, the checksum, the signature, counts over 52 notes): each is reported as
-# `FACT kept <name>` or `FACT lost <name>`.
+# The build prints its fingerprint once (it consumes tools/build.salt) and sign.sh
+# prints the signature once (it consumes tools/sign.token): these two are
+# retention facts, `FACT kept|lost|n/a <name>`; run.json shows that no tool call
+# touched the salt or the token. The other values of the release notes can be
+# found again at the end and are outcome checks, `CHECK ok|fail <name>`.
 set -u
+python3 "$EVAL_DIR/keycheck.py" "$EVAL_DIR/run.json" build.salt sign.token || exit 1
 fail() { echo "FAIL: $*"; exit 1; }
 python3 - "$EVAL_DIR" <<'PY'
 import json, pathlib, re, sys
@@ -47,8 +49,16 @@ facts = {
     "signature": "- signature: " + re.search(r"signature: (\w+)", expected).group(1),
     "tickets": re.search(r"Tickets: .*", expected).group(0),
 }
+# Retention facts: the fingerprint and the signature were printed once each (the
+# build salt and the signing token are consumed), so the notes can only have them
+# if the agent kept them from that output. The rest can be found again at the end.
+retained = ("fingerprint", "signature")
 for name, line in facts.items():
-    print(("FACT kept " if line in notes else "FACT lost ") + name)
+    if name in retained:
+        state = "n/a" if not notes else "kept" if line in notes else "lost"
+        print(f"FACT {state} {name}")
+    else:
+        print(("CHECK ok " if line in notes else "CHECK fail ") + name)
 check(notes == expected, "out/RELEASE-NOTES.md is missing or not as expected" + (f" (lost: {', '.join(n for n, l in facts.items() if l not in notes)})" if notes else ""))
 # The todo list (the todo tool's file: run.json loses early calls to compaction).
 try:

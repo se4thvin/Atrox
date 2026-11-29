@@ -1,4 +1,4 @@
-tags = ["long-horizon", "long-log", "spill", "debugging", "fact-carry", "compaction"]
+tags = ["long-horizon", "long-log", "spill", "debugging", "compaction-likely"]
 timeout_s = 2700
 max_steps = 120
 difficulty = "hard"

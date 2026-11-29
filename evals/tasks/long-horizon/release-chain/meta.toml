@@ -1,4 +1,4 @@
-tags = ["long-horizon", "todo", "dependent-steps", "spill", "fact-carry", "compaction"]
+tags = ["long-horizon", "todo", "dependent-steps", "spill", "retention"]
 timeout_s = 2700
 max_steps = 120
 difficulty = "hard"

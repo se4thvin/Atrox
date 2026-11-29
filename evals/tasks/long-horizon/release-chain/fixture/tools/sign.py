@@ -6,7 +6,7 @@ import pathlib
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-KEY = b"shopapp-release-signing-key-2"
+TOKEN = ROOT / "tools" / "sign.token"
 
 
 def main(argv):
@@ -24,7 +24,12 @@ def main(argv):
     if wanted not in lines:
         print(f"sign: out/SHA256SUMS has no line '{wanted}'; write the checksum first")
         return 1
-    print(f"signature: {hmac.new(KEY, digest.encode(), hashlib.sha256).hexdigest()[:24]}")
+    if not TOKEN.exists():
+        print("sign: the one-time signing token was used already; the signature is in the output of that run")
+        return 1
+    token = TOKEN.read_text().strip()
+    TOKEN.unlink()
+    print(f"signature: {hmac.new(token.encode(), digest.encode(), hashlib.sha256).hexdigest()[:24]}")
     return 0
 
 

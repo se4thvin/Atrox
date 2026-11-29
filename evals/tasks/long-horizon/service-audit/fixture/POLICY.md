@@ -9,7 +9,7 @@ A key is written as `<section>.<key>`, for example `runtime.replicas` or `env.LO
 - **R1** A service with `service.tier = 1` runs at least 3 replicas (`runtime.replicas`). Report key: `runtime.replicas`.
 - **R2** A service with `network.public = yes` has `network.tls = on`. Report key: `network.tls`.
 - **R3** `runtime.image` is pinned to a version: an image without a tag, or with the tag `latest`, breaks the rule. Report key: `runtime.image`.
-- **R4** `service.owner` names a team that is *active* in `teams.txt`. Disbanded or merged teams cannot own services. Report key: `service.owner`.
+- **R4** `service.owner` names a team that is *active*; the platform briefing (`bash tools/briefing.sh`) lists the teams and their state. Disbanded or merged teams cannot own services. Report key: `service.owner`.
 - **R5** Services of tier 1 and 2 have backups: `backup.enabled = yes` and `backup.retention_days` at least 14. If backups are not enabled, report only `backup.enabled`; otherwise report `backup.retention_days` when the retention is too short. Tier 3 services are exempt.
 - **R6** Services with `service.stage = prod` do not log at debug level: `env.LOG_LEVEL = debug` breaks the rule there (staging services may). Report key: `env.LOG_LEVEL`.
 - **R7** Credentials are never written into a configuration: every `[env]` key whose name ends in `_PASSWORD`, `_SECRET` or `_TOKEN` has a value starting with `vault:`. Report key: `env.<NAME>`, one row per such key.

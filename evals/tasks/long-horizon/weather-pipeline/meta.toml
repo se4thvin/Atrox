@@ -1,4 +1,4 @@
-tags = ["long-horizon", "data-pipeline", "artefacts", "fact-carry", "compaction"]
+tags = ["long-horizon", "data-pipeline", "artefacts", "retention", "compaction-likely"]
 timeout_s = 2700
 max_steps = 120
 difficulty = "hard"
