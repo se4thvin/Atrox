@@ -1,0 +1,137 @@
+"""The ATROX exception hierarchy.
+
+Library code raises only exceptions defined here; all of them subclass
+:class:`AtroxError` (``docs/ARCHITECTURE.md`` section 7). Failures the *model* should
+see (a failing tool, a denied action, an unparseable tool call) are not exceptions:
+they travel as values, ``ToolResult(is_error=True, ...)``. The classes below are for
+failures the *harness* has to handle.
+
+::
+
+    AtroxError
+    ├── ConfigError
+    ├── SerializationError
+    ├── ProtocolError
+    ├── IllegalTransition
+    ├── ProviderError
+    │   ├── ContextLengthExceeded
+    │   ├── RateLimited
+    │   └── ProviderUnavailable
+    ├── SandboxError
+    ├── ToolError
+    └── PolicyDenied
+"""
+
+from enum import Enum
+
+__all__ = [
+    "AtroxError",
+    "ConfigError",
+    "ContextLengthExceeded",
+    "IllegalTransition",
+    "PolicyDenied",
+    "ProtocolError",
+    "ProviderError",
+    "ProviderUnavailable",
+    "RateLimited",
+    "SandboxError",
+    "SerializationError",
+    "ToolError",
+]
+
+
+class AtroxError(Exception):
+    """Base class of every exception raised by ATROX library code."""
+
+
+class ConfigError(AtroxError):
+    """Configuration could not be read, parsed or validated."""
+
+
+class SerializationError(AtroxError):
+    """A value could not be serialised deterministically, or stored data is malformed."""
+
+
+class ProtocolError(AtroxError):
+    """A peer broke a wire protocol (event stream, provider response, MCP)."""
+
+
+class IllegalTransition(AtroxError):  # noqa: N818 - name fixed by docs/ARCHITECTURE.md
+    """A state machine was asked to make a transition its table does not allow.
+
+    Attributes:
+        machine: Name of the state machine.
+        from_state: The state the machine was in (and stays in).
+        to_state: The state that was requested.
+    """
+
+    def __init__(self, machine: str, from_state: Enum, to_state: Enum) -> None:
+        """Build the error for ``machine`` refusing ``from_state -> to_state``."""
+        super().__init__(f"{machine}: illegal transition {from_state.name} -> {to_state.name}")
+        self.machine = machine
+        self.from_state = from_state
+        self.to_state = to_state
+
+
+class ProviderError(AtroxError):
+    """A model provider call failed.
+
+    Attributes:
+        status_code: HTTP status of the failed call, when there was one.
+    """
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        """Build the error, optionally recording the HTTP ``status_code``."""
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class ContextLengthExceeded(ProviderError):  # noqa: N818 - reads as a condition
+    """The request did not fit the model's context window; compact and retry."""
+
+
+class RateLimited(ProviderError):  # noqa: N818 - reads as a condition
+    """The provider asked the client to slow down.
+
+    Attributes:
+        retry_after: Seconds the provider asked the client to wait, if it said.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        """Build the error, optionally recording the provider's ``retry_after`` hint."""
+        super().__init__(message, status_code=status_code)
+        self.retry_after = retry_after
+
+
+class ProviderUnavailable(ProviderError):  # noqa: N818 - reads as a condition
+    """The provider could not be reached or failed on its side (retryable)."""
+
+
+class SandboxError(AtroxError):
+    """The sandbox backend failed (container missing, exec failed to start, timeout)."""
+
+
+class ToolError(AtroxError):
+    """A tool is broken or misused by the harness (unknown tool, invalid spec).
+
+    A tool that *runs* and fails is not this: it returns ``ToolResult(is_error=True)``.
+    """
+
+
+class PolicyDenied(AtroxError):  # noqa: N818 - reads as a condition
+    """The policy engine refused an action outside the model-visible tool path.
+
+    Attributes:
+        rule: Identifier of the rule that denied the action, if known.
+    """
+
+    def __init__(self, message: str, *, rule: str | None = None) -> None:
+        """Build the error, optionally recording the denying ``rule``."""
+        super().__init__(message)
+        self.rule = rule

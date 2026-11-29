@@ -1,0 +1,278 @@
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from atrox.core import (
+    AtroxConfig,
+    ConfigError,
+    ContextConfig,
+    GuardrailsConfig,
+    PathsConfig,
+    ProviderConfig,
+    SandboxConfig,
+    load_config,
+)
+
+
+def write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def load(
+    tmp_path: Path,
+    *,
+    user: str | None = None,
+    project: str | None = None,
+    env: dict[str, str] | None = None,
+    overrides: dict[str, Any] | None = None,
+) -> AtroxConfig:
+    """Load with every source pinned to ``tmp_path`` so the machine cannot leak in."""
+    user_file = tmp_path / "home" / ".atrox" / "config.toml"
+    project_dir = tmp_path / "project"
+    if user is not None:
+        write(user_file, user)
+    if project is not None:
+        write(project_dir / ".atrox" / "config.toml", project)
+    return load_config(
+        project_dir=project_dir, user_config=user_file, env=env or {}, overrides=overrides
+    )
+
+
+# --- models ------------------------------------------------------------------------
+
+
+def test_defaults() -> None:
+    config = AtroxConfig()
+    assert config.provider.kind == "chat_completions"
+    assert config.provider.base_url == "http://localhost:1234/v1"
+    assert config.provider.api_key_env is None
+    assert config.provider.model is None
+    assert config.provider.profile == "generic"
+    assert config.provider.max_retries == 3
+    assert config.provider.timeouts.connect_s == 10.0
+    assert config.sandbox.backend == "docker"
+    assert config.sandbox.workspace is None
+    assert not config.sandbox.gpu
+    assert config.sandbox.network == "open"
+    assert config.context.window_tokens == 49_152
+    assert config.context.output_reserve == 6_000
+    assert config.context.tool_output_cap_tokens == 2_000
+    assert (config.context.mask_threshold, config.context.compact_threshold) == (0.6, 0.8)
+    assert config.guardrails.mode == "on"
+    assert config.guardrails.enabled
+    assert config.paths.home == Path.home() / ".atrox"
+
+
+def test_config_is_frozen_at_every_level() -> None:
+    config = AtroxConfig()
+    with pytest.raises(ValidationError):
+        config.provider = ProviderConfig()  # type: ignore[misc]
+    with pytest.raises(ValidationError):
+        config.provider.timeouts.read_s = 1.0  # type: ignore[misc]
+    with pytest.raises(ValidationError):
+        config.guardrails.mode = "off"  # type: ignore[misc]
+
+
+def test_guardrails_switch() -> None:
+    assert not GuardrailsConfig(mode="off").enabled
+
+
+def test_paths_are_expanded() -> None:
+    assert PathsConfig(home=Path("~/elsewhere")).home == Path.home() / "elsewhere"
+    assert SandboxConfig(workspace=Path("~/code")).workspace == Path.home() / "code"
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"window_tokens": 4000, "output_reserve": 4000},
+        {"mask_threshold": 0.8, "compact_threshold": 0.8},
+        {"mask_threshold": 0.0},
+        {"compact_threshold": 1.5},
+        {"window_tokens": 0},
+    ],
+)
+def test_context_budget_is_validated(values: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        ContextConfig(**values)
+
+
+# --- loader ------------------------------------------------------------------------
+
+
+def test_no_sources_gives_defaults(tmp_path: Path) -> None:
+    assert load(tmp_path) == AtroxConfig()
+
+
+def test_precedence_defaults_user_project_env_overrides(tmp_path: Path) -> None:
+    user = """
+        [provider]
+        model = "from-user"
+        profile = "from-user"
+        base_url = "http://user/v1"
+        max_retries = 9
+
+        [provider.timeouts]
+        connect_s = 1
+        read_s = 2
+    """
+    project = """
+        [provider]
+        model = "from-project"
+        profile = "from-project"
+        base_url = "http://project/v1"
+
+        [provider.timeouts]
+        read_s = 20
+    """
+    env = {"ATROX_PROVIDER__MODEL": "from-env", "ATROX_PROVIDER__PROFILE": "from-env"}
+    overrides = {"provider": {"model": "from-override"}}
+
+    config = load(tmp_path, user=user)
+    assert config.provider.model == "from-user"
+
+    config = load(tmp_path, user=user, project=project)
+    assert (config.provider.model, config.provider.max_retries) == ("from-project", 9)
+
+    config = load(tmp_path, user=user, project=project, env=env)
+    assert config.provider.model == "from-env"
+
+    config = load(tmp_path, user=user, project=project, env=env, overrides=overrides)
+    assert config.provider.model == "from-override"  # overrides beat everything
+    assert config.provider.profile == "from-env"  # env beats files
+    assert config.provider.base_url == "http://project/v1"  # project beats user
+    assert config.provider.max_retries == 9  # user beats defaults
+    # Nested tables merge key by key instead of replacing each other.
+    assert config.provider.timeouts.connect_s == 1.0
+    assert config.provider.timeouts.read_s == 20.0
+    assert config.provider.timeouts.total_s == 1800.0
+    assert config.sandbox == SandboxConfig()
+
+
+def test_env_mapping_and_type_conversion(tmp_path: Path) -> None:
+    env = {
+        "ATROX_PROVIDER__KIND": "anthropic",
+        "ATROX_PROVIDER__API_KEY_ENV": "MY_KEY",
+        "ATROX_PROVIDER__TIMEOUTS__READ_S": "30",
+        "ATROX_PROVIDER__MAX_RETRIES": "0",
+        "ATROX_SANDBOX__BACKEND": "host",
+        "ATROX_SANDBOX__GPU": "true",
+        "ATROX_SANDBOX__NETWORK": "allowlist",
+        "ATROX_SANDBOX__WORKSPACE": str(tmp_path),
+        "ATROX_CONTEXT__WINDOW_TOKENS": "65536",
+        "ATROX_CONTEXT__MASK_THRESHOLD": "0.5",
+        "ATROX_GUARDRAILS__MODE": "off",
+        "ATROX_PATHS__HOME": str(tmp_path / "state"),
+        # Not configuration: no double underscore, or not ours at all.
+        "ATROX_RUN_DOCKER": "1",
+        "ATROX_TEST_BASE_URL": "http://x",
+        "OTHER__THING": "1",
+        "PATH": "/bin",
+    }
+    config = load(tmp_path, env=env)
+    assert config.provider.kind == "anthropic"
+    assert config.provider.api_key_env == "MY_KEY"
+    assert config.provider.timeouts.read_s == 30.0
+    assert config.provider.max_retries == 0
+    assert config.sandbox.backend == "host"
+    assert config.sandbox.gpu is True
+    assert config.sandbox.network == "allowlist"
+    assert config.sandbox.workspace == tmp_path
+    assert config.context.window_tokens == 65536
+    assert config.context.mask_threshold == 0.5
+    assert not config.guardrails.enabled
+    assert config.paths.home == tmp_path / "state"
+
+
+def test_env_defaults_to_process_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ATROX_PROVIDER__MODEL", "from-process-env")
+    config = load_config(project_dir=tmp_path, user_config=tmp_path / "none.toml")
+    assert config.provider.model == "from-process-env"
+
+
+def test_default_locations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    write(home / ".atrox" / "config.toml", '[provider]\nmodel = "user"\nprofile = "user"\n')
+    write(project / ".atrox" / "config.toml", '[provider]\nmodel = "project"\n')
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.chdir(project)
+    config = load_config(env={})
+    assert (config.provider.model, config.provider.profile) == ("project", "user")
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"user": "[provider\nmodel = 1"}, r"config\.toml: not valid TOML"),
+        ({"project": "= nope"}, r"config\.toml: not valid TOML"),
+        ({"user": '[provider]\nkind = "telepathy"'}, r"provider\.kind: Input should be"),
+        ({"user": "[provider]\nmodle = 'x'"}, r"provider\.modle: Extra inputs"),
+        ({"project": "[telemetry]\non = true"}, r"telemetry: Extra inputs"),
+        ({"project": "provider = 3"}, r"provider: Input should be"),
+        ({"env": {"ATROX_SANDBOX__GPU": "maybe"}}, r"sandbox\.gpu: Input should be a valid bool"),
+        ({"env": {"ATROX_NOPE__KEY": "1"}}, r"nope: Extra inputs"),
+        ({"env": {"ATROX_CONTEXT__WINDOW_TOKENS": "big"}}, r"context\.window_tokens: "),
+        ({"env": {"ATROX_PROVIDER____MODEL": "x"}}, r"ATROX_PROVIDER____MODEL: empty key"),
+        ({"overrides": {"context": {"output_reserve": 10**9}}}, r"context: .*output_reserve"),
+        ({"overrides": {"guardrails": {"mode": "maybe"}}}, r"guardrails\.mode: "),
+    ],
+)
+def test_bad_input_becomes_config_error(
+    tmp_path: Path, kwargs: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ConfigError, match=message):
+        load(tmp_path, **kwargs)
+
+
+def test_all_problems_are_reported_together(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError) as info:
+        load(tmp_path, user='[provider]\nkind = "x"\nmax_retries = -1\n[sandbox]\ngpu = "?"')
+    text = str(info.value)
+    assert text.startswith("invalid configuration:\n")
+    assert "provider.kind" in text
+    assert "provider.max_retries" in text
+    assert "sandbox.gpu" in text
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"ATROX_PROVIDER__TIMEOUTS": "5", "ATROX_PROVIDER__TIMEOUTS__READ_S": "5"},
+        {"ATROX_A__B": "1", "ATROX_A__B__C": "2"},
+    ],
+)
+def test_conflicting_env_variables(tmp_path: Path, env: dict[str, str]) -> None:
+    with pytest.raises(ConfigError, match="conflicts with another variable"):
+        load(tmp_path, env=env)
+
+
+def test_unreadable_file_becomes_config_error(tmp_path: Path) -> None:
+    # A directory where the file should be: open() fails with an OSError.
+    (tmp_path / "project" / ".atrox" / "config.toml").mkdir(parents=True)
+    with pytest.raises(ConfigError, match="cannot read config file"):
+        load(tmp_path)
+
+
+def test_non_utf8_file_becomes_config_error(tmp_path: Path) -> None:
+    path = tmp_path / "home" / ".atrox" / "config.toml"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b'[provider]\nmodel = "\xff\xfe"\n')
+    with pytest.raises(ConfigError, match=r"config\.toml: "):
+        load(tmp_path)
+
+
+def test_sources_are_not_mutated(tmp_path: Path) -> None:
+    overrides: dict[str, Any] = {"provider": {"timeouts": {"read_s": 5}}}
+    env = {"ATROX_PROVIDER__TIMEOUTS__CONNECT_S": "2"}
+    first = load(tmp_path, env=env, overrides=overrides)
+    second = load(tmp_path, env=env, overrides=overrides)
+    assert overrides == {"provider": {"timeouts": {"read_s": 5}}}
+    assert first == second
+    assert (first.provider.timeouts.connect_s, first.provider.timeouts.read_s) == (2.0, 5.0)

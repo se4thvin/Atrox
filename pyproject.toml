@@ -86,6 +86,8 @@ warn_unreachable = true
 enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
 # Tests are held to the same strict standard as the library.
 mypy_path = "src"
+# Makes mypy understand pydantic models: frozen fields, validated constructors.
+plugins = ["pydantic.mypy"]
 files = ["src", "tests"]
 
 # --- pytest / coverage ------------------------------------------------------------

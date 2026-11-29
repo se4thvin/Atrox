@@ -1,0 +1,176 @@
+import os
+import stat
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from atrox import core
+from atrox.core import atomic_write_bytes, atomic_write_text, fsutil
+
+
+def leftovers(directory: Path) -> list[str]:
+    return sorted(p.name for p in directory.iterdir() if p.name.endswith(".tmp"))
+
+
+def test_writes_new_file_and_creates_parents(tmp_path: Path) -> None:
+    target = tmp_path / "a" / "b" / "state.json"
+    atomic_write_bytes(target, b"\x00\x01data")
+    assert target.read_bytes() == b"\x00\x01data"
+    assert leftovers(target.parent) == []
+
+
+def test_replaces_existing_file(tmp_path: Path) -> None:
+    target = tmp_path / "state.json"
+    target.write_text("old", encoding="utf-8")
+    atomic_write_text(target, "new")
+    assert target.read_text(encoding="utf-8") == "new"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["state.json"]
+
+
+def test_text_is_written_verbatim(tmp_path: Path) -> None:
+    target = tmp_path / "notes.md"
+    atomic_write_text(target, "line1\nline2\r\nünïcödé 🙂\n")
+    assert target.read_bytes() == "line1\nline2\r\nünïcödé 🙂\n".encode()
+    atomic_write_text(str(target), "é", encoding="latin-1")
+    assert target.read_bytes() == b"\xe9"
+
+
+def test_empty_content(tmp_path: Path) -> None:
+    target = tmp_path / "empty"
+    atomic_write_bytes(target, b"")
+    assert target.read_bytes() == b""
+
+
+def test_encoding_failure_writes_nothing(tmp_path: Path) -> None:
+    target = tmp_path / "f.txt"
+    target.write_text("old", encoding="utf-8")
+    with pytest.raises(UnicodeEncodeError):
+        atomic_write_text(target, "é", encoding="ascii")
+    assert target.read_text(encoding="utf-8") == "old"
+    assert leftovers(tmp_path) == []
+
+
+def test_failed_rename_keeps_old_content_and_removes_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "state.json"
+    target.write_text("old", encoding="utf-8")
+
+    def fail(src: object, dst: object) -> None:
+        raise OSError("disk on fire")
+
+    monkeypatch.setattr(os, "replace", fail)
+    with pytest.raises(OSError, match="disk on fire"):
+        atomic_write_text(target, "new")
+    assert target.read_text(encoding="utf-8") == "old"
+    assert leftovers(tmp_path) == []
+
+
+def test_data_is_synced_before_the_rename(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = tmp_path / "state.json"
+    events: list[str] = []
+    real_fsync, real_replace = os.fsync, os.replace
+
+    def fsync(fd: int) -> None:
+        events.append("fsync")
+        real_fsync(fd)
+
+    def replace(src: Path, dst: Path) -> None:
+        assert Path(src).parent == Path(dst).parent  # same directory: same filesystem
+        assert Path(src).read_bytes() == b"new"  # complete before it becomes visible
+        events.append("replace")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(os, "replace", replace)
+    atomic_write_bytes(target, b"new")
+    assert events[:2] == ["fsync", "replace"]
+    assert target.read_bytes() == b"new"
+
+
+def test_rename_is_retried_on_windows_sharing_violations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "state.json"
+    target.write_text("old", encoding="utf-8")
+    real_replace = os.replace
+    attempts: list[int] = []
+    sleeps: list[float] = []
+
+    def flaky(src: Path, dst: Path) -> None:
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise PermissionError("in use")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky)
+    monkeypatch.setattr(fsutil, "_IS_WINDOWS", True)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    atomic_write_text(target, "new")
+    assert target.read_text(encoding="utf-8") == "new"
+    assert len(attempts) == 3
+    assert sleeps == [0.01, 0.02]
+
+
+def test_rename_gives_up_after_bounded_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "state.json"
+    target.write_text("old", encoding="utf-8")
+    attempts: list[int] = []
+
+    def locked(src: object, dst: object) -> None:
+        attempts.append(1)
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(os, "replace", locked)
+    monkeypatch.setattr(fsutil, "_IS_WINDOWS", True)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    with pytest.raises(PermissionError):
+        atomic_write_text(target, "new")
+    assert len(attempts) == 6
+    assert target.read_text(encoding="utf-8") == "old"
+    assert leftovers(tmp_path) == []
+
+
+def test_permission_error_is_not_retried_off_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempts: list[int] = []
+
+    def denied(src: object, dst: object) -> None:
+        attempts.append(1)
+        raise PermissionError("read-only directory")
+
+    monkeypatch.setattr(os, "replace", denied)
+    monkeypatch.setattr(fsutil, "_IS_WINDOWS", False)
+    with pytest.raises(PermissionError):
+        atomic_write_text(tmp_path / "f", "x")
+    assert len(attempts) == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_existing_permissions_are_kept(tmp_path: Path) -> None:
+    target = tmp_path / "script.sh"
+    target.write_text("old", encoding="utf-8")
+    target.chmod(0o750)
+    atomic_write_text(target, "new")
+    assert stat.S_IMODE(target.stat().st_mode) == 0o750
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_new_file_respects_umask(tmp_path: Path) -> None:
+    old = os.umask(0o027)
+    try:
+        atomic_write_text(tmp_path / "new.txt", "x")
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE((tmp_path / "new.txt").stat().st_mode) == 0o640
+
+
+def test_public_api_is_curated() -> None:
+    for name in core.__all__:
+        assert hasattr(core, name), name
+    assert len(set(core.__all__)) == len(core.__all__)
