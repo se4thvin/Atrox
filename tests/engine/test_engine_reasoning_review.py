@@ -8,9 +8,8 @@ import asyncio
 import dataclasses
 from pathlib import Path
 
-from engine_fixtures import Rig, assert_valid_history, make_rig, wait_until
+from engine_fixtures import SESSION, Rig, assert_valid_history, make_rig, wait_until
 from test_engine_reasoning import budget, budget_warnings, going_round, notes, thoughts
-from test_engine_sessions import SESSION
 from test_engine_sessions import header as session_header
 
 from atrox.app.goalctl import _meter
