@@ -37,7 +37,10 @@ overrides a deny.
 real location of touched paths, keeps the permission mode and the session
 approvals, asks a person through an :class:`ApprovalResponder`, and writes every
 decision to the audit log with the rule id, the approver and the mode. If the
-audit log cannot be written, the action is denied: nothing runs unrecorded.
+audit log cannot be written while guardrails are on, the action is denied: nothing
+runs unrecorded. With guardrails off the user has chosen that nothing blocks, so a
+failed audit write is reported as an ``error`` event (``policy.audit_failed``) and
+the action goes ahead.
 
 What stays on with guardrails off: this module still audits every call and still
 reports the state (``policy.mode_changed``, a warning, and ``by="guardrails_off"``
@@ -56,7 +59,7 @@ from typing import Any, Final, Literal, Protocol
 
 from atrox.core.config import PermissionsConfig, ProjectPermissions
 from atrox.core.errors import ConfigError, SafetyError
-from atrox.events import EventBus, PolicyModeChanged, WarningEvent
+from atrox.events import ErrorEvent, EventBus, PolicyModeChanged, WarningEvent
 from atrox.safety.audit import Actor, AuditLog, Decision
 from atrox.safety.commands import (
     RULE_DEPLOY,
@@ -1013,7 +1016,9 @@ class PolicyGate:
 
         Returns:
             ``None`` when it was written; otherwise the denial that replaces the
-            decision, because nothing may run unrecorded.
+            decision, because with guardrails on nothing may run unrecorded.
+            With guardrails off a failed write is reported loudly and blocks
+            nothing.
         """
         details: dict[str, Any] = {
             "source": decision.source,
@@ -1031,7 +1036,7 @@ class PolicyGate:
             await asyncio.to_thread(lambda: self._audit.append(**fields))
         except SafetyError as exc:
             self._audit_failed(exc)
-            if decision.effect is Effect.DENY:
+            if decision.effect is Effect.DENY or self._guardrails == "off":
                 return None
             self._asked.pop(self._key(action), None)
             return PolicyDecision(
@@ -1044,11 +1049,18 @@ class PolicyGate:
         return None
 
     def _audit_failed(self, exc: SafetyError) -> None:
+        blocking = self._guardrails == "on"
+        consequence = (
+            "actions are denied until it can be written"
+            if blocking
+            else "guardrails are off, so actions go ahead UNRECORDED"
+        )
         self._bus.publish(
-            WarningEvent(
+            ErrorEvent(
                 code="policy.audit_failed",
-                message=f"the audit log could not be written: {exc}",
-                details={"error_type": type(exc).__name__},
+                message=f"the audit log could not be written ({exc}); {consequence}",
+                error_type=type(exc).__name__,
+                details={"guardrails": self._guardrails, "blocking": blocking},
             )
         )
 

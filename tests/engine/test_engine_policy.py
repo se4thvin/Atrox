@@ -24,6 +24,7 @@ from atrox.safety import (
     ApprovalChoice,
     ApprovalPrompt,
     ApprovalResponse,
+    AuditError,
     AuditLog,
     AuditRecord,
     Decision,
@@ -407,3 +408,30 @@ async def test_guardrails_off_leaves_the_loop_guard_and_step_cap_on(tmp_path: Pa
     capped = Setup(tmp_path / "b", steps, guardrails=False, config=EngineConfig(max_steps=3))
     result = await capped.rig.agent.run_turn("go")
     assert (result.reason, result.steps) == ("step_limit", 3)
+
+
+class FullDisk(AuditLog):
+    """An audit log that cannot be written."""
+
+    def append(self, **fields: Any) -> AuditRecord:
+        raise AuditError("disk full")
+
+
+async def test_an_audit_failure_blocks_only_while_guardrails_are_on(tmp_path: Path) -> None:
+    results = {}
+    for guardrails in (True, False):
+        setup = Setup(
+            tmp_path / str(guardrails),
+            [response(tool_calls=[call("bash", command="ls")]), response("Done.")],
+            guardrails=guardrails,
+        )
+        setup.gate._audit = FullDisk(tmp_path / "broken", clock=FakeClock())  # type: ignore[misc]
+        await setup.rig.agent.run_turn("go")
+        results[guardrails] = (
+            [e.rule for e in setup.rig.of(ToolCallApproved)],
+            [e.rule for e in setup.rig.of(ToolCallDenied)],
+            len(setup.rig.sandbox.backend.calls),
+        )
+
+    assert results[True] == ([], ["audit.unavailable"], 0)
+    assert results[False] == (["guardrails.off"], [], 1)

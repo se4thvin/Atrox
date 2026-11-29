@@ -122,13 +122,13 @@ An unanswered request is denied after `engine.approval_timeout_s`. In a run wher
 
 With guardrails off the policy allows every action: no prompts, no rules, no always-ask classes, no taint gating.
 
-What stays on: the sandbox (unless you separately choose the host backend), snapshots and undo, the audit log (every call is still recorded, with rule `guardrails.off`), the loop guard, and the step, token and time caps. The state is announced by a `policy.mode_changed` event with `guardrails: "off"` and a `warning` with code `guardrails.off`; front ends show a persistent "GUARDRAILS OFF" indicator, and every `tool.approved` carries `by: "guardrails_off"`.
+What stays on: the sandbox (unless you separately choose the host backend), snapshots and undo, the audit log (every call is still recorded, with rule `guardrails.off`; if a record cannot be written, an `error` event says so and the call still runs), the loop guard, and the step, token and time caps. The state is announced by a `policy.mode_changed` event with `guardrails: "off"` and a `warning` with code `guardrails.off`; front ends show a persistent "GUARDRAILS OFF" indicator, and every `tool.approved` carries `by: "guardrails_off"`.
 
 An untrusted project config cannot turn guardrails off, and the model cannot either.
 
 ## Audit
 
-Every decision is appended to the hash-chained audit log under the ATROX home: the decision, the rule id, the approver (for a person's answer), the mode, the guardrails state, the tool, a bounded description of the target and the SHA-256 of the exact arguments. If the audit log cannot be written, the call is denied: nothing runs unrecorded.
+Every decision is appended to the hash-chained audit log under the ATROX home: the decision, the rule id, the approver (for a person's answer), the mode, the guardrails state, the tool, a bounded description of the target and the SHA-256 of the exact arguments. If the audit log cannot be written while guardrails are on, the call is denied: nothing runs unrecorded. With guardrails off nothing blocks: the failure is published as an `error` event with code `policy.audit_failed` and the call goes ahead.
 
 ## Limits
 

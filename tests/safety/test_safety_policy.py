@@ -15,7 +15,14 @@ from atrox.core import (
     RelaxRule,
     SessionId,
 )
-from atrox.events import Event, EventBus, PolicyModeChanged, Subscription, WarningEvent
+from atrox.events import (
+    ErrorEvent,
+    Event,
+    EventBus,
+    PolicyModeChanged,
+    Subscription,
+    WarningEvent,
+)
 from atrox.safety import (
     BUILTIN_RULES,
     Action,
@@ -813,10 +820,7 @@ class BrokenAudit(AuditLog):
         raise AuditError("disk full")
 
 
-@pytest.mark.parametrize("guardrails", [True, False])
-async def test_nothing_runs_unrecorded_when_the_audit_log_fails(
-    tmp_path: Path, guardrails: bool
-) -> None:
+def broken_gate(tmp_path: Path, *, guardrails: bool) -> tuple[PolicyGate, Subscription]:
     clock = FakeClock()
     bus = EventBus(SessionId("ses_test"), clock)
     subscription = bus.subscribe(name="test")
@@ -828,19 +832,55 @@ async def test_nothing_runs_unrecorded_when_the_audit_log_fails(
         responder=Scripted(ApprovalResponse(ApprovalChoice.ALLOW_ONCE)),
         guardrails=guardrails,
     )
+    return gate, subscription
+
+
+def audit_errors(subscription: Subscription) -> list[ErrorEvent]:
+    events = [envelope.event for envelope in subscription.drain()]
+    return [e for e in events if isinstance(e, ErrorEvent) and e.code == "policy.audit_failed"]
+
+
+async def test_with_guardrails_on_nothing_runs_unrecorded(tmp_path: Path) -> None:
+    gate, subscription = broken_gate(tmp_path, guardrails=True)
 
     await gate.announce()
     decision = await gate.check(bash("ls"))
 
     assert outcome(decision) == ("deny", "audit.unavailable")
     assert "audit log cannot be written" in decision.reason
-    warnings = [e.event for e in subscription.drain() if isinstance(e.event, WarningEvent)]
-    assert [w.code for w in warnings if w.code == "policy.audit_failed"] == [
-        "policy.audit_failed",
-        "policy.audit_failed",
-    ]
-    if guardrails:
-        push = bash("git push")
-        assert outcome(await gate.check(push)) == ("deny", "audit.unavailable")
-        approved = await gate.resolve(push, "apr_1")
-        assert outcome(approved) == ("deny", "audit.unavailable")
+    errors = audit_errors(subscription)
+    assert len(errors) == 2
+    assert errors[1].error_type == "AuditError"
+    assert errors[1].details == {"guardrails": "on", "blocking": True}
+    assert "disk full" in errors[1].message
+    assert "actions are denied" in errors[1].message
+    push = bash("git push")
+    assert outcome(await gate.check(push)) == ("deny", "audit.unavailable")
+    approved = await gate.resolve(push, "apr_1")
+    assert outcome(approved) == ("deny", "audit.unavailable")
+    denied = await PolicyGate(
+        policy(deny=["bash"]),
+        audit=BrokenAudit(tmp_path / "audit2", clock=FakeClock()),
+        bus=EventBus(SessionId("ses_test"), FakeClock()),
+        session_id="ses_test",
+    ).check(bash("ls"))
+    assert outcome(denied) == ("deny", "user.deny.1")
+
+
+async def test_with_guardrails_off_an_audit_failure_is_loud_but_blocks_nothing(
+    tmp_path: Path,
+) -> None:
+    gate, subscription = broken_gate(tmp_path, guardrails=False)
+
+    await gate.announce()
+    decisions = [await gate.check(action) for action in (bash("ls"), bash("git push"), mcp())]
+
+    assert [outcome(d) for d in decisions] == [("allow", "guardrails.off")] * 3
+    errors = audit_errors(subscription)
+    assert len(errors) == 4
+    assert all(e.details == {"guardrails": "off", "blocking": False} for e in errors)
+    assert "go ahead UNRECORDED" in errors[-1].message
+    assert not errors[-1].fatal
+
+    await gate.set_guardrails(True)
+    assert outcome(await gate.check(bash("ls"))) == ("deny", "audit.unavailable")
