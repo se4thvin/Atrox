@@ -5,13 +5,14 @@ import subprocess
 import sysconfig
 from importlib.metadata import version
 from pathlib import Path
+from typing import Final
 
 import pytest
 
 import atrox
 from atrox.cli.main import main
 
-PACKAGES = (
+PACKAGES: Final[tuple[str, ...]] = (
     "core",
     "events",
     "tracing",

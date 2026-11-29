@@ -7,8 +7,10 @@ rules from ``docs/ARCHITECTURE.md`` section 2 are checked on it:
 * 2.3: no import cycle of any shape. import-linter's ``acyclic_siblings`` contract
   misses a package ``__init__`` that imports a child module which imports the package
   back; this test rejects every cycle in the module graph.
-* 2.4: ``atrox.core`` imports only the standard library and pydantic. That is an
-  allow-list, and import-linter's ``forbidden`` contract is a deny-list.
+* 2.4: ``atrox.core`` imports nothing from ``atrox`` outside ``atrox.core`` (the root
+  package included, which the ``layers`` contract does not cover) and otherwise only
+  the standard library and pydantic. That is an allow-list, and import-linter's
+  ``forbidden`` contract is a deny-list.
 
 An import of a package counts as a dependency on that package's ``__init__`` only, not on
 its parents, so a package may re-export names from its own children.
@@ -139,15 +141,29 @@ def find_cycles(graph: Mapping[str, set[str]]) -> list[list[str]]:
     return sorted(cycles)
 
 
-def core_violations(external: Mapping[str, set[str]], package: str) -> dict[str, set[str]]:
-    """Return the third-party imports of ``<package>.core`` that are not allowed."""
+def core_violations(
+    internal: Mapping[str, set[str]], external: Mapping[str, set[str]], package: str
+) -> dict[str, set[str]]:
+    """Return the imports of ``<package>.core`` modules that rule 2.4 does not allow.
+
+    Not allowed: any module of ``package`` outside ``<package>.core`` (the root package
+    included), and any third-party package other than pydantic.
+    """
     allowed = sys.stdlib_module_names | CORE_ALLOWED_THIRD_PARTY
     core = f"{package}.core"
-    return {
-        module: imports - allowed
-        for module, imports in external.items()
-        if (module == core or module.startswith(f"{core}.")) and imports - allowed
-    }
+
+    def in_core(module: str) -> bool:
+        return module == core or module.startswith(f"{core}.")
+
+    violations: dict[str, set[str]] = {}
+    for module in internal:
+        if not in_core(module):
+            continue
+        bad = {target for target in internal[module] if not in_core(target)}
+        bad |= external[module] - allowed
+        if bad:
+            violations[module] = bad
+    return violations
 
 
 def write_package(root: Path, files: Mapping[str, str]) -> Path:
@@ -168,9 +184,9 @@ def test_atrox_has_no_import_cycles() -> None:
     assert find_cycles(internal) == []
 
 
-def test_atrox_core_imports_only_stdlib_and_pydantic() -> None:
-    _, external = build_graph(ATROX_ROOT, "atrox")
-    assert core_violations(external, "atrox") == {}
+def test_atrox_core_imports_only_itself_stdlib_and_pydantic() -> None:
+    internal, external = build_graph(ATROX_ROOT, "atrox")
+    assert core_violations(internal, external, "atrox") == {}
 
 
 def test_real_graph_sees_the_cli_importing_the_root_package() -> None:
@@ -246,9 +262,19 @@ def test_core_allow_list(tmp_path: Path) -> None:
         {
             "__init__.py": "",
             "core/__init__.py": "import json\nfrom pydantic import BaseModel\n",
+            "core/ok.py": "from . import NAME\nfrom pkg.core.sub import deep\n",
+            "core/sub/__init__.py": "",
+            "core/sub/deep.py": "from ... import core\n",
             "core/bad.py": "import httpx\nfrom mcp.client import stdio\nimport os.path\n",
+            "core/root.py": "from pkg import __version__\n",
+            "core/up.py": "from ..providers import x\nfrom .. import events\n",
             "providers/__init__.py": "import httpx\n",
+            "events.py": "from pkg.core import ok\n",
         },
     )
-    _, external = build_graph(root, "pkg")
-    assert core_violations(external, "pkg") == {"pkg.core.bad": {"httpx", "mcp"}}
+    internal, external = build_graph(root, "pkg")
+    assert core_violations(internal, external, "pkg") == {
+        "pkg.core.bad": {"httpx", "mcp"},
+        "pkg.core.root": {"pkg"},
+        "pkg.core.up": {"pkg.providers", "pkg.events"},
+    }
