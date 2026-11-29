@@ -11,12 +11,15 @@ __all__ = ["BashTool"]
 # Where the backends keep a job's files, relative to the workspace root.
 _JOBS_DIR: Final[str] = ".agent/jobs"
 _MS_PER_S: Final[int] = 1000
+# 128 + SIGPIPE: with `pipefail`, a command whose reader stopped early (`| head`).
+_SIGPIPE_EXIT_CODE: Final[int] = 141
 
 _SPEC: Final[ToolSpec] = ToolSpec(
     name="bash",
     description=(
         "Run a bash command in the sandbox. Returns stdout and stderr; when the exit "
-        "code is not 0 the first line is `[exit N]`. "
+        "code is not 0 the first line is `[exit N]` (`pipefail` is on: a pipeline "
+        "fails if any command in it fails). "
         "Every call starts a new shell in the workspace root: `cd` and variables do not "
         "carry over, so chain steps with `&&` (e.g. `cd api && pytest -q`). "
         "Use read/edit/write/grep/glob for files instead of cat/sed/echo/grep/find. "
@@ -52,7 +55,17 @@ class BashTool(BaseTool):
     pipeline. A non-zero exit code is not an error (``grep``, ``diff`` and test
     runners exit 1 in normal use): the result starts with ``[exit N]`` and carries
     ``exit_code`` in its metadata. Only a timeout (and a failing sandbox) makes the
-    result an error. The paths a command touches are
+    result an error.
+
+    The backends run a command string with ``bash -o pipefail -c``, so the exit code
+    of a pipeline is that of its last failing command: ``pytest | tail`` reports a
+    failing ``pytest``. This also holds for background jobs (their ``exit_code``
+    file) and does not change how a timeout is reported. The one side effect is
+    ``producer | head``: a producer that is cut off exits with 141 (SIGPIPE), and
+    the result says that this is usually harmless. ``pipefail`` is an option of the
+    one shell that runs the command; scripts the command starts are not affected.
+
+    The paths a command touches are
     unknown (``touches_paths`` is empty), and a shell can reach the network, so the
     tool is marked outward-facing.
     """
@@ -81,6 +94,11 @@ class BashTool(BaseTool):
         parts: list[str] = []
         if result.exit_code != 0 and not result.timed_out:
             parts.append(f"[exit {result.exit_code}]")
+            if result.exit_code == _SIGPIPE_EXIT_CODE:
+                parts.append(
+                    "[141 = a command in a pipeline was stopped because the next one "
+                    "(e.g. `head`) stopped reading; usually not a failure]"
+                )
         body = len(parts)
         if result.stdout:
             parts.append(result.stdout_text.removesuffix("\n"))

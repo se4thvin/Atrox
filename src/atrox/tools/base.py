@@ -77,6 +77,10 @@ class ToolLimits:
             tools run in the sandbox.
         read_default_lines: Lines ``read`` returns when no ``limit`` is given.
         read_max_line_chars: Longest line ``read`` shows before cutting it.
+        read_page_tokens: Largest ``read`` result, in estimated tokens. ``read``
+            ends a page early to stay within it. Keep it below the tier-0 output
+            cap (``context.tool_output_cap_tokens``), or the output pipeline cuts
+            pages in the middle.
         max_text_file_bytes: Largest file ``read`` and ``edit`` load.
         grep_default_limit: Result lines ``grep`` returns when no ``limit`` is given.
         grep_max_limit: Largest ``limit`` ``grep`` accepts; larger values are lowered.
@@ -94,6 +98,7 @@ class ToolLimits:
     helper_timeout_s: float = 30.0
     read_default_lines: int = 2000
     read_max_line_chars: int = 2000
+    read_page_tokens: int = 1800
     max_text_file_bytes: int = 16 * 1024 * 1024
     grep_default_limit: int = 100
     grep_max_limit: int = 1000

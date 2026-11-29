@@ -7,7 +7,7 @@ here), but everything works by hand too.
 
 | File | What it is |
 |---|---|
-| `Dockerfile` | Ubuntu 24.04 with Python 3 (pip, venv), Node.js + npm, build-essential, cmake, git, curl, wget, jq, ripgrep, unzip, ffmpeg. Runs as the non-root user `atrox` (uid 1000). |
+| `Dockerfile` | Ubuntu 24.04 with Python 3 (pip, venv), Node.js + npm, build-essential, cmake, git, curl, wget, jq, ripgrep, zip/unzip, ffmpeg, and the small command-line tools agents reach for (`xxd`, `file`, `tree`, `less`, `bc`, `sqlite3`, `patch`, `rsync`, `ps`/`pkill`, `killall`, `lsof`). Runs as the non-root user `atrox` (uid 1000). |
 | `compose.yaml` | The hardened container (`atrox-sandbox`), open network. |
 | `compose.gpu.yaml` | Opt-in override: NVIDIA GPUs. |
 | `compose.egress.yaml` + `egress/` | Opt-in override: all traffic through an allowlist proxy. |
@@ -195,3 +195,8 @@ digest, so a rebuild cannot silently pick up a different image. Pinned images do
 receive security updates on their own: refresh them from time to time with
 `docker pull <image>`, copy the digest it prints into `Dockerfile` and `compose.yaml`
 (the comments there mark the places), rebuild and re-run `uv run pytest --run-docker`.
+
+The apt packages are not pinned to versions: they come from the Ubuntu archive at
+build time, so adding a package to the list in `Dockerfile` (or rebuilding later)
+changes the apt layer and everything after it, but not the base digest. Only a new
+base image needs the digest replaced.
