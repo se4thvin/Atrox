@@ -87,7 +87,10 @@ class DurableFilesCheck(Protocol):
         ...
 
     def before_run(self, tool: str, *, tool_call_id: str) -> None:
-        """Verify right before the call runs, and grant what it was approved to write."""
+        """Verify right before the call runs, and grant what it was approved to write.
+
+        Raises when either cannot be done; the call must then not run.
+        """
         ...
 
     def end_call(self, tool_call_id: str) -> None:

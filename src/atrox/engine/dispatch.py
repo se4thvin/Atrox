@@ -63,6 +63,7 @@ from typing import Any, Final, Protocol, runtime_checkable
 
 from atrox.context import PINNED_METADATA_KEY, OutputPipeline
 from atrox.core import (
+    AtroxError,
     Clock,
     EngineConfig,
     IdGenerator,
@@ -276,7 +277,9 @@ class ToolDispatcher:
         verbatim_tools: Names of the tools whose output is not cleaned.
         before_run: Called with the tool's name and the call's id right before
             it runs (the durable-file check of ``atrox.engine.taint``); ``None``
-            calls nothing.
+            calls nothing. It fails closed: when it raises (``AtroxError`` or
+            ``OSError``), the call does not run and fails with
+            :data:`ERROR_UNAVAILABLE`.
         hooks: The session's lifecycle hooks; ``None`` runs none.
     """
 
@@ -741,7 +744,16 @@ class ToolDispatcher:
             await self._reject(turn_id, record, stale, ERROR_UNAVAILABLE, malformed=False)
             return
         if self._before_run is not None:
-            self._before_run(name, call.id)
+            try:
+                self._before_run(name, call.id)
+            except (AtroxError, OSError) as exc:
+                # Fail closed: an approved write must never run unprotected.
+                text = (
+                    f"Not run: the protected files could not be checked before `{name}` "
+                    f"ran ({type(exc).__name__}: {exc}). Nothing was changed; try again."
+                )
+                await self._reject(turn_id, record, text, ERROR_UNAVAILABLE, malformed=False)
+                return
         record.machine.transition(ToolCallState.RUNNING)
         self._bus.publish(
             ToolCallStarted(

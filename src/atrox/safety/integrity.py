@@ -192,6 +192,8 @@ _FORMAT: Final[int] = 1
 _WRITE_LOCK: Final[str] = "manifest.lock"
 _WRITE_LOCK_WAIT_S: Final[float] = 30.0
 """How long a change of the manifest waits for another holder to finish its own."""
+_GENERATION: Final[str] = "generation"
+"""The manifest generation's high-water mark, beside ``manifest.json``."""
 _HOLDERS: Final[str] = "holders"
 """Where the holders of open grants keep their liveness locks (``<token>.lock``)."""
 _OPTIMISTIC_SCANS: Final[int] = 3
@@ -910,9 +912,21 @@ class IntegrityManifest:
 
         A check compares it before its scan and once it holds the lock: equal, no
         witnessed write (nor any other change of the manifest) happened meanwhile.
+        It never goes back: its high-water mark is kept beside the manifest
+        (``generation``), so a holder that saves after ``manifest.json`` was lost
+        continues above every generation any holder has seen.
         """
-        self.refresh()
-        return self._generation
+        with self._locked():
+            self._sync()
+            return max(self._generation, self._high_water())
+
+    def _high_water(self) -> int:
+        """The highest generation ever saved here (0 if none was recorded)."""
+        try:
+            text = (self._dir / _GENERATION).read_text(encoding="ascii").strip()
+        except (OSError, UnicodeDecodeError):
+            return 0
+        return int(text) if text.isdigit() else 0
 
     @property
     def limits(self) -> "ScanLimits":
@@ -1167,7 +1181,8 @@ class IntegrityManifest:
             self._sync()
             self._own.add(rel)
             try:
-                self._intents[rel] = _Intent(self._generation + 1, entry, known)
+                generation = max(self._generation, self._high_water()) + 1
+                self._intents[rel] = _Intent(generation, entry, known)
                 try:
                     self._write()
                 except BaseException:
@@ -1389,7 +1404,10 @@ class IntegrityManifest:
                 blob = blobs / entry.digest
                 if not blob.exists():
                     atomic_write_bytes(blob, entry.data)
-        self._generation += 1
+        # Above every generation saved so far, also after manifest.json was lost;
+        # the mark is saved first, so a crash in between only skips a number.
+        self._generation = max(self._generation, self._high_water()) + 1
+        atomic_write_bytes(self._dir / _GENERATION, str(self._generation).encode("ascii"))
         document: dict[str, Any] = {
             "format": _FORMAT,
             "workspace": str(self._root),
@@ -2267,15 +2285,38 @@ class DurableFiles:
         if self._gate is not None:
             allowed = await self._ask(action, path, change, tool, _diff(expected, current, members))
         if allowed:
-            # Exactly what the person was shown; a change made since is foreign again.
-            for member in members:
-                self._manifest.take(member, current.get(member))
-            later = self._snapshot()
-            moved = [m for m in members if later.get(m) != current.get(m)]
-            if moved:
-                self._pending.update(dict.fromkeys(moved, tool))
+            self._take_shown(members, expected, current, tool)
         else:
             self._restore_now(list(members), tool, "instructions")
+
+    def _take_shown(
+        self, members: Sequence[str], expected: Snapshot, shown: Snapshot, tool: str
+    ) -> None:
+        """Record what a person allowed: the bytes they were shown, and nothing else.
+
+        Under the lock, each member is read again. A member whose record moved
+        while the person was asked (a witnessed write, ``atrox integrity
+        restore``, another holder's approval) keeps that record: it is newer than
+        the question. A member whose bytes are no longer the ones shown (by hash)
+        was not what the person allowed: it is undone like a refused change. Only
+        the rest is taken.
+        """
+        with self._manifest.verifying():
+            now = self._manifest.expected()
+            declined: list[str] = []
+            current: Snapshot = {}
+            for member in members:
+                if now.get(member) != expected.get(member):
+                    continue
+                entry = _scan_one(self._root, member, host=_group(member) == "host")
+                if entry is not None:
+                    current[member] = entry
+                if entry == shown.get(member):
+                    self._manifest.take(member, entry)
+                else:
+                    declined.append(member)
+            if declined:
+                self._restore(declined, current, tool, "instructions")
 
     async def _ask(self, action: Action, path: str, change: str, tool: str, diff: str) -> bool:
         gate = self._gate
