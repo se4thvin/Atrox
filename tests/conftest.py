@@ -13,7 +13,7 @@ failure artefacts: the event trace, the thread stacks if it hung, the time it to
 
 import faulthandler
 import os
-from collections.abc import Generator, Iterator
+from collections.abc import AsyncIterator, Generator, Iterator
 from pathlib import Path
 from typing import Final
 
@@ -64,13 +64,21 @@ _WATCHDOG_GRACE_S: Final[float] = 60.0
 
 
 @pytest.fixture
-def llm_artefacts(request: pytest.FixtureRequest, tmp_path: Path) -> LlmArtefacts:
-    """The failure artefacts of this ``llm`` test (see ``tests/llm_artefacts.py``)."""
+async def llm_artefacts(
+    request: pytest.FixtureRequest, tmp_path: Path
+) -> AsyncIterator[LlmArtefacts]:
+    """The failure artefacts of this ``llm`` test (see ``tests/llm_artefacts.py``).
+
+    Its tracers are stopped when the test ends, whether or not the test did so.
+    """
     item = request.node
     artefacts = LlmArtefacts(artefacts_dir(item.nodeid, tmp_path), timeout_s=llm_timeout_s())
     artefacts.add(tmp_path / "home" / "traces")  # where a full session writes its trace
     item.stash[_ARTEFACTS] = artefacts
-    return artefacts
+    try:
+        yield artefacts
+    finally:
+        await artefacts.aclose()
 
 
 @pytest.fixture(autouse=True)

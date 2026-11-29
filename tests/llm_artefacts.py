@@ -23,6 +23,7 @@ three runs.
 import asyncio
 import os
 import re
+import shutil
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -32,11 +33,19 @@ from typing import Final
 from atrox.events import EventBus
 from atrox.tracing import Tracer
 
-__all__ = ["LLM_TIMEOUT_ENV", "LlmArtefacts", "llm_timeout_s"]
+__all__ = [
+    "ARTEFACTS_ENV",
+    "KEEP_DAYS",
+    "LLM_TIMEOUT_ENV",
+    "LlmArtefacts",
+    "artefacts_dir",
+    "llm_timeout_s",
+]
 
 LLM_TIMEOUT_ENV: Final[str] = "ATROX_TEST_LLM_TIMEOUT_S"
 ARTEFACTS_ENV: Final[str] = "ATROX_TEST_ARTEFACTS"
 _DEFAULT_TIMEOUT_S: Final[float] = 1800.0
+KEEP_DAYS: Final[int] = 7
 _UNSAFE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
@@ -47,11 +56,25 @@ def llm_timeout_s() -> float:
 
 
 def artefacts_dir(nodeid: str, tmp_path: Path) -> Path:
-    """Where the artefacts of the test ``nodeid`` go (see the module docstring)."""
+    """Return a fresh directory for the artefacts of the test ``nodeid``.
+
+    Under ``ATROX_TEST_ARTEFACTS`` the test's directory from an earlier run is
+    removed first (its files would be listed as this run's), and so is every
+    directory there untouched for :data:`KEEP_DAYS` days. pytest prunes its own
+    temp directories.
+    """
     root = os.environ.get(ARTEFACTS_ENV, "").strip()
     if not root:
         return tmp_path / "artefacts"
-    return Path(root) / _UNSAFE.sub("_", nodeid).strip("_")
+    base = Path(root)
+    own = base / _UNSAFE.sub("_", nodeid).strip("_")
+    shutil.rmtree(own, ignore_errors=True)
+    if base.is_dir():
+        cutoff = time.time() - KEEP_DAYS * 86_400
+        for old in base.iterdir():
+            if old.is_dir() and old.stat().st_mtime < cutoff:
+                shutil.rmtree(old, ignore_errors=True)
+    return own
 
 
 class LlmArtefacts:
@@ -82,8 +105,9 @@ class LlmArtefacts:
     def trace(self, bus: EventBus) -> Path:
         """Write every event of ``bus`` from now on to a JSONL trace; return its path.
 
-        Must be called from a coroutine (it starts the tracer task); the trace is
-        closed by :meth:`aclose`.
+        Must be called from a coroutine (it starts the tracer task); the
+        ``llm_artefacts`` fixture stops the tracer when the test ends
+        (:meth:`aclose`).
         """
         tracer = Tracer(self.dir, bus.session_id, max_bytes=None)
         subscription = bus.subscribe(name="llm-artefacts", maxsize=1_000_000)
@@ -99,14 +123,19 @@ class LlmArtefacts:
             seconds: The limit; default: what is left of the test's limit.
         """
         left = self.timeout_s - (time.monotonic() - self.started)
-        limit = max(1.0, left if seconds is None else seconds)
+        limit = max(0.0, left if seconds is None else seconds)
+        begun = time.monotonic()
+        timeout = asyncio.timeout(limit)
         try:
-            async with asyncio.timeout(limit):
+            async with timeout:
                 yield
         except TimeoutError:
+            if not timeout.expired():
+                raise  # a timeout inside the block (an HTTP read, say), not ours
+            source = f"{LLM_TIMEOUT_ENV}={self.timeout_s:g}" if seconds is None else "its limit"
             raise AssertionError(
-                f"{what} did not finish within {limit:.0f}s "
-                f"(the limit is {LLM_TIMEOUT_ENV}); see the failure artefacts below"
+                f"{what} did not finish within {limit:g}s ({source}; it ran "
+                f"{time.monotonic() - begun:.1f}s); see the failure artefacts below"
             ) from None
 
     async def aclose(self) -> None:
