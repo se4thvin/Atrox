@@ -305,24 +305,27 @@ def test_repeated_erases_keep_terminal_semantics(line: str, expected: str) -> No
     ids=["erase-start", "pad-erase-end", "dirty-erase-start", "backspace", "redraw", "far", "osc"],
 )
 def test_a_megabyte_of_control_sequences_on_one_line_is_linear(unit: str) -> None:
-    line = unit * (1_000_000 // len(unit))
-    # 0.2 to 0.4 s on a laptop, in proportion to the length. The quadratic erase
-    # needed more than a minute for this megabyte. Up to three tries, so that a
-    # busy CI machine does not fail the test.
-    best = 60.0
-    for _ in range(3):
-        started = time.perf_counter()
-        rendered = render_line(line)
-        best = min(best, time.perf_counter() - started)
-        if best < 1.0:
-            break
-    assert best < 1.0
-    assert len(rendered) <= len(line)
+    def best_time(line: str) -> float:
+        timings = []
+        for _ in range(2):
+            started = time.perf_counter()
+            assert len(render_line(line)) <= len(line)
+            timings.append(time.perf_counter() - started)
+        return min(timings)
+
+    quarter = unit * (250_000 // len(unit))
+    small = best_time(quarter)
+    large = best_time(quarter * 4)
+    # A megabyte takes 0.2 to 0.4 s on a laptop and up to 1.5 s on CI under
+    # coverage tracing; the quadratic erase needed more than a minute.
+    assert large < 5.0
+    # Four times the input, about four times the time. Quadratic would be 16.
+    assert large < 8 * small + 0.05
 
 
 def test_megabyte_lines_of_erases_through_clean_lines() -> None:
     raw = (f"a{ESC}[1K" * 200_000 + "\n") * 2
     started = time.perf_counter()
     cleaned = clean_lines(raw)
-    assert time.perf_counter() - started < 3.0
+    assert time.perf_counter() - started < 10.0
     assert [line.text for line in cleaned.lines] == ["", ""]
