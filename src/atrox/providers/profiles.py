@@ -8,7 +8,8 @@ Two profiles ship: ``qwen3`` (the Qwen3.x family, the primary local target) and
 ``generic`` (any OpenAI-compatible model: send nothing model-specific).
 
 Selection (:func:`select_profile`): a profile named in the configuration wins;
-with no name, or the name ``auto``, the model id is matched against each profile's
+with no name, or the name ``auto`` (the configuration default), the model id is
+matched against each profile's
 patterns, and ``generic`` is the fallback.
 """
 
@@ -116,6 +117,12 @@ class ModelProfile:
         return any(re.search(pattern, model_id, re.IGNORECASE) for pattern in self.id_patterns)
 
 
+# Thinking effort: agent loops should run at LOW (the default below). Against a
+# local Qwen3.x the levels low/medium/high showed no clear difference, only "off"
+# changes behaviour, and the effort does not bound the reasoning: on a simple
+# tool-call task the model has spent a whole 500-600 token output budget on
+# reasoning and stopped with finish "length" before calling the tool. Callers
+# must leave a generous output limit and handle "length" without a call.
 QWEN3: Final[ModelProfile] = ModelProfile(
     name="qwen3",
     # qwen3, qwen3.8, Qwen-3, Qwen_3.6, qwen3-coder.

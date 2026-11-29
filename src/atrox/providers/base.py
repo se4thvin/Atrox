@@ -9,11 +9,16 @@ Order of items in one response:
 
 1. any number of :class:`ReasoningDelta`, :class:`TextDelta` and
    :class:`ToolCallDelta`, as the model produces them;
-2. after the model stopped: at most one :class:`TextCorrection` per channel (only
-   when tool calls were recovered from text), then one :class:`ToolCallComplete`
-   per tool call, in call order;
+2. after the model stopped: any text that was held back and turned out not to be
+   a tool call (as ordinary deltas), then one :class:`ToolCallComplete` per tool
+   call, in call order;
 3. at most one :class:`UsageReport`;
 4. exactly one :class:`Finish`, always last.
+
+Deltas are final: text that might be a tool call written into the answer is held
+back by the provider until it is known to be a call or plain text, so nothing a
+front end has shown is ever taken back. The concatenated deltas of a channel are
+its text for history.
 
 A failure of the *call* (server unreachable, context too long) is raised as a
 ``core.errors.ProviderError``. A failure of the *model* (a malformed tool call) is
@@ -21,10 +26,10 @@ never raised: it arrives as a ``ToolCallComplete`` with status ``INVALID`` and a
 message to send back to the model.
 """
 
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Literal, Protocol, TypeAlias, runtime_checkable
+from typing import Any, Literal, Protocol, TypeAlias, runtime_checkable
 
 from atrox.core.ids import ToolCallId
 from atrox.core.messages import Message, ToolCallPart, ToolSpec, Usage
@@ -37,7 +42,6 @@ __all__ = [
     "ReasoningDelta",
     "StreamItem",
     "StreamSettings",
-    "TextCorrection",
     "TextDelta",
     "ThinkingEffort",
     "Timings",
@@ -87,6 +91,12 @@ class StreamSettings:
         tool_choice: ``auto`` lets the model decide, ``none`` forbids tool calls,
             ``required`` forces one. ``None`` sends nothing (server default:
             ``auto``).
+        response_format: Constrains the output; passed through unchanged as the
+            request's ``response_format`` (e.g. ``{"type": "json_schema",
+            "json_schema": {...}}``). Meant for constrained retries after
+            repeated tool-call failures. Treat as read-only.
+        grammar: A GBNF grammar; passed through unchanged as ``grammar``
+            (llama-server; other servers ignore or reject it).
     """
 
     max_output_tokens: int | None = None
@@ -96,6 +106,8 @@ class StreamSettings:
     top_k: int | None = None
     stop: tuple[str, ...] = ()
     tool_choice: Literal["auto", "none", "required"] | None = None
+    response_format: Mapping[str, Any] | None = None
+    grammar: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,23 +141,6 @@ class ToolCallDelta:
     id: str | None = None
     name: str | None = None
     arguments: str = ""
-
-
-@dataclass(frozen=True, slots=True)
-class TextCorrection:
-    """The full text of a channel after leaked tool calls were removed from it.
-
-    Replaces everything streamed on that channel so far: the engine stores this
-    text in history instead of the concatenated deltas, so the call is not sent
-    back to the model twice.
-
-    Attributes:
-        channel: ``content`` (answer text) or ``reasoning``.
-        text: The corrected full text of the channel.
-    """
-
-    channel: Literal["content", "reasoning"]
-    text: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,13 +223,7 @@ class Finish:
 
 
 StreamItem: TypeAlias = (
-    TextDelta
-    | ReasoningDelta
-    | ToolCallDelta
-    | TextCorrection
-    | ToolCallComplete
-    | UsageReport
-    | Finish
+    TextDelta | ReasoningDelta | ToolCallDelta | ToolCallComplete | UsageReport | Finish
 )
 """Anything a provider yields while streaming one response."""
 

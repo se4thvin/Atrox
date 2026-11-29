@@ -70,7 +70,7 @@ def test_defaults() -> None:
     assert config.provider.base_url == "http://localhost:1234/v1"
     assert config.provider.api_key_env is None
     assert config.provider.model is None
-    assert config.provider.profile == "generic"
+    assert config.provider.profile == "auto"
     assert config.provider.max_retries == 3
     assert config.provider.timeouts.connect_s == 10.0
     assert config.sandbox.backend == "docker"

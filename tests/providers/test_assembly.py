@@ -14,7 +14,6 @@ from atrox.providers import (
     FinishReason,
     ReasoningDelta,
     StreamItem,
-    TextCorrection,
     TextDelta,
     Timings,
     ToolCallComplete,
@@ -22,6 +21,7 @@ from atrox.providers import (
     UsageReport,
 )
 from atrox.providers.assembly import ResponseAssembler
+from atrox.providers.contentfilter import MAX_HELD_CHARS
 
 Chunk = dict[str, Any]
 
@@ -176,11 +176,21 @@ def test_repaired_and_invalid_native_calls() -> None:
     assert items[-1].reason is FinishReason.TOOL_CALLS  # type: ignore[union-attr]
 
 
-def test_call_leaked_into_content_is_recovered() -> None:
+def texts(items: Sequence[StreamItem]) -> str:
+    return "".join(item.text for item in items if isinstance(item, TextDelta))
+
+
+def reasonings(items: Sequence[StreamItem]) -> str:
+    return "".join(item.text for item in items if isinstance(item, ReasoningDelta))
+
+
+def test_call_leaked_into_content_is_recovered_and_never_shown() -> None:
     # observed: the model wrote this as plain content
     text = '<tool_call>\n\n\nget_weather({\n  "city": "Paris",\n  "unit": "c"\n})'
-    items = run([delta(content="Sure.\n"), delta(content=text), delta(finish="stop")])
-    assert items[2] == TextCorrection("content", "Sure.")
+    pieces = ["Sure.\n", text[:5], text[5:30], text[30:]]
+    items = run([*(delta(content=piece) for piece in pieces), delta(finish="stop")])
+    assert texts(items) == "Sure.\n"
+    assert items[0] == TextDelta("Sure.\n")
     (done,) = completes(items)
     assert done.call.source is CallSource.CONTENT
     assert done.call.format is CallFormat.HERMES
@@ -190,13 +200,112 @@ def test_call_leaked_into_content_is_recovered() -> None:
     assert items[-1] == Finish(FinishReason.TOOL_CALLS, "stop")
 
 
+def test_text_around_leaked_calls_is_released_at_the_end() -> None:
+    content = 'First.\n<tool_call>{"name": "ping", "arguments": {}}</tool_call>\nThen this.'
+    items = run([delta(content=content), delta(finish="stop")])
+    assert [item for item in items if isinstance(item, TextDelta)] == [
+        TextDelta("First.\n"),
+        TextDelta("Then this."),
+    ]
+    assert len(completes(items)) == 1
+    # held text comes before the completed call
+    assert items.index(TextDelta("Then this.")) < items.index(completes(items)[0])
+
+
+def test_bare_and_fenced_json_calls_are_held_from_the_first_character() -> None:
+    bare = '{"name": "bash", "arguments": {"command": "ls"}}'
+    items = run([*(delta(content=char) for char in bare), delta(finish="stop")])
+    assert texts(items) == ""
+    assert completes(items)[0].part.parsed == {"command": "ls"}
+
+    fenced = "I will run it:\n```json\n" + bare + "\n```\n"
+    items = run([*(delta(content=char) for char in fenced), delta(finish="stop")])
+    assert texts(items) == "I will run it:\n"
+    assert completes(items)[0].part.parsed == {"command": "ls"}
+
+
+def test_held_text_that_is_not_a_call_is_released_unchanged() -> None:
+    for content in (
+        '{"name": "launch_rocket", "arguments": {}}',  # unknown tool: an answer
+        "The model writes a <tool_call> block when it wants a tool.",
+        '```json\n{"name": "x", "city": "Paris"}\n```',
+        "  \n ",
+    ):
+        items = run([*(delta(content=char) for char in content), delta(finish="stop")])
+        assert texts(items) == content
+        assert completes(items) == []
+        assert items[-1] == Finish(FinishReason.STOP, "stop")
+
+
+def test_plain_json_and_code_answers_keep_streaming() -> None:
+    data = '{"city": "Paris", "temperatures": [' + ", ".join(["18"] * 200) + "]}"
+    assembler = ResponseAssembler(TOOLS, QWEN3.leaked_call_formats, ids())
+    shown = "".join(
+        item.text
+        for char in data
+        for item in assembler.accept(delta(content=char))
+        if isinstance(item, TextDelta)
+    )
+    # released while streaming, as soon as it is clear no tool is being named
+    assert shown == data
+
+    code = "```python\nprint('hi')\n```"
+    assembler = ResponseAssembler(TOOLS, QWEN3.leaked_call_formats, ids())
+    first_line = [item for char in code[:11] for item in assembler.accept(delta(content=char))]
+    assert "".join(item.text for item in first_line if isinstance(item, TextDelta)) == code[:11]
+
+
+def test_held_text_is_bounded() -> None:
+    opener = "<tool_call>"
+    filler = "x" * (MAX_HELD_CHARS + 10)
+    assembler = ResponseAssembler(TOOLS, QWEN3.leaked_call_formats, ids())
+    assert assembler.accept(delta(content="Before. " + opener)) == [TextDelta("Before. ")]
+    released = assembler.accept(delta(content=filler))
+    assert released == [TextDelta(opener + filler)]
+    items = assembler.accept(delta(content=" after")) + assembler.finish(done=True)
+    assert texts(items) == " after"
+    assert completes(items) == []
+
+
+def test_think_block_in_content_becomes_reasoning() -> None:
+    content = "<think>\nI should greet.\n</think>\n\nHello!"
+    for size in (1, 3, 7, len(content)):
+        pieces = [content[i : i + size] for i in range(0, len(content), size)]
+        items = run([*(delta(content=piece) for piece in pieces), delta(finish="stop")], tools=())
+        assert reasonings(items) == "\nI should greet.\n"
+        assert texts(items) == "Hello!"
+        kinds = [type(item) for item in items]
+        assert kinds.index(ReasoningDelta) < kinds.index(TextDelta)
+
+
+def test_think_block_then_leaked_call() -> None:
+    content = '<think>Call it.</think>\n<tool_call>{"name": "ping", "arguments": {}}</tool_call>'
+    items = run([*(delta(content=char) for char in content), delta(finish="stop")])
+    assert reasonings(items) == "Call it."
+    assert texts(items) == ""
+    assert [c.call.name for c in completes(items)] == ["ping"]
+
+
+def test_unclosed_think_block_is_all_reasoning() -> None:
+    items = run([delta(content="  <think>never ends"), delta(finish="length")])
+    assert reasonings(items) == "never ends"
+    assert texts(items) == ""
+
+
+def test_think_tag_later_in_the_answer_is_text() -> None:
+    content = "Use <think> tags to reason. <think>like this</think>"
+    items = run([*(delta(content=char) for char in content), delta(finish="stop")])
+    assert texts(items) == content
+    assert reasonings(items) == ""
+
+
 def test_call_leaked_into_reasoning_is_recovered_only_without_content() -> None:
     xml = (
         "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n"
         "</function>\n</tool_call>"
     )
     items = run([delta(reasoning_content="I'll look.\n" + xml), delta(finish="stop")])
-    assert TextCorrection("reasoning", "I'll look.") in items
+    assert reasonings(items) == "I'll look.\n"
     (done,) = completes(items)
     assert done.call.source is CallSource.REASONING
     assert done.part.parsed == {"command": "ls"}
@@ -205,23 +314,26 @@ def test_call_leaked_into_reasoning_is_recovered_only_without_content() -> None:
         [delta(reasoning_content="Draft: " + xml), delta(content="All done."), delta(finish="stop")]
     )
     assert completes(with_answer) == []
+    assert reasonings(with_answer) == "Draft: " + xml  # released, nothing lost
     assert with_answer[-1] == Finish(FinishReason.STOP, "stop")
 
     json_draft = '{"name": "bash", "arguments": {"command": "ls"}}'
     drafted = run([delta(reasoning_content=json_draft), delta(finish="stop")])
     assert completes(drafted) == []
+    assert drafted[0] == ReasoningDelta(json_draft)  # JSON in reasoning is not held
 
 
 def test_native_calls_win_over_leaked_text() -> None:
+    held = '{"name": "ping", "arguments": {}}'
     items = run(
         [
-            delta(content='{"name": "ping", "arguments": {}}'),
+            delta(content=held),
             delta(tool_calls=[call_piece(0, name="bash", arguments='{"command":"ls"}')]),
             delta(finish="tool_calls"),
         ]
     )
     assert [c.call.name for c in completes(items)] == ["bash"]
-    assert not any(isinstance(item, TextCorrection) for item in items)
+    assert texts(items) == held
 
 
 def test_no_leak_recovery_without_tools_or_formats() -> None:
@@ -251,6 +363,7 @@ def test_output_limit_never_produces_a_guessed_call() -> None:
         [delta(content="<function=bash>\n<parameter=command>\nrm -rf /tmp/bui"), delta("length")]
     )
     assert completes(leaked) == []
+    assert texts(leaked) == "<function=bash>\n<parameter=command>\nrm -rf /tmp/bui"
     assert leaked[-1] == Finish(FinishReason.LENGTH, "length")
 
 

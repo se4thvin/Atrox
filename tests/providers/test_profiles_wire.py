@@ -7,6 +7,7 @@ from atrox.core import (
     AssistantMessage,
     ConfigError,
     Message,
+    ProviderConfig,
     ReasoningPart,
     SystemMessage,
     TextPart,
@@ -238,6 +239,22 @@ def test_settings_override_profile_sampling() -> None:
     assert (body["temperature"], body["top_p"], body["top_k"]) == (0.2, 0.5, 5)
     assert body["stop"] == ["</s>"]
     assert body["tool_choice"] == "required"
+
+
+def test_response_format_and_grammar_are_passed_through() -> None:
+    schema = {"type": "json_schema", "json_schema": {"name": "call", "schema": {"type": "object"}}}
+    settings = StreamSettings(response_format=schema, grammar='root ::= "yes" | "no"')
+    body = build_request(HISTORY[:2], (), model=None, profile=GENERIC, settings=settings)
+    assert body["response_format"] == schema
+    assert body["grammar"] == 'root ::= "yes" | "no"'
+    plain = build_request(HISTORY[:2], (), model=None, profile=GENERIC, settings=StreamSettings())
+    assert "response_format" not in plain
+    assert "grammar" not in plain
+
+
+def test_the_default_config_profile_selects_by_model_id() -> None:
+    assert select_profile(ProviderConfig().profile, "qwen3.8-27b") is QWEN3
+    assert select_profile(ProviderConfig().profile, "gpt-4o") is GENERIC
 
 
 def test_generic_request_sends_nothing_model_specific() -> None:

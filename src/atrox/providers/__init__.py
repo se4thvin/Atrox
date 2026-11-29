@@ -5,8 +5,8 @@ Model clients, model profiles, tool-call parsing and repair, and token estimates
 * ``base``: the ``Provider`` protocol, per-call ``StreamSettings`` and the stream
   item types a provider yields.
 * ``chat_completions``: the OpenAI Chat Completions client (the only module that
-  imports ``httpx``), built from ``wire`` (request), ``sse`` and ``assembly``
-  (response) and ``errormap`` (typed errors).
+  imports ``httpx``), built from ``wire`` (request), ``sse``, ``assembly`` and
+  ``contentfilter`` (response) and ``errormap`` (typed errors).
 * ``profiles``: ``ModelProfile``, the ``qwen3`` and ``generic`` profiles, selection.
 * ``toolcalls``, ``jsonrepair``, ``schema``: defensive tool-call parsing.
 * ``tokens``: best-effort token estimates.
@@ -23,7 +23,6 @@ from atrox.providers.base import (
     ReasoningDelta,
     StreamItem,
     StreamSettings,
-    TextCorrection,
     TextDelta,
     ThinkingEffort,
     Timings,
@@ -73,7 +72,6 @@ __all__ = [
     "SamplingParams",
     "StreamItem",
     "StreamSettings",
-    "TextCorrection",
     "TextDelta",
     "ThinkingControl",
     "ThinkingEffort",

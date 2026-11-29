@@ -136,6 +136,8 @@ def build_request(
         "presence_penalty": sampling.presence_penalty,
         "max_tokens": settings.max_output_tokens,
         "stop": list(settings.stop) or None,
+        "response_format": settings.response_format,
+        "grammar": settings.grammar,
     }
     if tools:
         optional["tools"] = to_wire_tools(tools)
