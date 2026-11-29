@@ -152,6 +152,56 @@ def test_unsigned_reasoning_is_left_out_and_so_is_all_reasoning_when_not_kept() 
     assert kinds == ["text", "tool_use", "tool_use"]
 
 
+def test_whitespace_only_text_is_left_out_of_every_kind_of_message() -> None:
+    history: tuple[Message, ...] = (
+        SystemMessage.from_text(" \n"),
+        SystemMessage.from_text("Rules."),
+        UserMessage(content=(TextPart(text="\t"), TextPart(text=" hi "))),
+        AssistantMessage(
+            content=(
+                ReasoningPart(text="Plan.", signature="sig"),
+                TextPart(text="\n\n"),
+                ToolCallPart(id=CALL_A, name="ping", arguments="{}", parsed={}),
+            )
+        ),
+        ToolMessage.from_text(CALL_A, "pong"),
+        UserMessage.from_text("  \n"),
+    )
+    assert to_wire_system(history) == [{"type": "text", "text": "Rules."}]
+    wire = to_wire_messages(history, keep_reasoning=True)
+    assert wire[0]["content"] == [{"type": "text", "text": " hi "}]
+    assert [block["type"] for block in wire[1]["content"]] == ["thinking", "tool_use"]
+    assert [block["type"] for block in wire[2]["content"]] == ["tool_result"]
+
+
+def test_tool_results_come_first_in_a_user_turn_whatever_the_message_order() -> None:
+    calls = AssistantMessage(
+        content=(
+            ToolCallPart(id=CALL_A, name="ping", arguments="{}", parsed={}),
+            ToolCallPart(id=CALL_B, name="ping", arguments="{}", parsed={}),
+        )
+    )
+    result_a = ToolMessage.from_text(CALL_A, "a")
+    result_b = ToolMessage.from_text(CALL_B, "b")
+    reminder = SystemMessage.from_text("reminder")
+    user = UserMessage.from_text("and then?")
+    expected = ["tool_result:toolu_01A", "tool_result:toolu_01B", "reminder", "and then?"]
+    for middle in (
+        (result_a, reminder, result_b, user),  # text between the results
+        (reminder, result_a, result_b, user),  # text before the results
+        (reminder, result_a, user, result_b),
+        (result_a, result_b, reminder, user),
+    ):
+        history: tuple[Message, ...] = (UserMessage.from_text("go"), calls, *middle)
+        turn = to_wire_messages(history, keep_reasoning=True)[2]["content"]
+        assert [
+            f"tool_result:{block['tool_use_id']}"
+            if block["type"] == "tool_result"
+            else block["text"]
+            for block in turn
+        ] == expected
+
+
 def test_empty_text_and_empty_messages_are_left_out() -> None:
     history: tuple[Message, ...] = (
         SystemMessage.from_text(""),
@@ -282,6 +332,7 @@ def test_settings_of_other_servers_are_never_sent() -> None:
         # These models reject a forced call: the documented replacement is auto.
         ("required", CLAUDE, {"type": "auto"}),
         ("required", CLAUDE_BETWEEN_TOOLS, {"type": "auto"}),
+        ("required", CLAUDE_LEGACY, {"type": "any"}),  # no thinking requested
     ],
 )
 def test_tool_choice(choice: Any, profile: ModelProfile, expected: dict[str, str]) -> None:
@@ -290,6 +341,24 @@ def test_tool_choice(choice: Any, profile: ModelProfile, expected: dict[str, str
     )
     assert "tool_choice" not in body(profile=profile)
     assert "tool_choice" not in body(tools=(), settings=StreamSettings(tool_choice=choice))
+
+
+def test_a_forced_call_is_never_sent_together_with_budgeted_thinking() -> None:
+    def choice(effort: ThinkingEffort | None, max_output_tokens: int | None = None) -> Any:
+        settings = StreamSettings(
+            thinking=effort, tool_choice="required", max_output_tokens=max_output_tokens
+        )
+        request = body(profile=CLAUDE_LEGACY, settings=settings)
+        return request["tool_choice"]["type"], request.get("thinking", {}).get("type")
+
+    assert choice(ThinkingEffort.HIGH) == ("auto", "enabled")
+    assert choice(ThinkingEffort.LOW) == ("auto", "enabled")
+    assert choice(ThinkingEffort.OFF) == ("any", "disabled")
+    assert choice(None) == ("any", None)
+    # No room for a budget: thinking is not requested, so the call can be forced.
+    assert choice(ThinkingEffort.HIGH, 1024) == ("any", None)
+    settings = StreamSettings(thinking=ThinkingEffort.HIGH, tool_choice="none")
+    assert body(profile=CLAUDE_LEGACY, settings=settings)["tool_choice"] == {"type": "none"}
 
 
 # --- thinking -------------------------------------------------------------------------

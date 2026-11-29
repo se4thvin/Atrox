@@ -15,8 +15,12 @@ How a history maps to the wire:
 * **Turns.** The API wants user and assistant turns to alternate, so neighbouring
   messages of the same wire role are merged into one turn. In particular the
   results of parallel tool calls (consecutive tool messages) become one user
-  turn holding one ``tool_result`` block each, followed by the text of a user
-  message that comes right after them.
+  turn holding one ``tool_result`` block each. Within a user turn the
+  ``tool_result`` blocks always come first and the text after them, each in
+  arrival order, whatever order the messages had (a system or user message
+  between two results): the API rejects a turn that answers tool calls with
+  anything in front of or between the results. A history is only sent once
+  every result is there, so this never reorders something already sent.
 * **Tool results** carry ``is_error`` when the call failed.
 * **Reasoning** is replayed as the block it came from: a part with a
   ``signature`` as a ``thinking`` block (text and signature unchanged), a part
@@ -27,8 +31,8 @@ How a history maps to the wire:
 * **Tool calls** are sent with the arguments the tool ran with (``parsed``); the
   API takes an object, not text. A call that was never usable is sent with the
   object its text parses to, or ``{}``.
-* **Empty text** is left out (the API rejects empty text blocks); a message left
-  with no blocks is left out as a whole.
+* **Empty text**, and text that is only whitespace, is left out (the API rejects
+  such text blocks); a message left with no blocks is left out as a whole.
 
 Prompt caching (optional) adds ``cache_control`` markers and changes nothing else:
 on the last tool definition and the last system block (the frozen prefix), and on
@@ -96,7 +100,7 @@ def to_wire_system(messages: Sequence[Message]) -> list[dict[str, Any]]:
     for message in messages:
         if not isinstance(message, SystemMessage):
             break
-        if message.text:
+        if message.text.strip():
             blocks.append({"type": "text", "text": message.text})
     return blocks
 
@@ -125,14 +129,25 @@ def to_wire_messages(messages: Sequence[Message], *, keep_reasoning: bool) -> li
         if not blocks:
             continue
         if wire and wire[-1]["role"] == role:
-            wire[-1]["content"].extend(blocks)
+            _extend_turn(wire[-1]["content"], blocks)
         else:
             wire.append({"role": role, "content": blocks})
     return wire
 
 
+def _extend_turn(turn: list[dict[str, Any]], blocks: list[dict[str, Any]]) -> None:
+    """Add blocks to a turn, keeping its ``tool_result`` blocks in front of the rest."""
+    results = sum(1 for block in turn if block["type"] == "tool_result")
+    for block in blocks:
+        if block["type"] == "tool_result":
+            turn.insert(results, block)
+            results += 1
+        else:
+            turn.append(block)
+
+
 def _text_blocks(parts: Sequence[TextPart]) -> list[dict[str, Any]]:
-    return [{"type": "text", "text": part.text} for part in parts if part.text]
+    return [{"type": "text", "text": part.text} for part in parts if part.text.strip()]
 
 
 def _tool_result(message: ToolMessage) -> dict[str, Any]:
@@ -150,7 +165,7 @@ def _assistant_blocks(message: AssistantMessage, *, keep_reasoning: bool) -> lis
     blocks: list[dict[str, Any]] = []
     for part in message.content:
         if isinstance(part, TextPart):
-            if part.text:
+            if part.text.strip():
                 blocks.append({"type": "text", "text": part.text})
         elif isinstance(part, ReasoningPart):
             if not keep_reasoning:
@@ -290,14 +305,18 @@ def build_request(  # noqa: PLR0913 - one keyword per independent input of a req
     }
     if system:
         body["system"] = system
+    thinking = _thinking_fields(profile, effort, max_tokens)
     if wire_tools:
         body["tools"] = wire_tools
         if settings.tool_choice is not None:
             choice = _TOOL_CHOICE[settings.tool_choice]
-            if choice == "any" and not profile.forced_tool_choice:
+            # A forced call is an error on models that cannot be forced, and on
+            # any model together with budgeted ("enabled") thinking.
+            budgeted = thinking.get("thinking", {}).get("type") == "enabled"
+            if choice == "any" and (budgeted or not profile.forced_tool_choice):
                 choice = "auto"
             body["tool_choice"] = {"type": choice}
     if settings.stop:
         body["stop_sequences"] = list(settings.stop)
-    body.update(_thinking_fields(profile, effort, max_tokens))
+    body.update(thinking)
     return body
