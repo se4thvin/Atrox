@@ -171,33 +171,47 @@ class SessionEntry:
 
 @dataclass(frozen=True, slots=True)
 class WakeRecord:
-    """What a sleeping or waiting goal waits for (issue #30 fills in the jobs).
+    """What a sleeping or waiting goal waits for (``atrox.goals.wake``).
 
     Attributes:
-        kind: ``timer`` or ``job``.
-        at: For a timer: when to wake (UTC timestamp).
-        job_id: For a job: the background job in the sandbox.
-        reason: Why the agent went to sleep.
+        kind: ``timer`` (``sleep``) or ``job`` (``wait_for_job``).
+        at: For a timer: when to wake. For a job: when to stop waiting (the
+            wait's timeout). UTC timestamps; never past the goal's deadline.
+        job_id: For a job: the goal's background job in the sandbox.
+        reason: Why the agent went to sleep (its own words).
+        since: When the goal went to sleep.
+        forced: Set when a person asked for an early wake while no supervisor
+            ran (``atrox goal wake``): the next supervisor wakes the goal at once.
     """
 
     kind: str
     at: str | None = None
     job_id: str | None = None
     reason: str = ""
+    since: str | None = None
+    forced: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         """Return the JSON form."""
-        return {"kind": self.kind, "at": self.at, "job_id": self.job_id, "reason": self.reason}
+        return {
+            "kind": self.kind,
+            "at": self.at,
+            "job_id": self.job_id,
+            "reason": self.reason,
+            "since": self.since,
+            "forced": self.forced,
+        }
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> "WakeRecord":
         """Read the JSON form."""
-        at, job = data.get("at"), data.get("job_id")
         return cls(
             str(data["kind"]),
-            str(at) if at is not None else None,
-            str(job) if job is not None else None,
+            _opt(data.get("at")),
+            _opt(data.get("job_id")),
             str(data.get("reason", "")),
+            _opt(data.get("since")),
+            _opt(data.get("forced")),
         )
 
 
@@ -236,6 +250,8 @@ class GoalRecord:
         approved_digest: ``definition_digest`` of the approved definition.
         tamper_reported: The workspace digest last reported as changed.
         wake: What a sleeping or waiting goal waits for.
+        jobs_note: What became of the goal's background jobs when it last
+            stopped (``atrox.goals.ending``).
         event_seq: The next ``seq`` of the goal's event stream.
         history: The latest sessions, oldest first.
     """
@@ -265,6 +281,7 @@ class GoalRecord:
     approved_digest: str = ""
     tamper_reported: str | None = None
     wake: WakeRecord | None = None
+    jobs_note: str | None = None
     event_seq: int = 1
     history: list[SessionEntry] = field(default_factory=list)
 
@@ -302,6 +319,7 @@ class GoalRecord:
             "approved_digest": self.approved_digest,
             "tamper_reported": self.tamper_reported,
             "wake": self.wake.to_json() if self.wake is not None else None,
+            "jobs_note": self.jobs_note,
             "event_seq": self.event_seq,
             "history": [entry.to_json() for entry in self.history],
         }
@@ -346,6 +364,7 @@ class GoalRecord:
                 approved_digest=str(data.get("approved_digest", "")),
                 tamper_reported=_opt(data.get("tamper_reported")),
                 wake=WakeRecord.from_json(data["wake"]) if data.get("wake") else None,
+                jobs_note=_opt(data.get("jobs_note")),
                 event_seq=max(1, int(data.get("event_seq", 1))),
                 history=[SessionEntry.from_json(item) for item in data.get("history", [])],
             )

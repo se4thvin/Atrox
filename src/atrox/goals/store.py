@@ -9,7 +9,8 @@ Two places, on purpose::
     <root>/<id>/verify.sh                      the approved verifier (pristine)
     <root>/<id>/state.json                     the supervisor's state (atomic)
     <root>/<id>/events.jsonl                   the goal's event stream (watch)
-    <root>/<id>/control.json                   a pause/cancel request from another process
+    <root>/<id>/control.json                   a pause/cancel/wake request from another process
+    <root>/<id>/jobs.json                      the goal's own background jobs (atrox.goals.jobs)
     <root>/<id>/run.lock                       held while a supervisor runs the goal
     <root>/<id>/verify/<n>.log                 the full output of each verifier run
 
@@ -39,6 +40,7 @@ from typing import Final
 from atrox.core import FileLock, FileLockedError, GoalId, atomic_write_bytes, canonical_json
 from atrox.core.fsutil import FileWitness, truncate_torn_line
 from atrox.goals.errors import GoalFileError, GoalNotFoundError
+from atrox.goals.jobs import JOBS_FILE, JobRegistry
 from atrox.goals.record import GoalRecord
 from atrox.goals.spec import (
     GOAL_FILE,
@@ -62,7 +64,8 @@ _EVENTS: Final[str] = "events.jsonl"
 _CONTROL: Final[str] = "control.json"
 _LOCK: Final[str] = "run.lock"
 _VERIFY_LOGS: Final[str] = "verify"
-_CONTROL_REQUESTS: Final[frozenset[str]] = frozenset({"pause", "cancel"})
+_CONTROL_REQUESTS: Final[frozenset[str]] = frozenset({"pause", "cancel", "wake"})
+_WAKE: Final[str] = "wake"
 
 WitnessFactory = Callable[[], FileWitness | None]
 """Returns the integrity witness to tell about a workspace write (opened fresh)."""
@@ -104,6 +107,10 @@ class GoalStore:
     def events_path(self, goal_id: GoalId) -> Path:
         """The goal's event stream."""
         return self.home(goal_id) / _EVENTS
+
+    def job_registry(self, goal_id: GoalId) -> JobRegistry:
+        """The goal's own background jobs (``jobs.json`` in its host directory)."""
+        return JobRegistry(self.home(goal_id) / JOBS_FILE)
 
     def workspace_file(self, goal_id: GoalId, name: str) -> Path:
         """The host path of ``.agent/goals/<id>/<name>``.
@@ -335,15 +342,27 @@ class GoalStore:
         lines = [line.decode("utf-8", errors="replace") for line in chunk.splitlines() if line]
         return lines, offset + len(chunk)
 
-    def request(self, goal_id: GoalId, request: str, reason: str) -> None:
-        """Leave a ``pause`` or ``cancel`` request for the running supervisor.
+    def request(
+        self, goal_id: GoalId, request: str, reason: str, *, keep_jobs: bool = False
+    ) -> None:
+        """Leave a ``pause``, ``cancel`` or ``wake`` request for the running supervisor.
+
+        A ``wake`` does not replace a pause or cancel that is still waiting.
+        ``keep_jobs`` (a pause only) leaves the goal's background jobs running.
 
         Raises:
-            ValueError: If ``request`` is neither.
+            ValueError: If ``request`` is none of them.
         """
         if request not in _CONTROL_REQUESTS:
             raise ValueError(f"unknown goal request {request!r}")
-        document = {"request": request, "reason": reason}
+        if request == _WAKE:
+            try:
+                waiting = json.loads((self.home(goal_id) / _CONTROL).read_bytes())
+            except (OSError, ValueError):
+                waiting = None
+            if isinstance(waiting, dict) and waiting.get("request") in ("pause", "cancel"):
+                return
+        document = {"request": request, "reason": reason, "keep_jobs": keep_jobs}
         atomic_write_bytes(self.home(goal_id) / _CONTROL, canonical_json(document).encode("utf-8"))
 
     def clear_request(self, goal_id: GoalId) -> None:
@@ -351,7 +370,7 @@ class GoalStore:
         with contextlib.suppress(FileNotFoundError):
             (self.home(goal_id) / _CONTROL).unlink()
 
-    def take_request(self, goal_id: GoalId) -> tuple[str, str] | None:
+    def take_request(self, goal_id: GoalId) -> tuple[str, str, bool] | None:
         """Remove and return the waiting request, if there is a valid one.
 
         The file is moved aside before it is read, so a request written meanwhile
@@ -371,7 +390,11 @@ class GoalStore:
             taken.unlink()
         if not isinstance(data, dict) or data.get("request") not in _CONTROL_REQUESTS:
             return None
-        return str(data["request"]), str(data.get("reason") or "")
+        return (
+            str(data["request"]),
+            str(data.get("reason") or ""),
+            data.get("keep_jobs") is True,
+        )
 
     def write_verify_log(self, goal_id: GoalId, number: int, text: str) -> Path:
         """Keep the full output of verifier run ``number``; return its path."""

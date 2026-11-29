@@ -342,11 +342,12 @@ def test_the_caps_come_from_the_users_configuration(tmp_path: Path) -> None:
 
 async def test_a_job_a_goal_owns_survives_but_the_session_is_not_clean() -> None:
     from atrox.app.session import _still_running  # noqa: PLC0415 - the app's end step
+    from atrox.sandbox import JobIdentity  # noqa: PLC0415
     from atrox.sandbox.fake import FakeBackend  # noqa: PLC0415
 
     backend = FakeBackend()
     owned = await backend.start_job("goal: watch the build")
     other = await backend.start_job("sleep 600")
-    assert await _still_running(backend, stop=True, spared=frozenset({owned}))
+    assert await _still_running(backend, stop=True, spared=frozenset({JobIdentity(owned)}))
     assert not (await backend.job_status(owned)).done
     assert (await backend.job_status(other)).done

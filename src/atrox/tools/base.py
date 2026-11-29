@@ -24,7 +24,7 @@ from atrox.core.errors import AtroxError, SandboxError
 from atrox.core.ids import ToolCallId
 from atrox.core.messages import ToolResult, ToolSpec
 from atrox.providers.schema import validate_arguments
-from atrox.sandbox.backend import WORKSPACE_ROOT, ExecBackend
+from atrox.sandbox.backend import WORKSPACE_ROOT, ExecBackend, JobId
 
 __all__ = [
     "ERROR_COMMAND_FAILED",
@@ -38,6 +38,7 @@ __all__ = [
     "ERROR_UNSUPPORTED",
     "BaseTool",
     "EditFailures",
+    "JobObserver",
     "PathLocks",
     "SubagentLauncher",
     "Tool",
@@ -174,6 +175,24 @@ class SubagentLauncher(Protocol):
         ...
 
 
+class JobObserver(Protocol):
+    """Told about every background job a tool starts (a goal records them as its own).
+
+    The record is the harness's, kept outside the workspace: the job ids come
+    from the backend's ``start_job``, never from anything the agent can write.
+    """
+
+    async def started(self, job_id: JobId, command: str) -> str | None:
+        """Record that ``command`` was started as ``job_id``.
+
+        Returns:
+            A line for the model about what this means (appended to the tool's
+            result), or ``None``. Must not raise for a failure to record; say so
+            in the line instead.
+        """
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class ToolContext:
     """Everything a tool may use while it runs. Built once per session by the engine.
@@ -191,6 +210,8 @@ class ToolContext:
             that reports about its own work (``explore``) can name the call.
         subagents: Runs the session's named helper agents; ``None`` when it has
             none (and always inside a helper: helpers do not nest).
+        jobs: Told about every background job ``bash`` starts; ``None`` tells
+            nobody (an interactive session: its jobs end with it).
     """
 
     backend: ExecBackend
@@ -201,6 +222,7 @@ class ToolContext:
     path_locks: PathLocks = field(default_factory=PathLocks)
     tool_call_id: ToolCallId | None = None
     subagents: SubagentLauncher | None = None
+    jobs: JobObserver | None = None
 
 
 @runtime_checkable

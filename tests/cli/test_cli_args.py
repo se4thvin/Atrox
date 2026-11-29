@@ -189,6 +189,7 @@ def test_every_command_is_reachable() -> None:
             ["goal", "resume", "g"],
             ["goal", "pause", "g"],
             ["goal", "cancel", "g"],
+            ["goal", "wake", "g"],
             ["goal", "watch", "g"],
             ["goal", "approve", "g"],
             ["goal", "confirm", "g"],

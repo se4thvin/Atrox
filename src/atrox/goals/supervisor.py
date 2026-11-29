@@ -19,8 +19,11 @@ the same goal, and takes up the goal in whatever state the state file has:
     ends, its tokens are added up, its taint is kept (sticky), the workspace is
     fingerprinted, and what the agent said decides the next state:
     ``goal_blocked`` -> ``BLOCKED``; ``goal_complete`` (or a last answer that
-    plainly says the goal is complete) -> ``VERIFYING``; a wake record (issue #30)
-    -> ``SLEEPING``/``WAITING_ON_JOB``; otherwise -> ``ACTIVE``.
+    plainly says the goal is complete) -> ``VERIFYING``; ``sleep`` -> ``SLEEPING``,
+    ``wait_for_job`` -> ``WAITING_ON_JOB`` (the wake record is persisted with the
+    transition); otherwise -> ``ACTIVE``. The session's background jobs are the
+    goal's own (``atrox.goals.jobs``): recorded on the host, spared when the
+    session ends.
     Found in ``WORKING`` at start-up, the previous process died mid-session: the
     session counts as used, without progress, and the goal goes back to ``ACTIVE``.
 ``VERIFYING``
@@ -33,7 +36,15 @@ the same goal, and takes up the goal in whatever state the state file has:
     start-up, the verifier simply runs again.
 ``SLEEPING`` / ``WAITING_ON_JOB``
     The wake condition of the persisted wake record is awaited (``atrox.goals.
-    wake``; job watching is issue #30), then -> ``WORKING``.
+    wake``): the timer, or the job polled in the sandbox (done, lost, or the
+    wait's timeout). No model request is made meanwhile. Then the wall-clock
+    budget is checked (used up -> ``FAILED``) and a fresh session starts
+    (-> ``WORKING``) whose prompt says why it was woken, with the job's exit code
+    and the end of its output. ``atrox goal wake`` (:meth:`GoalSupervisor.
+    request_wake`, or a ``wake`` in ``control.json``) wakes it early. Found in one
+    of these states at start-up (a crash, a reboot), the same wait is taken up
+    again: a job that still runs is watched on, one whose container is gone
+    wakes the goal with a reason that says the job was lost.
 
 **Outages are not the agent's fault.** A session that ends because the model
 server or the sandbox is not there (``WorkOutcome.infrastructure``), or a verifier
@@ -73,15 +84,19 @@ import hashlib
 import re
 from collections.abc import Awaitable
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any, Final, TypeVar
 
 from atrox.core import AtroxError, Clock, FileLockedError, GoalId
 from atrox.events import GoalEnded, GoalStarted, GoalVerified, Subscription, format_ts
+from atrox.goals.ending import JOB_STOPPING_STATES, stop_goal_jobs
 from atrox.goals.errors import GoalBusyError, GoalError, GoalFileError
+from atrox.goals.jobs import GoalJobs, JobRegistry, JobSeen
 from atrox.goals.keeper import GoalKeeper, parse_ts
 from atrox.goals.ports import (
     GoalAudit,
     HealthCheck,
+    JobHost,
     ProgressProbe,
     SessionControls,
     VerifierHost,
@@ -95,14 +110,23 @@ from atrox.goals.record import Claim, SessionEntry, VerifierRun, WakeRecord
 from atrox.goals.spec import GoalSpec, definition_digest
 from atrox.goals.states import ENDED_STATES, RUNNABLE_STATES, GoalState
 from atrox.goals.store import GoalStore
-from atrox.goals.tools import GoalReport
-from atrox.goals.wake import JOB_WAKE, ClockWakes, WakeSource
+from atrox.goals.tools import JOB_WAKE, TIMER_WAKE, GoalReport, WakeLimits
+from atrox.goals.wake import ClockWakes, Wake, WakeSettings, WakeSource
 from atrox.memory import AgentDir
 
-__all__ = ["CANCEL", "PAUSE", "GoalSupervisor", "SupervisorSettings", "claims_completion"]
+__all__ = [
+    "CANCEL",
+    "PAUSE",
+    "WAKE",
+    "GoalSupervisor",
+    "SupervisorSettings",
+    "claims_completion",
+]
 
 PAUSE: Final[str] = "pause"
 CANCEL: Final[str] = "cancel"
+WAKE: Final[str] = "wake"
+_IDLE: Final[frozenset[GoalState]] = frozenset({GoalState.SLEEPING, GoalState.WAITING_ON_JOB})
 _T = TypeVar("_T")
 _ERROR_ENDS: Final[frozenset[str]] = frozenset({"error"})
 _OUTAGE: Final[str] = "outage"
@@ -146,6 +170,10 @@ class SupervisorSettings:
             server or the sandbox (then doubled between health checks).
         max_backoff_s: The longest such wait.
         memory: Whether work sessions have the memory tools (for the prompt).
+        max_sleep_s: The longest single ``sleep`` (never past the deadline).
+        max_job_wait_s: The longest single ``wait_for_job``.
+        job_wait_s: The timeout of a ``wait_for_job`` that names none.
+        job_poll_s: Seconds between two looks at a job the goal waits for.
     """
 
     control_poll_s: float = 2.0
@@ -153,6 +181,10 @@ class SupervisorSettings:
     error_backoff_s: float = 30.0
     max_backoff_s: float = 600.0
     memory: bool = True
+    max_sleep_s: float = 6 * 3600.0
+    max_job_wait_s: float = 24 * 3600.0
+    job_wait_s: float = 2 * 3600.0
+    job_poll_s: float = 15.0
 
 
 class GoalSupervisor:
@@ -171,6 +203,7 @@ class GoalSupervisor:
         health: HealthCheck | None = None,
         wakes: WakeSource | None = None,
         settings: SupervisorSettings | None = None,
+        jobs: JobHost | None = None,
     ) -> None:
         """Prepare to run ``goal_id``; nothing is read until :meth:`run`.
 
@@ -185,8 +218,11 @@ class GoalSupervisor:
                 ended on its own as progress.
             health: Says when the model server and the sandbox are back after an
                 outage; ``None`` takes them as back after each wait.
-            wakes: Wake conditions of sleeping goals; default :class:`ClockWakes`.
+            wakes: Wake conditions of sleeping goals; default :class:`ClockWakes`
+                over ``jobs``.
             settings: Pacing.
+            jobs: Looks at the goal's background jobs in the sandbox; ``None``
+                ends a job wait at once (nothing to watch it with).
         """
         self.goal_id: Final[GoalId] = goal_id
         self._store: Final[GoalStore] = store
@@ -196,10 +232,24 @@ class GoalSupervisor:
         self._clock: Final[Clock] = clock
         self._audit: Final[GoalAudit | None] = audit
         self._probe: Final[ProgressProbe | None] = probe
-        self._wakes: Final[WakeSource] = wakes if wakes is not None else ClockWakes(clock)
         self._settings: Final[SupervisorSettings] = (
             settings if settings is not None else SupervisorSettings()
         )
+        self._registry: Final[JobRegistry] = store.job_registry(goal_id)
+        self._wakes: Final[WakeSource] = (
+            wakes
+            if wakes is not None
+            else ClockWakes(
+                clock,
+                jobs=jobs,
+                registry=self._registry,
+                settings=WakeSettings(poll_s=self._settings.job_poll_s),
+            )
+        )
+        self._woken: Final[asyncio.Event] = asyncio.Event()
+        self._wake_reason: str | None = None
+        self._jobs: Final[JobHost | None] = jobs
+        self._keep_jobs = False
         self._keeper: GoalKeeper | None = None
         self._request: tuple[str, str] | None = None
         self._signal: Final[asyncio.Event] = asyncio.Event()
@@ -227,13 +277,30 @@ class GoalSupervisor:
             raise GoalError("the supervisor has not started")
         return self._keeper.bus.subscribe(name=name)
 
-    def request_pause(self, reason: str = "paused by the user") -> None:
-        """Pause the goal as soon as possible (a running session is interrupted)."""
+    def request_pause(self, reason: str = "paused by the user", *, keep_jobs: bool = False) -> None:
+        """Pause the goal as soon as possible (a running session is interrupted).
+
+        The goal's background jobs are stopped, unless ``keep_jobs``.
+        """
+        if self._request is None or self._request[0] != CANCEL:
+            self._keep_jobs = keep_jobs
         self._ask(PAUSE, reason)
 
     def request_cancel(self, reason: str = "cancelled by the user") -> None:
         """Cancel the goal as soon as possible (a running session is interrupted)."""
         self._ask(CANCEL, reason)
+
+    def request_wake(self, reason: str = "woken early by the user") -> bool:
+        """Cut a sleep or a wait for a job short: a fresh session starts at once.
+
+        Returns:
+            Whether the goal was sleeping or waiting (otherwise nothing happens).
+        """
+        if self.state not in _IDLE:
+            return False
+        self._wake_reason = reason
+        self._woken.set()
+        return True
 
     def _ask(self, kind: str, reason: str) -> None:
         if self._request is not None and self._request[0] == CANCEL:
@@ -304,8 +371,12 @@ class GoalSupervisor:
             lock.release()
 
     async def _loop(self, keeper: GoalKeeper) -> None:
+        seen = keeper.state
         while True:
             state = keeper.state
+            if state is not seen:
+                seen = state
+                await self._jobs_stop(keeper)
             request = self._request
             if request is not None and await self._apply_request(keeper, request):
                 continue
@@ -319,6 +390,33 @@ class GoalSupervisor:
                 await self._verify(keeper)
             else:
                 await self._sleep(keeper)
+
+    async def _age_out(self, keeper: GoalKeeper, *, keep: str | None) -> None:
+        """Drop the jobs whose leader is gone from the registry (``keep``: being waited for)."""
+        host = self._jobs
+        if host is None:
+            return
+        try:
+            owned = await asyncio.to_thread(self._registry.running)
+        except GoalFileError:
+            return
+        for job in owned:
+            if job.job_id == keep:
+                continue
+            check = await host.check(job)
+            if check.seen in (JobSeen.DONE, JobSeen.LOST):
+                with contextlib.suppress(GoalFileError, OSError):
+                    await asyncio.to_thread(self._registry.remove, job.job_id)
+
+    async def _jobs_stop(self, keeper: GoalKeeper) -> None:
+        """The goal just stopped: end its background jobs (a pause may keep them)."""
+        state = keeper.state
+        if state not in JOB_STOPPING_STATES:
+            return
+        keep = state is GoalState.PAUSED and self._keep_jobs
+        self._keep_jobs = False
+        if not keep:
+            await stop_goal_jobs(keeper, self._registry, self._jobs)
 
     async def _apply_request(self, keeper: GoalKeeper, request: tuple[str, str]) -> bool:
         """Carry out a waiting request if the goal can take it now; return if it moved."""
@@ -361,7 +459,7 @@ class GoalSupervisor:
         await self._backoff(keeper)
         if self._request is not None:
             return
-        await self._work(keeper, wake_reason=None)
+        await self._work(keeper, wake=None)
 
     async def _wait_for_infrastructure(self, keeper: GoalKeeper, *, model: bool) -> None:
         """Wait with back-off and health checks until the outage is over.
@@ -439,7 +537,21 @@ class GoalSupervisor:
 
     # --- WORKING: one session -----------------------------------------------------------
 
-    async def _work(self, keeper: GoalKeeper, *, wake_reason: str | None) -> None:
+    def _limits(self, keeper: GoalKeeper) -> WakeLimits:
+        deadline = keeper.record.deadline
+        settings = self._settings
+        return WakeLimits(
+            deadline=(
+                parse_ts(deadline)
+                if deadline is not None
+                else self._clock.now() + timedelta(seconds=keeper.spec.budgets.wall_clock_s)
+            ),
+            max_sleep_s=settings.max_sleep_s,
+            max_wait_s=settings.max_job_wait_s,
+            default_wait_s=settings.job_wait_s,
+        )
+
+    async def _work(self, keeper: GoalKeeper, *, wake: Wake | None) -> None:
         record, spec = keeper.record, keeper.spec
         await self._check_definition(keeper)
         number = record.sessions + 1
@@ -457,9 +569,9 @@ class GoalSupervisor:
             session_number=number,
             memory=self._settings.memory,
             tainted=record.taint is not None,
+            wake=wake,
+            sleep=True,
         )
-        if wake_reason:
-            prompt += f"\nYou were woken: {wake_reason}\n"
         record.sessions = number
         record.claim = None
         record.wake = None
@@ -475,6 +587,9 @@ class GoalSupervisor:
             time_cap_s=float(max(1, left.seconds)),
             report=report,
             taint=record.taint,
+            limits=self._limits(keeper),
+            jobs=GoalJobs(self._registry, self._clock, session=number),
+            registry=self._registry,
         )
         outcome = await self._run_session(keeper, request)
         record.user_note = None
@@ -550,6 +665,8 @@ class GoalSupervisor:
         session = outcome.session_id or None
         if outcome.error:
             keeper.warn("goal.session_failed", outcome.error, session=outcome.session_id)
+        waited = report.wake.job_id if report.wake is not None else None
+        await self._age_out(keeper, keep=waited)
         if self._request is not None and await self._apply_request(keeper, self._request):
             return
         if report.blocked is not None:
@@ -573,7 +690,13 @@ class GoalSupervisor:
             target = (
                 GoalState.WAITING_ON_JOB if report.wake.kind == JOB_WAKE else GoalState.SLEEPING
             )
-            await keeper.move(target, report.wake.reason or target.value, session_id=session)
+            until = f" until {report.wake.at}" if report.wake.at else ""
+            what = f"for {report.wake.job_id}" if report.wake.kind == JOB_WAKE else "sleeping"
+            await keeper.move(
+                target,
+                f"session {request.number} ended {what}{until}: {report.wake.reason}",
+                session_id=session,
+            )
             return
         await keeper.move(
             GoalState.ACTIVE,
@@ -732,16 +855,49 @@ class GoalSupervisor:
     async def _sleep(self, keeper: GoalKeeper) -> None:
         wake = keeper.record.wake
         if wake is None:
-            wake = WakeRecord("timer", at=format_ts(self._clock.now()), reason="no wake record")
-        reason = await self._until_request(self._wakes.condition(wake).wait())
-        if reason is None:
+            wake = WakeRecord(TIMER_WAKE, at=format_ts(self._clock.now()), reason="no wake record")
+        woke: Wake | None
+        if wake.forced:
+            woke = Wake(f"{wake.forced} before the {_waited_for(wake)} was over")
+        else:
+            woke = await self._until_request(self._await_wake(keeper, wake))
+        if woke is None:
             return
+        await keeper.audit(
+            "goal.woken",
+            {"kind": wake.kind, "job_id": wake.job_id, "reason": woke.reason, "ended": woke.ended},
+        )
+        if woke.ended == "running":
+            # The wait timed out: nobody watches the job any more.
+            await stop_goal_jobs(
+                keeper, self._registry, self._jobs, why=f"the wait for {wake.job_id} timed out"
+            )
         exhausted = self._exhausted(keeper)
         if exhausted is not None:
             keeper.record.failure = "budget"
             await keeper.move(GoalState.FAILED, exhausted)
             return
-        await self._work(keeper, wake_reason=reason)
+        await self._work(keeper, wake=woke)
+
+    async def _await_wake(self, keeper: GoalKeeper, wake: WakeRecord) -> Wake:
+        """The wake condition, unless a person wakes the goal first."""
+        condition = self._wakes.condition(wake, keeper.warn)
+        waiting: asyncio.Future[Wake] = asyncio.ensure_future(condition.wait())
+        early = asyncio.ensure_future(self._woken.wait())
+        try:
+            pending: list[asyncio.Future[Any]] = [waiting, early]
+            await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (waiting, early):
+                if not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+        self._woken.clear()
+        if waiting.done() and not waiting.cancelled():
+            return waiting.result()
+        reason = self._wake_reason or "woken early by the user"
+        return Wake(f"{reason} before the {_waited_for(wake)} was over")
 
     # --- helpers ------------------------------------------------------------------------
 
@@ -821,5 +977,14 @@ class GoalSupervisor:
             except OSError:
                 continue
             if found is not None:
-                kind, reason = found
-                self._ask(kind, reason or f"{kind} requested")
+                kind, reason, keep = found
+                if kind == WAKE:
+                    self.request_wake(reason or "woken early by the user")
+                elif kind == PAUSE:
+                    self.request_pause(reason or "pause requested", keep_jobs=keep)
+                else:
+                    self._ask(kind, reason or f"{kind} requested")
+
+
+def _waited_for(wake: WakeRecord) -> str:
+    return f"wait for {wake.job_id}" if wake.kind == JOB_WAKE else "sleep"
