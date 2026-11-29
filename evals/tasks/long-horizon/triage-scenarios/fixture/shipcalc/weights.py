@@ -70,4 +70,4 @@ def chargeable_kg(parcel, mode):
 
 def longest_side_cm(parcel):
     """Return the longest side of the parcel in cm."""
-    return max(parcel["length_cm"], parcel["width_cm"], parcel["height_cm"])
+    return max(parcel["length_cm"], parcel["width_cm"])

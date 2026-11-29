@@ -26,7 +26,7 @@ AIR_FACTOR = {"Z1": "1.00", "Z2": "1.35", "Z3": "1.50", "Z4": "1.60", "Z5": "1.8
 def band_for(kg):
     """Return the index of the weight band for ``kg``, or ``None`` above the last band."""
     for index, (upper, _) in enumerate(BANDS):
-        if kg <= upper:
+        if kg < upper:
             return index
     return None
 

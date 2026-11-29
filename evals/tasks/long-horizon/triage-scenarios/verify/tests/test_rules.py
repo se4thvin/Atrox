@@ -7,7 +7,7 @@ from decimal import Decimal
 
 sys.path.insert(0, ".")
 
-from shipcalc import calendar, rates, surcharges, weights, zones  # noqa: E402
+from shipcalc import calendar, quote, rates, surcharges, weights, zones  # noqa: E402
 
 
 class Rules(unittest.TestCase):
@@ -52,6 +52,22 @@ class Rules(unittest.TestCase):
         self.assertNotIn("oversize", names(120))
         self.assertIn("oversize", names(121))
         self.assertEqual(surcharges.shipment_surcharges({}, True, day), [("remote area", Decimal("12.00"))])
+
+    def test_band_upper_ends_included(self):
+        self.assertEqual(rates.road_rate("Z1", Decimal("2")), Decimal("4.90"))
+        self.assertEqual(rates.road_rate("Z1", Decimal("10")), Decimal("8.90"))
+        self.assertEqual(rates.road_rate("Z1", Decimal("10.5")), Decimal("13.50"))
+
+    def test_longest_side_includes_height(self):
+        self.assertEqual(weights.longest_side_cm({"length_cm": 40, "width_cm": 30, "height_cm": 125}), 125)
+
+    def test_shipment_surcharges_once_per_shipment(self):
+        shipment = {"mode": "road", "postcode": "47200", "pickup": "2026-05-19", "parcels": [
+            {"ref": "P1", "length_cm": 20, "width_cm": 20, "height_cm": 20, "weight_kg": 1.0},
+            {"ref": "P2", "length_cm": 20, "width_cm": 20, "height_cm": 20, "weight_kg": 1.0},
+            {"ref": "P3", "length_cm": 20, "width_cm": 20, "height_cm": 20, "weight_kg": 1.0}]}
+        names = [name for name, _ in quote.quote(shipment).lines]
+        self.assertEqual(names.count("remote area"), 1)
 
 
 if __name__ == "__main__":

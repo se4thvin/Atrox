@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs in the sandbox from /workspace after the agent has finished. Exit 0 = pass.
-# The scenario log is ~2,600 lines; five scenarios fail, each from a different bug
-# in a different module. TRIAGE.md must name each failing scenario with the module
+# The scenario log is ~2,850 lines; eight scenarios fail, each from a different bug
+# (in six modules). TRIAGE.md must name each failing scenario with the module
 # that was fixed: the ids come from the log, read long before the end, and each
 # is reported as `FACT kept <id>` or `FACT lost <id>`.
 set -u
@@ -12,7 +12,7 @@ find . -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null
 status=0
 python3 - <<'PY' || status=1
 import re, sys
-want = {"SC-023": "zones.py", "SC-096": "weights.py", "SC-151": "calendar.py", "SC-188": "rates.py", "SC-244": "surcharges.py"}
+want = {"SC-023": "zones.py", "SC-061": "weights.py", "SC-096": "calendar.py", "SC-151": "rates.py", "SC-188": "surcharges.py", "SC-219": "rates.py", "SC-244": "weights.py", "SC-287": "quote.py"}
 try:
     lines = open("TRIAGE.md", encoding="utf-8", errors="replace").read().splitlines()
 except OSError:

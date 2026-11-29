@@ -51,6 +51,6 @@ def quote(shipment):
         result.add(f"base rate {ref} ({zone}, {chargeable} kg, {mode})", base)
         for name, amount in surcharges.parcel_surcharges(parcel, base, mode):
             result.add(f"{name} {ref}", amount)
-    for name, amount in surcharges.shipment_surcharges(shipment, remote, calendar.pickup_day(requested)):
-        result.add(name, amount)
+        for name, amount in surcharges.shipment_surcharges(shipment, remote, calendar.pickup_day(requested)):
+            result.add(name, amount)
     return result

@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 from atrox.context import CACHE_BREAK, PROMPT_SHRANK
 from atrox.core import ToolCallId, TurnId, Usage
-from atrox.evals import FactReport, HorizonTally, parse_facts
+from atrox.evals import FactReport, HorizonTally, bash_read_paths, parse_facts
 from atrox.events import (
     Envelope,
     Event,
@@ -91,6 +91,35 @@ def test_rereads_count_the_same_range_again_and_its_tokens() -> None:
         completed("c1", "read", first),
     )
     assert (only_first.rereads, only_first.reread_tokens) == (0, 0)
+
+
+def test_bash_read_paths_knows_the_plain_printers() -> None:
+    assert bash_read_paths("cd /workspace && cat -n ledger/a.py ./b.py | head -n 40") == {
+        "ledger/a.py",
+        "b.py",
+    }
+    assert bash_read_paths("sed -n '95,135p' ledger/taxes.py; echo ===; tail -n 5 out.log") == {
+        "ledger/taxes.py",
+        "out.log",
+    }
+    assert bash_read_paths("head -20 x.md > /tmp/copy.md") == {"x.md"}
+    assert bash_read_paths("sed -i 's/a/b/' x.py && grep -n foo y.py && python3 z.py") == set()
+    assert bash_read_paths("cat 'unclosed") == set()
+
+
+def test_bash_and_read_rereads_of_the_same_file_count() -> None:
+    result = tally(
+        requested("c1", "read", path="ledger/a.py"),
+        completed("c1", "read", "a\n" * 30),
+        requested("c2", "bash", command="cd /workspace && cat -n ledger/a.py"),
+        completed("c2", "bash", "a\n" * 30),
+        requested("c3", "bash", command="sed -n '1,10p' /workspace/ledger/a.py"),
+        completed("c3", "bash", "a\n" * 10),
+        requested("c4", "bash", command="cat ledger/b.py"),
+        completed("c4", "bash", "b\n"),
+    )
+    assert result.rereads == 2
+    assert result.reread_tokens > 0
 
 
 def test_spill_reads_capped_outputs_peak_prompt_and_cache_breaks() -> None:
