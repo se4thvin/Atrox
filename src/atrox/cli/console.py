@@ -145,15 +145,14 @@ def _is_terminal(stream: TextIO) -> bool:
 
 def _enable_windows_ansi() -> None:
     """Ask the Windows console to interpret ANSI escape sequences."""
-    if sys.platform != "win32":
-        return
-    import ctypes  # noqa: PLC0415 - Windows only
+    if sys.platform == "win32":
+        import ctypes  # noqa: PLC0415 - Windows only
 
-    enable_virtual_terminal = 0x0004
-    kernel32 = ctypes.windll.kernel32
-    for handle_id in (-11, -12):  # standard output, standard error
-        handle = kernel32.GetStdHandle(handle_id)
-        mode = ctypes.c_uint32()
-        # Fails for a pipe or a file, which need no switching.
-        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-            kernel32.SetConsoleMode(handle, mode.value | enable_virtual_terminal)
+        enable_virtual_terminal = 0x0004
+        kernel32 = ctypes.windll.kernel32
+        for handle_id in (-11, -12):  # standard output, standard error
+            handle = kernel32.GetStdHandle(handle_id)
+            mode = ctypes.c_uint32()
+            # Fails for a pipe or a file, which need no switching.
+            if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                kernel32.SetConsoleMode(handle, mode.value | enable_virtual_terminal)
