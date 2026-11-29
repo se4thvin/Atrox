@@ -34,6 +34,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
+from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
@@ -47,6 +48,7 @@ from atrox.goals import (
     GoalState,
     GoalSupervisor,
     OwnedJob,
+    WorkspaceBusyError,
     format_duration,
     wait_lines,
 )
@@ -57,6 +59,7 @@ __all__ = [
     "GOAL_WATCH_MACHINE_NAME",
     "GOAL_WATCH_TRANSITIONS",
     "STOP_WAIT_S",
+    "UNKNOWN_GOAL",
     "GoalLine",
     "GoalView",
     "GoalWatch",
@@ -71,6 +74,9 @@ STOP_WAIT_S: Final[float] = 60.0
 """How long closing the UI waits for the goal it supervises to pause (the running
 session is interrupted and writes its handoff); after that the supervisor is
 stopped hard, which ``atrox goal resume`` takes up like a crash."""
+
+UNKNOWN_GOAL: Final[str] = "?"
+"""What ``GoalStore.active_goal`` says when the running goal cannot be read."""
 
 _VERIFY_TAIL: Final[int] = 4
 _EVENT_TAIL: Final[int] = 6
@@ -180,7 +186,10 @@ class GoalWatch:
         )
         self._supervisor: GoalSupervisor | None = goals.supervisor(goal_id) if supervise else None
         self._task: asyncio.Task[GoalState] | None = None
-        self._offset = 0
+        # Where the event stream was read up to: its file's identity, the byte
+        # offset and the last ``seq`` shown (a stream cut short or replaced is read
+        # again from its start, skipping what was shown).
+        self._stream: _Stream = _Stream()
         self._error: str | None = None
 
     # --- life -------------------------------------------------------------------------
@@ -202,7 +211,7 @@ class GoalWatch:
 
     async def start(self) -> None:
         """Start following: the supervisor's task, and the event stream from its end now."""
-        self._offset = await asyncio.to_thread(self._events_end)
+        self._stream = await asyncio.to_thread(self._events_end)
         if self._supervisor is not None:
             self._task = asyncio.create_task(self._supervisor.run())
 
@@ -235,6 +244,10 @@ class GoalWatch:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, AtroxError):
                 await task
+            # Stopped hard (the run lock is free again): pause the goal as the user's
+            # pause would, which also stops its background jobs.
+            with contextlib.suppress(AtroxError, OSError):
+                await self.goals.control().pause(self.goal_id, reason)
         except (AtroxError, OSError):
             pass
         self._settle_task()
@@ -281,6 +294,10 @@ class GoalWatch:
 
     # --- reading ----------------------------------------------------------------------
 
+    def tainted(self) -> bool:
+        """Whether the goal's sessions start tainted, from its state file (blocking)."""
+        return self.goals.store.load_record(self.goal_id).taint is not None
+
     def _settle_task(self) -> None:
         """Take the end of the supervisor's task into the machine."""
         task = self._task
@@ -290,7 +307,10 @@ class GoalWatch:
             self.machine.transition(WatchState.ENDED, reason="the supervisor was stopped")
             return
         exc = task.exception()
-        if isinstance(exc, GoalBusyError):
+        if isinstance(exc, WorkspaceBusyError):
+            # Another goal holds the workspace: nothing to follow for this one.
+            self._error = str(exc)
+        elif isinstance(exc, GoalBusyError):
             # Another process took the run lock first: follow its supervisor instead.
             self.machine.transition(WatchState.VIEWING, reason="supervised elsewhere")
             return
@@ -298,18 +318,43 @@ class GoalWatch:
             self._error = f"{type(exc).__name__}: {exc}"
         self.machine.transition(WatchState.ENDED, reason="the supervisor returned")
 
-    def _events_end(self) -> int:
+    def _events_end(self) -> "_Stream":
+        """The event stream as it is now: new events are those after it (blocking)."""
+        identity, size = _identity(self.goals.store.events_path(self.goal_id))
         try:
-            return self.goals.store.events_path(self.goal_id).stat().st_size
-        except OSError:
-            return 0
+            seq = self.goals.store.load_record(self.goal_id).event_seq - 1
+        except (GoalError, OSError):
+            seq = 0
+        return _Stream(identity, size, seq)
+
+    def _new_events(self) -> list[str]:
+        """The complete lines of the event stream not shown yet (blocking).
+
+        A stream that was cut short or replaced (another file now) is read again
+        from its start; lines whose ``seq`` was shown already are skipped, unless
+        the stream started over (its numbers are all below the last one shown).
+        """
+        store = self.goals.store
+        stream = self._stream
+        identity, size = _identity(store.events_path(self.goal_id))
+        reset = identity != stream.identity or size < stream.offset
+        offset = 0 if reset else stream.offset
+        lines, offset = store.read_events(self.goal_id, offset)
+        numbered = [(_seq_of(line), line) for line in lines]
+        last = stream.seq
+        if reset and numbered and max(seq for seq, _ in numbered) < last:
+            last = 0  # a new stream: everything in it is new
+        fresh = [line for seq, line in numbered if seq > last]
+        top = max((seq for seq, _ in numbered), default=last)
+        self._stream = _Stream(identity, offset, max(last, top))
+        return fresh
 
     def _read(self) -> GoalView:
         """Read the state file, the definition and the new events (blocking)."""
         store = self.goals.store
         record = store.load_record(self.goal_id)
         spec, _ = store.pristine(self.goal_id)
-        events, self._offset = store.read_events(self.goal_id, self._offset)
+        events = self._new_events()
         lines = [line for line in map(describe_event, events) if line is not None]
         running = (self.supervising and self._own() is not None) or store.running(self.goal_id)
         job: OwnedJob | None = None
@@ -376,6 +421,34 @@ def _view(  # noqa: PLR0913 - one view of the files
         lines=lines,
         error=error,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _Stream:
+    """How far the event stream was read: file identity, byte offset, last ``seq``."""
+
+    identity: tuple[int, int] | None = None
+    offset: int = 0
+    seq: int = 0
+
+
+def _identity(path: Path) -> tuple[tuple[int, int] | None, int]:
+    """The file's identity (device, inode) and size; ``None`` and 0 if it is not there."""
+    try:
+        info = path.stat()
+    except OSError:
+        return None, 0
+    return (info.st_dev, info.st_ino), info.st_size
+
+
+def _seq_of(line: str) -> int:
+    """The ``seq`` of one event line (0 if it has none)."""
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return 0
+    seq = event.get("seq") if isinstance(event, dict) else None
+    return seq if isinstance(seq, int) else 0
 
 
 def describe_event(line: str) -> GoalLine | None:  # noqa: PLR0911 - one form per event type

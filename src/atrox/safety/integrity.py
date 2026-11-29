@@ -83,6 +83,7 @@ import os
 import posixpath
 import shutil
 import stat
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
@@ -717,6 +718,8 @@ class IntegrityManifest:
         # The writers' lock, and the bytes of manifest.json this object last read
         # or wrote (a different file on disk is another holder's change).
         self._write_lock: Final[FileLock] = FileLock(directory / _WRITE_LOCK)
+        # Guards this object across threads; re-entrant for nested calls of one thread.
+        self._mutex: Final[threading.RLock] = threading.RLock()
         self._seen: bytes | None = None
         raw = self._read_raw()
         self._stored = raw is not None
@@ -966,11 +969,22 @@ class IntegrityManifest:
 
     @contextlib.contextmanager
     def _locked(self) -> Iterator[None]:
-        """Hold the writers' lock (re-entrant for this object; bounded wait)."""
+        """Hold the writers' lock (re-entrant for this object's thread; bounded wait).
+
+        The wait polls with a short sleep: a holder in another process keeps the
+        lock only for one read-modify-write of ``manifest.json``. A front end that
+        must not wait at all calls in a thread (``asyncio.to_thread``).
+        """
+        with self._mutex:
+            if self._write_lock.held:
+                yield
+                return
+            with self._file_locked():
+                yield
+
+    @contextlib.contextmanager
+    def _file_locked(self) -> Iterator[None]:
         lock = self._write_lock
-        if lock.held:
-            yield
-            return
         deadline = time.monotonic() + _WRITE_LOCK_WAIT_S
         try:
             while not lock.try_acquire():

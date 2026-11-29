@@ -47,6 +47,7 @@ engine, the second cancels it at once, and a press with nothing running quits.
 """
 
 import asyncio
+import contextlib
 import time
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime
@@ -69,6 +70,7 @@ from atrox.events import (
     SteeringQueued,
     Subscription,
 )
+from atrox.goals import GoalError
 from atrox.safety import ApprovalPrompt, ApprovalResponse, PermissionMode
 from atrox.tui.approval import QUIET_S, ApprovalCard, approval_body, describe_answer, full_text
 from atrox.tui.blocks import Banner, BannerFacts, Block, Notice, NoticeKind, UserBlock
@@ -78,7 +80,7 @@ from atrox.tui.conversation import Conversation, EventView
 from atrox.tui.exact import visible
 from atrox.tui.goalpanel import GoalPanel
 from atrox.tui.goals import GoalCommands
-from atrox.tui.goalwatch import GoalView, GoalWatch
+from atrox.tui.goalwatch import UNKNOWN_GOAL, GoalView, GoalWatch
 from atrox.tui.history import InputHistory
 from atrox.tui.mentions import WorkspaceIndex
 from atrox.tui.model import StatusModel, taint_label
@@ -451,8 +453,18 @@ class AtroxApp(App[int]):
 
     # --- turns --------------------------------------------------------------------------
 
-    async def send(self, text: str, *, tag: str | None = None) -> None:
-        """Show ``text`` as the user's message and start a turn for it."""
+    async def send(self, text: str, *, tag: str | None = None) -> bool:
+        """Show ``text`` as the user's message and start a turn for it.
+
+        Returns:
+            Whether a turn started (none while a goal writes the workspace).
+        """
+        if await self._refuse_turn():
+            return False
+        await self._send(text, tag=tag)
+        return True
+
+    async def _send(self, text: str, *, tag: str | None = None) -> None:
         await self.conversation.add(UserBlock(text, tag=tag))
         self.conversation.scroll_end(animate=False)
         self._start_turn(text)
@@ -495,11 +507,13 @@ class AtroxApp(App[int]):
 
     async def _send_queued(self) -> None:
         """Take the next queued message off the engine's queue and send it."""
+        if await self._refuse_turn():
+            return  # the message stays queued
         waiting = self.session.queued()
         if not waiting or not self.session.withdraw(waiting[0].id):
             return
         self.show_queue()
-        await self.send(waiting[0].text, tag="queued")
+        await self._send(waiting[0].text, tag="queued")
 
     def interrupt(self) -> None:
         """Esc while working: ask the engine to stop; a second time: cancel at once."""
@@ -564,6 +578,10 @@ class AtroxApp(App[int]):
             AtroxError: If the session cannot hand over now, or the goal's files
                 cannot be read.
         """
+        refusal = self.goal_refusal()
+        if refusal is not None:
+            # Never replaces the goal on screen (a look for goals may race a command).
+            raise GoalError(refusal)
         self.session.step_aside()
         watch = GoalWatch(goals, goal_id, supervise=supervise)
         self._goal = watch  # before the first await: one goal at a time
@@ -620,7 +638,12 @@ class AtroxApp(App[int]):
             goal_id = await asyncio.to_thread(_running_goal, goals)
         except (AtroxError, OSError):
             return
-        if goal_id is None or changes != self._goal_changes or self.goal_refusal() is not None:
+        if (
+            goal_id is None
+            or goal_id == UNKNOWN_GOAL
+            or changes != self._goal_changes
+            or self.goal_refusal() is not None
+        ):
             return
         try:
             await self.follow_goal(goals, goal_id, supervise=False)
@@ -639,6 +662,30 @@ class AtroxApp(App[int]):
             if self._goal is None and not self.busy:
                 await self._follow_running_goal()
             await asyncio.sleep(self._goal_poll_s * _SCANS_PER_POLL)
+
+    async def _refuse_turn(self) -> bool:
+        """Refuse a turn while a goal writes the workspace; else take the workspace back.
+
+        Checked before every turn: typed, queued, ``/continue``, a plugin's. The
+        session refuses as well (``Session.take_back``): this is the friendly
+        check, that one the guarantee.
+        """
+        if await self._goal_elsewhere():
+            await self._read_only()
+            return True
+        if not self.session.stepped_aside:
+            return False
+        try:
+            active = await asyncio.to_thread(self.session.active_goal)
+            if active is None:
+                self.session.take_back()
+        except (AtroxError, OSError) as exc:
+            await self.say(str(exc), NoticeKind.WARNING)
+            return True
+        if active is not None:
+            await self._read_only(active)
+            return True
+        return False
 
     async def _goal_elsewhere(self) -> bool:
         """Whether a goal runs in this workspace (one found now is followed)."""
@@ -667,9 +714,9 @@ class AtroxApp(App[int]):
         except (AtroxError, OSError):
             return
 
-    async def _read_only(self) -> None:
+    async def _read_only(self, active: str | None = None) -> None:
         watch = self._goal
-        goal_id = watch.goal_id if watch is not None else "a goal"
+        goal_id = watch.goal_id if watch is not None else active or "a goal"
         await self.say(
             f"{goal_id} runs in this workspace: the chat is read-only until it ends (one "
             f"writer per workspace). /goal pause {goal_id} or /goal cancel {goal_id} stops it",
@@ -681,9 +728,12 @@ class AtroxApp(App[int]):
     async def _ask_goal(self, prompt: ApprovalPrompt) -> ApprovalResponse:
         """A request of a goal's work session: a card that says whose it is."""
         watch = self._goal
-        panel = self._goal_panel
         goal_id = watch.goal_id if watch is not None else "a goal"
-        tainted = panel.view.tainted if panel is not None else False
+        tainted = True  # if the goal cannot be read: warn rather than not
+        if watch is not None:
+            # From the state file, not the panel: a request may come before it is up.
+            with contextlib.suppress(AtroxError, OSError):
+                tainted = await asyncio.to_thread(watch.tainted)
         return await self._ask(prompt, origin=f"goal {goal_id} (its work session)", tainted=tainted)
 
     async def _ask(
@@ -750,7 +800,8 @@ class AtroxApp(App[int]):
             return
         if text.startswith("//"):
             text = text[1:]
-        if not self.busy and await self._goal_elsewhere():
+        if self.busy and self.goal_running:
+            # Steering or queueing feeds a turn: none while a goal writes the workspace.
             await self._read_only()
             return
         if self.busy:
@@ -1044,6 +1095,8 @@ class AtroxApp(App[int]):
         if last is None and not self.session.resumed:
             await self.say("nothing to carry on yet", NoticeKind.INFO)
             return
+        if await self._refuse_turn():
+            return
         await self.say("carrying on…")
         self._start_turn(None)
 
@@ -1060,12 +1113,8 @@ class _Output(Block):
 
 
 def _running_goal(goals: Goals) -> GoalId | None:
-    """A goal of the workspace that a supervisor holds now (blocking: takes locks)."""
-    store = goals.store
-    for goal_id in store.ids():
-        if store.running(goal_id):
-            return goal_id
-    return None
+    """The goal a supervisor runs in the workspace now (blocking: probes its lock)."""
+    return goals.store.active_goal()
 
 
 def _one_line(text: str, limit: int = 100) -> str:

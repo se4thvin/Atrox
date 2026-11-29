@@ -148,7 +148,7 @@ from atrox.app.parts import (
     ToolApprovals,
     ToolChange,
 )
-from atrox.app.paths import AppPaths, workspace_key
+from atrox.app.paths import AppPaths, goals_root, workspace_key
 from atrox.app.pluginsctl import (
     active_plugins,
     agent_definitions,
@@ -178,6 +178,7 @@ from atrox.core import (
     Clock,
     ConfigError,
     ContextConfig,
+    GoalId,
     IdGenerator,
     IgnoredSetting,
     IllegalTransition,
@@ -228,6 +229,7 @@ from atrox.engine import (
 )
 from atrox.events import ErrorEvent, EventBus, Subscription, WarningEvent, format_ts
 from atrox.extensions.plugins import PluginCommand
+from atrox.goals.store import GoalStore
 from atrox.providers import ModelProfile, Provider, build_provider
 from atrox.providers.health import ServerProbe, probe_server, start_hint
 from atrox.safety import (
@@ -284,6 +286,7 @@ __all__ = [
     "SessionParts",
     "SessionState",
     "Wiring",
+    "WorkspaceHold",
     "build_session",
     "resume_seq",
 ]
@@ -411,6 +414,23 @@ class _CompactOnRequest:
         return await self._inner.compact(request)
 
 
+class WorkspaceHold(Enum):
+    """Whether a session writes its workspace or has handed it to a goal."""
+
+    HOLDING = "holding"
+    """The session may run turns (the normal case)."""
+    ASIDE = "aside"
+    """A goal's sessions write the workspace; this one runs no turn (``step_aside``)."""
+
+
+_HOLD_TRANSITIONS: Final[Mapping[WorkspaceHold, frozenset[WorkspaceHold]]] = MappingProxyType(
+    {
+        WorkspaceHold.HOLDING: frozenset({WorkspaceHold.ASIDE}),
+        WorkspaceHold.ASIDE: frozenset({WorkspaceHold.HOLDING}),
+    }
+)
+
+
 @dataclass(frozen=True, slots=True)
 class SessionOptions:
     """What a session was built with besides its configuration (:attr:`Session.options`).
@@ -535,6 +555,10 @@ class Session:
             SessionState.NEW, SESSION_TRANSITIONS, name=SESSION_MACHINE_NAME
         )
         self._turn_lock: Final[asyncio.Lock] = asyncio.Lock()
+        # Whether the session writes the workspace or has handed it to a goal.
+        self._hold: Final[StateMachine[WorkspaceHold]] = StateMachine(
+            WorkspaceHold.HOLDING, _HOLD_TRANSITIONS, name="session workspace"
+        )
         self._notices: list[Notice] = []
         self._unpublished: list[Notice] = []
         self._live: _Live | None = None
@@ -691,19 +715,18 @@ class Session:
     @property
     def stepped_aside(self) -> bool:
         """Whether the session has handed the workspace over (:meth:`step_aside`)."""
-        manifest = self._started().manifest
-        return manifest is not None and not manifest.holds_session
+        return self._hold.state is WorkspaceHold.ASIDE
 
     def step_aside(self) -> None:
-        """Hand the workspace over to another writer while this session stays open.
+        """Hand the workspace over to a goal while this session stays open.
 
         For a front end that lets a goal's work sessions (in this process or
         another) write the workspace while it shows them: the session gives up its
         lease on the integrity manifest's session record, so the goal's sessions
         record theirs, and its own end no longer checks the files or ends the
-        agent's processes, which would be the goal's then. The next turn of this
-        session takes the workspace back (and checks the files against the
-        manifest as it is on disk then, with the goal's writes in it).
+        agent's processes, which would be the goal's then. Until
+        :meth:`take_back`, the session starts no turn: there is one writer per
+        workspace.
 
         Raises:
             IllegalTransition: If the session is not started.
@@ -712,16 +735,43 @@ class Session:
         live = self._ready()
         if self._turn_lock.locked():
             raise AtroxError("a turn is running: the workspace cannot be handed over now")
+        if self._hold.state is WorkspaceHold.ASIDE:
+            return
         manifest = live.manifest
         if manifest is not None and manifest.holds_session:
             # A turn may have left background jobs: say so, the next start is careful.
             manifest.close_session(jobs_running=self._last is not None)
+        self._hold.transition(WorkspaceHold.ASIDE, reason="handed to a goal")
 
-    def _step_in(self, live: _Live) -> None:
-        """Take the workspace back after :meth:`step_aside` (at the start of a turn)."""
+    def active_goal(self) -> GoalId | None:
+        """The goal a supervisor runs in this workspace right now (any process), if any."""
+        store = GoalStore(goals_root(self.paths, self.workspace), self.workspace)
+        goal: GoalId | None = store.active_goal()
+        return goal
+
+    def take_back(self) -> None:
+        """Take the workspace back after :meth:`step_aside`, once no goal runs in it.
+
+        The files are checked against the manifest as it is on disk then (with the
+        goal's witnessed writes in it) at the start of the next turn.
+
+        Raises:
+            IllegalTransition: If the session is not started.
+            AtroxError: If a goal's supervisor still runs in the workspace.
+        """
+        live = self._ready()
+        if self._hold.state is not WorkspaceHold.ASIDE:
+            return
+        goal = self.active_goal()
+        if goal is not None:
+            raise AtroxError(
+                f"goal {goal} runs in this workspace and is its only writer: this session "
+                "starts no turn until the goal is paused or has ended"
+            )
         manifest = live.manifest
-        if manifest is not None and not manifest.holds_session:
+        if manifest is not None:
             manifest.open_session(str(live.agent.session_id))
+        self._hold.transition(WorkspaceHold.HOLDING, reason="taken back")
 
     # --- controls for front ends (slash commands) -------------------------------------
     #
@@ -1585,6 +1635,7 @@ class Session:
             backend,
             durable_guardrails,
             jobs.spared if jobs is not None else frozenset,
+            lambda: self._hold.state is WorkspaceHold.ASIDE,
         )
         return durable
 
@@ -1998,7 +2049,8 @@ class Session:
             # queue up behind the running one.
             raise IllegalTransition(LOOP_MACHINE_NAME, live.agent.state, LoopState.AWAITING_MODEL)
         async with self._turn_lock:
-            self._step_in(live)
+            # One writer per workspace: no turn while a goal holds it (raises).
+            self.take_back()
             self._publish_notices(live.bus)
             try:
                 yield
@@ -2253,12 +2305,13 @@ def _last_trace_seq(path: Path) -> int | None:
         return None
 
 
-async def _end_durable_files(
+async def _end_durable_files(  # noqa: PLR0913, PLR0917 - the collaborators of the end
     manifest: IntegrityManifest,
     durable: DurableFiles,
     backend: ExecBackend,
     guardrails: Callable[[], bool],
     spared: Callable[[], frozenset[JobIdentity]] = frozenset,
+    aside: Callable[[], bool] = lambda: False,
 ) -> None:
     """At session end: a last check of the protected files, then the session record.
 
@@ -2282,10 +2335,12 @@ async def _end_durable_files(
             change it makes to a protected file before the next session is
             foreign unless a person approves it. A goal's work session fills it
             from its :class:`~atrox.app.parts.JobKeeper`; the default spares none.
+        aside: Whether the session has handed the workspace to a goal
+            (``Session.step_aside``): then nothing is checked or ended here.
     """
-    if not manifest.holds_session:
+    if aside():
         # The session stepped aside (``Session.step_aside``): the workspace and the
-        # agent's processes are another writer's now.
+        # agent's processes are a goal's now.
         return
     with contextlib.suppress(AtroxError, OSError):
         durable.verify("as the session ends")

@@ -50,7 +50,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from atrox.app.parts import Contribution, Extension, SessionParts
-from atrox.app.paths import AppPaths
+from atrox.app.paths import AppPaths, goals_root
 from atrox.app.sandboxctl import check_docker
 from atrox.app.session import Session, SessionOptions, Wiring, build_session
 from atrox.app.standard import standard_extensions
@@ -158,11 +158,6 @@ _INTERNAL_NETWORK: Final[str] = "isolated"
 _PROXY: Final[str] = "http://egress-proxy:3128"
 """The egress proxy on the sandbox's internal network (``sandbox/compose.egress.yaml``)."""
 _FAILED_ENDS: Final[frozenset[str]] = frozenset({"error", _UNAVAILABLE})
-
-
-def goals_root(paths: AppPaths, workspace: Path) -> Path:
-    """The host directory of the goals of ``workspace``."""
-    return paths.home / "goals" / workspace_id_for(workspace)
 
 
 def goal_extension(request: WorkRequest) -> Extension:

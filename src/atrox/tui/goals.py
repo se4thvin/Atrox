@@ -24,11 +24,12 @@ already supervises the goal (its run lock is held), the UI follows it instead of
 starting a second supervisor. Either way, while the goal runs the chat is
 read-only: the UI's own session hands the workspace over (``Session.step_aside``)
 and takes it back with its next turn, after the goal has ended. The integrity
-manifest is re-read from disk by every holder, so the goal's memory writes are not
-undone by the UI's session afterwards (``atrox.safety.integrity``). Goal files this
+manifest is re-read from disk by every holder, so the goal's witnessed memory writes
+count for the UI's session afterwards (``atrox.safety.integrity``). Goal files this
 UI writes are reported to that manifest too.
 """
 
+import asyncio
 import shlex
 from collections.abc import Callable
 from pathlib import Path
@@ -146,7 +147,7 @@ class GoalCommands:
         goals = self._goals()
         try:
             if action == "list":
-                return self._list(goals, palette)
+                return await asyncio.to_thread(self._list, goals, palette)
             if action == "new":
                 return await self._new(goals, rest)
             if not rest:
@@ -154,7 +155,7 @@ class GoalCommands:
             goal_id = goals.store.find(rest[0])
             control = goals.control()
             if action == "status":
-                return self._status(goals, rest[0], palette)
+                return await asyncio.to_thread(self._status, goals, rest[0], palette)
             if action in ("start", "resume", "watch"):
                 return await self._take_up(goals, action, goal_id, rest[1:])
             if action == "extend":
@@ -198,7 +199,15 @@ class GoalCommands:
         refusal = host.goal_refusal()
         if refusal is not None:
             return Reply(refusal, NoticeKind.WARNING)
-        if goals.store.running(goal_id):
+        # One active goal per workspace, whichever process runs it (probed in a thread).
+        active = await asyncio.to_thread(goals.store.active_goal)
+        if active is not None and active != goal_id:
+            return Reply(
+                f"{active} is running in this workspace: one goal at a time (/goal pause "
+                f"{active} first, or /goal watch {active})",
+                NoticeKind.WARNING,
+            )
+        if active == goal_id or await asyncio.to_thread(goals.store.running, goal_id):
             # Never a second supervisor: follow the one that runs.
             await host.follow_goal(goals, goal_id, supervise=False)
             return Reply(

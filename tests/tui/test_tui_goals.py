@@ -10,15 +10,17 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 
+import pytest
 from tui_fixtures import Harness, call, running
 
 from atrox.app.goalctl import Goals
-from atrox.core import GoalId
-from atrox.goals import GoalState
+from atrox.core import AtroxError, GoalId
+from atrox.goals import GoalError, GoalState
 from atrox.providers.fake import Delay, response
+from atrox.safety import AuditLog, TaintSources
 from atrox.sandbox import ExecResult
 from atrox.sandbox.fake import FakeCall
-from atrox.tui.goalwatch import WatchState
+from atrox.tui.goalwatch import GoalWatch, WatchState
 
 SCRIPT = b"#!/bin/bash\ngrep -q 'return a + b' calc.py\n"
 FIXED = "def add(a, b):\n    return a + b\n"
@@ -53,6 +55,21 @@ async def new_goal(ui: Harness, *, verifier: bool) -> GoalId:
     await ui.wait_for(lambda: "as a draft" in ui.screen_text())
     (goal_id,) = goals_of(ui).store.ids()
     return goal_id
+
+
+class Elsewhere:
+    """The locks a supervisor in another process holds (taken by other objects here)."""
+
+    def __init__(self, goals: Goals, goal_id: GoalId) -> None:
+        self.run = goals.store.run_lock(goal_id)
+        self.workspace = goals.store.workspace_lock()
+        self.run.acquire()
+        self.workspace.acquire()
+        goals.store.mark_active(goal_id)
+
+    def release(self) -> None:
+        self.workspace.release()
+        self.run.release()
 
 
 def stepped_aside(ui: Harness) -> bool:
@@ -177,8 +194,7 @@ async def test_a_goal_supervised_elsewhere_is_followed_never_run_twice(tmp_path:
         goal_id = await new_goal(ui, verifier=False)
         goals = goals_of(ui)
         await goals.control().activate(goal_id)
-        lock = goals.store.run_lock(goal_id)
-        lock.acquire()  # "atrox goal resume" in another terminal
+        lock = Elsewhere(goals, goal_id)  # "atrox goal resume" in another terminal
         try:
             await ui.send(f"/goal resume {goal_id}")
             await ui.wait_for(lambda: "following it here" in ui.screen_text())
@@ -211,8 +227,7 @@ async def test_a_goal_started_elsewhere_meanwhile_is_followed(tmp_path: Path) ->
         goal_id = await new_goal(ui, verifier=False)
         goals = goals_of(ui)
         await goals.control().activate(goal_id)
-        lock = goals.store.run_lock(goal_id)
-        lock.acquire()
+        lock = Elsewhere(goals, goal_id)
         try:
             # Found by the UI's look for goals another process has started.
             await ui.wait_for(lambda: "supervised by another process" in ui.screen_text())
@@ -224,3 +239,139 @@ async def test_a_goal_started_elsewhere_meanwhile_is_followed(tmp_path: Path) ->
         finally:
             lock.release()
         await ui.wait_for(lambda: not ui.app.goal_running)
+
+
+async def test_a_queued_message_does_not_start_a_turn_while_a_goal_runs(tmp_path: Path) -> None:
+    async with running(tmp_path, (Delay(30.0), *response("never seen"))) as ui:
+        goal_id = await new_goal(ui, verifier=False)
+        ui.app.session.queue("queued before the goal")
+        ui.app.show_queue()
+        await ui.send(f"/goal start {goal_id}")
+        await ui.wait_for(lambda: len(ui.fakes.provider.calls) == 1)
+        # Enter on an empty prompt would send the queued message: not while the goal runs.
+        await ui.pilot.press("enter")
+        await ui.wait_for(lambda: "the chat is read-only" in ui.screen_text())
+        assert ui.app.queued == ["queued before the goal"]
+        assert not ui.app.busy
+        assert len(ui.fakes.provider.calls) == 1
+        await ui.send(f"/goal pause {goal_id}")
+        await ui.wait_for(lambda: ui.app.goal_watch is None)
+
+
+async def test_a_session_that_stepped_aside_starts_no_turn_while_a_goal_runs(
+    tmp_path: Path,
+) -> None:
+    async with running(tmp_path, response("back")) as ui:
+        goal_id = await new_goal(ui, verifier=False)
+        goals = goals_of(ui)
+        await goals.control().activate(goal_id)
+        session = ui.app.session
+        session.step_aside()
+        lock = Elsewhere(goals, goal_id)
+        try:
+            with pytest.raises(AtroxError, match="only writer"):
+                await session.run("hello")
+            with pytest.raises(AtroxError, match="only writer"):
+                session.take_back()
+            assert stepped_aside(ui)
+        finally:
+            lock.release()
+        result = await session.run("hello")  # the goal has stopped: the turn takes it back
+        assert result.text == "back"
+        assert not stepped_aside(ui)
+
+
+async def test_only_one_goal_runs_in_a_workspace(tmp_path: Path) -> None:
+    async with running(tmp_path) as ui:
+        first = await new_goal(ui, verifier=False)
+        goals = goals_of(ui)
+        await goals.control().activate(first)
+        await ui.send("/goal new Another objective")
+        await ui.wait_for(lambda: len(goals_of(ui).store.ids()) == 2)
+        (second,) = [g for g in goals_of(ui).store.ids() if g != first]
+        lock = Elsewhere(goals, first)
+        try:
+            await ui.send(f"/goal start {second}")
+            await ui.wait_for(lambda: "one goal at a time" in ui.screen_text())
+            assert state_of(ui, second) is GoalState.DRAFT
+            await ui.wait_for(lambda: ui.app.goal_running)  # the first one is followed
+            watch = ui.app.goal_watch
+            assert watch is not None
+            assert watch.goal_id == first
+            # Following never replaces the goal on screen.
+            with pytest.raises(GoalError, match="one goal at a time"):
+                await ui.app.follow_goal(goals, second, supervise=False)
+            assert ui.app.goal_watch is watch
+        finally:
+            lock.release()
+        await ui.wait_for(lambda: not ui.app.goal_running)
+        assert ui.fakes.provider.calls == []
+
+
+async def test_a_card_carries_the_goals_taint_from_its_state_file(tmp_path: Path) -> None:
+    async with running(
+        tmp_path,
+        response(tool_calls=[call("write", path="calc.py", content=FIXED)]),
+        response(tool_calls=[call("goal_blocked", reason="stop here")]),
+        response("Blocked."),
+        files={"calc.py": BROKEN},
+    ) as ui:
+        goal_id = await new_goal(ui, verifier=False)
+        store = goals_of(ui).store
+        record = store.load_record(goal_id)
+        record.taint = TaintSources.workspace("/elsewhere").to_json()
+        store.save_record(record)
+        await ui.send(f"/goal start {goal_id}")
+        await ui.wait_for(lambda: bool(ui.app.approvals))
+        (card,) = ui.app.approvals
+        assert card.tainted
+        await ui.pilot.press("3")
+        await ui.wait_for(lambda: ui.app.goal_watch is None)
+
+
+async def test_a_hard_stop_pauses_the_goal_as_a_pause_would(tmp_path: Path) -> None:
+    async with running(tmp_path, (Delay(30.0), *response("never seen"))) as ui:
+        goal_id = await new_goal(ui, verifier=False)
+        await ui.send(f"/goal start {goal_id}")
+        await ui.wait_for(lambda: len(ui.fakes.provider.calls) == 1)
+        watch = ui.app.goal_watch
+        assert watch is not None
+        # The supervisor does not stop in time: it is cancelled, then paused by hand.
+        await watch.stop("paused: the terminal UI closed", wait_s=0.0)
+        assert state_of(ui, goal_id) is GoalState.PAUSED
+        assert not goals_of(ui).store.running(goal_id)
+        actions = [
+            r.action
+            for r in AuditLog(ui.app.session.paths.audit, clock=goals_of(ui).clock).records()
+        ]
+        assert "goal.transition" in actions
+
+
+async def test_the_event_tail_survives_truncation_and_replacement(tmp_path: Path) -> None:
+    async with running(tmp_path) as ui:
+        goal_id = await new_goal(ui, verifier=False)
+        goals = goals_of(ui)
+        await goals.control().activate(goal_id)
+        watch = GoalWatch(goals, goal_id, supervise=False)
+        await watch.start()
+        store = goals.store
+
+        def event(seq: int, status: str) -> str:
+            return json.dumps({"type": "goal.progress", "status": status, "seq": seq})
+
+        start = store.load_record(goal_id).event_seq
+        for n in range(3):
+            store.append_event(goal_id, event(start + n, f"step {n}"))
+        view = await watch.poll()
+        assert [line.text for line in view.lines] == ["step 0", "step 1", "step 2"]
+        # Cut short and carried on: only what is new is shown.
+        path = store.events_path(goal_id)
+        path.write_bytes(b"")
+        store.append_event(goal_id, event(start + 3, "step 3"))
+        view = await watch.poll()
+        assert [line.text for line in view.lines] == ["step 3"]
+        # Replaced by a stream that started over: all of it is new.
+        path.unlink()
+        store.append_event(goal_id, event(1, "fresh start"))
+        view = await watch.poll()
+        assert [line.text for line in view.lines] == ["fresh start"]

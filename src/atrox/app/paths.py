@@ -5,8 +5,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from atrox.core import AtroxConfig
+from atrox.safety import workspace_id_for
 
-__all__ = ["AppPaths", "workspace_key"]
+__all__ = ["AppPaths", "goals_root", "workspace_key"]
+
+
+def goals_root(paths: "AppPaths", workspace: Path) -> Path:
+    """The host directory of the goals of ``workspace`` (under the ATROX home)."""
+    return paths.home / "goals" / workspace_id_for(workspace)
 
 
 @dataclass(frozen=True, slots=True)
