@@ -631,6 +631,9 @@ class ToolCallCompleted(Event):
         raw_output_path: Where the full, uncapped output was saved, if it was.
         exit_code: Exit status, for tools that run a process.
         duration_ms: How long the tool ran.
+        pinned: Whether the tool marked the result as lasting guidance (the
+            instructions of a skill): it had the larger output cap and is never
+            replaced by a stub.
     """
 
     type: Literal["tool.completed"] = "tool.completed"
@@ -643,6 +646,7 @@ class ToolCallCompleted(Event):
     raw_output_path: str | None = None
     exit_code: StrictInt | None = None
     duration_ms: StrictInt = Field(ge=0)
+    pinned: StrictBool = False
 
 
 # --- state --------------------------------------------------------------------------

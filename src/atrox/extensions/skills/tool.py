@@ -23,15 +23,24 @@ Where a skill lives decides how that works:
   directory reported to the model. Copying, rather than serving file contents
   from this tool, is what lets bundled *scripts run* in the sandbox and keeps
   ``read``, ``grep`` and ``bash`` working on bundled files with no special case.
-  It is done per activation, so unused skills cost nothing, every activation
-  restores the files from the user's originals (the agent can edit the copy, never
-  the original), and the body itself is always taken from the original. A
-  ``.gitignore`` in the cache keeps the copies out of the project's history.
+  It is done per activation, so unused skills cost nothing, and the body itself
+  is always taken from the original. Each activation *replaces* the skill's cache
+  directory: the files are written to a staging directory beside it, then the old
+  directory is moved away and the staged one renamed into place (two renames in
+  one sandbox command), so no file of an earlier version or an edit by the agent
+  is left over and a reader never sees a half-written copy. A ``.gitignore`` in
+  the cache keeps the copies out of the project's history.
   Copies are bounded: ``MAX_BUNDLED_FILES`` files, ``MAX_COPY_FILE_BYTES`` each,
   ``MAX_COPY_TOTAL_BYTES`` per skill; what is left out is named in the result.
 
 Because of the copy the tool is not ``read_only``; ``touches_paths`` names the
 directory a call reads or writes.
+
+An activation result carries ``pinned: True`` in its metadata (the key the context
+layer documents as ``PINNED_METADATA_KEY``; the layers may not import each other,
+so the name is repeated here and a test keeps the two equal): instructions are
+lasting guidance, so they get the larger output cap and are not masked. Lists and
+errors are not pinned.
 
 ``allowed-tools`` is passed on as a hint and enforced nowhere in this package: it
 is in ``Skill.allowed_tools``, in ``spec.annotations["allowedTools"]`` (per skill)
@@ -68,6 +77,7 @@ __all__ = [
     "MAX_BUNDLED_FILES",
     "MAX_COPY_FILE_BYTES",
     "MAX_COPY_TOTAL_BYTES",
+    "PINNED_METADATA_KEY",
     "SKILL_TOOL_NAME",
     "SkillTool",
     "SkillToolContext",
@@ -95,6 +105,16 @@ ERROR_IO: Final[str] = "io_error"
 ERROR_SANDBOX: Final[str] = "sandbox"
 """The sandbox backend failed while reading or copying the skill."""
 
+PINNED_METADATA_KEY: Final[str] = "pinned"
+"""Result metadata key that marks an activation as lasting guidance for the context
+layer (same value as ``atrox.context.PINNED_METADATA_KEY``)."""
+
+_COPY_TIMEOUT_S: Final[float] = 60.0
+# $1 the staged copy, $2 the skill's cache directory, $3 where the old one waits.
+_SWAP_SCRIPT: Final[str] = (
+    'set -e; rm -rf -- "$3"; if [ -e "$2" ]; then mv -- "$2" "$3"; fi; '
+    'mv -- "$1" "$2"; rm -rf -- "$3"'
+)
 _MAX_LIST_DEPTH: Final[int] = 4
 _SKIPPED_NAMES: Final[frozenset[str]] = frozenset({"node_modules", "__pycache__"})
 _LISTED_DESCRIPTION_CHARS: Final[int] = 300
@@ -261,14 +281,25 @@ class SkillTool:
             skill_directory=str(directory),
             allowed_tools=list(skill.allowed_tools),
             bundled_files=len(files),
+            **{PINNED_METADATA_KEY: True},
         )
 
     async def _copy(self, backend: ExecBackend, target: PurePosixPath, copy: _HostCopy) -> None:
-        """Write a skill read from the host into its cache directory."""
+        """Replace a skill's cache directory by the files read from the host.
+
+        Raises:
+            SandboxError: The backend failed, or a sandbox command did.
+        """
+        staging = self._cache / f".staging-{target.name}"
+        old = self._cache / f".old-{target.name}"
         await backend.put_file(str(self._cache / ".gitignore"), b"*\n")
-        await backend.put_file(str(target / SKILL_FILE_NAME), copy.skill_file)
+        await _checked(backend, ["rm", "-rf", "--", str(staging)])
+        await backend.put_file(str(staging / SKILL_FILE_NAME), copy.skill_file)
         for path, data in copy.files:
-            await backend.put_file(str(target / path), data)
+            await backend.put_file(str(staging / path), data)
+        await _checked(
+            backend, ["sh", "-c", _SWAP_SCRIPT, "sh", str(staging), str(target), str(old)]
+        )
 
     def _list(self) -> ToolResult:
         shown = [skill for skill in self.catalog.skills if skill.model_invocable]
@@ -303,6 +334,14 @@ class SkillTool:
     def __repr__(self) -> str:
         """Return ``<SkillTool n skills>``."""
         return f"<SkillTool {len(self.catalog.skills)} skills>"
+
+
+async def _checked(backend: ExecBackend, command: list[str]) -> None:
+    """Run a short sandbox command; a failure of the command is a ``SandboxError``."""
+    result = await backend.run(command, timeout_s=_COPY_TIMEOUT_S)
+    if not result.ok:
+        detail = " ".join(result.stderr_text.split())[:200] or f"exit {result.exit_code}"
+        raise SandboxError(f"`{command[0]}` failed while copying the skill: {detail}")
 
 
 def _placement(skill: Skill, project_dir: Path | None, cache: PurePosixPath) -> _Placement:

@@ -1,6 +1,7 @@
 """The skills list of the prefix and the ``skill`` tool, over the fake sandbox."""
 
 import shutil
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -22,6 +23,7 @@ from atrox.extensions.skills import (
 from atrox.extensions.skills.listing import SKILLS_LIST_INTRO
 from atrox.extensions.skills.tool import MAX_BUNDLED_FILES, MAX_COPY_FILE_BYTES
 from atrox.providers.tokens import estimate_text_tokens
+from atrox.sandbox.backend import Command, ExecResult
 from atrox.sandbox.fake import FakeBackend
 from atrox.tools import Tool, ToolContext, default_registry
 
@@ -39,8 +41,44 @@ def skill(name: str, description: str = "Does it.", *, invocable: bool = True) -
     )
 
 
+class ShellBackend(FakeBackend):
+    """A fake sandbox that carries out the two commands the skill tool runs."""
+
+    def _remove(self, path: str) -> None:
+        prefix = f"/workspace/{path}/"
+        for key in [key for key in self.files if key.startswith(prefix)]:
+            del self.files[key]
+
+    async def run(
+        self,
+        cmd: Command,
+        *,
+        cwd: str | None = None,
+        env: Mapping[str, str] | None = None,
+        timeout_s: float | None = None,
+        stdin: bytes | None = None,
+    ) -> ExecResult:
+        result = await super().run(cmd, cwd=cwd, env=env, timeout_s=timeout_s, stdin=stdin)
+        assert not isinstance(cmd, str)
+        assert timeout_s is not None
+        if cmd[0] == "rm":
+            assert list(cmd[:3]) == ["rm", "-rf", "--"]
+            self._remove(cmd[3])
+        else:
+            assert list(cmd[:2]) == ["sh", "-c"]
+            staging, target, old = cmd[4:7]
+            self._remove(old)
+            self._remove(target)
+            prefix = f"/workspace/{staging}/"
+            for key in [key for key in self.files if key.startswith(prefix)]:
+                self.files[f"/workspace/{target}/{key[len(prefix) :]}"] = self.files.pop(key)
+        return result
+
+
 def context(backend: FakeBackend | None = None) -> ToolContext:
-    return ToolContext(backend=backend if backend is not None else FakeBackend(), clock=FakeClock())
+    return ToolContext(
+        backend=backend if backend is not None else ShellBackend(), clock=FakeClock()
+    )
 
 
 def mount(backend: FakeBackend, project: Path) -> None:
@@ -170,7 +208,7 @@ async def test_a_project_skill_is_read_through_the_sandbox(project: Path, home: 
     hidden.mkdir()
     (hidden / "state.json").write_text("{}", encoding="utf-8")
     catalog = discover_skills(project_dir=project, user_home=home, project_trusted=True)
-    backend = FakeBackend()
+    backend = ShellBackend()
     mount(backend, project)
     before = dict(backend.files)
 
@@ -207,8 +245,10 @@ async def test_a_project_skill_is_read_through_the_sandbox(project: Path, home: 
             "Edit",
         ],
         "bundled_files": 3,
+        "pinned": True,
     }
     assert backend.files == before  # nothing is copied for a skill in the workspace
+    assert backend.calls == []
     # The bundled file the model would `read` next is where the result says it is.
     assert "/workspace/.agents/skills/changelog-writer/references/CATEGORIES.md" in backend.files
 
@@ -218,7 +258,7 @@ async def test_the_body_of_a_project_skill_comes_from_the_sandbox_not_the_host(
 ) -> None:
     write_skill(project / ".claude" / "skills", "deploy", body="Host text.")
     catalog = discover_skills(project_dir=project, user_home=home, project_trusted=True)
-    backend = FakeBackend()
+    backend = ShellBackend()
     backend.files["/workspace/.claude/skills/deploy/SKILL.md"] = (
         b"---\nname: deploy\ndescription: d\n---\nSandbox text."
     )
@@ -249,7 +289,7 @@ async def test_a_user_skill_is_copied_into_the_workspace_cache(project: Path, ho
     (skill_dir / "__pycache__").mkdir()
     (skill_dir / "__pycache__" / "x.pyc").write_bytes(b"x")
     catalog = discover_skills(project_dir=project, user_home=home)
-    backend = FakeBackend()
+    backend = ShellBackend()
 
     result = await SkillTool(catalog).run({"name": "changelog-writer"}, context(backend))
 
@@ -278,9 +318,30 @@ async def test_a_user_skill_is_copied_into_the_workspace_cache(project: Path, ho
     assert result.metadata["skill_directory"] == f"{cache}/changelog-writer"
     assert result.metadata["bundled_files"] == 3
 
-    # A second activation restores a copy the agent has changed.
+    assert result.metadata["pinned"] is True
+    assert [call.cmd[0] for call in backend.calls] == ["rm", "sh"]
+    swap = backend.calls[1].cmd
+    assert list(swap[3:]) == [
+        "sh",
+        ".agent/skills-cache/.staging-changelog-writer",
+        ".agent/skills-cache/changelog-writer",
+        ".agent/skills-cache/.old-changelog-writer",
+    ]
+    assert 'mv -- "$1" "$2"' in swap[2]
+
+    # A second activation replaces the directory: an edit by the agent, a file the
+    # agent added and a file the user has since removed from the skill are all gone.
     backend.files[f"{cache}/changelog-writer/scripts/collect_commits.py"] = b"tampered"
-    await SkillTool(catalog).run({"name": "changelog-writer"}, context(backend))
+    backend.files[f"{cache}/changelog-writer/scripts/added.sh"] = b"echo hi"
+    (skill_dir / "assets" / "entry-template.md").unlink()
+    again = await SkillTool(catalog).run({"name": "changelog-writer"}, context(backend))
+    assert "- assets/entry-template.md" not in again.content
+    assert sorted(backend.files) == [
+        f"{cache}/.gitignore",
+        f"{cache}/changelog-writer/SKILL.md",
+        f"{cache}/changelog-writer/references/CATEGORIES.md",
+        f"{cache}/changelog-writer/scripts/collect_commits.py",
+    ]
     assert backend.files[f"{cache}/changelog-writer/scripts/collect_commits.py"] == (
         script.read_bytes()
     )
@@ -293,7 +354,7 @@ async def test_plugin_skills_and_large_skills(project: Path, home: Path) -> None
         (skill_dir / f"f{index:03d}.txt").write_text("x", encoding="utf-8")
     plugin = SkillRoot(plugin_dir, SkillScope.PLUGIN, "plugin kit", "kit")
     catalog = discover_skills(project_dir=project, user_home=home, plugin_roots=[plugin])
-    backend = FakeBackend()
+    backend = ShellBackend()
     tool = SkillTool(catalog, cache_dir=".agent/cache")
 
     result = await tool.run({"name": "kit:bulk"}, context(backend))
@@ -314,7 +375,7 @@ async def test_listing_unknown_names_and_bad_arguments(home: Path) -> None:
     write_skill(root, "pdf-forms", description="Fills PDF forms.")
     write_skill(root, "private", extra="disable-model-invocation: true")
     tool = SkillTool(discover_skills(project_dir=None, user_home=home))
-    backend = FakeBackend()
+    backend = ShellBackend()
 
     for arguments in ({}, {"name": ""}, {"name": "  "}):
         listed = await tool.run(arguments, context(backend))
@@ -346,6 +407,9 @@ async def test_listing_unknown_names_and_bad_arguments(home: Path) -> None:
         assert invalid.content.startswith("Invalid arguments for skill: ")
 
     assert backend.files == {}  # none of these calls wrote anything
+    assert backend.calls == []
+    assert "pinned" not in listed.metadata  # only instructions are pinned
+    assert "pinned" not in unknown.metadata
     empty = await SkillTool(SkillCatalog()).run({}, context())
     assert empty.content == "No skills are available in this session."
 
@@ -368,6 +432,12 @@ async def test_sandbox_and_host_failures_are_results(project: Path, home: Path) 
         assert failed.is_error
         assert failed.metadata == {"error_kind": "sandbox", "skill": name}
         assert "sandbox error: container is gone" in failed.content
+
+    refusing = ShellBackend()
+    refusing.queue(ExecResult(exit_code=1, stderr=b"rm: cannot remove: Read-only file system\n"))
+    refused = await tool.run({"name": "notes"}, context(refusing))
+    assert refused.metadata == {"error_kind": "sandbox", "skill": "notes"}
+    assert "`rm` failed while copying the skill: rm: cannot remove: Read-only" in refused.content
 
     shutil.rmtree(user_dir)  # removed after the session started
     missing = await tool.run({"name": "notes"}, context())

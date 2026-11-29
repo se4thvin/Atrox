@@ -418,6 +418,7 @@ class ContextManager:
                 event.content,
                 exit_code=event.exit_code,
                 spill_path=event.raw_output_path,
+                pinned=event.pinned,
             )
         elif isinstance(event, ContextBudgetUpdated):
             self._estimated_prompt = event.prefix_tokens + event.history_tokens

@@ -272,6 +272,10 @@ class ContextConfig(_Section):
         slack_tokens: Tokens kept free for estimation error (the harness has no
             tokenizer) and for what a chat template adds.
         tool_output_cap_tokens: Largest tool result that enters history (tier 0).
+        pinned_output_cap_tokens: Largest *pinned* tool result that enters history:
+            a result its tool marks as lasting guidance (``pinned`` in the result
+            metadata, e.g. the instructions of a skill). Such a result is also
+            never masked (tier 1). Never less than ``tool_output_cap_tokens``.
         mask_threshold: Fraction of the history budget at which old tool results are
             masked (tier 1).
         compact_threshold: Fraction of the history budget at which the history is
@@ -302,6 +306,7 @@ class ContextConfig(_Section):
     output_reserve: int = Field(default=6_000, gt=0)
     slack_tokens: int = Field(default=3_000, ge=0)
     tool_output_cap_tokens: int = Field(default=2_000, gt=0)
+    pinned_output_cap_tokens: int = Field(default=8_000, gt=0)
     mask_threshold: float = Field(default=0.6, gt=0, le=1, allow_inf_nan=False)
     compact_threshold: float = Field(default=0.8, gt=0, le=1, allow_inf_nan=False)
     compact_target: float = Field(default=0.5, gt=0, le=1, allow_inf_nan=False)
