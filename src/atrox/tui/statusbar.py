@@ -139,6 +139,9 @@ def _figures(status: StatusModel, palette: Palette) -> list[Text]:
         sandbox += f" {status.sandbox_state}"
     parts.append(Text(sandbox, style=palette.error if status.sandbox == "host" else palette.muted))
     parts.append(Text(status.mode, style=palette.secondary))
+    if status.tainted:
+        # Untrusted content was read: memory goes to the inbox, outward actions ask.
+        parts.insert(1, Text("untrusted content", style=f"bold {palette.warning}"))
     return parts
 
 

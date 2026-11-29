@@ -68,6 +68,8 @@ class StatusModel:
         model: The model id requests are made with.
         mode: The permission mode (``default``, ``accept-edits``, ``plan``).
         guardrails: ``False`` while the master switch is off.
+        tainted: Whether the session has read untrusted content (web pages,
+            third-party tool output); ``None`` while the session does not say.
         sandbox: The backend: ``docker`` or ``host``.
         sandbox_state: The container's state, once an event reported one.
         compact_threshold: Fraction of the history budget at which the history is
@@ -87,6 +89,7 @@ class StatusModel:
     model: str
     mode: str = "default"
     guardrails: bool = True
+    tainted: bool | None = None
     sandbox: str = "docker"
     sandbox_state: str | None = None
     compact_threshold: float = 0.8

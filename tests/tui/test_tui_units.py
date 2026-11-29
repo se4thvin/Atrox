@@ -297,3 +297,10 @@ def test_themes() -> None:
     assert choose_palette({"ATROX_TUI_THEME": "Light"}) is LIGHT
     assert palette_named(LIGHT.name) is LIGHT
     assert palette_named("textual-dark") is DARK
+
+
+def test_untrusted_content_shows_in_the_status_line() -> None:
+    status = StatusModel(model="qwen3")
+    assert "untrusted content" not in status_line(status, DARK, width=140, busy=False).plain
+    status.tainted = True
+    assert "untrusted content" in status_line(status, DARK, width=140, busy=False).plain

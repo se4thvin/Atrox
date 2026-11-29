@@ -15,7 +15,7 @@ from typing import Any
 
 from textual.pilot import Pilot
 
-from atrox.app import build_session
+from atrox.app import Extension, build_session
 from atrox.app.testing import FakeWiring, fake_wiring
 from atrox.core import AtroxConfig, SessionId
 from atrox.providers.fake import RawToolCall, ScriptStep
@@ -111,6 +111,8 @@ async def running(  # noqa: PLR0913 - keyword options of one fixture
     env: Mapping[str, str] | None = None,
     resume: SessionId | None = None,
     quiet_s: float = 0.0,
+    session_env: Mapping[str, str] | None = None,
+    extensions: Sequence[Extension] | None = None,
     **sections: Any,
 ) -> AsyncIterator[Harness]:
     """Start a fake session for ``scripts`` and run the app over it."""
@@ -124,6 +126,8 @@ async def running(  # noqa: PLR0913 - keyword options of one fixture
         wiring=fakes.wiring,
         responder=responder,
         resume=resume,
+        env=session_env,
+        extensions=extensions,
     )
     await session.start()
     app = AtroxApp(

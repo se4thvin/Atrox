@@ -205,3 +205,18 @@ async def test_answer_keys_wait_for_a_pause_in_typing(tmp_path: Path) -> None:
         assert ui.fakes.sandbox.text("a.py") == "a\n"
         assert ui.app.prompt.text == "retry step 2y 4 and more1"
         assert ui.app.prompt.has_focus
+
+
+async def test_a_tainted_session_is_named_on_the_card(tmp_path: Path) -> None:
+    async with running(
+        tmp_path,
+        response(tool_calls=[call("write", path="a.py", content="a\n")]),
+        response("ok"),
+    ) as ui:
+        ui.app.status.tainted = True
+        await ui.send("write")
+        await ui.wait_for(lambda: bool(ui.app.approvals))
+        assert "this session has read untrusted content" in ui.screen_text()
+        assert "untrusted content" in ui.screen_text().splitlines()[-1]
+        await ui.pilot.press("3")
+        await ui.settle()

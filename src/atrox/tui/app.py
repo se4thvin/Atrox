@@ -64,6 +64,7 @@ from atrox.safety import ApprovalPrompt, ApprovalResponse, PermissionMode
 from atrox.tui.approval import QUIET_S, ApprovalCard, approval_body, describe_answer, full_text
 from atrox.tui.blocks import Banner, BannerFacts, Block, Notice, NoticeKind, UserBlock
 from atrox.tui.commands import COMMANDS, find_command, parse_command
+from atrox.tui.controls import Controls, Reply
 from atrox.tui.conversation import Conversation, EventView
 from atrox.tui.history import InputHistory
 from atrox.tui.mentions import WorkspaceIndex
@@ -171,7 +172,7 @@ class AtroxApp(App[int]):
         self.view: Final[EventView] = EventView(self.conversation)
         self.composer: Final[Composer] = Composer(InputHistory())
         self.statusbar: Final[StatusBar] = StatusBar(self.status)
-        self.queued: Final[list[str]] = []
+        self.controls: Final[Controls] = Controls(session)
         self.index: Final[WorkspaceIndex] = WorkspaceIndex(session.workspace)
         self._subscription: Subscription | None = None
         self._tasks: Final[set[asyncio.Task[None]]] = set()
@@ -298,6 +299,11 @@ class AtroxApp(App[int]):
                 if event.text in strip.steering:
                     strip.steering.remove(event.text)
                 strip.paint()
+            elif isinstance(event, SteeringQueued | SteeringDelivered):
+                # The engine owns the queue; the screen only shows it.
+                self.show_queue()
+                if isinstance(event, SteeringDelivered):
+                    await self.conversation.add(UserBlock(event.text, tag="queued"))
             await self.view.apply(envelope)
         await self.view.flush(datetime.now(UTC))
         if status_changed:
@@ -350,19 +356,22 @@ class AtroxApp(App[int]):
             self.statusbar.busy = False
             self.statusbar.paint()
             self.composer.set_hint(busy=False)
-        if self.machine.state is UiState.IDLE and self.queued:
-            if completed:
-                await self._send_queued()
-            else:
-                await self.say(
-                    "the queued messages are kept; Enter on an empty prompt sends the next",
-                    NoticeKind.INFO,
-                )
+        waiting = self.session.queued()
+        self.show_queue()
+        if self.machine.state is UiState.IDLE and waiting and not completed:
+            await self.say(
+                f"{len(waiting)} queued message{'' if len(waiting) == 1 else 's'} kept: Enter "
+                "on an empty prompt sends the next, /queue drop all drops them",
+                NoticeKind.INFO,
+            )
 
     async def _send_queued(self) -> None:
-        text = self.queued.pop(0)
-        self._show_queue()
-        await self.send(text, tag="queued")
+        """Take the next queued message off the engine's queue and send it."""
+        waiting = self.session.queued()
+        if not waiting or not self.session.withdraw(waiting[0].id):
+            return
+        self.show_queue()
+        await self.send(waiting[0].text, tag="queued")
 
     def interrupt(self) -> None:
         """Esc while working: ask the engine to stop; a second time: cancel at once."""
@@ -383,11 +392,18 @@ class AtroxApp(App[int]):
         turn.cancel()
         await asyncio.gather(turn, return_exceptions=True)
 
-    def _show_queue(self) -> None:
+    @property
+    def queued(self) -> list[str]:
+        """The texts waiting in the session's queue, in the order they will run."""
+        return [message.text for message in self.session.queued()]
+
+    def show_queue(self) -> None:
+        """Show the session's queue above the prompt and in the status line."""
+        queued = self.queued
         strip = self.composer.queue_strip
-        strip.queued = list(self.queued)
+        strip.queued = queued
         strip.paint()
-        self.statusbar.queued = len(self.queued)
+        self.statusbar.queued = len(queued)
         self.statusbar.paint()
 
     # --- approvals ----------------------------------------------------------------------
@@ -396,7 +412,9 @@ class AtroxApp(App[int]):
         """Show ``prompt`` as a card above the prompt and wait for the answer."""
         # Bounded, but not free for a large action: prepared off the event loop.
         body = await asyncio.to_thread(approval_body, prompt)
-        card = ApprovalCard(prompt, body, quiet_s=self._approval_quiet_s)
+        card = ApprovalCard(
+            prompt, body, quiet_s=self._approval_quiet_s, tainted=self.status.tainted is True
+        )
         await self.composer.mount(card, before=self.composer.queue_strip)
         self._approvals.append(card)
         card.focus()
@@ -444,8 +462,8 @@ class AtroxApp(App[int]):
             if how == "send":
                 self.session.inject(text)
             else:
-                self.queued.append(text)
-                self._show_queue()
+                self.session.queue(text)
+                self.show_queue()
             return
         await self.send(text)
 
@@ -526,7 +544,63 @@ class AtroxApp(App[int]):
                 NoticeKind.INFO,
             )
         else:
-            await self.say(_NOT_WIRED[name], NoticeKind.INFO)
+            await self._subsystem(name, argument)
+
+    async def _subsystem(self, name: str, argument: str) -> None:
+        """The commands that act on the session's subsystems (``atrox.tui.controls``)."""
+        controls, palette = self.controls, palette_named(self.theme)
+        if name == "compact":
+            await self.reply(controls.compact(busy=self.busy))
+        elif name == "undo":
+            await self.reply(
+                await controls.rewind(argument if "force" in argument else "", busy=self.busy)
+            )
+        elif name == "rewind":
+            await self.reply(await controls.rewind(argument, busy=self.busy))
+        elif name == "snapshots":
+            await self.reply(await controls.snapshots(palette))
+        elif name == "mcp":
+            await self.reply(await controls.mcp(argument, palette))
+        elif name == "memory":
+            await self.reply(await controls.memory(palette))
+        elif name == "skills":
+            await self.reply(controls.skills(palette))
+        elif name == "trust":
+            await self.reply(await controls.trust(argument))
+        elif name == "queue":
+            await self._queue(argument)
+
+    async def reply(self, reply: Reply) -> None:
+        """Add a command's reply to the conversation."""
+        if isinstance(reply.body, str):
+            await self.say(reply.body, reply.kind)
+        else:
+            await self.show(reply.body)
+
+    async def _queue(self, argument: str) -> None:
+        words = argument.split()
+        waiting = self.session.queued()
+        if not words:
+            if not waiting:
+                await self.say("nothing is queued (Tab queues a message while the agent works)")
+                return
+            lines = [f"{n}. {message.text}" for n, message in enumerate(waiting, 1)]
+            await self.say("queued:\n" + "\n".join(lines))
+            return
+        if words[0] != "drop" or len(words) != 2:  # noqa: PLR2004 - drop and what
+            await self.say("/queue drop N, or /queue drop all", NoticeKind.WARNING)
+            return
+        if words[1] == "all":
+            chosen = list(waiting)
+        else:
+            try:
+                chosen = [waiting[int(words[1]) - 1]]
+            except (ValueError, IndexError):
+                await self.say(f"no queued message {words[1]}", NoticeKind.WARNING)
+                return
+        dropped = [message for message in chosen if self.session.withdraw(message.id)]
+        self.show_queue()
+        await self.say(f"dropped {len(dropped)} queued message{'' if len(dropped) == 1 else 's'}")
 
     async def _mode(self, argument: str) -> None:
         policy = self.session.policy
@@ -644,19 +718,6 @@ class _Output(Block):
 
     def build(self) -> RenderableType:
         return self.renderable
-
-
-_NOT_WIRED: Final[Mapping[str, str]] = {
-    "compact": (
-        "compaction runs by itself when the context gauge reaches its mark; compacting "
-        "on demand arrives once compaction is wired into interactive sessions"
-    ),
-    "undo": "/undo arrives once workspace snapshots are wired into interactive sessions",
-    "rewind": "/rewind arrives once workspace snapshots are wired into interactive sessions",
-    "mcp": "/mcp arrives once MCP servers are wired into interactive sessions",
-    "memory": "/memory arrives once project memory is wired into interactive sessions",
-    "skills": "/skills arrives once skills are wired into interactive sessions",
-}
 
 
 def _help(app: AtroxApp) -> RenderableType:

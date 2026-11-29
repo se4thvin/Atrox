@@ -1,0 +1,238 @@
+"""The slash commands wired to the session's controls, and the engine-owned queue."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+from tui_fixtures import make_config, running
+
+from atrox.app import AppPaths, Contribution, SessionParts, TrustState, TrustStore
+from atrox.app.safetyctl import open_snapshot_store
+from atrox.app.trust import fingerprint, read_project_config
+from atrox.core import SessionId
+from atrox.engine import CompactionRequest, CompactionResult
+from atrox.providers import TextDelta
+from atrox.providers.fake import Delay, response
+from atrox.safety import SnapshotMeta
+from atrox.tui.blocks import Notice, UserBlock
+
+MCP_SERVER = Path(__file__).parents[1] / "extensions" / "mcp_test_server.py"
+
+
+def home_env(tmp_path: Path) -> dict[str, str]:
+    user = tmp_path / "user-home"
+    user.mkdir(exist_ok=True)
+    return {"USERPROFILE": str(user), "HOME": str(user), "PATH": os.environ.get("PATH", "")}
+
+
+def notices(ui: object) -> list[str]:
+    return [str(notice.text) for notice in ui.app.query(Notice)]  # type: ignore[attr-defined]
+
+
+class _Compactor:
+    def __init__(self) -> None:
+        self.requests: list[CompactionRequest] = []
+
+    def due(self, history_tokens: int, history_budget_tokens: int) -> bool:
+        return False
+
+    async def compact(self, request: CompactionRequest) -> CompactionResult | None:
+        self.requests.append(request)
+        return None
+
+
+# --- compaction ----------------------------------------------------------------------
+
+
+async def test_compact_asks_for_a_compaction_at_the_next_turn(tmp_path: Path) -> None:
+    compactor = _Compactor()
+
+    async def bring(parts: SessionParts) -> Contribution:
+        return Contribution(compactor=compactor)
+
+    async with running(tmp_path, response("ok"), extensions=[bring]) as ui:
+        await ui.send("/compact")
+        await ui.pilot.pause()
+        assert any("compaction asked for" in text for text in notices(ui))
+        await ui.send("go on")
+        await ui.settle()
+        assert len(compactor.requests) == 1
+
+
+# --- snapshots -----------------------------------------------------------------------
+
+
+async def _two_snapshots(tmp_path: Path) -> Path:
+    workspace = tmp_path / "project"
+    workspace.mkdir(exist_ok=True)
+    store = open_snapshot_store(make_config(tmp_path), workspace)
+    meta = SnapshotMeta(session_id=SessionId("ses_01JDV5Q8K0000000000000000A"))
+    target = workspace / "a.txt"
+    target.write_text("one\n", encoding="utf-8")
+    await store.snapshot("before write: a.txt", meta)
+    target.write_text("two\n", encoding="utf-8")
+    await store.snapshot("before edit: a.txt", meta)
+    target.write_text("three\n", encoding="utf-8")
+    return target
+
+
+async def test_snapshots_undo_and_rewind(tmp_path: Path) -> None:
+    target = await _two_snapshots(tmp_path)
+    async with running(tmp_path, response("noted")) as ui:
+        await ui.send("/snapshots")
+        await ui.pilot.pause()
+        text = ui.screen_text()
+        assert "before edit: a.txt" in text
+        assert "/rewind 2" in text
+        await ui.send("/undo")
+        await ui.wait_for(lambda: target.read_text(encoding="utf-8") == "two\n")
+        assert any("undid the last write step" in text for text in notices(ui))
+        await ui.send("/rewind 5")
+        await ui.pilot.pause()
+        assert target.read_text(encoding="utf-8") == "two\n"
+        await ui.send("/rewind x")
+        await ui.pilot.pause()
+        assert any("takes a number" in text for text in notices(ui))
+        # The agent learns about the undo with its next turn.
+        await ui.send("carry on")
+        await ui.settle()
+        sent = ui.fakes.provider.calls[0].messages
+        assert any("The user undid the last write step" in m.text for m in sent)
+
+
+async def test_undo_waits_for_the_turn(tmp_path: Path) -> None:
+    target = await _two_snapshots(tmp_path)
+    async with running(tmp_path, (TextDelta("busy"), Delay(30))) as ui:
+        await ui.send("work")
+        await ui.wait_for(lambda: ui.app.busy)
+        await ui.send("/undo")
+        await ui.pilot.pause()
+        assert any("press Esc first" in text for text in notices(ui))
+        assert target.read_text(encoding="utf-8") == "three\n"
+        await ui.pilot.press("escape")
+        await ui.settle()
+
+
+# --- MCP, memory, skills, trust ---------------------------------------------------------
+
+
+async def test_mcp_lists_servers_and_approves_what_was_shown(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "mcp.json").write_text(
+        json.dumps(
+            {"mcpServers": {"t": {"command": sys.executable, "args": [str(MCP_SERVER), "stdio"]}}}
+        ),
+        encoding="utf-8",
+    )
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    (workspace / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"proj": {"command": "proj-server"}}}), "utf-8"
+    )
+    async with running(tmp_path, session_env=home_env(tmp_path)) as ui:
+        await ui.send("/mcp approve proj")
+        await ui.pilot.pause()
+        assert any("not in the latest /mcp listing" in text for text in notices(ui))
+        await ui.send("/mcp")
+        await ui.pilot.pause()
+        text = ui.screen_text()
+        assert "ready" in text
+        assert "waiting for approval: proj" in text
+        assert "proj-server" in text
+        assert "/mcp approve proj" in text
+        await ui.send("/mcp approve proj")
+        await ui.pilot.pause()
+        assert any("approved server proj" in text for text in notices(ui))
+
+
+async def test_memory_and_skills(tmp_path: Path) -> None:
+    workspace = tmp_path / "project"
+    skill = workspace / ".agents" / "skills" / "theirs"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: theirs\ndescription: Does it. Use for it.\n---\n\nBody.\n", "utf-8"
+    )
+    async with running(
+        tmp_path,
+        session_env=home_env(tmp_path),
+        memory={"enabled": True},
+        skills={"enabled": True},
+    ) as ui:
+        await ui.send("/memory")
+        await ui.send("/skills")
+        await ui.pilot.pause()
+        text = ui.screen_text()
+        assert "0 notes" in text
+        assert "held back until the project is trusted" in text
+        assert "theirs" in text
+
+
+async def test_trust_and_revoke(tmp_path: Path) -> None:
+    async with running(tmp_path) as ui:
+        await ui.send("/trust")
+        await ui.pilot.pause()
+        workspace = ui.app.session.workspace
+        store = TrustStore(AppPaths.from_config(ui.app.session.config).trust_file)
+        state = store.state(workspace.resolve(), fingerprint(read_project_config(workspace)))
+        assert state is TrustState.TRUSTED
+        assert any("from the next session on" in text for text in notices(ui))
+        await ui.send("/trust revoke")
+        await ui.pilot.pause()
+        assert any("no longer trusted" in text for text in notices(ui))
+
+
+# --- the queue belongs to the engine ---------------------------------------------------
+
+
+async def test_tab_queues_on_the_session_and_the_turn_runs_it(tmp_path: Path) -> None:
+    async with running(tmp_path, (TextDelta("first"), Delay(0.4)), response("second answer")) as ui:
+        await ui.send("first task")
+        await ui.wait_for(lambda: ui.app.busy)
+        await ui.type("second task")
+        await ui.pilot.press("tab")
+        await ui.pilot.pause()
+        assert [m.text for m in ui.app.session.queued()] == ["second task"]
+        assert ui.app.statusbar.queued == 1
+        await ui.settle()
+        tags = [(block.text, block.tag) for block in ui.app.query(UserBlock)]
+        assert tags == [("first task", None), ("second task", "queued")]
+        assert ui.app.session.queued() == ()
+        assert ui.app.statusbar.queued == 0
+
+
+async def test_queue_lists_and_drops(tmp_path: Path) -> None:
+    async with running(tmp_path, (TextDelta("first"), Delay(30))) as ui:
+        await ui.send("first task")
+        await ui.wait_for(lambda: ui.app.busy)
+        for text in ("a", "b"):
+            await ui.type(text)
+            await ui.pilot.press("tab")
+        await ui.send("/queue")
+        await ui.pilot.pause()
+        assert any("1. a" in text and "2. b" in text for text in notices(ui))
+        await ui.send("/queue drop 1")
+        await ui.pilot.pause()
+        assert [m.text for m in ui.app.session.queued()] == ["b"]
+        await ui.send("/queue drop all")
+        await ui.pilot.press("escape")
+        await ui.settle()
+        assert ui.app.session.queued() == ()
+        assert len(ui.fakes.provider.calls) == 1
+
+
+async def test_an_interrupted_turn_keeps_the_queue_for_enter(tmp_path: Path) -> None:
+    async with running(tmp_path, (TextDelta("x"), Delay(30)), response("ran the queued one")) as ui:
+        await ui.send("long job")
+        await ui.wait_for(lambda: ui.app.busy)
+        await ui.type("next")
+        await ui.pilot.press("tab")
+        await ui.pilot.press("escape")
+        await ui.settle()
+        assert [m.text for m in ui.app.session.queued()] == ["next"]
+        assert any("queued message kept" in text for text in notices(ui))
+        await ui.pilot.press("enter")
+        await ui.settle()
+        assert ui.app.session.queued() == ()
+        assert ui.fakes.provider.calls[1].messages[-1].text == "next"
