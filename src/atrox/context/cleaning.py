@@ -28,6 +28,7 @@ __all__ = [
     "CleanedOutput",
     "clean_lines",
     "decode_output",
+    "line_shape",
     "looks_binary",
     "plain_lines",
     "render_line",
@@ -36,8 +37,9 @@ __all__ = [
 
 # One alternative per kind of control sequence; the order matters.
 _CONTROL: Final[re.Pattern[str]] = re.compile(
-    # CSI: ESC [ parameters intermediates final. Colours, cursor moves, erases.
-    r"\x1b\[(?P<params>[0-?]*)[ -/]*(?P<final>[@-~])"
+    # CSI: ESC [ (or the 8-bit form) parameters intermediates final. Colours,
+    # cursor moves, erases.
+    r"(?:\x1b\[|\x9b)(?P<params>[0-?]*)[ -/]*(?P<final>[@-~])"
     # OSC: ESC ] ... ended by BEL or ESC \ (window titles, hyperlinks).
     r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"
     # DCS, SOS, PM, APC: ESC P/X/^/_ ... ESC \.
@@ -52,8 +54,9 @@ _CONTROL: Final[re.Pattern[str]] = re.compile(
 )
 _LINE_END: Final[re.Pattern[str]] = re.compile(r"\r+\n")
 # A cursor move larger than this is clamped, so a hostile `ESC [ 999999999 C`
-# cannot make a line of that many spaces.
-_MAX_COLUMN: Final[int] = 4096
+# cannot make a line of that many spaces, and a line full of cursor moves and
+# erases costs at most this many cell writes per sequence.
+_MAX_COLUMN: Final[int] = 1024
 # CSI final bytes that are applied: erase in line, cursor to column, forward, back.
 _CURSOR_FINALS: Final[frozenset[str]] = frozenset("KGCD")
 
@@ -170,58 +173,100 @@ def render_line(line: str) -> str:
     """
     if _CONTROL.search(line) is None:
         return line
-    row: list[str] = []
-    column = 0
+    row = _Row()
     position = 0
     moved = False
     redraw = False
     for match in _CONTROL.finditer(line):
-        chunk = line[position : match.start()]
-        position = match.end()
-        if chunk:
+        start = match.start()
+        if start > position:
             if redraw:
-                row.clear()
+                row.erase(2)
                 redraw = False
-            column = _put(row, column, chunk)
-        target = _cursor_after(match, row, column)
-        if target is not None:
-            column = target
+            row.put(line[position:start])
+        position = match.end()
+        if row.apply(match):
             moved = True
-            redraw = match["cr"] is not None
+            redraw = match.lastgroup == "cr"
     chunk = line[position:]
     if chunk:
         if redraw:
-            row.clear()
-        _put(row, column, chunk)
-    text = "".join(row)
+            row.erase(2)
+        row.put(chunk)
+    text = "".join(row.cells)
     return text.rstrip(" ") if moved else text
 
 
-def _put(row: list[str], column: int, chunk: str) -> int:
-    """Write ``chunk`` into ``row`` at ``column``; return the column after it."""
-    if column > len(row):
-        row.extend(" " * (column - len(row)))
-    row[column : column + len(chunk)] = chunk
-    return column + len(chunk)
+class _Row:
+    """One terminal row and its cursor, for :func:`render_line`.
 
+    Every operation costs time in proportion to the text it writes plus, for a
+    cursor move, at most ``_MAX_COLUMN`` cells, so rendering a line is linear in
+    its length whatever sequences it contains. ``blank`` is what makes repeated
+    erase-to-start (``CSI 1 K``) cheap: the cells before it are known to be
+    spaces already and are not written again.
+    """
 
-def _cursor_after(match: re.Match[str], row: list[str], column: int) -> int | None:
-    """Apply one control sequence; return the new column, or ``None`` if it has no effect."""
-    if match["cr"] is not None:
-        return 0
-    if match["bs"] is not None:
-        return max(0, column - 1)
-    final = match["final"]
-    if final not in _CURSOR_FINALS:
-        return None
-    params = match["params"]
-    if final == "K":
-        _erase(row, column, _parameter(params, default=0))
-        return column
-    if final == "G":
-        return max(0, _parameter(params, default=1) - 1)
-    distance = max(1, _parameter(params, default=1))
-    return min(_MAX_COLUMN, column + distance) if final == "C" else max(0, column - distance)
+    __slots__ = ("blank", "cells", "column")
+
+    def __init__(self) -> None:
+        """Create an empty row with the cursor in the first column."""
+        self.cells: list[str] = []
+        self.column = 0
+        self.blank = 0
+
+    def put(self, chunk: str) -> None:
+        """Write ``chunk`` at the cursor and move the cursor behind it."""
+        cells = self.cells
+        if self.column > len(cells):
+            cells.extend(" " * (self.column - len(cells)))
+        cells[self.column : self.column + len(chunk)] = chunk
+        self.blank = min(self.blank, self.column)
+        self.column += len(chunk)
+
+    def erase(self, mode: int) -> None:
+        """Apply ``CSI <mode> K``: erase to the end, to the start, or the whole row."""
+        cells = self.cells
+        if mode == 0:
+            del cells[self.column :]
+            self.blank = min(self.blank, len(cells))
+        elif mode == 1:
+            end = min(self.column + 1, len(cells))
+            if end > self.blank:
+                cells[self.blank : end] = " " * (end - self.blank)
+                self.blank = end
+        else:
+            cells.clear()
+            self.blank = 0
+
+    def apply(self, match: re.Match[str]) -> bool:
+        """Apply one control sequence; return whether it is one that moves or erases."""
+        kind = match.lastgroup
+        if kind is None:
+            return False
+        if kind == "cr":
+            self.column = 0
+            return True
+        if kind == "bs":
+            self.column = max(0, self.column - 1)
+            return True
+        final = match["final"]
+        if final not in _CURSOR_FINALS:
+            return False
+        params = match["params"]
+        if final == "K":
+            self.erase(_parameter(params, default=0))
+        elif final == "G":
+            self.column = max(0, _parameter(params, default=1) - 1)
+        else:
+            distance = max(1, _parameter(params, default=1))
+            if final == "D":
+                self.column = max(0, self.column - distance)
+            else:
+                # Forward, but never past the clamp (a cursor that text has
+                # carried further stays where it is).
+                self.column = min(max(self.column, _MAX_COLUMN), self.column + distance)
+        return True
 
 
 def _parameter(params: str, *, default: int) -> int:
@@ -230,17 +275,6 @@ def _parameter(params: str, *, default: int) -> int:
     if not first.isascii() or not first.isdigit():
         return default
     return min(_MAX_COLUMN, int(first))
-
-
-def _erase(row: list[str], column: int, mode: int) -> None:
-    """Apply ``CSI <mode> K`` to ``row`` with the cursor at ``column``."""
-    if mode == 0:
-        del row[column:]
-    elif mode == 1:
-        end = min(column + 1, len(row))
-        row[:end] = " " * end
-    else:
-        row.clear()
 
 
 def split_lines(text: str) -> list[str]:
@@ -304,7 +338,7 @@ def clean_lines(
         each kind of collapse removed.
     """
     rendered = [render_line(line) for line in split_lines(_LINE_END.sub("\n", text))]
-    shapes = [_shape(line) for line in rendered]
+    shapes = [line_shape(line) for line in rendered]
     out: list[CleanLine] = []
     identical = 0
     similar = 0
@@ -362,7 +396,7 @@ def _is_similar_run(run: Sequence[str], run_min: int) -> bool:
     return len(run) >= run_min and not _all_equal(run) and any(map(str.strip, run))
 
 
-def _shape(line: str) -> str:
+def line_shape(line: str) -> str:
     """Return ``line`` with what differs between progress lines removed.
 
     Blank lines all have the same shape, whatever whitespace they hold.

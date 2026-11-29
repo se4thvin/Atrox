@@ -1,4 +1,5 @@
 import codecs
+import time
 
 import pytest
 
@@ -261,3 +262,67 @@ def test_cleaning_is_idempotent() -> None:
     raw = "a\r\n" + "x 1\n" * 3 + "".join(f"p {i}%\n" for i in range(9)) + f"{ESC}[1mend{ESC}[0m"
     once = "\n".join(texts(raw))
     assert "\n".join(texts(once)) == once
+
+
+# --- hostile input ------------------------------------------------------------------
+
+
+def test_eight_bit_csi_is_removed_whole() -> None:
+    assert render_line("\x9b31mred\x9b0m") == "red"
+    assert render_line("abcdef\x9b3D\x9bK") == "abc"
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        # Erase-to-start again and again: cells already blank are not rewritten,
+        # but the result is the same as writing them every time.
+        (f"abc{ESC}[1K{ESC}[1Kd", "   d"),
+        (f"abc{ESC}[1K{ESC}[1GX{ESC}[3G{ESC}[1Kd", "  d"),
+        (f"abcdef{ESC}[1K{ESC}[2GXYZ{ESC}[2D{ESC}[1K", "   Z"),
+        (f"abcdef{ESC}[1K{ESC}[3D{ESC}[KZ", "   Z"),
+        (f"abc{ESC}[1K{ESC}[2Kxy{ESC}[1K", ""),
+        (f"abc{ESC}[1K\rnew", "new"),
+        # Cursor forward never goes past the clamp, and never back.
+        (f"{'x' * 2000}{ESC}[5Cy", "x" * 2000 + "y"),
+    ],
+)
+def test_repeated_erases_keep_terminal_semantics(line: str, expected: str) -> None:
+    assert render_line(line) == expected
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        f"a{ESC}[1K",  # the reviewer's case: quadratic before the fix
+        f"{ESC}[1024Gx{ESC}[1G{ESC}[K",  # pad to the clamp, erase to the end
+        f"{ESC}[1Gx{ESC}[1024G{ESC}[1K",  # dirty the first cell, erase to the start
+        f"ab{ESC}[1K\x08\x08",
+        f"abc\r{ESC}[2K",
+        f"a{ESC}[999999999C{ESC}[1K",
+        f"a{ESC}]0;title\x07{ESC}[1K{ESC}[D",
+    ],
+    ids=["erase-start", "pad-erase-end", "dirty-erase-start", "backspace", "redraw", "far", "osc"],
+)
+def test_a_megabyte_of_control_sequences_on_one_line_is_linear(unit: str) -> None:
+    line = unit * (1_000_000 // len(unit))
+    # 0.2 to 0.4 s on a laptop, in proportion to the length. The quadratic erase
+    # needed more than a minute for this megabyte. Up to three tries, so that a
+    # busy CI machine does not fail the test.
+    best = 60.0
+    for _ in range(3):
+        started = time.perf_counter()
+        rendered = render_line(line)
+        best = min(best, time.perf_counter() - started)
+        if best < 1.0:
+            break
+    assert best < 1.0
+    assert len(rendered) <= len(line)
+
+
+def test_megabyte_lines_of_erases_through_clean_lines() -> None:
+    raw = (f"a{ESC}[1K" * 200_000 + "\n") * 2
+    started = time.perf_counter()
+    cleaned = clean_lines(raw)
+    assert time.perf_counter() - started < 3.0
+    assert [line.text for line in cleaned.lines] == ["", ""]

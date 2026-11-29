@@ -87,12 +87,6 @@ def test_file_sink_writes_raw_bytes_under_the_workspace(tmp_path: Path) -> None:
     assert [entry.name for entry in written.parent.iterdir()] == ["01JDK2Z9QXABCDEF.log"]
 
 
-def test_file_sink_replaces_an_earlier_output_with_the_same_id(tmp_path: Path) -> None:
-    sink = FileOutputSink(tmp_path)
-    assert sink.write("call-1", b"first") == sink.write("call-1", b"second")
-    assert (tmp_path / DEFAULT_SPILL_DIR / "call-1.log").read_bytes() == b"second"
-
-
 def test_file_sink_directory_and_shown_directory(tmp_path: Path) -> None:
     sink = FileOutputSink(tmp_path, directory="logs/tool", shown_directory="/workspace/logs/tool")
     assert sink.write("a.b_c-1", b"x") == "/workspace/logs/tool/a.b_c-1.log"
@@ -143,3 +137,123 @@ def test_public_api_is_exported() -> None:
         "estimate_output_tokens",
     }
     assert all(hasattr(context, name) for name in context.__all__)
+
+
+# --- paths and ids that must not leave the root, on any platform ---------------------
+
+
+@pytest.mark.parametrize(
+    "directory",
+    [
+        "C:\\x",  # drive-absolute
+        "C:/x",
+        "C:x",  # drive-relative
+        "\\abs",  # rooted on the current drive
+        "\\\\srv\\share\\q",  # UNC
+        "//srv/share/q",
+        "a\\..\\..\\b",  # leaves the root with Windows separators
+        "a/../../b",
+        "..",
+        "logs\\out",  # a backslash is never a separator here
+    ],
+)
+def test_file_sink_rejects_windows_and_posix_escapes(tmp_path: Path, directory: str) -> None:
+    root = tmp_path / "workspace"
+    root.mkdir()
+    with pytest.raises(ValueError, match="relative to the root"):
+        FileOutputSink(root, directory=directory)
+    assert list(tmp_path.iterdir()) == [root]
+    assert list(root.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "output_id",
+    [
+        "C:\\x",
+        "C:x",
+        "\\abs",
+        "/abs",
+        "\\\\srv\\share\\q",
+        "//srv/share/q",
+        "a\\..\\..\\b",
+        "a/../../b",
+        "..",
+        "..\\up",
+        "NUL",
+        "con",
+        "COM1.txt",
+        "lpt9",
+    ],
+)
+def test_sinks_reject_ids_that_are_not_plain_file_names(tmp_path: Path, output_id: str) -> None:
+    root = tmp_path / "workspace"
+    root.mkdir()
+    for sink in (FileOutputSink(root), MemoryOutputSink()):
+        with pytest.raises(ValueError, match="not a safe file name"):
+            sink.write(output_id, b"data")
+    assert list(tmp_path.iterdir()) == [root]
+    assert list(root.iterdir()) == []
+
+
+def test_file_sink_stays_inside_a_root_given_relatively_or_through_a_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "workspace").mkdir()
+    monkeypatch.chdir(tmp_path)
+    sink = FileOutputSink(Path("workspace"))
+    assert sink.write("id", b"data") == ".agent/logs/out/id.log"
+    assert (tmp_path / "workspace" / ".agent" / "logs" / "out" / "id.log").read_bytes() == b"data"
+
+
+def test_file_sink_refuses_a_directory_that_is_a_link_out_of_the_root(tmp_path: Path) -> None:
+    root = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    try:
+        (root / "logs").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("symbolic links are not available")
+    with pytest.raises(ValueError, match="relative to the root"):
+        FileOutputSink(root, directory="logs/out")
+    # A link that appears after the sink was created is caught on write.
+    sink = FileOutputSink(root, directory="later/out")
+    (root / "later").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(PermissionError, match="leaves the workspace"):
+        sink.write("id", b"data")
+    assert list(outside.iterdir()) == []
+
+
+# --- ids are never reused for another output ------------------------------------------
+
+
+def test_file_sink_refuses_to_replace_a_different_output(tmp_path: Path) -> None:
+    sink = FileOutputSink(tmp_path)
+    path = sink.write("call_0", b"first")
+    # The same output again (a replay) is fine and changes nothing.
+    assert sink.write("call_0", b"first") == path
+    with pytest.raises(FileExistsError, match="already stored under this id"):
+        sink.write("call_0", b"other")
+    with pytest.raises(FileExistsError, match="already stored under this id"):
+        sink.write("call_0", b"a longer second output")
+    assert (tmp_path / DEFAULT_SPILL_DIR / "call_0.log").read_bytes() == b"first"
+    assert [entry.name for entry in (tmp_path / DEFAULT_SPILL_DIR).iterdir()] == ["call_0.log"]
+
+
+def test_ids_that_differ_only_in_case_do_not_overwrite_each_other(tmp_path: Path) -> None:
+    sink = FileOutputSink(tmp_path)
+    sink.write("call_1", b"lower")
+    directory = tmp_path / DEFAULT_SPILL_DIR
+    if (directory / "CALL_1.log").exists():  # case-insensitive file system
+        with pytest.raises(FileExistsError):
+            sink.write("CALL_1", b"upper")
+    else:
+        assert sink.write("CALL_1", b"upper") == ".agent/logs/out/CALL_1.log"
+    assert (directory / "call_1.log").read_bytes() == b"lower"
+    # The memory sink behaves like the stricter file system everywhere.
+    memory = MemoryOutputSink()
+    memory.write("call_1", b"lower")
+    with pytest.raises(FileExistsError):
+        memory.write("CALL_1", b"upper")
+    assert memory.write("call_1", b"lower") == ".agent/logs/out/call_1.log"
+    assert memory.outputs == {".agent/logs/out/call_1.log": b"lower"}

@@ -524,3 +524,79 @@ def test_to_tool_result() -> None:
 def test_limits_are_validated(limits: dict[str, int]) -> None:
     with pytest.raises(ValueError, match=r"must be|positive"):
         OutputLimits(**limits)
+
+
+# --- review fixes: which error lines, unscanned output, id reuse ----------------------
+
+
+def test_many_failure_lines_do_not_crowd_out_the_cause() -> None:
+    lines = [f"step {chr(97 + i % 26) * (2 + i % 4)} ok" for i in range(3000)]
+    for i in range(150):
+        lines[400 + i] = f"tests/test_api.py::test_{chr(97 + i % 26) * (1 + i % 5)} FAILED"
+    lines[1500] = "E   assert 5 == 4"
+    lines[1600] = "src/app.py:10: error: Name 'x' is not defined"
+    raw = "".join(line + "\n" for line in lines).encode()
+    result = pipeline().process("call-1", raw, exit_code=1)
+    # The two lines that name a cause are chosen first; FAILED lines fill the rest.
+    assert result.error_lines == (*range(401, 409), 1501, 1601)
+    assert "; 10 of 152 error-looking lines from there follow (line: text) ...]" in result.text
+    assert "\n1501: E   assert 5 == 4\n1601: src/app.py:10: error: Name" in result.text
+
+
+def test_the_same_error_with_other_numbers_is_quoted_once() -> None:
+    lines = [f"step {chr(97 + i % 26) * (2 + i % 4)} ok" for i in range(3000)]
+    for i in range(40):
+        lines[500 + 30 * i] = f"ERROR 5{i:02d}: connection to 10.0.0.{i} refused"
+    lines[2000] = "ERROR: giving up"
+    raw = "".join(line + "\n" for line in lines).encode()
+    result = pipeline().process("call-1", raw, exit_code=1)
+    assert result.error_lines == (501, 2001)
+    assert "; 2 of 41 error-looking lines from there follow" in result.text
+    assert "\n501: ERROR 500: connection to 10.0.0.0 refused\n2001: ERROR: giving up\n" in (
+        result.text
+    )
+
+
+def test_causes_are_quoted_before_other_error_lines_when_the_limit_is_low() -> None:
+    lines = [f"step {chr(97 + i % 26) * (2 + i % 4)} ok" for i in range(3000)]
+    lines[500] = "tests/test_a.py::test_one FAILED"
+    lines[600] = "permission denied while opening the cache"
+    lines[1500] = "ZeroDivisionError: division by zero"
+    lines[1600] = "fatal: not a git repository"
+    raw = "".join(line + "\n" for line in lines).encode()
+    result = pipeline(max_error_lines=3).process("call-1", raw, exit_code=1)
+    assert result.error_lines == (501, 1501, 1601)
+    assert "; 3 of 4 error-looking lines" in result.text
+
+
+def test_marker_says_when_a_failed_output_was_too_large_to_scan() -> None:
+    lines = [f"line {i} of the log with some ordinary words" for i in range(60_000)]
+    lines[30_000] = "error: the only cause, far from both ends"
+    raw = "".join(line + "\n" for line in lines).encode()
+    failed = pipeline(max_clean_bytes=30_000).process("call-1", raw, exit_code=1)
+    assert failed.error_lines == ()
+    marker = next(line for line in failed.text.split("\n") if MARKER.match(line))
+    assert marker.endswith("; too large to check all of it for errors, search the full output ...]")
+    assert "search it with grep" in failed.text
+    assert failed.kept_tokens <= 2000
+    # Not after a success, and not when everything was read.
+    passed = pipeline(max_clean_bytes=30_000).process("call-1", raw, exit_code=0)
+    assert "too large to check" not in passed.text
+    whole = pipeline().process("call-1", raw, exit_code=1)
+    assert "too large to check" not in whole.text
+    assert "error: the only cause, far from both ends" in whole.text
+
+
+def test_an_id_that_is_already_taken_is_reported_and_keeps_the_first_output() -> None:
+    sink = MemoryOutputSink()
+    process = pipeline(sink=sink).process
+    first = process("call_0", b"first output\n")
+    again = process("call_0", b"first output\n")
+    assert first == again
+    second = process("call_0", words(3000))
+    assert second.spill_path is None
+    assert second.spill_error == (
+        "FileExistsError: a different output is already stored under this id"
+    )
+    assert second.text.endswith("The full output was not saved.]")
+    assert sink.outputs == {".agent/logs/out/call_0.log": b"first output\n"}
