@@ -831,6 +831,9 @@ class WatchdogConfig(_Section):
         interactive_wait_s: How long a headless run (``-p``) waits for the model
             server to come back after a turn ended because it was not there, before
             it gives up; 0 (default) gives up at once, as before.
+        tui_wait_s: How long the terminal UI waits for the model server per turn,
+            summed over the turn's outages, before it stops the turn (resumable with
+            ``/continue``).
     """
 
     first_wait_s: float = Field(default=30.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
@@ -842,6 +845,7 @@ class WatchdogConfig(_Section):
     max_restarts: int = Field(default=3, ge=0, le=1000)
     restart_grace_s: float = Field(default=30.0, ge=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
     interactive_wait_s: float = Field(default=0.0, ge=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    tui_wait_s: float = Field(default=1800.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
 
     @field_validator("restart_command")
     @classmethod

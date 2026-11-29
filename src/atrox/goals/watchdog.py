@@ -195,7 +195,7 @@ class Watchdog:
         await self._clock.sleep(seconds)
         return True
 
-    async def recover(
+    async def recover(  # noqa: PLR0913 - keyword options of one wait
         self,
         problem: str,
         *,
@@ -203,6 +203,7 @@ class Watchdog:
         remaining: Remaining | None = None,
         wait: Wait | None = None,
         checked: Callable[[str | None], None] | None = None,
+        first_wait_s: float | None = None,
     ) -> str | None:
         """Wait until the health check says everything is back.
 
@@ -216,6 +217,9 @@ class Watchdog:
                 recovery at once.
             checked: Told every health check's answer (``None`` = back), so the
                 caller can persist it.
+            first_wait_s: The first wait instead of ``settings.first_wait_s``: a caller
+                whose work failed again right after the server came back carries its
+                back-off on instead of starting over (the terminal UI, per turn).
 
         Returns:
             ``None`` once everything answers, else the latest problem (the wait was
@@ -227,7 +231,7 @@ class Watchdog:
         attempt = 0
         failed_in_row = 0
         restarts = 0
-        delay = settings.first_wait_s
+        delay = settings.first_wait_s if first_wait_s is None else first_wait_s
         while True:
             budget = left()
             if budget <= 0:

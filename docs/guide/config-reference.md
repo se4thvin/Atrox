@@ -262,6 +262,7 @@ The model-server watchdog (`[watchdog]`; `atrox.goals.watchdog`).
 | `watchdog.max_restarts` | int (≥ 0, ≤ 1000) | `3` | user only | Runs of the command per outage; past them the watchdog only waits. Environment: `ATROX_WATCHDOG__MAX_RESTARTS`. |
 | `watchdog.restart_grace_s` | float (≥ 0, ≤ 86400) | `30.0` | user only | How long to give the server after the command before the next check. Environment: `ATROX_WATCHDOG__RESTART_GRACE_S`. |
 | `watchdog.interactive_wait_s` | float (≥ 0, ≤ 86400) | `0.0` | user only | How long a headless run (`-p`) waits for the model server to come back after a turn ended because it was not there, before it gives up; 0 (default) gives up at once, as before. Environment: `ATROX_WATCHDOG__INTERACTIVE_WAIT_S`. |
+| `watchdog.tui_wait_s` | float (> 0, ≤ 86400) | `1800.0` | user only | How long the terminal UI waits for the model server per turn, summed over the turn's outages, before it stops the turn (resumable with `/continue`). Environment: `ATROX_WATCHDOG__TUI_WAIT_S`. |
 
 ## `[hygiene]`
 

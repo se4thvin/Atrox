@@ -6,8 +6,14 @@ and the second one cancels it at once. That is a lifecycle, so it is an explicit
 machine (``docs/ARCHITECTURE.md`` section 3) and not a set of flags::
 
     IDLE --send--> RUNNING --Esc--> STOPPING --Esc--> CANCELLING
-      ^               |                 |                  |
-      +---------------+-----------------+------------------+   (the turn ended)
+      ^             |    ^              |                  |
+      +-------------|----|--------------+------------------+   (the turn ended)
+      |             v    | (server back: the turn carries on)
+      +---Esc---- WAITING                                       (``atrox.tui.waiting``)
+
+A turn that ended because the model server did not answer leads to ``WAITING``: the
+UI waits for the server (with a countdown, Ctrl+R checks at once) and carries the
+turn on when it is back; Esc stops waiting.
 
 ``CLOSED`` is reached from every state when the application exits.
 """
@@ -35,6 +41,11 @@ class UiState(Enum):
     """The engine was asked to stop the turn; another Esc cancels it at once."""
     CANCELLING = "cancelling"
     """The turn's task was cancelled; waiting for its clean-up."""
+    WAITING = "waiting"
+    """The model server did not answer: waiting for it to carry the turn on.
+
+    Not busy: slash commands that need no model work, typed messages are queued.
+    """
     CLOSED = "closed"
     """The application is exiting."""
 
@@ -42,9 +53,12 @@ class UiState(Enum):
 UI_TRANSITIONS: Final[Mapping[UiState, frozenset[UiState]]] = MappingProxyType(
     {
         UiState.IDLE: frozenset({UiState.RUNNING, UiState.CLOSED}),
-        UiState.RUNNING: frozenset({UiState.IDLE, UiState.STOPPING, UiState.CLOSED}),
+        UiState.RUNNING: frozenset(
+            {UiState.IDLE, UiState.STOPPING, UiState.WAITING, UiState.CLOSED}
+        ),
         UiState.STOPPING: frozenset({UiState.IDLE, UiState.CANCELLING, UiState.CLOSED}),
         UiState.CANCELLING: frozenset({UiState.IDLE, UiState.CLOSED}),
+        UiState.WAITING: frozenset({UiState.RUNNING, UiState.IDLE, UiState.CLOSED}),
         UiState.CLOSED: frozenset(),
     }
 )

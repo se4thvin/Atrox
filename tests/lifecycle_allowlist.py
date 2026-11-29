@@ -196,6 +196,10 @@ ALLOWLIST: Final[Mapping[tuple[str, str, str, str], str]] = MappingProxyType(
         ("atrox.tui.app", "AtroxApp", "_turn", "none-sentinel"): (
             f"{_NOT} handle of the running turn task; the phase is the tui StateMachine"
         ),
+        ("atrox.tui.app", "AtroxApp", "_wait", "none-sentinel"): (
+            "converted: the wait for the model server held while WAITING; the phase is "
+            "the tui StateMachine (and the wait's own server_wait StateMachine)"
+        ),
         ("atrox.tui.app", "AtroxApp", "_turn_started", "lifecycle-name"): (
             f"{_NOT} timestamp of the turn start, used for the elapsed time"
         ),
@@ -242,6 +246,10 @@ ALLOWLIST: Final[Mapping[tuple[str, str, str, str], str]] = MappingProxyType(
         ),
         ("atrox.tui.statusbar", "StatusBar", "busy", "lifecycle-name"): (
             f"{_NOT} display property (spinner on/off) set from the turn the tui machine runs"
+        ),
+        ("atrox.tui.waiting", "ServerWait", "_wake", "event-gate"): (
+            "converted: wakes the countdown at a key; what happened (retry now, stop) is "
+            "the server_wait StateMachine's state"
         ),
     }
 )

@@ -44,10 +44,17 @@ Ctrl+O      open or close tool output and       same
 
 Ctrl+C matches the headless CLI: the first press interrupts the turn through the
 engine, the second cancels it at once, and a press with nothing running quits.
+
+When a turn ends because the model server did not answer, the UI waits for it
+(``atrox.tui.waiting``): the status line and a notice count down to the next check,
+Ctrl+R checks at once, Esc (or Ctrl+C) stops waiting, and the turn carries on by
+itself once the server answers. Meanwhile slash commands that need no model work and
+typed messages are queued.
 """
 
 import asyncio
 import contextlib
+import functools
 import time
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime
@@ -63,6 +70,7 @@ from atrox import __version__
 from atrox.app import Session, SessionSummary, find_session, fork_session, list_sessions
 from atrox.app.goalctl import Goals
 from atrox.core import AtroxError, GoalId, SessionId, SubscriberOverflowError
+from atrox.engine import TurnResult
 from atrox.events import (
     Envelope,
     SessionTainted,
@@ -71,6 +79,8 @@ from atrox.events import (
     Subscription,
 )
 from atrox.goals import GoalError
+from atrox.goals import NoticeKind as WatchdogStep
+from atrox.goals.watchdog import Watchdog, WatchdogNotice
 from atrox.safety import ApprovalPrompt, ApprovalResponse, PermissionMode
 from atrox.tui.approval import QUIET_S, ApprovalCard, approval_body, describe_answer, full_text
 from atrox.tui.blocks import Banner, BannerFacts, Block, Notice, NoticeKind, UserBlock
@@ -88,10 +98,18 @@ from atrox.tui.prompt import Composer, PromptArea
 from atrox.tui.responder import TuiResponder
 from atrox.tui.state import BUSY_STATES, UiState, new_ui_machine
 from atrox.tui.statusbar import StatusBar
-from atrox.tui.text import clean, display_path, format_tokens
+from atrox.tui.text import clean, display_path, format_duration, format_tokens
 from atrox.tui.theme import DARK, LIGHT, choose_palette, palette_named, textual_theme
 from atrox.tui.trust import TrustCard, TrustFacts
 from atrox.tui.viewer import TextViewer
+from atrox.tui.waiting import (
+    STOPPED_WAITING,
+    UNAVAILABLE,
+    ServerWait,
+    TurnOutages,
+    WatchdogFactory,
+    session_watchdog,
+)
 
 __all__ = ["FRAME_S", "GOAL_POLL_S", "TICK_S", "TUI_QUEUE_SIZE", "AtroxApp", "GoalsFactory"]
 
@@ -114,14 +132,20 @@ _SCANS_PER_POLL: Final[int] = 5
 """A goal started by another process is looked for every this many goal polls."""
 
 _WRITERS: Final[frozenset[str]] = frozenset({"continue", "undo", "rewind", "compact", "trust"})
-"""Commands that would write the workspace (or start a turn): refused while a goal runs."""
+"""Commands that would write the workspace (or start a turn): refused while a goal runs.
+
+Refused as well while the UI waits for the model server: the turn is not over. The
+others stay usable then, ``/mcp approve`` and ``/hooks approve`` too: none of them
+needs the model.
+"""
 
 _KEYS_HELP: Final[tuple[tuple[str, str], ...]] = (
     ("Enter", "send; while the agent works: steer it"),
     ("Tab", "while the agent works: queue for after the turn; in a menu: complete"),
     ("Ctrl+J, Alt+Enter, \\ Enter", "new line"),
     ("Up / Down", "input history"),
-    ("Esc", "interrupt the turn; twice: cancel at once"),
+    ("Esc", "interrupt the turn; twice: cancel at once; stop waiting for the model server"),
+    ("Ctrl+R", "while waiting for the model server: check it now"),
     ("Ctrl+C", "as Esc while working; clears the prompt, or exits when it is empty"),
     ("Ctrl+O", "open or close tool output and reasoning"),
     ("Ctrl+D", "exit (the session is saved)"),
@@ -153,6 +177,7 @@ class AtroxApp(App[int]):
         Binding("ctrl+d", "ctrl_d", "exit", show=False, priority=True),
         Binding("ctrl+o", "toggle_output", "open output", show=False, priority=True),
         Binding("escape", "escape", "interrupt", show=False),
+        Binding("ctrl+r", "retry_now", "retry now", show=False),
     ]
 
     def __init__(  # noqa: PLR0913 - keyword options of one application
@@ -166,6 +191,7 @@ class AtroxApp(App[int]):
         offer_trust: bool = False,
         goals: GoalsFactory | None = None,
         goal_poll_s: float = GOAL_POLL_S,
+        watchdog: WatchdogFactory = session_watchdog,
     ) -> None:
         """Create the application.
 
@@ -179,6 +205,7 @@ class AtroxApp(App[int]):
             goals: Builds the workspace's goals; default: work sessions built like
                 ``session`` (``Goals.for_session``).
             goal_poll_s: Interval at which a goal on screen is read again.
+            watchdog: Builds the watchdog the UI waits for the model server with.
         """
         super().__init__()
         self.session: Final[Session] = session
@@ -188,6 +215,10 @@ class AtroxApp(App[int]):
         self._responder: Final[TuiResponder] = responder
         self._frame_s: Final[float] = frame_s
         self._approval_quiet_s: Final[float] = approval_quiet_s
+        self._watchdog: Final[WatchdogFactory] = watchdog
+        # The wait for the model server, while there is one (``UiState.WAITING``).
+        self._wait: ServerWait | None = None
+        self._wait_notice: Notice | None = None
         self.register_theme(textual_theme(DARK))
         self.register_theme(textual_theme(LIGHT))
         self.theme = choose_palette(env).name
@@ -277,6 +308,16 @@ class AtroxApp(App[int]):
     def busy(self) -> bool:
         """Whether a turn is running (or being stopped)."""
         return self.machine.state in BUSY_STATES
+
+    @property
+    def waiting(self) -> bool:
+        """Whether the UI waits for the model server to carry the turn on."""
+        return self.machine.state is UiState.WAITING
+
+    @property
+    def server_wait(self) -> ServerWait | None:
+        """The wait for the model server, while there is one."""
+        return self._wait
 
     def compose(self) -> ComposeResult:
         """Yield the conversation, the composer and the status line."""
@@ -483,6 +524,7 @@ class AtroxApp(App[int]):
         try:
             session = self.session
             result = await (session.run(text) if text is not None else session.resume_turn())
+            result = await self._outlast_outages(result)
             completed = result.completed
         except asyncio.CancelledError:
             # The second Esc (or exiting): the turn has ended as interrupted.
@@ -491,7 +533,8 @@ class AtroxApp(App[int]):
             await self.say(str(exc), NoticeKind.ERROR)
         finally:
             self._turn = None
-            if self.machine.state in BUSY_STATES:
+            self._end_wait()
+            if self.machine.state in BUSY_STATES or self.machine.state is UiState.WAITING:
                 self.machine.transition(UiState.IDLE, reason="turn ended")
             self.statusbar.busy = False
             self.statusbar.paint()
@@ -504,6 +547,148 @@ class AtroxApp(App[int]):
                 "on an empty prompt sends the next, /queue drop all drops them",
                 NoticeKind.INFO,
             )
+
+    # --- waiting for the model server ---------------------------------------------------
+
+    async def _outlast_outages(self, result: TurnResult) -> TurnResult:
+        """Wait for a model server that went away, then carry the turn on.
+
+        Only after a turn that ended because the server did not answer, and not when
+        the user stopped it meanwhile. The turn carries on (``resume_turn``) from the
+        history as it is: the user's message is in it already. One turn's outages
+        share one watchdog and its back-off (a server that answers the health check
+        but refuses the chat request is not asked again every few seconds), one cap
+        on the time spent waiting (``watchdog.tui_wait_s``) and the turn's step,
+        token and time budgets: a resumed turn only gets what is left of them.
+        """
+        if result.reason != UNAVAILABLE:
+            return result
+        session = self.session
+        outages = TurnOutages.of(session.config)
+        outages.spent(result)
+        watchdog: Watchdog | None = None
+        while result.reason == UNAVAILABLE and self.machine.state is UiState.RUNNING:
+            self.machine.transition(UiState.WAITING, reason="model server unavailable")
+            self.statusbar.busy = False
+            self.composer.set_hint(busy=False)
+            if watchdog is None:
+                watchdog = self._watchdog(session, functools.partial(self._watchdog_step, outages))
+            problem = result.detail or "the model server did not answer"
+            back = await self._wait_for_server(watchdog, outages, problem)
+            if not back or not self.waiting:
+                return result
+            self._end_wait()
+            self.machine.transition(UiState.RUNNING, reason="model server back")
+            self._turn_started = time.monotonic()
+            self.statusbar.busy = True
+            self.statusbar.elapsed_s = 0
+            self.statusbar.paint()
+            self.composer.set_hint(busy=True)
+            queued = {message.id for message in session.queued()}
+            result = await session.resume_turn(limits=outages.left())
+            if queued - {message.id for message in session.queued()}:
+                # The turn completed and a queued message ran as a turn of its own:
+                # that turn has budgets (and outages) of its own.
+                outages = TurnOutages.of(session.config)
+                watchdog = None
+            outages.spent(result)
+        return result
+
+    async def _wait_for_server(
+        self, watchdog: Watchdog, outages: TurnOutages, problem: str
+    ) -> bool:
+        """Wait until the model server answers; ``False`` if the user stopped waiting."""
+        outages.outages += 1
+        wait = ServerWait(self._show_wait)
+        wait.problem = problem
+        wait.outage = outages.outages
+        self._wait = wait
+        notice = Notice("", NoticeKind.WARNING)
+        self._wait_notice = notice
+        await self.conversation.add(notice)
+        self.conversation.scroll_end(animate=False)
+        self._show_wait()
+        started = time.monotonic()
+        try:
+            missing = await watchdog.recover(
+                problem,
+                wait=wait.wait,
+                remaining=lambda: outages.cap_s - outages.waited_s - (time.monotonic() - started),
+                first_wait_s=outages.next_wait_s or None,
+            )
+        finally:
+            outages.waited(time.monotonic() - started, watchdog.settings.max_wait_s)
+        # From here on the notice says how the wait ended; the status line is cleared.
+        self._wait_notice = None
+        if missing is None:
+            notice.set("the model server is back: carrying the turn on", NoticeKind.DONE)
+            return True
+        if wait.stopped:
+            notice.set(f"{STOPPED_WAITING}; /continue carries the turn on", NoticeKind.INFO)
+        else:
+            notice.set(
+                f"gave up after waiting {format_duration(round(outages.waited_s * 1000))} "
+                "for the model server in this turn (watchdog.tui_wait_s): the turn stops "
+                f"here, interrupted; /continue carries it on ({missing})",
+                NoticeKind.ERROR,
+            )
+        return False
+
+    def _watchdog_step(self, outages: TurnOutages, step: WatchdogNotice) -> None:
+        """A step of the watchdog: into the trace (a ``model.*`` warning) and on screen."""
+        with contextlib.suppress(AtroxError):
+            self.session.tell_model_status(step)
+        wait = self._wait
+        if step.kind is WatchdogStep.WAITING:
+            outages.last_wait_s = step.wait_s
+            if wait is not None:
+                wait.problem = step.problem
+                wait.attempt = step.attempt
+        self._show_wait()
+
+    def _show_wait(self) -> None:
+        """Draw the wait (countdown, what is missing) in the status line and its notice."""
+        wait = self._wait
+        if wait is None:
+            return
+        remaining = wait.remaining_s
+        if remaining is None:
+            when = "checking now…" if wait.checking else "retrying…"
+        else:
+            when = f"retrying in {remaining}s"
+        self.statusbar.waiting = f"model server unavailable — {when} · Ctrl+R retry now · Esc stop"
+        self.statusbar.paint()
+        notice = self._wait_notice
+        if notice is not None:
+            outage = f", outage {wait.outage} of this turn" if wait.outage > 1 else ""
+            notice.set(
+                f"model server unavailable ({wait.problem}) — {when} "
+                f"(check {wait.attempt}{outage}). "
+                "Ctrl+R checks now, Esc stops waiting; slash commands still work and "
+                "messages you send are queued for when the turn carries on."
+            )
+
+    def _end_wait(self) -> None:
+        """Clear the wait from the status line (the notice keeps how it ended)."""
+        notice = self._wait_notice
+        if notice is not None:
+            # Cancelled (the UI closes) in the middle of the wait.
+            notice.set(STOPPED_WAITING, NoticeKind.INFO)
+        self._wait = None
+        self._wait_notice = None
+        if self.statusbar.waiting:
+            self.statusbar.waiting = ""
+            self.statusbar.paint()
+
+    def stop_waiting(self) -> None:
+        """Esc while waiting for the model server: stop; the turn stays resumable."""
+        if self._wait is not None:
+            self._wait.stop()
+
+    def action_retry_now(self) -> None:
+        """Ctrl+R: while waiting for the model server, check it at once."""
+        if self._wait is not None:
+            self._wait.retry_now()
 
     async def _send_queued(self) -> None:
         """Take the next queued message off the engine's queue and send it."""
@@ -562,7 +747,7 @@ class AtroxApp(App[int]):
 
     def goal_refusal(self) -> str | None:
         """Why no goal can be taken up now (a turn runs, or another goal is on screen)."""
-        if self.busy:
+        if self.busy or self.waiting:
             return "a turn is running: let it end (or press Esc) before a goal takes over"
         if self._goal is not None and self._goal.active:
             return f"{self._goal.goal_id} runs here already: one goal at a time"
@@ -659,7 +844,7 @@ class AtroxApp(App[int]):
     async def _scan_for_goals(self) -> None:
         """Every few intervals: follow a goal another process has started meanwhile."""
         while True:
-            if self._goal is None and not self.busy:
+            if self._goal is None and not self.busy and not self.waiting:
                 await self._follow_running_goal()
             await asyncio.sleep(self._goal_poll_s * _SCANS_PER_POLL)
 
@@ -791,7 +976,7 @@ class AtroxApp(App[int]):
         text, how = message.text, message.how
         if not text.strip():
             # Enter on an empty prompt: send the next queued message, if any.
-            if not self.busy and self.queued:
+            if not self.busy and not self.waiting and self.queued:
                 await self._send_queued()
             return
         command = parse_command(text) if not text.startswith("//") else None
@@ -804,6 +989,15 @@ class AtroxApp(App[int]):
             # Steering or queueing feeds a turn: none while a goal writes the workspace.
             await self._read_only()
             return
+        if self.waiting:
+            # No turn runs to steer: the message waits for the turn to carry on.
+            self.session.queue(text)
+            self.show_queue()
+            await self.say(
+                "queued: sent once the model server is back and this turn ends "
+                "(Esc stops waiting, /queue drop all drops it)"
+            )
+            return
         if self.busy:
             if how == "send":
                 self.session.inject(text)
@@ -815,12 +1009,16 @@ class AtroxApp(App[int]):
 
     async def action_escape(self) -> None:
         """Esc: interrupt the turn (the menu and the approval card handle theirs first)."""
-        if self.busy:
+        if self.waiting:
+            self.stop_waiting()
+        elif self.busy:
             self.interrupt()
 
     async def action_ctrl_c(self) -> None:
         """Ctrl+C: as Esc while working; otherwise clear the prompt or exit."""
-        if self.busy:
+        if self.waiting:
+            self.stop_waiting()
+        elif self.busy:
             self.interrupt()
         elif self.prompt.text:
             self.prompt.clear()
@@ -862,6 +1060,13 @@ class AtroxApp(App[int]):
         command = find_command(name)
         if (command is None or command.name in _WRITERS) and self.goal_running:
             await self._read_only()
+            return
+        if (command is None or command.name in _WRITERS) and self.waiting:
+            await self.say(
+                f"/{name} has to wait: the turn is waiting for the model server "
+                "(Ctrl+R checks now, Esc stops waiting)",
+                NoticeKind.WARNING,
+            )
             return
         await self._run_found(command, name, argument)
 
@@ -1036,7 +1241,7 @@ class AtroxApp(App[int]):
         session = self.session
         words = argument.split()
         if words and words[0] in ("resume", "fork"):
-            if self.busy:
+            if self.busy or self.waiting:
                 await self.say("wait for the turn to end (or press Esc) first", NoticeKind.WARNING)
                 return
             try:
