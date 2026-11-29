@@ -236,3 +236,31 @@ async def test_an_interrupted_turn_keeps_the_queue_for_enter(tmp_path: Path) -> 
         await ui.settle()
         assert ui.app.session.queued() == ()
         assert ui.fakes.provider.calls[1].messages[-1].text == "next"
+
+
+async def test_hooks_lists_and_approves_what_was_shown(tmp_path: Path) -> None:
+    workspace = tmp_path / "project"
+    (workspace / "scripts").mkdir(parents=True)
+    (workspace / "scripts" / "guard.py").write_text("print('ok')\n", encoding="utf-8")
+    (workspace / ".atrox").mkdir()
+    hook = {
+        "hooks": [
+            {"type": "command", "command": sys.executable, "args": ["-I", "scripts/guard.py"]}
+        ]
+    }
+    (workspace / ".atrox" / "hooks.json").write_text(
+        json.dumps({"hooks": {"Stop": [hook]}}), encoding="utf-8"
+    )
+    async with running(tmp_path, session_env=home_env(tmp_path)) as ui:
+        await ui.send("/hooks approve .atrox/hooks.json:Stop[0][0]")
+        await ui.pilot.pause()
+        assert any("not in the latest /hooks listing" in text for text in notices(ui))
+        await ui.send("/hooks")
+        await ui.pilot.pause()
+        text = ui.screen_text()
+        assert "waiting for approval: .atrox/hooks.json:Stop[0][0]" in text
+        assert "script: scripts/guard.py" in text
+        await ui.send("/hooks approve .atrox/hooks.json:Stop[0][0]")
+        await ui.pilot.pause()
+        assert any("approved .atrox/hooks.json:Stop[0][0]" in text for text in notices(ui))
+        assert await ui.app.session.pending_hooks() == ()

@@ -561,6 +561,8 @@ class AtroxApp(App[int]):
             await self.reply(await controls.snapshots(palette))
         elif name == "mcp":
             await self.reply(await controls.mcp(argument, palette))
+        elif name == "hooks":
+            await self.reply(await controls.hooks(argument, palette))
         elif name == "memory":
             await self.reply(await controls.memory(palette))
         elif name == "skills":

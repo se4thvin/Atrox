@@ -69,6 +69,8 @@ class Controls:
         # What the latest /mcp listing showed: name -> fingerprint / definition hash.
         self._shown_servers: dict[str, str] = {}
         self._shown_tools: dict[str, str] = {}
+        # What the latest /hooks listing showed: hook id -> fingerprint (never empty).
+        self._shown_hooks: dict[str, str] = {}
 
     # --- context ------------------------------------------------------------------------
 
@@ -241,6 +243,79 @@ class Controls:
                 problems.append(f"{name} changed again since it was shown: run /mcp again")
         text = "; ".join(
             part for part in (f"approved {', '.join(done)}" if done else "", *problems) if part
+        )
+        return Reply(text, NoticeKind.WARNING if problems else NoticeKind.DONE)
+
+    # --- hooks ------------------------------------------------------------------------------
+
+    async def hooks(self, argument: str, palette: Palette) -> Reply:
+        """``/hooks``: project hooks waiting for approval; ``/hooks approve ID`` approves one."""
+        words = argument.split()
+        if words and words[0] == "approve":
+            return await self._approve_hooks(words[1:])
+        try:
+            pending = await self.session.pending_hooks()
+        except (AtroxError, OSError) as exc:
+            return Reply(str(exc), NoticeKind.ERROR)
+        # Only a hook shown with a fingerprint can be approved, and only as shown.
+        self._shown_hooks = {row.id: row.fingerprint for row in pending if row.fingerprint}
+        if not pending:
+            return Reply("no project hooks wait for approval")
+        parts: list[RenderableType] = []
+        for row in pending:
+            parts.append(
+                Text(
+                    f"waiting for approval: {visible(row.id)}  ({visible(row.event)}"
+                    + (f", matcher {visible(row.matcher)}" if row.matcher else "")
+                    + f", from {visible(row.source)})",
+                    style=f"bold {palette.warning}",
+                )
+            )
+            parts.append(Text(f"  runs: {visible(row.command)}", style=palette.foreground))
+            for script in row.scripts:
+                parts.append(Text(f"  script: {visible(script)}", style=palette.foreground))
+            if row.fingerprint:
+                parts.append(
+                    Text(
+                        f"  fingerprint {row.fingerprint[:16]}  ·  /hooks approve {row.id}",
+                        style=palette.muted,
+                    )
+                )
+        parts.append(
+            Text(
+                "A hook runs on this machine with your rights, outside the sandbox. "
+                "Approving binds to the command and scripts exactly as shown.",
+                style=palette.muted,
+            )
+        )
+        return Reply(Group(*parts))
+
+    async def _approve_hooks(self, ids: Sequence[str]) -> Reply:
+        if not ids:
+            return Reply("/hooks approve ID: a hook from the /hooks listing", NoticeKind.WARNING)
+        shown = {hook: self._shown_hooks[hook] for hook in ids if self._shown_hooks.get(hook)}
+        problems = [
+            f"{hook} is not in the latest /hooks listing: run /hooks first"
+            for hook in ids
+            if hook not in shown
+        ]
+        done: list[str] = []
+        if shown:
+            outcome = await self.session.approve_hooks(shown)
+            done.extend(outcome.changed)
+            problems.extend(
+                f"{hook} changed since it was shown: run /hooks again"
+                for hook in outcome.mismatched
+            )
+            if outcome.audit_problem:
+                problems.append(f"not recorded in the audit log: {outcome.audit_problem}")
+        text = "; ".join(
+            part
+            for part in (
+                f"approved {', '.join(done)}: runs from the next hook event on" if done else "",
+                *problems,
+            )
+            if part
         )
         return Reply(text, NoticeKind.WARNING if problems else NoticeKind.DONE)
 

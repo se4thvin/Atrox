@@ -59,6 +59,7 @@ COMMANDS: Final[tuple[SlashCommand, ...]] = (
     SlashCommand(
         "mcp", "show the MCP servers and what waits for approval", "[approve NAME]", ("approve",)
     ),
+    SlashCommand("hooks", "show project hooks waiting for approval", "[approve ID]", ("approve",)),
     SlashCommand("memory", "show what the agent remembers about this project"),
     SlashCommand("skills", "show the skills the agent can load"),
     SlashCommand(
