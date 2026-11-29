@@ -279,7 +279,10 @@ async def test_a_wait_times_out_and_leaves_the_job_running(tmp_path: Path) -> No
 async def test_job_files_that_say_it_ended_do_not_end_the_wait(tmp_path: Path) -> None:
     rig = await make_rig(tmp_path)
     backend = FakeBackend(clock=rig.clock)
-    liveness = FakeLiveness()
+    # The job's leader runs from the moment it starts. The wait looks at the job as
+    # soon as the state is WAITING_ON_JOB, before this test can see that state, so a
+    # leader the fake only learns about afterwards would already be "gone" (lost).
+    liveness = FakeLiveness({"job-1"})  # the fake backend's first job
     runner = ScriptedWorkRunner(
         [ScriptedSession(calls=(BG, WAIT)), CLAIM], clock=rig.clock, backend=backend
     )
@@ -287,7 +290,7 @@ async def test_job_files_that_say_it_ended_do_not_end_the_wait(tmp_path: Path) -
     task = asyncio.ensure_future(supervisor(rig, runner, host).run())
     await wait_until(rig.clock, lambda: rig.state() is GoalState.WAITING_ON_JOB)
     job = job_of(runner)
-    liveness.alive_ids.add(job)
+    assert job == "job-1"
     # Someone wrote exit_code 0 while the job's process still runs.
     backend.finish_job(job, 0)
     # Real time for the polls' threads: the warning comes from a poll that saw it.
