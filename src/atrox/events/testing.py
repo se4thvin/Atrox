@@ -21,6 +21,7 @@ from atrox.events.types import (
     ApprovalResolved,
     CompactionCompleted,
     CompactionFailed,
+    CompactionProgress,
     CompactionStarted,
     ContextBudgetUpdated,
     ContextMaskApplied,
@@ -181,6 +182,7 @@ def sample_events() -> tuple[Event, ...]:
         GoalEnded(goal_id=_GOAL, outcome="completed"),
         SessionEnded(reason="completed"),
         TraceTruncated(limit_bytes=268435456),
+        CompactionProgress(phase="summarising", summary_tokens=600),
     )
 
 

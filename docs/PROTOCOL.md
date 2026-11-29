@@ -96,6 +96,7 @@ So a consumer may see **gaps in `seq`** (deltas merged or dropped for it) but ne
 | [`context.budget_updated`](#contextbudget_updated) | lifecycle | The context budget was recomputed (normally once per model request). |
 | [`context.mask_applied`](#contextmask_applied) | lifecycle | Old tool results were replaced by one-line stubs (tier 1). |
 | [`context.compaction_started`](#contextcompaction_started) | lifecycle | Compaction of the history began (tier 2). |
+| [`context.compaction_progress`](#contextcompaction_progress) | lifecycle | A running compaction moved on. |
 | [`context.compaction_completed`](#contextcompaction_completed) | lifecycle | Compaction finished and the history was rebuilt. |
 | [`context.compaction_failed`](#contextcompaction_failed) | lifecycle | Compaction failed. |
 | [`approval.requested`](#approvalrequested) | lifecycle | The harness needs a person to decide something. |
@@ -445,6 +446,20 @@ Compaction of the history began (tier 2).
 {"protocol_version":1,"seq":26,"session_id":"ses_01JDV5Q8K0000000000000000A","tokens_before":27000,"trigger":"threshold","ts":"2026-11-28T12:00:06.250000Z","type":"context.compaction_started"}
 ```
 
+### `context.compaction_progress`
+
+A running compaction moved on (tier 2). Published between `context.compaction_started` and the event that ends the compaction, so a front end can show what the harness is doing while the model writes the handoff summary: once per phase and, during `summarising`, again every time the summary has grown by about a hundred tokens. The summary request is the harness's own model call; it has no `model.*` events.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `phase` | string | yes | `"preparing"` (the pre-compaction hook runs), `"summarising"` (the model writes the summary) or `"rebuilding"` (the new history is put together). |
+| `summary_tokens` | integer | no | Estimated tokens of the summary received so far. |
+| `detail` | string \| null | no | Optional human-readable note, e.g. `"reduced history"` when the model is shown less than the whole history. |
+
+```json
+{"detail":null,"phase":"summarising","protocol_version":1,"seq":37,"session_id":"ses_01JDV5Q8K0000000000000000A","summary_tokens":600,"ts":"2026-11-28T12:00:09.000000Z","type":"context.compaction_progress"}
+```
+
 ### `context.compaction_completed`
 
 Compaction finished and the history was rebuilt.
@@ -635,6 +650,8 @@ Something unexpected happened that the harness handled.
 
 Codes published by the agent loop: `engine.recovery_nudge` (a response had no answer and no tool call; the model was asked again), `engine.verify_nudge` (the model finished after editing files without checking them and was reminded once), `engine.constrained_retry` (repeated unusable calls of one tool; the next response is constrained to a valid call), `engine.constrained_unsupported` (the server refused such a request; not tried again in this session) and `session.tools_changed` (a resumed session runs with other tools than it was started with).
 
+Codes published by the context layer: `context.cache_break` (the server reported fewer cached prompt tokens than the previous request had, with no masking or compaction in between: something changed the earlier prompt or the server lost its state; `details` has `prompt_tokens`, `cached_tokens`, `processed_tokens` and `previous_prompt_tokens`), `context.prompt_shrank` (the server counted a much smaller prompt although nothing was removed: it may be truncating), `context.pre_compaction_hook_failed` (the hook raised or timed out; compaction went on), `context.mask_rejected` (a masked history was not valid and was not applied) and `context.events_missed`. LM Studio reports no cached tokens, so `context.cache_break` can only appear with servers that do (llama-server, hosted APIs).
+
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `code` | string | yes | Stable machine-readable code, e.g. `"provider.retry"`. |
@@ -649,7 +666,7 @@ Codes published by the agent loop: `engine.recovery_nudge` (a response had no an
 
 An operation failed.
 
-Codes published by the agent loop: `provider.unavailable`, `provider.error`, `context.length_exceeded`, `tool.crashed` (a tool raised instead of returning an error result; the model got an error result and the turn went on) and `engine.internal` (a bug below the loop; the turn ended with reason `"error"`).
+Codes published by the agent loop: `provider.unavailable`, `provider.error`, `context.length_exceeded`, `tool.crashed` (a tool raised instead of returning an error result; the model got an error result and the turn went on) and `engine.internal` (a bug below the loop; the turn ended with reason `"error"`). `context.length_exceeded` is also published when the harness itself refuses to send a history that is over the limit. Codes published around the context tiers: `context.mask_failed` (the masker raised; the history was left as it was) and `context.compaction_stopped` (compaction failed twice in a row and is only tried again when the context is full; `details.consecutive_failures`).
 
 | Field | Type | Required | Description |
 |---|---|---|---|
@@ -792,3 +809,4 @@ Further fields of a `"record":"session"` line:
 | 1 | Added the event types `steering.queued`, `steering.delivered` and `interrupt.requested`. |
 | 1 | `session.started`: added the optional fields `parent_relation` and `resumed`; `parent_session_id` now names the parent of a fork or a subagent only (a resumed session has no parent). `turn.ended`: added the optional field `detail` and new values of `reason`. |
 | 1 | Readers are stricter: a declared integer or boolean must have exactly that JSON type. Writers always wrote them that way. |
+| 1 | Added the event type `context.compaction_progress`. |

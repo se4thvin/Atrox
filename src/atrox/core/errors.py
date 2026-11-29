@@ -18,6 +18,7 @@ failures the *harness* has to handle.
     ├── SubscriberOverflowError
     ├── FileLockedError
     ├── SessionError
+    ├── CompactionError
     ├── ProviderError
     │   ├── ContextLengthExceeded
     │   ├── RateLimited
@@ -40,6 +41,7 @@ __all__ = [
     "AtroxError",
     "AuditError",
     "BusClosedError",
+    "CompactionError",
     "ConfigError",
     "ContextLengthExceeded",
     "FileLockedError",
@@ -156,6 +158,10 @@ class FileLockedError(AtroxError):
 
 class SessionError(AtroxError):
     """A stored session is missing, unreadable or cannot be used as requested."""
+
+
+class CompactionError(AtroxError):
+    """The history could not be compacted; it is unchanged."""
 
 
 class ProviderError(AtroxError):

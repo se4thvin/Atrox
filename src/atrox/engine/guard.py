@@ -20,7 +20,13 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Final
 
-from atrox.core import SerializationError, ToolCallPart, ToolResult, canonical_json
+from atrox.core import (
+    SYSTEM_NOTE_PREFIX,
+    SerializationError,
+    ToolCallPart,
+    ToolResult,
+    canonical_json,
+)
 
 __all__ = [
     "DEFAULT_CHECK_TOOLS",
@@ -42,8 +48,9 @@ __all__ = [
     "verify_note",
 ]
 
-NOTE_PREFIX: Final[str] = "[system note] "
-"""Starts every message the harness writes into the conversation on its own."""
+NOTE_PREFIX: Final[str] = SYSTEM_NOTE_PREFIX
+"""Starts every message the harness writes into the conversation on its own
+(``atrox.core.SYSTEM_NOTE_PREFIX``)."""
 
 DEFAULT_EDIT_TOOLS: Final[frozenset[str]] = frozenset({"edit", "write"})
 """Tools that change project files."""
