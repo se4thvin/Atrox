@@ -56,6 +56,7 @@ def _action(request: ApprovalRequest) -> Action:
         outward_facing=tool.is_outward_facing,
         paths=request.touched_paths,
         tool_call_id=request.call.id,
+        hook_ask=request.hook_ask,
     )
 
 

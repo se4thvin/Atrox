@@ -45,6 +45,14 @@ The engine is the trust boundary here, so it does not rely on a router behaving:
   immediately before it runs. Approval can take as long as a person takes; a tool
   that was removed, disabled or redefined in the meantime does not run;
 * a router that raises fails that one call (``tool.router_failed``), not the turn.
+
+Hooks (``atrox.engine.hooks``): with ``HookPoints``, ``PreToolUse`` runs before the
+gate is asked, for the real tool and its arguments. A hook denial is final; an
+``ask`` makes the policy ask; arguments a hook replaces are checked against the
+tool's schema (a call they do not fit is denied) and the gate decides about the
+replaced ones. ``PostToolUse`` / ``PostToolUseFailure`` run after the output
+pipeline; what the hooks say to the model is added to the result. When an
+approval is requested, ``Notification`` runs alongside the wait.
 """
 
 import asyncio
@@ -70,6 +78,7 @@ from atrox.engine.approval import (
     ApprovalRequest,
     ApprovalVerdict,
 )
+from atrox.engine.hooks import HookPoints
 from atrox.engine.states import LoopState, ToolCallState, new_tool_call_machine
 from atrox.events import (
     ApprovalRequested,
@@ -83,7 +92,9 @@ from atrox.events import (
     ToolCallRequested,
     ToolCallStarted,
 )
+from atrox.extensions.hooks import HookEvent
 from atrox.providers import ToolCallComplete
+from atrox.providers.schema import validate_arguments
 from atrox.tools import ERROR_INVALID_ARGUMENTS, Tool, ToolContext, ToolRegistry
 
 __all__ = [
@@ -121,6 +132,8 @@ ERROR_UNAVAILABLE: Final[str] = "tool_unavailable"
 
 _MS_PER_S: Final[int] = 1000
 _EMPTY_OUTPUT: Final[str] = "[no output]"
+# How long a Notification hook may go on after the approval request was answered.
+_NOTIFY_GRACE_S: Final[float] = 2.0
 
 
 class RoutedCall(Protocol):
@@ -187,6 +200,7 @@ class CallOutcome:
             the tool it stood for.
         ran: Whether the tool was started, so its result holds what it produced
             (``False`` for a call that was denied, refused or cancelled first).
+        hook_stop: Why a hook ended the turn (``continue: false``), if one did.
     """
 
     call: ToolCallPart
@@ -195,6 +209,7 @@ class CallOutcome:
     malformed: bool = False
     routed_name: str | None = None
     ran: bool = False
+    hook_stop: str | None = None
 
     @property
     def tool_name(self) -> str:
@@ -218,6 +233,9 @@ class _Record:
         self.routed_name: str | None = None
         self.refusal: tuple[str, str, bool] | None = None
         self.outcome: CallOutcome | None = None
+        # What the PreToolUse hooks said for the model, and a hook's stop reason.
+        self.hook_note: str | None = None
+        self.hook_stop: str | None = None
 
     @property
     def tool_name(self) -> str:
@@ -240,6 +258,7 @@ class ToolDispatcher:
         loop: The agent loop's machine, moved to ``AWAITING_APPROVAL`` and back
             while a person decides.
         verbatim_tools: Names of the tools whose output is not cleaned.
+        hooks: The session's lifecycle hooks; ``None`` runs none.
     """
 
     def __init__(  # noqa: PLR0913 - the dispatcher's collaborators
@@ -255,6 +274,7 @@ class ToolDispatcher:
         config: EngineConfig,
         loop: StateMachine[LoopState],
         verbatim_tools: frozenset[str] = DEFAULT_VERBATIM_TOOLS,
+        hooks: HookPoints | None = None,
     ) -> None:
         """Create a dispatcher; see the class docstring for the arguments."""
         self._registry: Final[ToolRegistry] = registry
@@ -267,6 +287,7 @@ class ToolDispatcher:
         self._config: Final[EngineConfig] = config
         self._loop: Final[StateMachine[LoopState]] = loop
         self._verbatim: Final[frozenset[str]] = verbatim_tools
+        self._hooks: Final[HookPoints | None] = hooks
 
     async def run(
         self,
@@ -396,7 +417,6 @@ class ToolDispatcher:
                 }
             )
         record.tool = tool
-        record.arguments = arguments
         request = ApprovalRequest(
             turn_id=turn_id,
             call=asked,
@@ -404,9 +424,12 @@ class ToolDispatcher:
             arguments=arguments,
             touched_paths=tuple(tool.touches_paths(arguments, self._context.workspace_root)),
         )
-        verdict = await self._check(request)
-        if verdict.outcome is ApprovalOutcome.ASK:
-            verdict = await self._ask(request, record, verdict)
+        request, verdict = await self._pre_tool_use(record, request)
+        record.arguments = request.arguments
+        if verdict is None:
+            verdict = await self._check(request)
+            if verdict.outcome is ApprovalOutcome.ASK:
+                verdict = await self._ask(request, record, verdict)
         if verdict.outcome is ApprovalOutcome.ALLOW:
             record.machine.transition(ToolCallState.APPROVED, reason=verdict.by)
             self._bus.publish(
@@ -433,7 +456,51 @@ class ToolDispatcher:
         result = await self._processed(
             ToolResult.error(text, error_kind=ERROR_DENIED), record.tool_name
         )
-        self._finish(turn_id, record, result, started=None)
+        self._finish(turn_id, record, _with_notes(result, record.hook_note, None), started=None)
+
+    async def _pre_tool_use(
+        self, record: _Record, request: ApprovalRequest
+    ) -> tuple[ApprovalRequest, ApprovalVerdict | None]:
+        """Run the ``PreToolUse`` hooks for ``request``.
+
+        Returns:
+            The request to put before the gate (with the hooks' arguments and
+            question), and the verdict if the hooks settled it (a denial).
+        """
+        hooks = self._hooks
+        if hooks is None:
+            return request, None
+        tool = request.tool
+        name = tool.spec.name
+        decision = await hooks.pre_tool_use(name, request.arguments, request.call.id)
+        record.hook_note, record.hook_stop = decision.note, decision.stop
+        if decision.deny is not None:
+            return request, ApprovalVerdict.deny(decision.deny, by="hook", rule="hook.PreToolUse")
+        arguments = request.arguments
+        call = request.call
+        if decision.updated_input is not None:
+            checked = validate_arguments(decision.updated_input, tool.spec.parameters)
+            if not checked.ok:
+                problems = "; ".join(checked.errors)
+                return request, ApprovalVerdict.deny(
+                    f"a PreToolUse hook replaced the arguments with ones `{name}` does not "
+                    f"accept ({problems})",
+                    by="hook",
+                    rule="hook.updated_input",
+                )
+            arguments = checked.value
+            call = call.model_copy(
+                update={"arguments": canonical_json(arguments), "parsed": dict(arguments)}
+            )
+        replaced = ApprovalRequest(
+            turn_id=request.turn_id,
+            call=call,
+            tool=tool,
+            arguments=arguments,
+            touched_paths=tuple(tool.touches_paths(arguments, self._context.workspace_root)),
+            hook_ask=decision.ask,
+        )
+        return replaced, None
 
     def _route(self, record: _Record) -> None:
         """Resolve a call to a :class:`CallRouter`; sets ``routed``/``refusal`` on the record.
@@ -532,6 +599,7 @@ class ToolDispatcher:
         """
         call = request.call
         approval_id = f"apr_{self._ids.ulid()}"
+        notify: asyncio.Future[None] | None = None
         record.machine.transition(ToolCallState.AWAITING_APPROVAL, reason="policy asks")
         self._loop.transition(LoopState.AWAITING_APPROVAL, reason=f"{call.name} needs approval")
         self._bus.publish(
@@ -554,13 +622,40 @@ class ToolDispatcher:
                 tool_call_id=call.id,
             )
         )
+        if self._hooks is not None and self._hooks.handles(HookEvent.NOTIFICATION):
+            notify = asyncio.ensure_future(
+                self._hooks.notification(f"ATROX needs your permission to use {call.name}")
+            )
+        try:
+            verdict = await self._wait(request, approval_id)
+        except BaseException:
+            if notify is not None:
+                await _wind_down(notify, grace=0.0)
+            raise
+        if notify is not None:
+            await _wind_down(notify, grace=_NOTIFY_GRACE_S)
+        if verdict.outcome is ApprovalOutcome.ASK:
+            verdict = ApprovalVerdict.deny("the approval gate gave no decision", by=verdict.by)
+        self._bus.publish(
+            ApprovalResolved(
+                approval_id=approval_id,
+                decision="approved" if verdict.outcome is ApprovalOutcome.ALLOW else "denied",
+                by=verdict.by,
+                reason=verdict.reason,
+            )
+        )
+        self._loop.transition(LoopState.RUNNING_TOOLS, reason="approval resolved")
+        return verdict
+
+    async def _wait(self, request: ApprovalRequest, approval_id: str) -> ApprovalVerdict:
+        """Wait for the gate's answer, bounded; an abandoned request is resolved as denied."""
         timeout_s = self._config.approval_timeout_s
         try:
-            verdict = await run_with_deadline(
+            return await run_with_deadline(
                 self._clock, self._gate.wait(request, approval_id), timeout_s
             )
         except DeadlineExceeded:
-            verdict = ApprovalVerdict.deny(
+            return ApprovalVerdict.deny(
                 f"nobody answered the approval request within {timeout_s:g} s", by="timeout"
             )
         except asyncio.CancelledError:
@@ -581,18 +676,6 @@ class ToolDispatcher:
                 )
             )
             raise
-        if verdict.outcome is ApprovalOutcome.ASK:
-            verdict = ApprovalVerdict.deny("the approval gate gave no decision", by=verdict.by)
-        self._bus.publish(
-            ApprovalResolved(
-                approval_id=approval_id,
-                decision="approved" if verdict.outcome is ApprovalOutcome.ALLOW else "denied",
-                by=verdict.by,
-                reason=verdict.reason,
-            )
-        )
-        self._loop.transition(LoopState.RUNNING_TOOLS, reason="approval resolved")
-        return verdict
 
     async def _reject(
         self, turn_id: TurnId, record: _Record, text: str, kind: str, *, malformed: bool = True
@@ -677,11 +760,26 @@ class ToolDispatcher:
                 error_kind=ERROR_INTERNAL,
             )
         result = await self._processed(raw, name)
+        result = await self._post_tool_use(record, result, started)
         record.machine.transition(
             ToolCallState.FAILED if result.is_error else ToolCallState.COMPLETED
         )
         malformed = result.metadata.get("error_kind") == ERROR_INVALID_ARGUMENTS
         self._finish(turn_id, record, result, started=started, malformed=malformed)
+
+    async def _post_tool_use(
+        self, record: _Record, result: ToolResult, started: float
+    ) -> ToolResult:
+        """Run the ``PostToolUse`` hooks; add what the hooks say to the result."""
+        post: str | None = None
+        hooks = self._hooks
+        if hooks is not None:
+            elapsed = round(max(0.0, self._clock.monotonic() - started) * _MS_PER_S)
+            post, stop = await hooks.post_tool_use(
+                record.tool_name, record.arguments, record.call.id, result, elapsed
+            )
+            record.hook_stop = record.hook_stop or stop
+        return _with_notes(result, record.hook_note, post)
 
     async def _processed(self, raw: ToolResult, tool_name: str) -> ToolResult:
         """Pass a raw result through the tier-0 pipeline (ARCHITECTURE 6.4)."""
@@ -720,6 +818,7 @@ class ToolDispatcher:
             malformed=malformed,
             routed_name=record.routed_name,
             ran=started is not None,
+            hook_stop=record.hook_stop,
         )
         elapsed = 0.0 if started is None else max(0.0, self._clock.monotonic() - started)
         path = result.metadata.get("raw_output_path")
@@ -755,3 +854,23 @@ class ToolDispatcher:
             if record.machine.can(ToolCallState.CANCELLED):
                 record.machine.transition(ToolCallState.CANCELLED, reason=kind)
             self._finish(turn_id, record, ToolResult.error(note, error_kind=kind), started=None)
+
+
+def _with_notes(result: ToolResult, pre: str | None, post: str | None) -> ToolResult:
+    """Add what the hooks said to a call's result (each part is capped already)."""
+    event = "PostToolUseFailure" if result.is_error else "PostToolUse"
+    notes = [f"[{name} hook] {text}" for name, text in (("PreToolUse", pre), (event, post)) if text]
+    if not notes:
+        return result
+    return result.model_copy(update={"content": "\n\n".join((result.content, *notes))})
+
+
+async def _wind_down(task: "asyncio.Future[None]", *, grace: float) -> None:
+    """Give a Notification hook up to ``grace`` seconds to finish, then stop it."""
+    try:
+        if grace > 0 and not task.done():
+            await asyncio.wait({task}, timeout=grace)
+    finally:
+        task.cancel()
+        if await settle(task):
+            raise asyncio.CancelledError

@@ -60,8 +60,17 @@ How a turn ends
                                          row or 20 in the turn; always on)
 ``no_progress``          ``FAILED``      the model kept returning nothing usable
 ``context_overflow``     ``FAILED``      too long, and no (working) compactor
+``hook_blocked``         ``INTERRUPTED`` a ``UserPromptSubmit`` hook held the prompt
+                                         back (it is not in the history)
+``hook_stopped``         ``INTERRUPTED`` a hook answered ``continue: false``
 ``error``                ``FAILED``      any other failure
 ======================== =============== ==========================================
+
+Lifecycle hooks (``AgentDeps.hooks``, see ``atrox.engine.hooks``) run at the start
+of the session (``SessionStart``, with the first turn), before a prompt is added
+(``UserPromptSubmit``), around every tool call (in the dispatcher), when the model
+is about to finish (``Stop``), before a compaction (``PreCompact``) and in
+:meth:`Agent.end_session` (``SessionEnd``).
 
 The loop guard, the denial counter, the step, token and time budgets and the
 nudge counters are per turn: a resumed turn starts with fresh ones.
@@ -152,6 +161,13 @@ from atrox.engine.guard import (
     verify_note,
 )
 from atrox.engine.history import History, missing_tool_results, open_tool_calls
+from atrox.engine.hooks import (
+    MAX_STOP_CONTINUATIONS,
+    HookPoints,
+    HookRecorder,
+    Hooks,
+    permission_mode_name,
+)
 from atrox.engine.memory import (
     HANDOFF_MAX_OUTPUT_TOKENS,
     HANDOFF_TIMEOUT_S,
@@ -160,6 +176,7 @@ from atrox.engine.memory import (
     SessionMemory,
     where_note,
 )
+from atrox.engine.policy import PolicyApprovalGate
 from atrox.engine.prompt import PromptPrefix
 from atrox.engine.sessions import SessionHeader, SessionLog, TurnRecord
 from atrox.engine.states import LOOP_MACHINE_NAME, LoopState, ToolCallState, new_loop_machine
@@ -192,6 +209,7 @@ from atrox.events import (
     TurnStarted,
     WarningEvent,
 )
+from atrox.extensions.hooks import HookEvent
 from atrox.providers import (
     CallStatus,
     Finish,
@@ -227,6 +245,8 @@ TurnEndReason = Literal[
     "denial_limit",
     "no_progress",
     "context_overflow",
+    "hook_blocked",
+    "hook_stopped",
     "error",
 ]
 """Why a turn ended: the ``reason`` of ``turn.ended`` and of :class:`TurnResult`."""
@@ -293,6 +313,10 @@ class AgentDeps:
         durable: Verifies the memory and instruction files after every tool call
             (``atrox.safety.DurableFiles``, the hook described in
             ``atrox.engine.taint``); ``None`` verifies nothing.
+        hooks: The session's lifecycle hooks (``atrox.extensions.hooks.HookRunner``);
+            ``None`` runs none.
+        hook_recorder: Where hook decisions are recorded (``AuditHookRecorder``);
+            ``None`` records them nowhere (they are still published).
     """
 
     provider: Provider
@@ -314,6 +338,8 @@ class AgentDeps:
     memory: SessionMemory | None = None
     taint: SessionTaint | None = None
     durable: DurableFilesCheck | None = None
+    hooks: Hooks | None = None
+    hook_recorder: HookRecorder | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -398,6 +424,8 @@ class _Turn:
     interrupt: InterruptRequested | None = None
     # Failed compactions in a row.
     compaction_failures: int = 0
+    # Times in a row a Stop hook kept the turn going.
+    stop_continuations: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -521,6 +549,20 @@ class Agent:
         self._log: Final[SessionLog | None] = log
         self._machine: Final[StateMachine[LoopState]] = new_loop_machine()
         self._machine.subscribe(self._bus.state_observer(LOOP_MACHINE_NAME))
+        self._hooks: Final[HookPoints | None] = (
+            None
+            if deps.hooks is None
+            else HookPoints(
+                deps.hooks,
+                bus=deps.bus,
+                pipeline=deps.pipeline,
+                ids=deps.ids,
+                session_id=header.session_id,
+                transcript_path=str(log.path) if log is not None else None,
+                permission_mode=self._permission_mode,
+                recorder=deps.hook_recorder,
+            )
+        )
         self._dispatcher: Final[ToolDispatcher] = ToolDispatcher(
             registry=deps.registry,
             tool_context=deps.tool_context,
@@ -532,6 +574,7 @@ class Agent:
             config=deps.config,
             loop=self._machine,
             verbatim_tools=deps.verbatim_tools,
+            hooks=self._hooks,
         )
         self._guard: Final[LoopGuard] = LoopGuard(
             deps.config.loop_guard_nudge_after, deps.config.loop_guard_stop_after
@@ -775,6 +818,8 @@ class Agent:
         try:
             if memory is not None and state in _RESTING and state is not LoopState.IDLE:
                 await self._handoff(memory, "session_end", self._ask_model if ask_model else None)
+            if self._hooks is not None and state in _RESTING and state is not LoopState.IDLE:
+                await self._hooks.session_end(reason)
         finally:
             self.close(reason, detail)
 
@@ -784,7 +829,8 @@ class Agent:
             # RUNNING_TOOLS -> AWAITING_MODEL is a legal move of the loop itself, so
             # the table alone would not refuse a second turn started in mid-turn.
             raise IllegalTransition(LOOP_MACHINE_NAME, state, LoopState.AWAITING_MODEL)
-        if state is LoopState.IDLE:
+        starting = state is LoopState.IDLE
+        if starting:
             self._announce_session()
         self._machine.transition(
             LoopState.AWAITING_MODEL, reason="resume" if first is None else "user message"
@@ -798,18 +844,13 @@ class Agent:
             self._bus.publish(TurnStarted(turn_id=turn.turn_id))
             for lost in missing_tool_results(self._history.messages):
                 self._append(lost)
-            if first is not None:
-                self._append(self._with_where_block(first))
-                if queued:
+            end = await self._begin(turn, first, starting=starting)
+            if end is None:
+                if first is not None and queued:
                     self._bus.publish(
                         SteeringDelivered(mode="queue", turn_id=turn.turn_id, text=first.text)
                     )
-            elif self._history.messages and isinstance(
-                self._history.messages[-1], AssistantMessage
-            ):
-                self._note(resume_note())
-            self._durable("accept")
-            end = await self._loop(turn)
+                end = await self._loop(turn)
         except asyncio.CancelledError:
             self._finish(turn, _End("interrupted", LoopState.INTERRUPTED, "the task was cancelled"))
             raise
@@ -825,6 +866,62 @@ class Agent:
             )
             end = _End("error", LoopState.FAILED, f"internal error: {type(exc).__name__}: {exc}")
         return self._finish(turn, end)
+
+    async def _begin(
+        self, turn: _Turn, first: UserMessage | None, *, starting: bool
+    ) -> _End | None:
+        """Add the turn's first message, after the ``SessionStart`` / ``UserPromptSubmit`` hooks.
+
+        Returns:
+            The end of the turn if a hook held the prompt back or stopped the turn,
+            or the turn was interrupted meanwhile; ``None`` to run the loop.
+        """
+        hooks = self._hooks
+        context: list[str] = []
+        try:
+            if hooks is not None and starting and hooks.handles(HookEvent.SESSION_START):
+                source: Literal["startup", "resume"] = "resume" if self._resumed else "startup"
+                started = await self._section(turn, hooks.session_start(source))
+                if started:
+                    context.append(f"[SessionStart hook context]\n{started}")
+            if (
+                hooks is not None
+                and first is not None
+                and hooks.handles(HookEvent.USER_PROMPT_SUBMIT)
+            ):
+                decision = await self._section(turn, hooks.user_prompt(first.text))
+                if decision.block is not None:
+                    return _End(
+                        "hook_blocked",
+                        LoopState.INTERRUPTED,
+                        f"a UserPromptSubmit hook blocked the prompt: {decision.block}",
+                    )
+                if decision.context:
+                    context.append(f"[UserPromptSubmit hook context]\n{decision.context}")
+                if decision.stop is not None:
+                    return _End("hook_stopped", LoopState.INTERRUPTED, decision.stop)
+        except ChildInterrupted:
+            return _interrupted("during a hook")
+        except DeadlineExceeded:
+            return self._time_limit()
+        if first is not None:
+            message = self._with_where_block(first)
+            parts = tuple(TextPart(text="\n\n" + text) for text in context)
+            self._append(UserMessage(content=(*message.content, *parts)))
+        else:
+            if context:
+                self._note("\n\n".join(context))
+            if self._history.messages and isinstance(self._history.messages[-1], AssistantMessage):
+                self._note(resume_note())
+        return None
+
+    def _permission_mode(self) -> str:
+        """The session's permission mode in Claude Code's words, for hook payloads."""
+        approval = self._deps.approval
+        if not isinstance(approval, PolicyApprovalGate):
+            return "default"
+        status = approval.policy_gate.status
+        return permission_mode_name(status.mode.value, guardrails=status.guardrails)
 
     def _announce_session(self) -> None:
         header = self._header
@@ -1026,7 +1123,11 @@ class Agent:
                     self._durable("restore_pending")
                     return self._time_limit()
                 await self._check_durable_files()
-                stopped = self._denial_limit(outcomes) or self._review(turn, outcomes)
+                stopped = (
+                    _hook_stopped(outcomes)
+                    or self._denial_limit(outcomes)
+                    or self._review(turn, outcomes)
+                )
                 if stopped is not None:
                     return stopped
                 continue
@@ -1066,7 +1167,48 @@ class Agent:
                 )
                 self._note(verify_note(unverified))
                 continue
-            return _End("completed", LoopState.DONE)
+            try:
+                stopped = await self._stop_hooks(turn)
+            except ChildInterrupted:
+                return _interrupted("during a Stop hook")
+            except DeadlineExceeded:
+                return self._time_limit()
+            if stopped is None:
+                continue
+            return stopped
+
+    async def _stop_hooks(self, turn: _Turn) -> _End | None:
+        """Run the ``Stop`` hooks as the model finishes; ``None`` keeps the turn going.
+
+        A hook that blocks the stop gets its reason to the model, at most
+        :data:`~atrox.engine.hooks.MAX_STOP_CONTINUATIONS` times in a row; the step,
+        token and time caps hold as always.
+        """
+        done = _End("completed", LoopState.DONE)
+        hooks = self._hooks
+        if hooks is None or not hooks.handles(HookEvent.STOP):
+            return done
+        active = turn.stop_continuations > 0
+        decision = await self._section(turn, hooks.stop(turn.text, active=active))
+        if decision.stop is not None:
+            return _End("hook_stopped", LoopState.INTERRUPTED, decision.stop)
+        if decision.proceed is None:
+            return done
+        if turn.stop_continuations >= MAX_STOP_CONTINUATIONS:
+            self._publish(
+                WarningEvent(
+                    code="hook.stop_loop",
+                    message=(
+                        f"a Stop hook kept the turn going {turn.stop_continuations} times in a "
+                        "row; the turn ends anyway"
+                    ),
+                    details={"limit": MAX_STOP_CONTINUATIONS},
+                )
+            )
+            return done
+        turn.stop_continuations += 1
+        self._note(f"[Stop hook] asks you to continue: {decision.proceed}")
+        return None
 
     def _unusable(self, turn: _Turn, response: _Response) -> str | None:
         """Return the note for a response with no calls that is not a final answer.
@@ -1301,7 +1443,7 @@ class Agent:
             f"({self._deps.context.window_tokens} tokens configured){why}",
         )
 
-    async def _compact(
+    async def _compact(  # noqa: PLR0912 - one branch per way a compaction ends
         self, turn: _Turn, compactor: Compactor, trigger: CompactionTrigger
     ) -> _End | None:
         """Run the compactor in ``COMPACTING`` and, if it succeeds, swap the history.
@@ -1311,6 +1453,22 @@ class Agent:
             cap (the history is unchanged); ``None`` otherwise, with the loop back
             in ``AWAITING_MODEL`` and ``turn.compaction_failures`` saying how it went.
         """
+        if self._hooks is not None and self._hooks.handles(HookEvent.PRE_COMPACT):
+            try:
+                held = await self._section(turn, self._hooks.pre_compact("auto"))
+            except ChildInterrupted:
+                return _interrupted("during a PreCompact hook")
+            except DeadlineExceeded:
+                return self._time_limit()
+            if held is not None:
+                turn.compaction_failures += 1
+                self._publish(
+                    CompactionFailed(
+                        reason=f"a PreCompact hook held it back: {held}",
+                        consecutive_failures=turn.compaction_failures,
+                    )
+                )
+                return None
         history = self._history.messages
         before = self._provider.count_tokens(history, ())
         self._machine.transition(LoopState.COMPACTING, reason=trigger)
@@ -1859,6 +2017,12 @@ def _interrupt_pending(turn: _Turn) -> bool:
     after an ``await``: ``Agent.interrupt`` sets the latch from another task.
     """
     return turn.interrupt is not None
+
+
+def _hook_stopped(outcomes: Sequence[CallOutcome]) -> _End | None:
+    """Return the end of the turn if a tool hook answered ``continue: false``."""
+    reason = next((outcome.hook_stop for outcome in outcomes if outcome.hook_stop), None)
+    return None if reason is None else _End("hook_stopped", LoopState.INTERRUPTED, reason)
 
 
 def _interrupted(when: str) -> _End:

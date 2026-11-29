@@ -51,6 +51,8 @@ class ApprovalRequest:
         arguments: The parsed arguments the tool would run with.
         touched_paths: Workspace paths the call reads or writes, as far as the
             tool can tell from the arguments (``Tool.touches_paths``).
+        hook_ask: Why a ``PreToolUse`` hook wants a person to decide, if one
+            answered ``ask``; a gate backed by the policy then asks.
     """
 
     turn_id: TurnId
@@ -58,6 +60,7 @@ class ApprovalRequest:
     tool: Tool
     arguments: Mapping[str, Any]
     touched_paths: tuple[str, ...] = ()
+    hook_ask: str | None = None
 
     @property
     def summary(self) -> str:

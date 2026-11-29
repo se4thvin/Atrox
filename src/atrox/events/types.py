@@ -1048,6 +1048,77 @@ class LoopGuardTriggered(Event):
     action: str
 
 
+class HookStarted(Event):
+    """A lifecycle hook (a user-configured command) was started on the host.
+
+    Attributes:
+        type: ``"hook.started"``.
+        hook_event: The hook event, in the Claude Code spelling (``"PreToolUse"``).
+        hook_id: Where the hook is defined: ``<scope>:<event>[group][index]``.
+        command: The command as configured (``${VAR}`` references unexpanded).
+        tool_call_id: The tool call the hook is about, for the tool events.
+    """
+
+    type: Literal["hook.started"] = "hook.started"
+    hook_event: str
+    hook_id: str
+    command: str
+    tool_call_id: ToolCallId | None = None
+
+
+class HookCompleted(Event):
+    """A lifecycle hook finished, failed or was stopped.
+
+    Attributes:
+        type: ``"hook.completed"``.
+        hook_event: As in ``hook.started``.
+        hook_id: As in ``hook.started``.
+        status: ``"success"`` (exit 0), ``"blocking"`` (exit 2), ``"error"`` (any
+            other exit, output that could not be read, a command that could not be
+            started) or ``"timeout"``.
+        exit_code: The exit status; ``null`` if the hook did not exit on its own.
+        duration_ms: Wall-clock time of the run.
+        message: What went wrong, or the hook's standard error for exit 2; bounded.
+        system_message: The ``systemMessage`` of the hook's JSON output, meant for
+            the user; bounded.
+        tool_call_id: As in ``hook.started``.
+    """
+
+    type: Literal["hook.completed"] = "hook.completed"
+    hook_event: str
+    hook_id: str
+    status: str
+    exit_code: StrictInt | None = None
+    duration_ms: StrictInt = Field(ge=0)
+    message: str | None = None
+    system_message: str | None = None
+    tool_call_id: ToolCallId | None = None
+
+
+class HookBlocked(Event):
+    """The hooks of one event decided something that changes what the harness does.
+
+    Attributes:
+        type: ``"hook.blocked"``.
+        hook_event: As in ``hook.started``.
+        decision: ``"deny"`` (a tool call is refused), ``"ask"`` (a tool call needs
+            a person), ``"block"`` (a prompt, a compaction or the end of a turn is
+            held back, or a tool result gets the hook's feedback), ``"update_input"``
+            (a tool call's arguments were replaced) or ``"stop"``
+            (``continue: false``: the turn ends).
+        reason: The hooks' reason, as the model or the user is told; bounded.
+        hook_ids: The hooks that decided it.
+        tool_call_id: The tool call concerned, for the tool events.
+    """
+
+    type: Literal["hook.blocked"] = "hook.blocked"
+    hook_event: str
+    decision: str
+    reason: str
+    hook_ids: tuple[str, ...] = ()
+    tool_call_id: ToolCallId | None = None
+
+
 class WarningEvent(Event):
     """Something unexpected happened that the harness handled.
 
@@ -1151,6 +1222,9 @@ KnownEvent: TypeAlias = Annotated[
     | SteeringQueued
     | SteeringDelivered
     | LoopGuardTriggered
+    | HookStarted
+    | HookCompleted
+    | HookBlocked
     | WarningEvent
     | ErrorEvent
     | TraceTruncated,

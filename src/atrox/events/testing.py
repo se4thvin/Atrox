@@ -31,6 +31,9 @@ from atrox.events.types import (
     GoalEnded,
     GoalProgress,
     GoalStarted,
+    HookBlocked,
+    HookCompleted,
+    HookStarted,
     InterruptRequested,
     LoopGuardTriggered,
     MemoryWritten,
@@ -188,6 +191,28 @@ def sample_events() -> tuple[Event, ...]:
         # New samples go at the end, so the documented examples before them keep
         # their `seq` and `ts`.
         PolicyModeChanged(mode="default", guardrails="on", by="config"),
+        HookStarted(
+            hook_event="PreToolUse",
+            hook_id="user:PreToolUse[0][0]",
+            command="python3 ~/.atrox/hooks/no_push.py",
+            tool_call_id=_CALL,
+        ),
+        HookCompleted(
+            hook_event="PreToolUse",
+            hook_id="user:PreToolUse[0][0]",
+            status="blocking",
+            exit_code=2,
+            duration_ms=140,
+            message="pushing is not allowed from this machine",
+            tool_call_id=_CALL,
+        ),
+        HookBlocked(
+            hook_event="PreToolUse",
+            decision="deny",
+            reason="pushing is not allowed from this machine",
+            hook_ids=("user:PreToolUse[0][0]",),
+            tool_call_id=_CALL,
+        ),
         SessionTainted(
             source_kind="mcp",
             source="mcp__github__get_issue",

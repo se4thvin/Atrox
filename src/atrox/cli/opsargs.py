@@ -1,6 +1,6 @@
 """The parser of the subcommands that look after a workspace's extensions and safety net.
 
-``atrox mcp``, ``undo``, ``rewind``, ``snapshots``, ``audit``, ``memory`` and
+``atrox mcp``, ``hooks``, ``undo``, ``rewind``, ``snapshots``, ``audit``, ``memory`` and
 ``skills``. Kept apart from :mod:`atrox.cli.args` so that module stays the grammar
 of running a task; like it, this module imports nothing from ATROX's lower layers.
 
@@ -10,6 +10,8 @@ The grammar::
     atrox mcp import SOURCE [--overwrite] [--dry-run]
     atrox mcp trust [NAME ...] [--all] [--revoke] [--tool] [--fingerprint FP]
     atrox mcp login NAME
+    atrox hooks list [--json]
+    atrox hooks trust [ID ...] [--all] [--fingerprint FP]
     atrox undo [--force]
     atrox rewind N [--force]
     atrox snapshots list [--json]
@@ -32,6 +34,8 @@ OPS_COMMANDS: Final[frozenset[str]] = frozenset(
         "mcp.import",
         "mcp.trust",
         "mcp.login",
+        "hooks.list",
+        "hooks.trust",
         "undo",
         "rewind",
         "snapshots.list",
@@ -76,6 +80,7 @@ def _force_flag(parser: argparse.ArgumentParser) -> None:
 def add_ops_commands(commands: Any, add_config_options: AddOptions) -> None:
     """Add the subcommands of this module to ``commands`` (``add_subparsers()``)."""
     _add_mcp(commands, add_config_options)
+    _add_hooks(commands, add_config_options)
 
     undo = commands.add_parser(
         "undo",
@@ -190,6 +195,34 @@ def _add_mcp(commands: Any, add_config_options: AddOptions) -> None:
     )
     login.add_argument("names", metavar="NAME", nargs=1, help="the server")
     add_config_options(login)
+
+
+def _add_hooks(commands: Any, add_config_options: AddOptions) -> None:
+    hooks = commands.add_parser("hooks", help="manage lifecycle hooks", allow_abbrev=False)
+    hooks_sub = hooks.add_subparsers(dest="action", metavar="ACTION", required=True)
+    listing = hooks_sub.add_parser(
+        "list", help="the configured hooks and their status", allow_abbrev=False
+    )
+    _json_flag(listing)
+    add_config_options(listing)
+    trust = hooks_sub.add_parser(
+        "trust",
+        help="approve hooks defined by this project (without ids: show them)",
+        description="Project hooks (.claude/settings.json, .codex/hooks.json, "
+        ".atrox/hooks.json) run on this machine only after you approve their exact "
+        "definition and the scripts they run. Without an id this lists what waits.",
+        allow_abbrev=False,
+    )
+    trust.add_argument("names", metavar="ID", nargs="*", help="the hooks to approve")
+    trust.add_argument("--all", dest="everything", action="store_true", help="every waiting hook")
+    trust.add_argument(
+        "--fingerprint",
+        metavar="FP",
+        default=None,
+        help="approve without a prompt: the fingerprint shown by `atrox hooks trust`; "
+        "refused if the definition or a script is not that one any more",
+    )
+    add_config_options(trust)
 
 
 def ops_command(group: str, action: str | None) -> str | None:
