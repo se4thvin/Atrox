@@ -7,7 +7,7 @@ import pytest
 
 from atrox.core import FakeClock
 from atrox.sandbox import Command, ExecResult
-from atrox.sandbox.fake import FakeBackend, fake_result
+from atrox.sandbox.fake import FakeBackend, FakeCall, fake_result
 from atrox.tools import (
     ERROR_COMMAND_FAILED,
     ERROR_INVALID_ARGUMENTS,
@@ -173,3 +173,27 @@ async def test_cancellation_passes_through() -> None:
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+async def test_fake_sandbox_can_emulate_shell_commands() -> None:
+    seen: list[str] = []
+
+    def shell(call: FakeCall) -> ExecResult:
+        seen.append(str(call.cmd))
+        return fake_result(stdout="emulated", exit_code=3)
+
+    sandbox = FakeSandbox({"a.txt": "x"}, shell=shell)
+    sandbox.backend.on("scripted", fake_result(stdout="from the script"))
+    ctx = ToolContext(backend=sandbox.backend, clock=FakeClock())
+
+    emulated = await BashTool().run({"command": "anything else"}, ctx)
+    scripted = await BashTool().run({"command": "scripted"}, ctx)
+    plain = await BashTool().run(
+        {"command": "ls"}, ToolContext(backend=FakeSandbox().backend, clock=FakeClock())
+    )
+
+    assert emulated.content == "[exit 3]\nemulated"
+    assert scripted.content == "from the script"  # scripted results win
+    assert plain.content == "[no output]"  # without a shell function: empty output
+    assert seen == ["anything else"]
+    assert sandbox.text("a.txt") == "x"  # helper commands of the file tools still work

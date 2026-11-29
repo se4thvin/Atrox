@@ -27,7 +27,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Final
+from typing import Final, Literal
 
 from atrox.core.errors import ConfigError
 from atrox.providers.base import ThinkingEffort
@@ -145,6 +145,11 @@ class ModelProfile:
             streamed while it is generated (``eager_input_streaming``) instead of
             buffered per key; the input then arrives unvalidated and goes through
             the same repair and validation as any other tool call.
+        constrained_output: How the model's servers can be made to answer with
+            output of a given shape: ``json_schema`` (a JSON Schema sent as
+            ``StreamSettings.response_format``), ``grammar`` (a GBNF grammar
+            sent as ``StreamSettings.grammar``) or ``none``. The agent loop
+            uses it to retry after repeated malformed tool calls.
     """
 
     name: str
@@ -167,6 +172,7 @@ class ModelProfile:
     thinking_budgets: tuple[int, int, int] = (2_048, 8_192, 24_576)
     forced_tool_choice: bool = True
     eager_tool_input: bool = False
+    constrained_output: Literal["none", "json_schema", "grammar"] = "none"
 
     def sampling(self, effort: ThinkingEffort | None) -> SamplingParams:
         """Return the sampling defaults that go with a thinking effort."""
@@ -199,6 +205,9 @@ QWEN3: Final[ModelProfile] = ModelProfile(
     think_opened_in_prompt=True,
     context_window=49_152,
     output_reserve=6_000,
+    # LM Studio accepts tools together with a json_schema response_format and the
+    # answer comes back as a valid call (checked with Qwen3.8 27B).
+    constrained_output="json_schema",
 )
 """The Qwen3.x family: tuned sampling, thinking kept in history, XML call repair."""
 

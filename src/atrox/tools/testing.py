@@ -12,6 +12,10 @@ tests of any layer without Docker::
 
     sandbox.backend.on("pytest -q", fake_result(stdout="2 passed"))   # for bash
 
+Shell commands (what ``bash`` runs) that no ``on``/``queue`` entry matches give
+empty output, unless a ``shell`` function is passed: it receives the call and
+returns the result, which lets a test emulate the few commands it expects.
+
 The emulation is deliberately small: ``rg`` understands only the flags the tools
 pass, patterns are Python regular expressions, and ``.gitignore`` is not read. The
 real behaviour is covered by the Docker integration tests.
@@ -19,7 +23,7 @@ real behaviour is covered by the Docker integration tests.
 
 import posixpath
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Final
 
 from atrox.core.clock import Clock
@@ -101,9 +105,21 @@ class FakeSandbox:
     """
 
     def __init__(
-        self, files: Mapping[str, str | bytes] | None = None, *, clock: Clock | None = None
+        self,
+        files: Mapping[str, str | bytes] | None = None,
+        *,
+        clock: Clock | None = None,
+        shell: Callable[[FakeCall], ExecResult] | None = None,
     ) -> None:
-        """Create a sandbox holding ``files`` (workspace-relative path -> content)."""
+        """Create a sandbox holding ``files`` (workspace-relative path -> content).
+
+        Args:
+            files: The initial workspace.
+            clock: Time source of the backend.
+            shell: Answers shell command lines (string commands) that no
+                scripted result matches; ``None`` answers them with empty output.
+        """
+        self._shell: Final[Callable[[FakeCall], ExecResult] | None] = shell
         self.backend: Final[FakeBackend] = FakeBackend(clock=clock, handler=self._handle)
         self.dirs: Final[set[str]] = set()
         self.links: Final[dict[str, str]] = {}
@@ -137,7 +153,7 @@ class FakeSandbox:
 
     def _handle(self, call: FakeCall) -> ExecResult:
         if isinstance(call.cmd, str):
-            return _result()
+            return _result() if self._shell is None else self._shell(call)
         argv = list(call.cmd)
         if argv[:3] == ["sh", "-c", PROBE_SCRIPT]:
             return self._probe(call.cwd, argv[4])
