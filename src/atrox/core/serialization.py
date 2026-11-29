@@ -12,7 +12,13 @@ rule 3). So the same value must always serialise to the same bytes.
 * floats use Python's shortest round-trip ``repr`` (``0.1`` -> ``0.1``, ``1.0`` ->
   ``1.0``, never locale- or precision-dependent); ``-0.0`` is written as ``0.0``;
 * ``NaN`` and the infinities are rejected, as are sets (no order) and any type with
-  no single obvious JSON form (bytes, datetimes, paths, arbitrary objects).
+  no single obvious JSON form (bytes, datetimes, paths, arbitrary objects);
+* a value nested deeper than :data:`MAX_JSON_DEPTH` levels is rejected (so is a
+  reference cycle, which is nested without end). The bound is checked, not left to
+  the interpreter's recursion limit: hostile input (an MCP tool schema thousands of
+  levels deep) must not drive the walk to that limit, because whatever else runs
+  at that depth (a garbage-collector pass running finalizers, a weakref callback)
+  then fails with ``RecursionError`` and its clean-up is lost.
 
 Accepted input: ``None``, ``bool``, ``int``, ``float``, ``str``, lists and tuples,
 mappings with string keys, enums (by value) and pydantic models (dumped in JSON
@@ -33,12 +39,16 @@ from atrox.core.errors import SerializationError
 from atrox.core.messages import Message
 
 __all__ = [
+    "MAX_JSON_DEPTH",
     "canonical_json",
     "dump_message",
     "dump_messages",
     "load_message",
     "load_messages",
 ]
+
+MAX_JSON_DEPTH: Final[int] = 256
+"""Most levels of nested arrays and objects :func:`canonical_json` accepts."""
 
 _MESSAGE: Final[TypeAdapter[Message]] = TypeAdapter(Message)
 _MESSAGES: Final[TypeAdapter[tuple[Message, ...]]] = TypeAdapter(tuple[Message, ...])
@@ -55,31 +65,33 @@ def canonical_json(obj: object) -> str:
 
     Raises:
         SerializationError: If ``obj`` contains a value with no deterministic JSON
-            form: NaN or infinity, a non-string key, a set, an unsupported type, a
-            reference cycle, or text that cannot be encoded as UTF-8.
+            form: NaN or infinity, a non-string key, a set, an unsupported type,
+            nesting deeper than :data:`MAX_JSON_DEPTH` levels (also a reference
+            cycle), or text that cannot be encoded as UTF-8.
     """
     try:
         text = json.dumps(
-            _normalize(obj, "$"),
+            _normalize(obj, "$", 0),
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=False,
             allow_nan=False,
         )
         text.encode("utf-8")
-    except RecursionError as exc:
-        raise SerializationError("value is too deeply nested or contains a cycle") from exc
     except UnicodeEncodeError as exc:
         raise SerializationError(f"text is not valid Unicode: {exc.reason}") from exc
     return text
 
 
-def _normalize(obj: object, path: str) -> Any:  # noqa: PLR0911 - one return per JSON type
-    """Return ``obj`` as plain JSON data (dict/list/str/int/float/bool/None)."""
+def _normalize(obj: object, path: str, depth: int) -> Any:  # noqa: PLR0911 - one return per JSON type
+    """Return ``obj`` as plain JSON data (dict/list/str/int/float/bool/None).
+
+    ``depth`` is the number of arrays and objects ``obj`` sits in.
+    """
     if obj is None or isinstance(obj, bool | str):
         return obj
     if isinstance(obj, Enum):
-        return _normalize(obj.value, path)
+        return _normalize(obj.value, path, depth)
     if isinstance(obj, int):
         return int(obj)
     if isinstance(obj, float):
@@ -87,16 +99,20 @@ def _normalize(obj: object, path: str) -> Any:  # noqa: PLR0911 - one return per
             raise SerializationError(f"{path}: {obj!r} is not representable in JSON")
         return float(obj) + 0.0  # -0.0 + 0.0 == 0.0
     if isinstance(obj, BaseModel):
-        return _normalize(obj.model_dump(mode="json"), path)
+        return _normalize(obj.model_dump(mode="json"), path, depth)
+    if isinstance(obj, Mapping | list | tuple) and depth >= MAX_JSON_DEPTH:
+        raise SerializationError(
+            f"value is nested deeper than {MAX_JSON_DEPTH} levels or contains a cycle"
+        )
     if isinstance(obj, Mapping):
         out: dict[str, Any] = {}
         for key, value in obj.items():
             if not isinstance(key, str):
                 raise SerializationError(f"{path}: object key {key!r} is not a string")
-            out[key] = _normalize(value, f"{path}.{key}")
+            out[key] = _normalize(value, f"{path}.{key}", depth + 1)
         return out
     if isinstance(obj, list | tuple):
-        return [_normalize(item, f"{path}[{index}]") for index, item in enumerate(obj)]
+        return [_normalize(item, f"{path}[{index}]", depth + 1) for index, item in enumerate(obj)]
     raise SerializationError(
         f"{path}: {type(obj).__name__} has no deterministic JSON representation"
     )
