@@ -187,7 +187,7 @@ async def test_trust_and_revoke(tmp_path: Path) -> None:
 
 
 async def test_tab_queues_on_the_session_and_the_turn_runs_it(tmp_path: Path) -> None:
-    async with running(tmp_path, (TextDelta("first"), Delay(0.4)), response("second answer")) as ui:
+    async with running(tmp_path, (TextDelta("first"), Delay(2.0)), response("second answer")) as ui:
         await ui.send("first task")
         await ui.wait_for(lambda: ui.app.busy)
         await ui.type("second task")
