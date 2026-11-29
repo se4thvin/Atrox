@@ -1,0 +1,42 @@
+# Goose configuration
+GOOSE_PROVIDER: ollama
+GOOSE_MODEL: "qwen3:latest"
+extensions:
+  developer:
+    bundled: true
+    enabled: true
+    name: developer
+    timeout: 300
+    type: builtin
+  fetch:
+    args:
+    - mcp-server-fetch
+    - '--ignore-robots-txt'
+    cmd: uvx
+    description: Fetch web pages  # trailing comment
+    enabled: true
+    env_keys:
+    - FETCH_PROXY
+    envs:
+      USER_AGENT: "atrox test"
+    name: fetch
+    timeout: 120
+    type: stdio
+  tracker:
+    enabled: false
+    env_keys: []
+    envs: {}
+    headers:
+      X-Workspace: demo
+    name: tracker
+    scopes: [read, write]
+    client_id: goose-client
+    type: streamable_http
+    uri: https://tracker.example.com/mcp
+  oldstream:
+    enabled: true
+    type: sse
+    uri: https://old.example.com/sse
+  memory:
+    enabled: true
+    type: platform

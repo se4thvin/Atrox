@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "hf": {
+      "url": "https://models.example.com/mcp",
+      "headers": {"Authorization": "Bearer ${env:HF_TOKEN}"}
+    },
+    "local": {"command": "python", "args": ["server.py"]}
+  }
+}

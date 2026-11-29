@@ -1,0 +1,6 @@
+{
+  "mcpServers": {
+    "docs": {"command": "uvx", "args": ["mcp-server-docs"], "alwaysLoad": true},
+    "broken": {"args": ["no-command"]}
+  }
+}
