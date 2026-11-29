@@ -156,6 +156,7 @@ def test_every_command_is_reachable() -> None:
             ["eval", "run"],
             ["eval", "report", "results.json"],
             ["eval", "compare", "a.json", "b.json"],
+            ["eval", "tbench"],
             ["mcp", "list"],
             ["mcp", "import", "claude"],
             ["mcp", "trust"],

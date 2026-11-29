@@ -89,6 +89,7 @@ __all__ = [
     "EvalRunner",
     "RunStart",
     "exit_status_for",
+    "trace_metrics",
 ]
 
 EXIT_COMPLETED: Final[int] = 0
@@ -392,7 +393,7 @@ class EvalRunner:
             verdict = await self._verify(session, task, end_reason)
         finally:
             await session.close()
-        metrics = await _in_thread(partial(_trace_metrics, session))
+        metrics = await _in_thread(partial(trace_metrics, session))
         return RunRecord.model_validate(
             {
                 "steps": result.steps if result is not None else metrics.get("requests", 0),
@@ -579,7 +580,7 @@ def _remove_tree(path: Path) -> bool:
     return not path.exists()
 
 
-def _trace_metrics(session: Session) -> dict[str, Any]:
+def trace_metrics(session: Session) -> dict[str, Any]:
     """Return the :class:`RunRecord` metric fields from the closed session's trace."""
     path = session.trace_path
     if path is None:

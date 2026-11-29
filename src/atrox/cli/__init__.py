@@ -10,6 +10,7 @@ Independent of ``atrox.tui``.
 * ``render``: the JSONL and the text renderer of a session's events.
 * ``commands``: ``sessions``, ``config show``, ``sandbox``, ``doctor``.
 * ``evalcmd``: ``eval run|report|compare`` (the runner itself is ``atrox.evals``).
+* ``tbenchcmd``: ``eval tbench``: Terminal-Bench through Harbor (``atrox.evals.tbench``).
 * ``console``: the output streams.
 
 Library code never prints: it emits events (``docs/ARCHITECTURE.md`` section 5).

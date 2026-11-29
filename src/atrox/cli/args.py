@@ -27,6 +27,7 @@ strongest configuration source.
 """
 
 import argparse
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -77,6 +78,7 @@ COMMANDS: Final[frozenset[str]] = frozenset(
         "eval.run",
         "eval.report",
         "eval.compare",
+        "eval.tbench",
         *OPS_COMMANDS,
         *GOAL_COMMANDS,
     }
@@ -138,6 +140,11 @@ class Invocation:
         eval_resume: ``eval run --resume``: continue the evaluation in ``--out``.
         no_fail: ``eval run --no-fail``: failed runs do not make the exit code 1.
         results: The results files of ``eval report`` (one) and ``eval compare`` (two).
+        dataset: ``eval tbench --dataset``: the Harbor dataset, ``name@version``.
+        subset: ``eval tbench --subset``: how many tasks of the ranking to run.
+        timeout_multiplier: ``eval tbench --timeout-multiplier``: Harbor's factor
+            for every task timeout.
+        list_only: ``eval tbench --list``: print the chosen tasks, run nothing.
         names: The names of ``mcp trust|login|import`` and the snapshot ids of
             ``snapshots diff``.
         steps: ``rewind N``.
@@ -185,6 +192,10 @@ class Invocation:
     eval_resume: bool = False
     no_fail: bool = False
     results: tuple[Path, ...] = ()
+    dataset: str | None = None
+    subset: int | None = None
+    timeout_multiplier: float = 1.0
+    list_only: bool = False
     names: tuple[str, ...] = ()
     steps: int | None = None
     force: bool = False
@@ -560,6 +571,94 @@ def _add_eval_commands(commands: Any) -> None:
     report.add_argument("--json", dest="as_json", action="store_true", help="one JSON object")
     compare = sub.add_parser("compare", help="compare two results files task by task")
     compare.add_argument("results", metavar="RESULTS", type=Path, nargs=2)
+    _add_tbench_command(sub)
+
+
+def _add_tbench_command(sub: Any) -> None:
+    """Add ``atrox eval tbench``."""
+    tbench = sub.add_parser(
+        "tbench",
+        help="run Terminal-Bench tasks through Harbor (needs the tbench extra)",
+        description="Run Terminal-Bench tasks with ATROX as a Harbor agent, each in the "
+        "task's own container, and print the pass rate. Default: the weekly 20-task "
+        "subset of Terminal-Bench 2.1. Needs pip install 'atrox[tbench]' (Python 3.12+) "
+        "and Docker. Exit code 0 if every trial was judged, 1 if a trial ended in an "
+        "infrastructure error, 2 for a usage error.",
+        allow_abbrev=False,
+    )
+    tbench.add_argument(
+        "--dataset",
+        metavar="NAME@VERSION",
+        default=None,
+        help="the Harbor registry dataset (default: terminal-bench/terminal-bench-2-1@6)",
+    )
+    choice = tbench.add_mutually_exclusive_group()
+    choice.add_argument(
+        "--subset",
+        metavar="N",
+        type=_positive,
+        default=None,
+        help="the first N tasks of the deterministic ranking (default 20: the weekly subset)",
+    )
+    choice.add_argument(
+        "--tasks",
+        dest="task_names",
+        metavar="TASK[,TASK]",
+        type=_names,
+        action="extend",
+        default=[],
+        help="exactly these tasks (short names like fix-git, or full names)",
+    )
+    tbench.add_argument(
+        "--repeat", metavar="N", type=_positive, default=1, help="attempts per task"
+    )
+    tbench.add_argument(
+        "--parallel",
+        metavar="N",
+        type=_positive,
+        default=1,
+        help="trials at the same time (default 1; keep 1 for a single-slot model server)",
+    )
+    tbench.add_argument(
+        "--out",
+        metavar="DIR",
+        type=Path,
+        default=None,
+        help="Harbor's job directory (default: <atrox home>/evals/tbench-<time>); the "
+        "same directory again resumes the job",
+    )
+    tbench.add_argument(
+        "--eval-home",
+        metavar="DIR",
+        type=Path,
+        default=None,
+        help="the ATROX home of the trials: its config.toml is used, sessions and "
+        "traces go there (default: <out>/home, empty)",
+    )
+    tbench.add_argument(
+        "--timeout-multiplier",
+        metavar="X",
+        type=_positive_float,
+        default=1.0,
+        help="multiply every task timeout (a local model is slower than a hosted one)",
+    )
+    tbench.add_argument(
+        "--list",
+        dest="list_only",
+        action="store_true",
+        help="print the chosen tasks and the equivalent harbor command; run nothing",
+    )
+    _add_config_options(tbench)
+
+
+def _positive_float(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("must be a positive number")
+    return value
 
 
 def config_overrides(namespace: argparse.Namespace) -> dict[str, Any]:
@@ -662,6 +761,10 @@ def parse(argv: Sequence[str] | None = None) -> Invocation:
         eval_resume=bool(values.get("eval_resume")),
         no_fail=bool(values.get("no_fail")),
         results=tuple(values.get("results") or ()),
+        dataset=values.get("dataset"),
+        subset=values.get("subset"),
+        timeout_multiplier=values.get("timeout_multiplier", 1.0),
+        list_only=bool(values.get("list_only")),
         **ops_values(values),
         goal=goal_options(values),
     )

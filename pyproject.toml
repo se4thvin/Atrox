@@ -37,6 +37,13 @@ atrox = "atrox.cli.main:main"
 [project.entry-points."atrox.frontends"]
 interactive = "atrox.tui.launch:launch"
 
+# Terminal-Bench through Harbor (atrox.evals.tbench). Harbor needs Python 3.12+ and
+# brings a large tree (litellm, fastapi ...), so it is never part of the core install.
+[project.optional-dependencies]
+tbench = [
+    "harbor>=0.27,<0.28 ; python_full_version >= '3.12'",
+]
+
 [dependency-groups]
 dev = [
     "import-linter>=2.5",
@@ -112,6 +119,16 @@ mypy_path = "src"
 # Makes mypy understand pydantic models: frozen fields, validated constructors.
 plugins = ["pydantic.mypy"]
 files = ["src", "tests"]
+
+# Harbor (the optional `tbench` extra) ships no type information, and is not installed
+# by `uv sync`: its names are Any. The agent subclasses Harbor's BaseAgent.
+[[tool.mypy.overrides]]
+module = ["harbor", "harbor.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["atrox.evals.tbench.agent"]
+disallow_subclassing_any = false
 
 # Constructor arguments of pydantic models are checked against the field types
 # (a plain str is not accepted where a SessionId is declared).
@@ -230,4 +247,13 @@ type = "forbidden"
 source_modules = ["atrox"]
 forbidden_modules = ["textual"]
 ignore_imports = ["atrox.tui -> textual", "atrox.tui.** -> textual"]
+unmatched_ignore_imports_alerting = "none"
+
+[[tool.importlinter.contracts]]
+id = "harbor-only-in-tbench-agent"
+name = "harbor only in atrox.evals.tbench.agent; the job functions load it lazily (ARCHITECTURE 2.6)"
+type = "forbidden"
+source_modules = ["atrox"]
+forbidden_modules = ["harbor"]
+ignore_imports = ["atrox.evals.tbench.agent -> harbor"]
 unmatched_ignore_imports_alerting = "none"
