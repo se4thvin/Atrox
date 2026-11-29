@@ -141,6 +141,8 @@ class ToolSearchSettings:
             lowered to it.
         result_max_tokens: Largest ``tool_search`` result. Kept below the tier-0
             output cap, so a result is never cut in the middle of a schema.
+        pinned_max_tokens: Total size of the ``tool_search`` results of a session
+            that are pinned (never masked by tier 1). ``0`` pins nothing.
     """
 
     enabled: bool = True
@@ -151,6 +153,7 @@ class ToolSearchSettings:
     max_results: int = 5
     max_results_limit: int = 10
     result_max_tokens: int = 1500
+    pinned_max_tokens: int = 4000
 
 
 class Availability(Enum):

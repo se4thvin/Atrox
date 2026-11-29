@@ -4,8 +4,11 @@ from typing import Any
 
 from toolsearch_fakes import ISSUE_SCHEMA, FakeTool, MutableSource, entry, github
 
+from atrox.context import PINNED_METADATA_KEY as CONTEXT_PINNED_KEY
 from atrox.core import ContextConfig, canonical_json
+from atrox.extensions.skills.tool import PINNED_METADATA_KEY as SKILLS_PINNED_KEY
 from atrox.extensions.toolsearch import (
+    PINNED_METADATA_KEY,
     CallTool,
     ToolCatalogue,
     ToolEntry,
@@ -190,6 +193,29 @@ async def test_select_loads_exact_tools() -> None:
     assert "no longer available" in gone.content
     found = (await tool.run({"query": "issue"})).metadata["matches"]
     assert found == ["mcp__github__list_issues"]
+
+
+async def test_results_with_definitions_are_pinned_up_to_a_session_total() -> None:
+    assert PINNED_METADATA_KEY == CONTEXT_PINNED_KEY == SKILLS_PINNED_KEY
+    tool, _, _ = search_tool(github(6))
+    first = await tool.run({"query": "create issue"})
+    assert first.metadata[PINNED_METADATA_KEY] is True
+    # Nothing to keep: no pin for an empty result or an error.
+    assert PINNED_METADATA_KEY not in (await tool.run({"query": "kubernetes"})).metadata
+    assert PINNED_METADATA_KEY not in (await tool.run({"query": "select:nope"})).metadata
+
+    cost = estimate_text_tokens(first.content)
+    capped, _, _ = search_tool(github(6), pinned_max_tokens=2 * cost + cost // 2)
+    pins = [
+        (await capped.run({"query": "create issue"})).metadata.get(PINNED_METADATA_KEY, False)
+        for _ in range(4)
+    ]
+    assert pins == [True, True, False, False]  # the total is a bound for the session
+    small = await capped.run({"query": "select:mcp__github__list_issues"})
+    assert small.metadata[PINNED_METADATA_KEY] is True  # a smaller result still fits
+
+    off, _, _ = search_tool(github(6), pinned_max_tokens=0)
+    assert PINNED_METADATA_KEY not in (await off.run({"query": "create issue"})).metadata
 
 
 def test_catalogue_is_part_of_the_tool_search_description() -> None:

@@ -523,6 +523,10 @@ class ToolSearchConfig(_Section):
         result_max_tokens: Largest ``tool_search`` result. Keep it below
             ``context.tool_output_cap_tokens``, or the output pipeline cuts
             results in the middle.
+        pinned_max_tokens: Total size of the ``tool_search`` results of a session
+            that are pinned, that is, kept out of tier-1 masking so the
+            definitions stay readable. Results beyond the total are ordinary
+            tool results. ``0`` pins nothing.
     """
 
     enabled: bool = True
@@ -533,6 +537,7 @@ class ToolSearchConfig(_Section):
     max_results: int = Field(default=5, gt=0, le=MAX_TOOL_LINES)
     max_results_limit: int = Field(default=10, gt=0, le=MAX_TOOL_LINES)
     result_max_tokens: int = Field(default=1500, gt=0, le=MAX_TOOL_LINES)
+    pinned_max_tokens: int = Field(default=4000, ge=0, le=MAX_TOOL_LINES)
 
     @model_validator(mode="after")
     def _check_order(self) -> "ToolSearchConfig":

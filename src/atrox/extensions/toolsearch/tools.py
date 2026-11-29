@@ -19,6 +19,16 @@ changed tool, arguments that do not fit) is answered with a message the model ca
 act on; for bad arguments that message repeats the definition, so a model whose
 ``tool_search`` result has been masked or compacted away can still recover.
 
+A result that holds definitions is *pinned* (``pinned: True`` in its metadata,
+the key the context layer documents as ``PINNED_METADATA_KEY``; the layers may
+not import each other, so the name is repeated here and a test keeps the two
+equal): tier-1 masking leaves it alone, so the definitions stay readable while
+the model uses the tools. Pinned text cannot be reclaimed by masking, so a
+session pins at most ``ToolSearchSettings.pinned_max_tokens`` of results; later
+ones are ordinary results. The count is not reduced by a compaction and starts
+again in a resumed session; both only make the bound looser or tighter, and a
+model that lost a definition gets it back from the feedback described above.
+
 A deferred tool does not have to be "loaded" by a search first: knowing a name
 from the catalogue is enough to call it. That keeps this module free of
 per-session load state that a resumed session would have lost.
@@ -46,6 +56,7 @@ __all__ = [
     "CALL_TOOL_NAME",
     "ERROR_INVALID_ARGUMENTS",
     "ERROR_TOOL_UNAVAILABLE",
+    "PINNED_METADATA_KEY",
     "SELECT_PREFIX",
     "TOOL_SEARCH_NAME",
     "CallTool",
@@ -59,6 +70,10 @@ TOOL_SEARCH_NAME: Final[str] = "tool_search"
 CALL_TOOL_NAME: Final[str] = "call_tool"
 SELECT_PREFIX: Final[str] = "select:"
 """A query that starts with this names exact tools, separated by commas."""
+
+PINNED_METADATA_KEY: Final[str] = "pinned"
+"""Result-metadata key that marks a result as lasting guidance for the context
+layer (same value as ``atrox.context.PINNED_METADATA_KEY``)."""
 
 ERROR_INVALID_ARGUMENTS: Final[str] = "invalid_arguments"
 """The arguments do not fit (same value as the built-in tools use)."""
@@ -190,6 +205,7 @@ class ToolSearch(_CatalogueBound):
             ),
             read_only=True,
         )
+        self._pinned_tokens = 0  # size of the results pinned so far in this session
 
     async def run(self, args: Mapping[str, Any], ctx: object = None) -> ToolResult:
         """Search the live index and return the matching definitions."""
@@ -281,7 +297,13 @@ class ToolSearch(_CatalogueBound):
                 f"Also matching (definitions not shown; get one with {SELECT_PREFIX}<name>): "
                 + ", ".join(left_out)
             )
-        return ToolResult.ok("\n\n".join(parts), query=query, matches=names)
+        content = "\n\n".join(parts)
+        metadata: dict[str, Any] = {"query": query, "matches": names}
+        cost = estimate_text_tokens(content)
+        if names and self._pinned_tokens + cost <= self._catalogue.settings.pinned_max_tokens:
+            self._pinned_tokens += cost
+            metadata[PINNED_METADATA_KEY] = True
+        return ToolResult.ok(content, **metadata)
 
 
 class CallTool(_CatalogueBound):

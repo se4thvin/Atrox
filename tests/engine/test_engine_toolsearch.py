@@ -207,6 +207,8 @@ async def test_prefix_is_byte_identical_before_and_after_loading_a_deferred_tool
     assert "### mcp__github__add_label" in selected
     assert ran_added == "mcp__github__add_label done"
     assert setup.catalogue.text in calls[-1].tools[-2].description
+    # Search results are pinned (kept out of tier-1 masking); tool output is not.
+    assert [event.pinned for event in rig.of(ToolCallCompleted)] == [True, False, True, False]
 
 
 async def test_appending_a_definition_to_the_tool_list_would_change_the_prefix() -> None:

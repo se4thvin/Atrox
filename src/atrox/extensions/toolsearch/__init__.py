@@ -56,6 +56,7 @@ from atrox.extensions.toolsearch.sources import (
 from atrox.extensions.toolsearch.tools import (
     CALL_TOOL_NAME,
     ERROR_TOOL_UNAVAILABLE,
+    PINNED_METADATA_KEY,
     SELECT_PREFIX,
     TOOL_SEARCH_NAME,
     CallTool,
@@ -74,6 +75,7 @@ __all__ = [
     "NOTICE_DEFINITION_CHANGED",
     "NOTICE_REMOVED",
     "NOTICE_RESTORED",
+    "PINNED_METADATA_KEY",
     "SELECT_PREFIX",
     "TOOL_SEARCH_NAME",
     "Availability",
