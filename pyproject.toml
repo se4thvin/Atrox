@@ -1,17 +1,24 @@
 [build-system]
-requires = ["hatchling>=1.25"]
+requires = ["hatchling>=1.27", "hatch-fancy-pypi-readme>=24"]
 build-backend = "hatchling.build"
 
 [project]
 name = "atrox"
-version = "0.0.1"
+version = "0.1.0"
 description = "A local-LLM-first agent harness for the terminal."
-readme = "README.md"
-license = { file = "LICENSE" }
+# The README is rendered for PyPI by hatch-fancy-pypi-readme (below), which turns its
+# relative links into links to the repository.
+dynamic = ["readme"]
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
+keywords = ["agent", "llm", "coding-agent", "terminal", "local-llm", "mcp"]
 classifiers = [
-    "Development Status :: 2 - Pre-Alpha",
+    "Development Status :: 3 - Alpha",
     "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Topic :: Software Development",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -28,6 +35,12 @@ dependencies = [
     "pyyaml>=6",
     "textual>=8.2,<9",
 ]
+
+[project.urls]
+Homepage = "https://github.com/se4thvin/Atrox"
+Documentation = "https://github.com/se4thvin/Atrox/tree/main/docs/guide"
+Changelog = "https://github.com/se4thvin/Atrox/blob/main/CHANGELOG.md"
+Issues = "https://github.com/se4thvin/Atrox/issues"
 
 [project.scripts]
 atrox = "atrox.cli.main:main"
@@ -64,6 +77,22 @@ packages = ["src/atrox"]
 # (found by atrox.sandbox.compose.assets_dir).
 [tool.hatch.build.targets.wheel.force-include]
 "sandbox" = "atrox/sandbox/_assets"
+
+[tool.hatch.metadata.hooks.fancy-pypi-readme]
+content-type = "text/markdown"
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.fragments]]
+path = "README.md"
+
+# PyPI shows the README without the repository around it: point images at the raw
+# files and every other relative link at the file on GitHub.
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = '\]\((docs/images/[^)]+)\)'
+replacement = '](https://raw.githubusercontent.com/se4thvin/Atrox/main/\g<1>)'
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = '\]\((?!https?://|#|mailto:)([^)]+)\)'
+replacement = '](https://github.com/se4thvin/Atrox/blob/main/\g<1>)'
 
 # --- ruff -------------------------------------------------------------------------
 
@@ -118,7 +147,7 @@ enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
 mypy_path = "src"
 # Makes mypy understand pydantic models: frozen fields, validated constructors.
 plugins = ["pydantic.mypy"]
-files = ["src", "tests"]
+files = ["src", "tests", "scripts"]
 
 # Harbor (the optional `tbench` extra) ships no type information, and is not installed
 # by `uv sync`: its names are Any. The agent subclasses Harbor's BaseAgent.
