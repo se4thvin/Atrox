@@ -6,7 +6,9 @@ configuration, the way an interactive session is built:
 
 * :class:`SessionRunner` runs each **work session** through :func:`build_session`,
   with the standard extensions plus the goal tools (``goal_complete``,
-  ``goal_blocked``), the goal's per-session caps on top of ``[engine]`` (steps from
+  ``goal_blocked``, ``sleep``, ``wait_for_job``) and the goal's job keeper (its
+  background jobs are recorded as the goal's own and spared when the session
+  ends), the goal's per-session caps on top of ``[engine]`` (steps from
   the goal, tokens and time from what is left of its budgets, never above the
   configured caps), the goal's sticky taint, and the same permissions, guardrails,
   trust and sandbox as an interactive session. Nobody is there to approve: what
@@ -18,6 +20,10 @@ configuration, the way an interactive session is built:
   clean environment, no network by default and a timeout.
 * :class:`InfrastructureCheck` asks the model server and Docker whether they are
   back after an outage.
+* :class:`SandboxJobs` looks at the goal's background jobs while it waits for one:
+  in the workspace's container if it runs (the job's files, checked against the
+  processes themselves), from the job's files on the host if the container is gone
+  (then the job is lost, unless it had ended before).
 * :class:`AuditRecorder` writes the goal's records to the **audit log** under
   ``<home>/audit`` (actor ``user`` for what a person did; ``rule`` with rule id
   ``goal.supervisor`` for the supervisor's own decisions).
@@ -61,10 +67,12 @@ from atrox.core import (
 from atrox.core.fsutil import FileWitness
 from atrox.events import ModelResponseComplete, SubagentEnded, Subscription
 from atrox.goals import (
+    BackendJobHost,
     GoalControl,
-    GoalReport,
     GoalStore,
     GoalSupervisor,
+    JobCheck,
+    JobSeen,
     SessionControls,
     SupervisorSettings,
     VerifierRun,
@@ -75,6 +83,7 @@ from atrox.goals import (
 )
 from atrox.goals.store import WitnessFactory
 from atrox.goals.verify import BackendVerifier, from_exec, infrastructure_failure
+from atrox.memory import AgentDir, MemoryStoreError
 from atrox.providers.health import probe_server
 from atrox.safety import (
     Actor,
@@ -86,10 +95,15 @@ from atrox.safety import (
 )
 from atrox.sandbox import (
     AsyncioProcessRunner,
+    DockerBackend,
     ExecBackend,
     HostBackend,
+    JobId,
+    ProcessRunner,
     compose_project,
     compose_stop,
+    container_name_for,
+    inspect_container,
 )
 from atrox.sandbox.isolated import IsolatedRun, image_id, remove_leftovers, run_isolated
 
@@ -99,6 +113,7 @@ __all__ = [
     "Goals",
     "InfrastructureCheck",
     "IsolatedVerifier",
+    "SandboxJobs",
     "SessionRunner",
     "WorkspaceProbe",
     "goal_extension",
@@ -145,12 +160,13 @@ def goals_root(paths: AppPaths, workspace: Path) -> Path:
     return paths.home / "goals" / workspace_id_for(workspace)
 
 
-def goal_extension(report: GoalReport) -> Extension:
-    """Return the extension that gives a work session the goal tools."""
+def goal_extension(request: WorkRequest) -> Extension:
+    """Return the extension that gives a work session the goal tools and job keeper."""
 
     async def extension(parts: SessionParts) -> Contribution:
         del parts
-        return Contribution(tools=goal_tools(report))
+        tools = goal_tools(request.report, limits=request.limits, jobs=request.registry)
+        return Contribution(tools=tools, jobs=request.jobs)
 
     return extension
 
@@ -197,7 +213,7 @@ class SessionRunner:
             workspace=self.workspace,
             ignored=self.ignored,
             env=self.env,
-            extensions=(*base, goal_extension(request.report)),
+            extensions=(*base, goal_extension(request)),
             wiring=self.wiring,
             project_permissions=self.project_permissions,
             project_trusted=self.project_trusted,
@@ -429,6 +445,135 @@ class InfrastructureCheck:
         return None
 
 
+_EXIT_CODE_DIGITS: Final[int] = 4
+
+
+@dataclass(slots=True)
+class SandboxJobs:
+    """Looks at a goal's background jobs in the workspace's sandbox (``JobHost``).
+
+    With the Docker sandbox, the container is inspected first (from the host):
+
+    * running: the job is looked at in it, through a backend built like the work
+      sessions' (same configuration, same read-only mounts, so the running
+      container is adopted, never recreated), and checked against the processes
+      themselves (``DockerBackend.job_alive``), so job files the agent changed
+      do not end the wait early;
+    * stopped or gone (removed, a reboot): nothing of the job runs any more. If it
+      had ended before, its exit code and output are read from its files in the
+      workspace on the host (no link followed); otherwise it is lost.
+
+    With the host backend, or a backend handed in (tests), the job is looked at
+    there.
+
+    Attributes:
+        config: The configuration (``[sandbox]``, guardrails).
+        workspace: The project directory on the host.
+        clock: Time source.
+        wiring: Replacements (a backend or a process runner).
+    """
+
+    config: AtroxConfig
+    workspace: Path
+    clock: Clock
+    wiring: Wiring | None = None
+    _host: BackendJobHost | None = field(default=None, init=False)
+    _docker: DockerBackend | None = field(default=None, init=False)
+
+    def _runner(self) -> ProcessRunner:
+        wiring = self.wiring
+        if wiring is not None and wiring.runner is not None:
+            return wiring.runner
+        return AsyncioProcessRunner(self.clock)
+
+    def _backend_host(self) -> BackendJobHost:
+        if self._host is None:
+            wiring = self.wiring
+            sandbox = self.config.sandbox.model_copy(update={"workspace": self.workspace})
+            if wiring is not None and wiring.backend is not None:
+                self._host = BackendJobHost(wiring.backend)
+            elif sandbox.backend == "host":
+                host = HostBackend.from_config(sandbox, runner=self._runner(), clock=self.clock)
+                self._host = BackendJobHost(host)
+            else:
+                docker = DockerBackend(
+                    sandbox,
+                    runner=self._runner(),
+                    clock=self.clock,
+                    protect_host_paths=self.config.guardrails.enabled,
+                )
+                self._docker = docker
+                self._host = BackendJobHost.with_alive(docker, docker.job_alive)
+        return self._host
+
+    async def _container(self) -> str | None:
+        """``None`` if the container runs (or is not Docker's); else its status.
+
+        Raises:
+            SandboxError: If Docker does not answer.
+        """
+        wiring = self.wiring
+        if (wiring is not None and wiring.backend is not None) or (
+            self.config.sandbox.backend == "host"
+        ):
+            return None
+        sandbox = self.config.sandbox.model_copy(update={"workspace": self.workspace})
+        info = await inspect_container(container_name_for(sandbox), runner=self._runner())
+        return None if info.running else info.status
+
+    async def check(self, job_id: JobId) -> JobCheck:
+        """Look at ``job_id`` (see the class docstring)."""
+        try:
+            stopped = await self._container()
+        except SandboxError as exc:
+            return JobCheck(JobSeen.UNREACHABLE, detail=str(exc))
+        if stopped is None:
+            return await self._backend_host().check(job_id)
+        code = await asyncio.to_thread(self._exit_code, job_id)
+        if code is not None:
+            return JobCheck(JobSeen.DONE, exit_code=code)
+        return JobCheck(
+            JobSeen.LOST,
+            detail=f"the sandbox container is {stopped} (stopped, removed, or the machine "
+            "restarted), so nothing of the job runs any more",
+        )
+
+    async def output_tail(self, job_id: JobId, max_bytes: int) -> bytes:
+        """The end of the job's output (from the host's copy if the container is gone)."""
+        if await self._container() is None:
+            return await self._backend_host().output_tail(job_id, max_bytes)
+        return await asyncio.to_thread(self._host_tail, job_id, max_bytes)
+
+    def _job_file(self, job_id: JobId, name: str) -> Path | None:
+        try:
+            path = AgentDir(self.workspace).path(f"jobs/{job_id}/{name}")
+        except MemoryStoreError:
+            return None
+        return path if path.is_file() and not path.is_symlink() else None
+
+    def _exit_code(self, job_id: JobId) -> int | None:
+        path = self._job_file(job_id, "exit_code")
+        if path is None:
+            return None
+        try:
+            text = path.read_text(encoding="ascii", errors="replace").strip()
+        except OSError:
+            return None
+        return int(text) if text.isdigit() and len(text) <= _EXIT_CODE_DIGITS else None
+
+    def _host_tail(self, job_id: JobId, max_bytes: int) -> bytes:
+        path = self._job_file(job_id, "output")
+        if path is None:
+            return b""
+        try:
+            with path.open("rb") as handle:
+                size = handle.seek(0, os.SEEK_END)
+                handle.seek(max(0, size - max_bytes))
+                return handle.read(max_bytes)
+        except OSError:
+            return b""
+
+
 @dataclass(frozen=True, slots=True)
 class AuditRecorder:
     """Writes goal records to the audit log (``atrox.goals.ports.GoalAudit``).
@@ -614,4 +759,5 @@ class Goals:
                 self.config, self.env if self.env is not None else os.environ, self.wiring
             ),
             settings=settings,
+            jobs=SandboxJobs(self.config, workspace, self.clock, self.wiring),
         )

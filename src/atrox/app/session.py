@@ -139,6 +139,7 @@ from atrox.app.parts import (
     Contribution,
     Extension,
     HookReload,
+    JobKeeper,
     McpServerState,
     Notice,
     PluginsSummary,
@@ -255,6 +256,7 @@ from atrox.sandbox import (
     ExecBackend,
     HostBackend,
     JobId,
+    JobNotFound,
     ProcessRunner,
 )
 from atrox.tools import (
@@ -307,6 +309,7 @@ _SINGLE_SLOTS: Final[tuple[str, ...]] = (
     "tool_approvals",
     "hooks",
     "reload_hooks",
+    "jobs",
 )
 """Contributions only one extension may make."""
 
@@ -453,6 +456,7 @@ class _Slots:
     tool_approvals: ToolApprovals | None = None
     hooks: Hooks | None = None
     reload_hooks: HookReload | None = None
+    jobs: JobKeeper | None = None
     host_executed_paths: list[str] = field(default_factory=list)
     wrappers: list[Callable[[ApprovalGate], ApprovalGate]] = field(default_factory=list)
     after_turn: list[Callable[[], None]] = field(default_factory=list)
@@ -1285,6 +1289,7 @@ class Session:
                 limits=ToolLimits(**config.tools.model_dump()),
                 workspace_root=backend.workspace_root,
                 subagents=subagents,
+                jobs=slots.jobs,
             ),
             pipeline=OutputPipeline(context, sink),
             bus=bus,
@@ -1306,7 +1311,15 @@ class Session:
             ),
             taint=taint,
             durable=self._durable_files(
-                stack, manifest, backend, bus, session_id, gate, taint, slots.host_executed_paths
+                stack,
+                manifest,
+                backend,
+                bus,
+                session_id,
+                gate,
+                taint,
+                slots.host_executed_paths,
+                slots.jobs,
             ),
         )
         if stored is not None:
@@ -1461,6 +1474,7 @@ class Session:
         gate: PolicyGate | None,
         taint: TaintTracker | None,
         scripts: Sequence[str],
+        jobs: JobKeeper | None = None,
     ) -> DurableFiles:
         """The session's check of the memory, instruction and host-executed files.
 
@@ -1490,7 +1504,12 @@ class Session:
             ),
         )
         stack.push_async_callback(
-            _end_durable_files, manifest, durable, backend, durable_guardrails
+            _end_durable_files,
+            manifest,
+            durable,
+            backend,
+            durable_guardrails,
+            jobs.spared if jobs is not None else frozenset,
         )
         return durable
 
@@ -2185,8 +2204,8 @@ async def _end_durable_files(
             filled from anything the agent can write. A spared job is not killed,
             but it counts as running: the session did not end cleanly, so every
             change it makes to a protected file before the next session is
-            foreign unless a person approves it. Nothing records goal jobs yet;
-            the default spares none.
+            foreign unless a person approves it. A goal's work session fills it
+            from its :class:`~atrox.app.parts.JobKeeper`; the default spares none.
     """
     with contextlib.suppress(AtroxError, OSError):
         durable.verify("as the session ends")
@@ -2206,21 +2225,26 @@ async def _still_running(
     """Whether the agent left anything running in ``backend`` (killing it first if ``stop``).
 
     With ``spared`` jobs (owned by a goal, see :func:`_end_durable_files`) the
-    other jobs are killed one by one instead of every process of the agent's user;
-    what survives that (spared jobs, processes no job record names) is running.
+    other jobs are killed one by one, and then (Docker) every other process of the
+    agent's user, whether a job record names it or not; the spared jobs' processes
+    survive and count as running.
     """
-    if isinstance(backend, DockerBackend) and not spared:
-        left = await (backend.end_agent_processes() if stop else backend.agent_processes())
-        return bool(left)
+    if isinstance(backend, DockerBackend):
+        if not stop:
+            return bool(await backend.agent_processes())
+        if spared:
+            for job in await backend.list_jobs():
+                if not job.done and job.job_id not in spared:
+                    with contextlib.suppress(JobNotFound):
+                        await backend.kill_job(job.job_id)
+        # Job records live in the workspace; only the host's view decides.
+        return bool(await backend.end_agent_processes(spare=spared))
     jobs = [job for job in await backend.list_jobs() if not job.done]
     if stop:
         for job in jobs:
             if job.job_id not in spared:
                 await backend.kill_job(job.job_id)
         jobs = [job for job in await backend.list_jobs() if not job.done]
-    if isinstance(backend, DockerBackend):
-        # Job records live in the workspace; only the host's view decides.
-        return bool(jobs) or bool(await backend.agent_processes())
     return bool(jobs)
 
 

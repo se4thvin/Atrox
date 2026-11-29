@@ -39,9 +39,11 @@ from atrox.goals import (
     GoalRecord,
     GoalSpec,
     GoalState,
+    OwnedJob,
     criteria_from_lines,
     parse_duration,
     parse_tokens,
+    wait_lines,
 )
 from atrox.goals.pins import pin_files
 from atrox.goals.store import MAX_SCRIPT_BYTES
@@ -285,6 +287,9 @@ async def _status(ctx: "_Context") -> int:
     row = _summary(goals, record)
     row["history"] = [entry.to_json() for entry in record.history]
     row["claim"] = record.claim.to_json() if record.claim else None
+    job = _waited_job(goals, record)
+    row["wake"] = record.wake.to_json() if record.wake else None
+    row["job"] = job.to_json() if job is not None else None
     if invocation.as_json:
         console.line(json.dumps(row, ensure_ascii=False))
         return _OK
@@ -300,6 +305,11 @@ async def _status(ctx: "_Context") -> int:
         lines.append("  tainted   yes: later sessions start tainted (read untrusted content)")
     if record.blocked_reason:
         lines.append(f"  blocked   {record.blocked_reason}")
+    if record.state in (GoalState.SLEEPING, GoalState.WAITING_ON_JOB):
+        waiting = wait_lines(record, job)
+        if waiting:
+            lines.append(f"  idle      {waiting[0]}")
+            lines += [f"  {line}" for line in waiting[1:]]
     result = record.last_verify
     if result is not None:
         verdict = "passed" if result.passed else "failed"
@@ -316,6 +326,16 @@ async def _status(ctx: "_Context") -> int:
     for line in lines:
         console.line(clean_text(line))
     return _OK
+
+
+def _waited_job(goals: Goals, record: GoalRecord) -> OwnedJob | None:
+    wake = record.wake
+    if wake is None or wake.job_id is None:
+        return None
+    try:
+        return goals.store.job_registry(record.goal_id).get(wake.job_id)
+    except GoalError:
+        return None
 
 
 # --- running --------------------------------------------------------------------------
@@ -405,6 +425,16 @@ async def _cancel(ctx: "_Context") -> int:
     console = ctx.console
     goal_id = goals.store.find(_need(options))
     outcome = await goals.control().cancel(goal_id)
+    console.line(clean_text(f"{goal_id}: {outcome.message}"))
+    return _OK
+
+
+async def _wake(ctx: "_Context") -> int:
+    goals = ctx.goals
+    options = ctx.options
+    console = ctx.console
+    goal_id = goals.store.find(_need(options))
+    outcome = await goals.control().wake(goal_id)
     console.line(clean_text(f"{goal_id}: {outcome.message}"))
     return _OK
 
@@ -601,6 +631,7 @@ _HANDLERS: Final[Mapping[str, Handler]] = MappingProxyType(
         "pause": _pause,
         "cancel": _cancel,
         "confirm": _confirm,
+        "wake": _wake,
         "approve": _approve,
         "watch": _watch,
         "extend": _extend,

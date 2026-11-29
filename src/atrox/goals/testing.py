@@ -9,6 +9,13 @@ Example::
     verifier = FakeVerifier(exit_codes=[1, 0])               # fails once, then passes
     supervisor = GoalSupervisor(goal, store=store, runner=runner,
                                 verifier=verifier, clock=FakeClock(), probe=runner)
+
+A scripted session can also call the real tools (``bash`` and the goal tools) on a
+``FakeBackend``: ``ScriptedSession(calls=(("bash", {"command": "make",
+"run_in_background": True}), ("wait_for_job", {"job_id": "$job"})))`` starts a
+job the goal owns and waits for it (``$job`` is the id of the latest job started).
+When such a session ends, the runner kills the backend's jobs the goal does not own,
+as the end of a real session does.
 """
 
 import asyncio
@@ -17,14 +24,17 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Final
 
-from atrox.core import Clock, GoalId, SandboxError, SystemClock
+from atrox.core import Clock, GoalId, SandboxError, SystemClock, ToolResult
 from atrox.goals.ports import SessionControls, VerifyRequest, WorkOutcome, WorkRequest
 from atrox.goals.record import VerifierRun, WakeRecord
+from atrox.goals.tools import goal_tools
 from atrox.goals.verify import BackendVerifier
-from atrox.sandbox import ExecBackend, ExecResult
+from atrox.sandbox import ExecBackend, ExecResult, JobId
 from atrox.sandbox.fake import FakeBackend, FakeCall
+from atrox.tools import BashTool, Tool, ToolContext
 
 __all__ = [
+    "FakeLiveness",
     "FakeVerifier",
     "RecordingAudit",
     "ScriptedHealth",
@@ -50,6 +60,9 @@ class ScriptedSession:
         taint: The taint it ends with.
         error: The error of a session that could not run.
         infrastructure: Whether that error is an outage (model server, sandbox).
+        calls: Tool calls it makes, in order, as ``(tool, arguments)``: ``bash``
+            or a goal tool, run for real on the runner's backend. ``$job`` in an
+            argument stands for the latest job started.
     """
 
     claim: str | None = None
@@ -64,6 +77,7 @@ class ScriptedSession:
     taint: Mapping[str, Any] | None = None
     error: str | None = None
     infrastructure: bool = False
+    calls: tuple[tuple[str, Mapping[str, Any]], ...] = ()
 
 
 @dataclass(slots=True)
@@ -78,12 +92,15 @@ class ScriptedWorkRunner:
             the last one.
         clock: Times ``seconds``.
         requests: Every request received, in order.
-        started: Called when a session starts (tests use it to crash or pause).
+        backend: Where ``calls`` run (``bash`` jobs); a fresh fake if ``None``.
+        results: The result of every scripted tool call, in order.
     """
 
     sessions: Sequence[ScriptedSession]
     clock: Clock | None = None
+    backend: ExecBackend | None = None
     requests: list[WorkRequest] = field(default_factory=list)
+    results: list[ToolResult] = field(default_factory=list)
     _changes: int = 0
     _ids: int = 0
 
@@ -115,6 +132,8 @@ class ScriptedWorkRunner:
             return WorkOutcome(
                 session_id, "interrupted", tokens=script.tokens, steps=1, taint=script.taint
             )
+        if script.calls:
+            await self._calls(script, request)
         if script.touch:
             self._changes += 1
         if script.claim is not None:
@@ -135,6 +154,35 @@ class ScriptedWorkRunner:
     def fingerprint(self) -> str:
         """Changes after every session that touched the workspace."""
         return f"changes-{self._changes}"
+
+    async def _calls(self, script: ScriptedSession, request: WorkRequest) -> None:
+        if self.backend is None:
+            self.backend = FakeBackend(clock=self.clock)
+        backend = self.backend
+        ctx = ToolContext(
+            backend=backend,
+            clock=self.clock if self.clock is not None else SystemClock(),
+            jobs=request.jobs,
+        )
+        tools: dict[str, Tool] = {"bash": BashTool()}
+        for tool in goal_tools(request.report, limits=request.limits, jobs=request.registry):
+            tools[tool.spec.name] = tool
+        latest = ""
+        for name, arguments in script.calls:
+            args = {
+                key: value.replace("$job", latest) if isinstance(value, str) else value
+                for key, value in arguments.items()
+            }
+            result = await tools[name].run(args, ctx)
+            self.results.append(result)
+            job = result.metadata.get("job_id")
+            if isinstance(job, str):
+                latest = job
+        # The end of a real session kills what the goal does not own.
+        spared = request.jobs.spared() if request.jobs is not None else frozenset()
+        for status in await backend.list_jobs():
+            if not status.done and status.job_id not in spared:
+                await backend.kill_job(status.job_id)
 
 
 class FakeVerifier:
@@ -256,3 +304,21 @@ class RecordingAudit:
     def actions(self) -> list[str]:
         """The actions recorded, in order."""
         return [record[0] for record in self.records]
+
+
+@dataclass(slots=True)
+class FakeLiveness:
+    """A :class:`~atrox.goals.jobs.JobLiveness` that says what a test tells it.
+
+    Attributes:
+        alive_ids: The jobs whose processes "still run", whatever their files say.
+        checks: How many times it was asked.
+    """
+
+    alive_ids: set[str] = field(default_factory=set)
+    checks: int = 0
+
+    async def alive(self, job_id: JobId) -> bool:
+        """Whether ``job_id`` is in :attr:`alive_ids`."""
+        self.checks += 1
+        return job_id in self.alive_ids

@@ -65,6 +65,9 @@ class BashTool(BaseTool):
     the result says that this is usually harmless. ``pipefail`` is an option of the
     one shell that runs the command; scripts the command starts are not affected.
 
+    A background job is reported to ``ToolContext.jobs`` (if any) as soon as it has
+    started; a goal's work session records it there as the goal's own job.
+
     The paths a command touches are
     unknown (``touches_paths`` is empty), and a shell can reach the network, so the
     tool is marked outward-facing.
@@ -128,10 +131,17 @@ class BashTool(BaseTool):
     async def _start_job(command: str, ctx: ToolContext) -> ToolResult:
         job_id = await ctx.backend.start_job(command)
         job_dir = f"{_JOBS_DIR}/{job_id}"
-        return ToolResult.ok(
-            f"Started background job {job_id}.\n"
-            f"Output so far: read {job_dir}/output\n"
+        lines = [
+            f"Started background job {job_id}.",
+            f"Output so far: read {job_dir}/output",
             f"Finished when {job_dir}/exit_code exists (it holds the exit code).",
+        ]
+        if ctx.jobs is not None:
+            note = await ctx.jobs.started(job_id, command)
+            if note:
+                lines.append(note)
+        return ToolResult.ok(
+            "\n".join(lines),
             job_id=str(job_id),
             output_path=f"{job_dir}/output",
         )

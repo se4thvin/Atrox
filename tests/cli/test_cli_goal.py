@@ -236,3 +236,46 @@ def test_an_unknown_goal_is_reported(tmp_path: Path, action: str) -> None:
     cli = claiming_cli(tmp_path)
     assert cli("goal", action, "goal_NOPE") == 1
     assert "no goal" in cli.err
+
+
+def test_status_shows_what_a_waiting_goal_waits_for_and_wake_wakes_it(tmp_path: Path) -> None:
+    from atrox.app.goalctl import Goals  # noqa: PLC0415 - only to set the scene
+    from atrox.core import AtroxConfig, GoalId  # noqa: PLC0415
+    from atrox.goals import GoalState, OwnedJob, WakeRecord  # noqa: PLC0415
+    from atrox.sandbox import JobId  # noqa: PLC0415
+
+    cli = claiming_cli(tmp_path)
+    cli("goal", "new", "--objective", "Run the suite", "--criterion", "it passes", "--no-verify")
+    goal = GoalId(created_id(cli))
+    config = AtroxConfig.model_validate({"paths": {"home": str(cli.home)}})
+    store = Goals(config, cli.workspace).store
+    record = store.load_record(goal)
+    record.state = GoalState.WAITING_ON_JOB
+    record.wake = WakeRecord(
+        "job", at="2026-01-01T04:00:00Z", job_id="job-1", reason="the suite", since="x"
+    )
+    store.save_record(record)
+    store.job_registry(goal).put(
+        OwnedJob(
+            JobId("job-1"),
+            "make test",
+            "2026-01-01T00:00:00Z",
+            tail=("tests/test_a.py ....", "12 passed"),
+            checked_at="2026-01-01T01:00:00Z",
+        )
+    )
+    assert cli("goal", "status", goal) == 0, cli.err
+    assert "waiting for job-1 (at most until 2026-01-01T04:00:00Z)" in cli.out
+    assert "make test" in cli.out
+    assert "| 12 passed" in cli.out
+    assert cli("goal", "status", goal, "--json") == 0
+    data = json.loads(cli.out)
+    assert data["wake"]["job_id"] == "job-1"
+    assert data["job"]["tail"][-1] == "12 passed"
+    assert cli("goal", "wake", goal) == 0, cli.err
+    assert "atrox goal resume" in cli.out
+    woken = store.load_record(goal).wake
+    assert woken is not None
+    assert woken.forced
+    assert cli("goal", "status", goal) == 0
+    assert "woken" in cli.out

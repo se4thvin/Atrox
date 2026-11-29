@@ -14,7 +14,9 @@ It receives them through these protocols:
   after an outage;
 * :class:`GoalAudit` writes audit records (the hash-chained log of ``atrox.safety``);
 * :class:`ProgressProbe` fingerprints the workspace, to tell sessions that changed
-  something from those that did not.
+  something from those that did not;
+* :class:`JobHost` looks at the goal's background jobs in the sandbox while the
+  goal waits for one (``atrox.goals.jobs``, ``atrox.goals.wake``).
 
 Tests pass fakes (``atrox.goals.testing``).
 """
@@ -27,13 +29,15 @@ from pathlib import Path
 from typing import Any, Final, Protocol
 
 from atrox.core import GoalId
+from atrox.goals.jobs import GoalJobs, JobCheck, JobRegistry
 from atrox.goals.record import VerifierRun
-from atrox.goals.tools import GoalReport
-from atrox.sandbox import ExecBackend
+from atrox.goals.tools import GoalReport, WakeLimits
+from atrox.sandbox import ExecBackend, JobId
 
 __all__ = [
     "GoalAudit",
     "HealthCheck",
+    "JobHost",
     "ProgressProbe",
     "SandboxOpener",
     "SessionControls",
@@ -59,6 +63,11 @@ class WorkRequest:
         report: Where the goal tools record what the agent says.
         taint: The goal's sticky taint (``TaintSource.to_json``), if any: the
             session starts tainted with it.
+        limits: How long the session may send the goal to sleep or wait (the
+            ``sleep`` and ``wait_for_job`` tools); ``None`` gives it neither.
+        jobs: Records the session's background jobs as the goal's own, and says
+            which to spare at its end (``atrox.app.parts.JobKeeper``).
+        registry: The goal's job registry (``wait_for_job`` checks it).
     """
 
     goal_id: GoalId
@@ -69,6 +78,9 @@ class WorkRequest:
     time_cap_s: float
     report: GoalReport
     taint: Mapping[str, Any] | None = None
+    limits: WakeLimits | None = None
+    jobs: GoalJobs | None = None
+    registry: JobRegistry | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,4 +281,23 @@ class ProgressProbe(Protocol):
 
     def fingerprint(self) -> str:
         """Return a value that changes when the agent changed the work."""
+        ...
+
+
+class JobHost(Protocol):
+    """Looks at background jobs in the workspace's sandbox (no model involved)."""
+
+    async def check(self, job_id: JobId) -> JobCheck:
+        """Look at ``job_id`` once; a sandbox that does not answer is ``UNREACHABLE``.
+
+        Never raises for a failure of the sandbox.
+        """
+        ...
+
+    async def output_tail(self, job_id: JobId, max_bytes: int) -> bytes:
+        """The last ``max_bytes`` of the job's output (empty if there is none).
+
+        Raises:
+            SandboxError: If the sandbox does not answer.
+        """
         ...

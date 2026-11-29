@@ -9,6 +9,7 @@
                                   exits 0 when the goal is met
     /goal start ID                start a draft
     /goal pause ID | cancel ID    pause or cancel (a running supervisor is asked)
+    /goal wake ID                 wake a sleeping or waiting goal at once
     /goal resume ID [MESSAGE]     carry on after a pause or a block, with a note
     /goal confirm ID              confirm completion of a goal without verifier
 
@@ -38,6 +39,7 @@ from atrox.goals import (
     GoalError,
     GoalSpec,
     GoalState,
+    wait_lines,
 )
 from atrox.goals.store import MAX_SCRIPT_BYTES
 from atrox.tui.blocks import NoticeKind
@@ -56,11 +58,12 @@ GOAL_ACTIONS: Final[tuple[str, ...]] = (
     "resume",
     "cancel",
     "confirm",
+    "wake",
 )
 _TITLE_CHARS: Final[int] = 80
 _USAGE: Final[str] = (
     "/goal [list | status ID | new OBJECTIVE [--verify PATH] | start ID | pause ID | "
-    "resume ID [MESSAGE] | cancel ID | confirm ID]"
+    "resume ID [MESSAGE] | cancel ID | confirm ID | wake ID]"
 )
 
 
@@ -102,6 +105,9 @@ class GoalCommands:
                 note = " ".join(rest[1:]) or None
                 outcome = await control.unhold(goal_id, note)
                 return Reply(_run_hint(goals, goal_id, outcome.message), NoticeKind.DONE)
+            if action == "wake":
+                outcome = await control.wake(goal_id)
+                return Reply(f"{goal_id}: {outcome.message}", NoticeKind.DONE)
             if action in ("pause", "cancel", "confirm"):
                 return await _simple(control, action, goal_id)
         except (AtroxError, OSError) as exc:
@@ -148,6 +154,16 @@ class GoalCommands:
             parts.append(Text(f"blocked: {visible(record.blocked_reason)}", style=palette.warning))
         if record.taint is not None:
             parts.append(Text("tainted: later sessions start tainted", style=palette.warning))
+        if record.state in (GoalState.SLEEPING, GoalState.WAITING_ON_JOB):
+            wake = record.wake
+            job = None
+            if wake is not None and wake.job_id is not None:
+                try:
+                    job = goals.store.job_registry(goal_id).get(wake.job_id)
+                except GoalError:
+                    job = None
+            for line in wait_lines(record, job):
+                parts.append(Text(visible(line), style=palette.muted))
         result = record.last_verify
         if result is not None:
             verdict = "passed" if result.passed else "failed"

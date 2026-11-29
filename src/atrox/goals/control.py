@@ -6,9 +6,10 @@ Each works whether or not a supervisor is running the goal:
   itself for the moment of the change, so no supervisor can start in between, and
   makes the transition through a :class:`~atrox.goals.keeper.GoalKeeper` (state
   file, mirror, events, audit) exactly as the supervisor would;
-* **a supervisor runs it**: pause and cancel leave a request in ``control.json``,
-  which the supervisor picks up within a couple of seconds (:class:`Outcome`
-  ``requested``); the other operations refuse, because the goal is busy.
+* **a supervisor runs it**: pause, cancel and wake leave a request in
+  ``control.json``, which the supervisor picks up within a couple of seconds
+  (:class:`Outcome` ``requested``); the other operations refuse, because the goal
+  is busy.
 
 Every operation here is recorded in the audit log as done by the user.
 """
@@ -28,7 +29,7 @@ from atrox.goals.record import GoalRecord, SessionEntry
 from atrox.goals.spec import GoalSpec, definition_digest, format_duration
 from atrox.goals.states import ENDED_STATES, GoalState
 from atrox.goals.store import GoalStore
-from atrox.goals.supervisor import CANCEL, PAUSE
+from atrox.goals.supervisor import CANCEL, PAUSE, WAKE
 
 __all__ = [
     "BUDGET_FAILURE",
@@ -42,6 +43,7 @@ BUDGET_FAILURE: Final[str] = "budget"
 _PAUSABLE: Final[frozenset[GoalState]] = frozenset(
     {GoalState.ACTIVE, GoalState.WORKING, GoalState.SLEEPING, GoalState.WAITING_ON_JOB}
 )
+_IDLE: Final[frozenset[GoalState]] = frozenset({GoalState.SLEEPING, GoalState.WAITING_ON_JOB})
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,6 +230,42 @@ class GoalControl:
                 record.no_progress += 1
             await keeper.move(target, reason, by_user=True)
             return Outcome(goal_id, target, False, target.value)
+
+    async def wake(self, goal_id: GoalId, reason: str = "woken early by the user") -> Outcome:
+        """Wake a sleeping or waiting goal early (``atrox goal wake``).
+
+        A running supervisor is asked to (it starts the next session at once).
+        Without one, the wake is recorded in the state file and the next
+        supervisor (``atrox goal resume``) starts a session at once instead of
+        taking up the wait.
+
+        Raises:
+            GoalError: If the goal is neither sleeping nor waiting for a job.
+        """
+        record = self._store.load_record(goal_id)
+        if record.state not in _IDLE:
+            raise GoalError(f"{goal_id} is {record.state.value}, not sleeping or waiting")
+        if self._store.running(goal_id):
+            self._store.request(goal_id, WAKE, reason)
+            if self._store.running(goal_id):
+                return Outcome(
+                    goal_id, record.state, True, "asked the running supervisor to wake it"
+                )
+            # The supervisor stopped just now: nobody will read the request; act here.
+            self._store.clear_request(goal_id)
+        async with self._locked(goal_id) as keeper:
+            wake = keeper.record.wake
+            if keeper.state not in _IDLE or wake is None:
+                raise GoalError(f"{goal_id} is {keeper.state.value}, not sleeping or waiting")
+            keeper.record.wake = replace(wake, forced=reason)
+            keeper.save()
+            await keeper.audit("goal.wake_requested", {"reason": reason}, by_user=True)
+            return Outcome(
+                goal_id,
+                keeper.state,
+                False,
+                f"it wakes as soon as its supervisor runs (`atrox goal resume {goal_id}`)",
+            )
 
     async def unhold(self, goal_id: GoalId, note: str | None = None) -> Outcome:
         """``PAUSED``/``BLOCKED -> ACTIVE``, with an optional note for the next session.

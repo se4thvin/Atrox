@@ -15,6 +15,7 @@ nothing from ATROX's lower layers. The grammar::
     atrox goal resume ID [--message TEXT]
     atrox goal pause ID
     atrox goal cancel ID
+    atrox goal wake ID
     atrox goal watch ID [--json]
     atrox goal approve ID [--yes]
     atrox goal confirm ID
@@ -38,6 +39,7 @@ GOAL_COMMANDS: Final[frozenset[str]] = frozenset(
         "goal.resume",
         "goal.pause",
         "goal.cancel",
+        "goal.wake",
         "goal.watch",
         "goal.approve",
         "goal.confirm",
@@ -200,6 +202,7 @@ def add_goal_commands(commands: Any, add_config_options: AddOptions) -> None:
         ("pause", "pause a goal (a running supervisor stops its session cleanly)"),
         ("cancel", "cancel a goal for good"),
         ("confirm", "confirm the completion of a goal that has no verifier"),
+        ("wake", "wake a sleeping goal, or one waiting for a job, at once"),
     ):
         parser = sub.add_parser(name, help=text)
         _goal_id(parser)

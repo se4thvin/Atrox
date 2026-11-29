@@ -12,7 +12,7 @@ modules that build extensions can import them without importing each other.
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from atrox.app.paths import AppPaths
 from atrox.core import AtroxConfig, Clock, FileWitness, IdGenerator, SessionId
@@ -28,13 +28,14 @@ from atrox.engine import (
 from atrox.events import EventBus
 from atrox.extensions.plugins import ActivePlugins, PluginAgent, PluginCommand
 from atrox.providers import ModelProfile, Provider
-from atrox.sandbox import ExecBackend
-from atrox.tools import Tool
+from atrox.sandbox import ExecBackend, JobId
+from atrox.tools import JobObserver, Tool
 
 __all__ = [
     "Contribution",
     "Extension",
     "HookReload",
+    "JobKeeper",
     "McpServerState",
     "Notice",
     "PluginsSummary",
@@ -207,6 +208,20 @@ class SessionParts:
     plugins: ActivePlugins | None = None
 
 
+class JobKeeper(JobObserver, Protocol):
+    """Records the background jobs a session starts and says which may outlive it.
+
+    A goal's work session gets one (``atrox.goals.jobs``): its jobs belong to the
+    goal, recorded under the ATROX home, and are spared by the kill at session end
+    (``atrox.app.session._end_durable_files``). Never filled from anything the
+    agent can write.
+    """
+
+    def spared(self) -> frozenset[JobId]:
+        """The jobs that may outlive the session (asked as it ends)."""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class Contribution:
     """What an extension adds to a session.
@@ -241,6 +256,8 @@ class Contribution:
         host_executed_paths: Workspace-relative files the host runs (the scripts
             hooks run); the policy treats a write to one as host-executed. Added
             up over the extensions.
+        jobs: Told about every background job ``bash`` starts, and asked at
+            session end which of them may survive it (a goal's work session).
         close: Awaited when the session closes (extensions close in reverse order).
     """
 
@@ -262,6 +279,7 @@ class Contribution:
     hooks: Hooks | None = None
     reload_hooks: "HookReload | None" = None
     host_executed_paths: tuple[str, ...] = ()
+    jobs: JobKeeper | None = None
     close: Callable[[], Awaitable[None]] | None = None
 
 

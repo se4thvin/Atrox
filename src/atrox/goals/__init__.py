@@ -9,9 +9,10 @@ The goal supervisor: long-horizon objectives that outlive any single session
 * ``store``: where the files live (workspace copy, pristine copy under the home).
 * ``keeper``: moves machine, state file, mirror, events and audit together.
 * ``prompt``: the deterministic first message of every work session.
-* ``tools``: ``goal_complete`` and ``goal_blocked``.
+* ``tools``: ``goal_complete``, ``goal_blocked``, ``sleep`` and ``wait_for_job``.
+* ``jobs``: the goal's own background jobs (host-side registry, watching them).
 * ``verify``: running the pristine ``verify.sh`` in the sandbox.
-* ``wake``: wake conditions of sleeping goals (the protocol issue #30 builds on).
+* ``wake``: wake conditions of sleeping and waiting goals (timers, jobs).
 * ``ports``: what the supervisor needs from ``app`` (sessions, sandbox, audit).
 * ``supervisor``: :class:`GoalSupervisor`, which runs a goal to its end.
 * ``control``: the user's operations (create, approve, start, pause, resume, cancel).
@@ -23,10 +24,20 @@ log; the CLI (``atrox goal ...``) and the TUI (``/goal``) use that.
 
 from atrox.goals.control import BUDGET_FAILURE, GoalControl, Outcome
 from atrox.goals.errors import GoalBusyError, GoalError, GoalFileError, GoalNotFoundError
+from atrox.goals.jobs import (
+    BackendJobHost,
+    GoalJobs,
+    JobCheck,
+    JobLiveness,
+    JobRegistry,
+    JobSeen,
+    OwnedJob,
+)
 from atrox.goals.keeper import GoalKeeper
 from atrox.goals.ports import (
     GoalAudit,
     HealthCheck,
+    JobHost,
     ProgressProbe,
     SandboxOpener,
     SessionControls,
@@ -69,9 +80,16 @@ from atrox.goals.states import (
 )
 from atrox.goals.store import GOALS_DIR, GoalStore
 from atrox.goals.supervisor import GoalSupervisor, SupervisorSettings, claims_completion
-from atrox.goals.tools import GOAL_TOOL_NAMES, GoalReport, goal_tools
+from atrox.goals.tools import GOAL_TOOL_NAMES, GoalReport, WakeLimits, goal_tools
 from atrox.goals.verify import BackendVerifier, run_verifier
-from atrox.goals.wake import ClockWakes, WakeCondition, WakeSource
+from atrox.goals.wake import (
+    ClockWakes,
+    Wake,
+    WakeCondition,
+    WakeSettings,
+    WakeSource,
+    wait_lines,
+)
 
 __all__ = [
     "BUDGET_FAILURE",
@@ -84,6 +102,7 @@ __all__ = [
     "GOAL_TRANSITIONS",
     "RUNNABLE_STATES",
     "VERIFY_FILE",
+    "BackendJobHost",
     "BackendVerifier",
     "BudgetLeft",
     "Budgets",
@@ -94,6 +113,7 @@ __all__ = [
     "GoalControl",
     "GoalError",
     "GoalFileError",
+    "GoalJobs",
     "GoalKeeper",
     "GoalNotFoundError",
     "GoalRecord",
@@ -103,7 +123,13 @@ __all__ = [
     "GoalStore",
     "GoalSupervisor",
     "HealthCheck",
+    "JobCheck",
+    "JobHost",
+    "JobLiveness",
+    "JobRegistry",
+    "JobSeen",
     "Outcome",
+    "OwnedJob",
     "ProgressProbe",
     "SandboxOpener",
     "SessionControls",
@@ -113,8 +139,11 @@ __all__ = [
     "VerifierResult",
     "VerifierRun",
     "VerifyRequest",
+    "Wake",
     "WakeCondition",
+    "WakeLimits",
     "WakeRecord",
+    "WakeSettings",
     "WakeSource",
     "WorkOutcome",
     "WorkRequest",
@@ -133,4 +162,5 @@ __all__ = [
     "read_context",
     "render_goal",
     "run_verifier",
+    "wait_lines",
 ]

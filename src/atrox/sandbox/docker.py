@@ -48,7 +48,7 @@ run from there.
 
 import asyncio
 import shlex
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Collection, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -275,6 +275,51 @@ if [ ! -f "$dir/exit_code" ]; then
   : > "$dir/killed"
   echo 137 > "$dir/exit_code.tmp" && mv -f "$dir/exit_code.tmp" "$dir/exit_code"
 fi
+"""
+)
+
+# args: JOB_ID   Prints `alive` if a process carries the job's marker, else `gone`.
+# The kernel's view of the processes, not the job's files (which the agent can write).
+_SH_JOB_ALIVE: Final[str] = (
+    _SH_FUNCTIONS
+    + r"""
+for proc in /proc/[0-9]*; do
+  pid="${proc#/proc/}"
+  [ "$pid" = "$$" ] && continue
+  if has_marker "$pid" "ATROX_JOB_ID=$1"; then echo alive; exit 0; fi
+done
+echo gone
+"""
+)
+
+# args: JOB_ID...   Kill every process of this user except those that carry the
+# marker of one of the given jobs (and zombies, which only their parent can reap).
+# Stops them first so they cannot fork while /proc is walked; exit 7 if some survive.
+_SH_END_SPARING: Final[str] = (
+    _SH_FUNCTIONS
+    + r"""
+spare=("$@")
+for pass in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+  found=0
+  for proc in /proc/[0-9]*; do
+    pid="${proc#/proc/}"
+    [ "$pid" = "$$" ] && continue
+    [ -O "$proc" ] || continue
+    stat=""
+    { read -r stat < "$proc/stat"; } 2>/dev/null || continue
+    rest="${stat##*) }"
+    [ "${rest%% *}" = Z ] && continue
+    keep=0
+    for id in "${spare[@]}"; do
+      if has_marker "$pid" "ATROX_JOB_ID=$id"; then keep=1; break; fi
+    done
+    [ "$keep" = 1 ] && continue
+    found=1
+    if [ "$pass" -le 2 ]; then kill -STOP "$pid" 2>/dev/null; else kill -KILL "$pid" 2>/dev/null; fi
+  done
+  [ "$found" = 0 ] && exit 0
+done
+exit 7
 """
 )
 
@@ -811,7 +856,7 @@ class DockerBackend:
                 processes.append(line.strip())
         return tuple(processes)
 
-    async def end_agent_processes(self) -> tuple[str, ...]:
+    async def end_agent_processes(self, *, spare: Collection[JobId] = ()) -> tuple[str, ...]:
         """Kill every process of the agent's user in the container; return what survived.
 
         For the end of a session with guardrails on: nothing the agent started may
@@ -819,15 +864,44 @@ class DockerBackend:
         The container itself keeps running. What is still alive afterwards (seen
         from the host) is returned; empty means the session ended cleanly.
 
+        Args:
+            spare: Background jobs that may survive (a goal's own jobs, recorded by
+                the harness, never read from the workspace): their processes, and
+                everything they started, are left alone; every other process of
+                the agent's user is killed. A spared job's processes are among
+                those returned while they run.
+
         Raises:
             SandboxError: If Docker does not answer.
         """
         if not await self.agent_processes():
             return ()
+        if spare:
+            ids = [check_job_id(job_id) for job_id in sorted(spare)]
+            with suppress(SandboxError):
+                await self._control(_SH_END_SPARING, *ids)
+            return await self.agent_processes()
         argv = [*self._exec_prefix(None, {}, None, False), "kill", "-KILL", "-1"]
         with suppress(SandboxError):
             await self._runner.run(argv, timeout_s=self._options.control_timeout_s)
         return await self.agent_processes()
+
+    async def job_alive(self, job_id: JobId) -> bool:
+        """Whether any process of the job still runs, whatever its files say.
+
+        Looks for the job's marker in the environment of the container's processes
+        (the kernel's view): a job whose ``exit_code`` was written, or whose
+        directory was removed, by someone else is still found while it runs. A
+        process the agent started with the same marker counts too, so the answer
+        can only err towards "alive".
+
+        Raises:
+            SandboxError: If the container cannot be reached.
+        """
+        result = await self._control(_SH_JOB_ALIVE, check_job_id(job_id))
+        if result.exit_code != 0:
+            raise SandboxError(_script_failure("looking for the job's processes", result))
+        return result.stdout.strip() == b"alive"
 
     # --- jobs ------------------------------------------------------------------------
 
