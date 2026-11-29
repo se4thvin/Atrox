@@ -51,7 +51,7 @@ from atrox.goals import (
     wait_lines,
 )
 from atrox.goals.pins import pin_files
-from atrox.goals.store import MAX_SCRIPT_BYTES
+from atrox.goals.store import MAX_SCRIPT_BYTES, EventCursor
 
 __all__ = ["run_goal"]
 
@@ -628,7 +628,9 @@ async def _watch(ctx: "_Context") -> int:
     console = ctx.console
     goal_id = goals.store.find(_need(options))
     loop = asyncio.get_running_loop()
-    task = asyncio.ensure_future(_follow(goals, goal_id, 0, console, as_json=invocation.as_json))
+    task = asyncio.ensure_future(
+        _follow(goals, goal_id, EventCursor(), console, as_json=invocation.as_json)
+    )
     restore = runtime.on_interrupt(lambda: _soon(loop, task.cancel))
     try:
         await task
@@ -639,15 +641,12 @@ async def _watch(ctx: "_Context") -> int:
     return _OK
 
 
-def _events_end(goals: Goals, goal_id: GoalId) -> int:
-    try:
-        return goals.store.events_path(goal_id).stat().st_size
-    except OSError:
-        return 0
+def _events_end(goals: Goals, goal_id: GoalId) -> EventCursor:
+    return goals.store.events_cursor(goal_id)
 
 
 async def _follow(
-    goals: Goals, goal_id: GoalId, offset: int, console: Console, *, as_json: bool
+    goals: Goals, goal_id: GoalId, offset: EventCursor, console: Console, *, as_json: bool
 ) -> None:
     """Print the goal's events from ``offset`` on, until it is final and nothing runs it."""
     clock = goals.clock
@@ -665,12 +664,12 @@ async def _follow(
 def _print_new(
     goals: Goals,
     goal_id: GoalId,
-    offset: int,
+    offset: EventCursor,
     console: Console,
     *,
     as_json: bool,
-) -> int:
-    lines, position = goals.store.read_events(goal_id, offset)
+) -> EventCursor:
+    lines, position = goals.store.follow_events(goal_id, offset)
     for line in lines:
         if as_json:
             console.line(line)

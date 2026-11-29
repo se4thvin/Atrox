@@ -6,6 +6,7 @@
 #   systemctl --user enable --now atrox-goals.service
 #   loginctl enable-linger "$USER"        # optional: also run while you are logged out
 #   journalctl --user -u atrox-goals -f   # follow it
+#   systemctl --user reset-failed atrox-goals   # after it gave up (see StartLimit*)
 #
 # Adjust ExecStart to where `atrox` is installed (`command -v atrox`).
 # Paused and blocked goals stay as they are: they wait for you (`atrox goal resume ID`).
@@ -13,21 +14,30 @@
 [Unit]
 Description=ATROX goals: resume every goal that can run, after a crash or a reboot
 Wants=network-online.target
-After=network-online.target docker.service
+After=network-online.target
+# A persistent error (a broken config) must not restart it for ever: at most 10
+# starts in 30 minutes, then systemd gives up and the unit shows as failed.
+StartLimitIntervalSec=30min
+StartLimitBurst=10
 
 [Service]
 Type=simple
 ExecStart=%h/.local/bin/atrox goal resume --all --all-workspaces --rescan 5m
-# A crash, a kill or an error: start again after 10 s. Two copies never run one goal
+# A crash, a kill or an error: start again, 10 s after the first failure and longer
+# after each further one, up to 10 min (systemd 254+; older versions ignore the two
+# Restart*Delay settings and wait RestartSec every time). Two copies never run one goal
 # (every goal has an operating-system run lock), so a restart is always safe.
 Restart=on-failure
 RestartSec=10
+RestartSteps=6
+RestartMaxDelaySec=10min
 # SIGINT is Ctrl+C: every supervisor stops at once and the goals keep their state.
 # Exit code 3 means "stopped, the goals carry on later"; that is not a failure.
 KillSignal=SIGINT
 SuccessExitStatus=3
 TimeoutStopSec=60
 Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=yes
 
 [Install]
 WantedBy=default.target

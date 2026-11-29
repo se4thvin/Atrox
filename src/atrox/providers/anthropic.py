@@ -237,6 +237,11 @@ class AnthropicProvider:
             ):
                 async for item in items:
                     yield item
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            # Nothing was sent: refused, no such host, no connection in time.
+            raise ProviderUnavailable(
+                f"model server unreachable ({type(exc).__name__}: {exc})", sent=False
+            ) from exc
         except httpx.TimeoutException as exc:
             raise ProviderUnavailable(f"model server timed out ({type(exc).__name__})") from exc
         except httpx.HTTPError as exc:

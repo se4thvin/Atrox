@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import pytest
 from engine_fixtures import (
     CREATED_AT,
     MODEL,
@@ -623,6 +624,30 @@ async def test_the_handoff_request_counts_towards_the_turns_tokens(tmp_path: Pat
     handoff = rig.of(ModelResponseComplete)[1]
     assert handoff.purpose == "handoff"
     assert handoff.usage == Usage(input_tokens=1200, output_tokens=30, cached_input_tokens=1100)
+
+
+@pytest.mark.parametrize(("sent", "charged"), [(True, True), (False, False)])
+async def test_a_failed_handoff_is_charged_unless_it_never_left(
+    tmp_path: Path, sent: bool, charged: bool
+) -> None:
+    # #31 review: only a request that provably never reached the server is free.
+    compactor = Compactor(tmp_path, due_from_call=2)
+    rig, _ = memory_rig(
+        tmp_path,
+        [
+            response(
+                tool_calls=[call("write", path="a.txt", content="x")],
+                usage=Usage(input_tokens=1000, output_tokens=10),
+            ),
+            [Fail(ProviderUnavailable("down", sent=sent))],
+            response("All done.", usage=Usage(input_tokens=300, output_tokens=5)),
+        ],
+        compactor=compactor,
+    )
+
+    result = await rig.agent.run_turn("fix the cache")
+
+    assert (result.input_tokens > 1300) is charged
 
 
 async def test_the_session_end_handoff_is_reported_under_the_last_turn(tmp_path: Path) -> None:

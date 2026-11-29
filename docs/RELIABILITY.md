@@ -11,10 +11,11 @@ once, and how it is tested. The goal feature itself is described in
 | Failure | What ATROX does |
 |---|---|
 | The model server stops answering (crash, reload, network) | The work session ends as an **outage**: no session of the budget is used, nothing counts as a session without progress. The supervisor waits with exponential back-off (`[watchdog] first_wait_s`, doubled up to `max_wait_s`) and asks the server (`GET /models`, never a generation request) until it answers. Each step is a `warning` on the goal's stream: `goal.waiting_for_infrastructure`, then `goal.infrastructure_back`. |
-| The model server stays away | Only if you set `[watchdog] restart_command`: after `restart_after` failed checks the command runs (`goal.model_restart`, then `goal.model_restarted` or `goal.model_restart_failed`), at most `max_restarts` times per outage and once per `restart_cooldown_s` for the whole ATROX home, whichever goal asks. Otherwise ATROX only waits. |
+| The model server stays away | Only if you set `[watchdog] restart_command`: after `restart_after` failed checks the command runs (`goal.model_restart`, then `goal.model_restarted` or `goal.model_restart_failed`), at most `max_restarts` runs per outage (a restart declined because another goal just restarted the server does not count) and once per `restart_cooldown_s` for the whole ATROX home, whichever goal asks. Otherwise ATROX only waits. |
 | Docker or the sandbox container is gone | The next work session starts the container again (`docker compose up` creates what is missing). A background job that ran in the old container is reported as lost to the session that waited for it. The verifier always runs in a fresh one-off container. |
 | The supervisor process is killed (`kill -9`, `taskkill /F`, a crash, a reboot) | The goal's state file is written atomically after every transition, and tokens are written as each model response completes, so nothing is lost. `atrox goal resume` (or the service below) takes the goal up exactly where it was: a session that was cut off counts as used and a fresh one starts; an interrupted verification runs again; a sleep or a wait for a job goes on. |
 | Two supervisors try to run one goal | Every goal has a run lock, an operating-system lock that the system releases when its holder dies, however it dies. A second supervisor cannot take it and does not run. A lock can therefore never go stale; `run.owner` next to it only names the holder for `atrox goal status`. |
+| A request times out or the server answers 5xx | The server may have read the prompt (the expensive part), so the request is charged the harness's estimate, and a goal whose requests always time out runs out of its token budget. Only a request that provably never left (the connection refused, the name did not resolve) costs nothing. |
 | A headless run (`atrox -p`) loses the model server | It ends the turn as `provider_unavailable` (exit code 3, resumable), as before. With `[watchdog] interactive_wait_s` above 0 it waits instead, publishing `model.waiting`, `model.restart` ... `model.back` warnings, and carries the turn on once the server answers. |
 | The disk fills up with traces, sessions and logs | `atrox gc` (and, every `[hygiene] auto_interval_s`, any running supervisor) removes what is old by the limits of `[hygiene]`, never anything a running session needs. See below. |
 
@@ -53,15 +54,28 @@ looking again every five minutes, so a goal whose terminal was closed is picked 
 copies at once are harmless: each goal runs once, whoever takes its lock first.
 
 * **Linux (systemd):** [`service/atrox-goals.service`](service/atrox-goals.service), a
-  user unit with `Restart=on-failure`. Copy it to `~/.config/systemd/user/`, then
-  `systemctl --user enable --now atrox-goals`; `loginctl enable-linger` keeps it running
-  while you are logged out.
+  user unit with `Restart=on-failure`: 10 s after a crash, then longer after each
+  further one, up to 10 minutes (`RestartSteps`, `RestartMaxDelaySec`; systemd 254 or
+  later), and at most 10 starts in 30 minutes, after which systemd gives up and shows
+  the unit as failed (a broken configuration does not restart for ever; fix it, then
+  `systemctl --user reset-failed atrox-goals`). Copy it to `~/.config/systemd/user/`,
+  then `systemctl --user enable --now atrox-goals`; `loginctl enable-linger` keeps it
+  running while you are logged out.
 * **Windows (Task Scheduler):**
   [`service/register-atrox-goals.ps1`](service/register-atrox-goals.ps1) registers a
-  task for your account that starts at logon (one minute late, for Docker Desktop and
-  the model server), has no time limit and restarts every minute when it fails; no
-  administrator rights are needed. [`service/atrox-goals.xml`](service/atrox-goals.xml)
-  is the same task for `schtasks /Create /XML`.
+  task for your account (no administrator rights needed). Task Scheduler's own
+  "restart on failure" does not run a task again after its program exits with an
+  error, so the task runs [`service/run-atrox-goals.ps1`](service/run-atrox-goals.ps1),
+  a loop that starts `atrox` again after every exit, 10 s after the first and doubling
+  up to 10 minutes (a run of 10 minutes or more resets the wait); exit code 3 (stopped
+  on request) ends it. The task starts at logon (one minute late, for Docker Desktop
+  and the model server) and again every 5 minutes; a start while it runs is ignored,
+  so a killed loop is back within 5 minutes. The log is
+  `%LOCALAPPDATA%\atrox\goals-service.log`.
+  [`service/atrox-goals.xml`](service/atrox-goals.xml) is the same task for
+  `schtasks /Create /XML`. Both were checked on Windows 11: a program that keeps
+  failing is started again after 10, 20, 40 s ..., and the killed loop was back at
+  the next repetition.
 
 Stopping the service (SIGINT, Ctrl+C) stops every supervisor at once; the goals keep
 their states and are taken up at the next start (exit code 3, not a failure).

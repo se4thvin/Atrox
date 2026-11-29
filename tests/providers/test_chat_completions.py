@@ -401,6 +401,29 @@ async def test_timeouts_are_retried_then_reported() -> None:
     await provider.close()
 
 
+@pytest.mark.parametrize(
+    ("errors", "sent"),
+    [
+        ((httpx.ConnectError("refused"), httpx.ConnectError("refused")), False),
+        ((httpx.ConnectTimeout("no route"),), False),
+        ((httpx.ReadTimeout("slow"),), True),
+        # One try reached the server: the call as a whole may have cost something.
+        ((httpx.ReadTimeout("slow"), httpx.ConnectError("refused")), True),
+        ((httpx.Response(503), httpx.Response(503)), True),
+    ],
+)
+async def test_an_unavailable_server_says_whether_the_request_was_sent(
+    errors: tuple[httpx.Response | Exception, ...], sent: bool
+) -> None:
+    clock = FakeClock()
+    server = Server(*errors)
+    provider = make(server, clock, max_retries=len(errors) - 1)
+    with pytest.raises(ProviderUnavailable) as raised:
+        await collect(provider, clock)
+    assert raised.value.sent is sent
+    await provider.close()
+
+
 async def test_rate_limit_honours_retry_after() -> None:
     clock = FakeClock()
     server = Server(httpx.Response(429, headers={"retry-after": "7"}), ok())

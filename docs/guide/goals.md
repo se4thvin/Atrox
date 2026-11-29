@@ -176,6 +176,12 @@ continues after a crash or a reboot. The agent ends a session with
 `sleep(until | duration, reason)` or `wait_for_job(job_id)` when it has nothing to do
 until a timer or a background job; the supervisor wakes it.
 
+To take goals up again by themselves after a crash or a reboot, run
+`atrox goal resume --all` at login (a systemd unit and a scheduled task are provided).
+A model server that goes away is waited out with back-off, and optionally restarted
+with a command of your own (`[watchdog]`); `atrox gc` keeps traces and logs within the
+`[hygiene]` limits. See [Running for days](../RELIABILITY.md).
+
 ## From the terminal UI
 
 | Command | Effect |

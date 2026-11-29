@@ -38,7 +38,7 @@ from atrox.core import (
     canonical_json,
 )
 from atrox.events import format_ts
-from atrox.goals import MODEL_DOWN, RestartResult, Watchdog, WatchdogSettings
+from atrox.goals import MODEL_DOWN, RestartOutcome, RestartResult, Watchdog, WatchdogSettings
 from atrox.goals.keeper import parse_ts
 from atrox.goals.watchdog import Notify
 from atrox.providers.health import probe_server
@@ -131,15 +131,16 @@ class CommandRestarter:
         try:
             lock.acquire()
         except FileLockedError:
-            return RestartResult(False, False, "another ATROX process is restarting the server")
+            return RestartResult(
+                RestartOutcome.DECLINED, "another ATROX process is restarting the server"
+            )
         except OSError as exc:
-            return RestartResult(False, False, f"cannot take the restart lock: {exc}")
+            return RestartResult(RestartOutcome.DECLINED, f"cannot take the restart lock: {exc}")
         try:
             age = self._since_last()
             if age is not None and age < self.cooldown_s:
                 return RestartResult(
-                    False,
-                    False,
+                    RestartOutcome.DECLINED,
                     f"the server was restarted {age:.0f}s ago (cool-down {self.cooldown_s:g}s)",
                 )
             now = format_ts(self.clock.now())
@@ -160,13 +161,16 @@ class CommandRestarter:
                 max_output_bytes=_OUTPUT_BYTES,
             )
         except SandboxError as exc:
-            return RestartResult(True, False, f"could not start {self.command[0]}: {exc}")
+            return RestartResult(RestartOutcome.FAILED, f"could not start {self.command[0]}: {exc}")
         output = (done.stdout + b"\n" + done.stderr).decode("utf-8", errors="replace").strip()
         tail = " ".join(output.split())[-_TAIL_CHARS:]
         if done.timed_out:
-            return RestartResult(True, False, f"timed out after {self.timeout_s:g}s {tail}".strip())
+            return RestartResult(
+                RestartOutcome.FAILED, f"timed out after {self.timeout_s:g}s {tail}".strip()
+            )
         how = f"exit {done.exit_code}" + (f": {tail}" if tail else "")
-        return RestartResult(True, done.exit_code == 0, how)
+        outcome = RestartOutcome.RESTARTED if done.exit_code == 0 else RestartOutcome.FAILED
+        return RestartResult(outcome, how)
 
     def _since_last(self) -> float | None:
         try:

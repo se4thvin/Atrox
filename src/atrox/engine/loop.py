@@ -1775,6 +1775,7 @@ class Agent:
         timings: Timings | None = None
         finish = FinishReason.OTHER
         finish_text = "error"
+        unsent = False
         repetition = False
         overrun: ReasoningOverrun | None = None
         text_watch = self._detector()
@@ -1853,6 +1854,9 @@ class Agent:
                 finish_text = _BUDGET_FINISH
             else:
                 finish_text = "repetition" if repetition else finish.value
+        except ProviderUnavailable as exc:
+            unsent = not exc.sent and not parts.all()
+            raise
         except asyncio.CancelledError:
             if not alarm.absorb():
                 finish_text = "cancelled"
@@ -1866,10 +1870,11 @@ class Agent:
             finish_text = _BUDGET_FINISH
         finally:
             content = parts.all()
-            if usage is not None or content or finish_text != "error":
-                # A request that failed before anything came back (the server was not
-                # there) used nothing; estimating its prompt would charge an outage
-                # to the budgets (a goal's token budget over days of outages).
+            if not unsent:
+                # A request that provably never reached the server (refused, no such
+                # host) used nothing; any other failure (a read timeout, a 5xx) came
+                # after the server may have read the prompt, and is charged the
+                # estimate, so a server that always times out still spends budget.
                 charged = self._account(turn, messages, content, usage)
                 if usage is None and (repetition or overrun is not None):
                     # Stopped by the harness: the server never reported usage, but the
@@ -2179,6 +2184,7 @@ class Agent:
             usage: Usage | None = None
             timings: Timings | None = None
             finish_text = "error"
+            unsent = False
             try:
                 async with aclosing(
                     self._provider.stream(messages, self._tools, settings=settings)
@@ -2192,13 +2198,16 @@ class Agent:
                             usage, timings = item.usage, item.timings
                         elif isinstance(item, Finish):
                             finish_text = item.reason.value
+            except ProviderUnavailable as exc:
+                unsent = not exc.sent and not pieces
+                raise
             except asyncio.CancelledError:
                 finish_text = "cancelled"
                 raise
             finally:
                 text = "".join(pieces)
                 content = (TextPart(text=text),) if text else ()
-                if turn is not None and (usage is not None or content or finish_text != "error"):
+                if turn is not None and not unsent:
                     self._account(turn, messages, content, usage)
                 self._publish(
                     ModelResponseComplete(

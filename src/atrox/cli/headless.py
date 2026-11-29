@@ -54,6 +54,7 @@ from atrox.app import (
     why_not_resumable,
 )
 from atrox.app.paths import AppPaths
+from atrox.app.safetyctl import audit_log
 from atrox.app.watchdogctl import model_watchdog
 from atrox.cli.args import Invocation
 from atrox.cli.console import Console
@@ -308,7 +309,13 @@ async def _outlast_outages(
     clock = wiring.clock if wiring is not None and wiring.clock is not None else SystemClock()
     deadline = clock.monotonic() + limit
     watchdog = model_watchdog(
-        config, clock, env=runtime.env, wiring=wiring, notify=session.tell_model_status
+        config,
+        clock,
+        env=runtime.env,
+        wiring=wiring,
+        # Every run of the restart command is audited, from here as from a goal.
+        audit=audit_log(config, workspace=settings.workspace, clock=clock),
+        notify=session.tell_model_status,
     )
     while result.reason == _UNAVAILABLE and clock.monotonic() < deadline:
         problem = await watchdog.recover(

@@ -36,6 +36,7 @@ from atrox.goals.ports import HealthCheck
 __all__ = [
     "MODEL_DOWN",
     "NoticeKind",
+    "RestartOutcome",
     "RestartResult",
     "Restarter",
     "Watchdog",
@@ -89,14 +90,31 @@ class RestartResult:
     """What came of asking for a restart.
 
     Attributes:
-        ran: Whether the command ran (``False``: it was declined, see ``detail``).
-        ok: Whether it ran and succeeded (exit code 0).
+        outcome: The command ran and succeeded, ran and failed, or was declined.
         detail: One line: the exit code and the end of the output, or why not.
     """
 
-    ran: bool
-    ok: bool
+    outcome: "RestartOutcome"
     detail: str
+
+    @property
+    def ran(self) -> bool:
+        """Whether the command ran (``False``: it was declined, see ``detail``)."""
+        return self.outcome is not RestartOutcome.DECLINED
+
+    @property
+    def ok(self) -> bool:
+        """Whether it ran and succeeded (exit code 0)."""
+        return self.outcome is RestartOutcome.RESTARTED
+
+
+class RestartOutcome(Enum):
+    """How a restart request ended (``RestartResult.outcome``)."""
+
+    RESTARTED = "restarted"
+    FAILED = "failed"
+    DECLINED = "declined"
+    """Not run: another process restarts the server, or did a moment ago."""
 
 
 class Restarter(Protocol):
@@ -242,10 +260,13 @@ class Watchdog:
                 and failed_in_row >= settings.restart_after
                 and restarts < settings.max_restarts
             ):
-                restarts += 1
                 failed_in_row = 0
-                if await self._restart(answer, attempt) and settings.restart_grace_s > 0:
-                    delay = settings.restart_grace_s
+                if await self._restart(answer, attempt):
+                    # Only a command that ran counts: a declined one (another goal
+                    # restarted the shared server) must not use up this outage's share.
+                    restarts += 1
+                    if settings.restart_grace_s > 0:
+                        delay = settings.restart_grace_s
 
     async def _restart(self, problem: str, attempt: int) -> bool:
         """Ask for a restart; return whether the command ran."""

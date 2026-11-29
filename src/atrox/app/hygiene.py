@@ -124,6 +124,7 @@ class HygieneReport:
         snapshots: Per workspace, the snapshots dropped and the bytes freed.
         errors: What could not be done (one line each); the rest still was.
         locks: Empty lock files removed with their files (or left without one).
+        skipped: What a dry run did not look at (one line each).
     """
 
     dry_run: bool = False
@@ -134,6 +135,7 @@ class HygieneReport:
     snapshots: list[tuple[str, int, int]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     locks: int = 0
+    skipped: list[str] = field(default_factory=list)
 
     @property
     def freed(self) -> int:
@@ -189,6 +191,7 @@ class HygieneReport:
             ],
             "errors": list(self.errors),
             "locks_removed": self.locks,
+            "skipped": list(self.skipped),
         }
 
 
@@ -357,10 +360,12 @@ class Hygiene:
     def _drop_lock(self, report: HygieneReport, lock: FileLock) -> None:
         """Release ``lock`` and remove its file.
 
-        Removed while still held where the system allows it (POSIX): whoever opens the
-        path afterwards gets a new file, so no two holders can ever lock different
-        files of one name. Windows refuses to remove an open file, so there it goes
-        after the release, and only if nobody opened it meanwhile.
+        Removed while still held where the system allows it (POSIX), so a process
+        that opens the path afterwards gets a new file. A process that opened the old
+        file before the removal and locks it after the release holds a lock nobody
+        else sees; that is harmless here, since the files removed belong to sessions
+        that are over and session ids are never reused. Windows refuses to remove an
+        open file, so there it goes after the release, and only if nobody has it open.
         """
         path = lock.path
         if self._dry:
@@ -602,7 +607,10 @@ class Hygiene:
         )
         for workspace in workspaces:
             store_dir = store_dir_for(self._paths.home, workspace)
-            if not (store_dir / "git").is_dir() or self._dry:
+            if not (store_dir / "git").is_dir():
+                continue
+            if self._dry:
+                report.skipped.append(f"snapshots of {workspace} (a dry run does not run git gc)")
                 continue
             try:
                 store = open_snapshot_store(

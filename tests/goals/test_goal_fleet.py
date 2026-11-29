@@ -121,3 +121,29 @@ async def test_goals_of_one_workspace_take_turns(tmp_path: Path) -> None:
     started = [n.goal_id for n in notices if n.event is FleetEvent.STARTED]
     ended = [n.goal_id for n in notices if n.event is FleetEvent.ENDED]
     assert started == ended == [first.goal_id, second.goal_id]
+
+
+@dataclass
+class FailingWorkspace(RigWorkspace):
+    """A workspace whose supervisors raise (a damaged pristine copy, say)."""
+
+    def supervisor(self, goal_id: GoalId) -> GoalSupervisor:
+        (self.rig.store.home(goal_id) / "goal.md").unlink(missing_ok=True)
+        return super().supervisor(goal_id)
+
+
+async def test_a_failing_supervisor_is_retried_with_back_off(tmp_path: Path) -> None:
+    rig = await make_rig(tmp_path)
+    workspace = FailingWorkspace(rig)
+    seen: list[FleetNotice] = []
+    fleet = GoalFleet([workspace], notify=seen.append)
+    task = asyncio.ensure_future(fleet.run(rescan_s=5))
+    await wait_until(rig.clock, lambda: len(workspace.built) >= 1, step=1)
+    await rig.clock.run_for(50)  # ten rescans within the first minute's back-off
+    for _ in range(20):
+        await asyncio.sleep(0.005)
+    assert len(workspace.built) == 1, seen
+    await wait_until(rig.clock, lambda: len(workspace.built) >= 2, step=5)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task

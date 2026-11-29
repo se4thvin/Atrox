@@ -15,6 +15,7 @@ from atrox.goals import (
     GoalStore,
     GoalSupervisor,
     NoticeKind,
+    RestartOutcome,
     RestartResult,
     SupervisorSettings,
     Watchdog,
@@ -36,7 +37,7 @@ class FakeRestarter:
     """Answers restarts from a list (the last one repeats) and counts them."""
 
     answers: list[RestartResult] = field(
-        default_factory=lambda: [RestartResult(True, True, "exit 0")]
+        default_factory=lambda: [RestartResult(RestartOutcome.RESTARTED, "exit 0")]
     )
     calls: list[str] = field(default_factory=list)
 
@@ -123,20 +124,24 @@ async def test_restart_after_failed_checks_then_a_grace_period() -> None:
     assert notes.waits() == [10, 20, 45]  # the grace period, not the doubled wait
 
 
-async def test_restarts_are_capped_per_outage_and_a_declined_one_is_no_failure() -> None:
+async def test_restarts_are_capped_per_outage_and_a_declined_one_does_not_count() -> None:
     clock = FakeClock()
     restarter = FakeRestarter(
-        [RestartResult(False, False, "restarted 10s ago"), RestartResult(True, False, "exit 1")]
+        [
+            RestartResult(RestartOutcome.DECLINED, "restarted 10s ago"),
+            RestartResult(RestartOutcome.FAILED, "exit 1"),
+        ]
     )
     notes = Recorder()
     health = ScriptedHealth([DOWN] * 12 + [None])
     settings = WatchdogSettings(first_wait_s=1, max_wait_s=4, restart_after=2, max_restarts=3)
     watchdog = Watchdog(health, clock, restarter=restarter, settings=settings, notify=notes)
     assert await recover(clock, watchdog, step=1.0) is None
-    assert len(restarter.calls) == 3
+    # The declined one does not count: three commands ran, as the cap says.
+    assert len(restarter.calls) == 4
     kinds = notes.kinds()
     assert kinds.count(NoticeKind.RESTART_SKIPPED) == 1
-    assert kinds.count(NoticeKind.RESTART_FAILED) == 2
+    assert kinds.count(NoticeKind.RESTART_FAILED) == 3
 
 
 async def test_gives_up_at_the_deadline_and_when_the_wait_is_cut_short() -> None:
@@ -274,3 +279,52 @@ def test_event_streams_rotate_and_readers_start_again(tmp_path: Path) -> None:
     assert offset == path.stat().st_size
     assert not rotate_events(path, 10_000)
     assert not rotate_events(tmp_path / "missing.jsonl", 1)
+
+
+async def test_a_server_that_always_times_out_stops_the_goal_by_its_budget(
+    tmp_path: Path,
+) -> None:
+    # #31 review: a read timeout comes after the server read the prompt, so it is
+    # charged; a goal whose requests always time out (while GET /models answers)
+    # must run out of tokens, not loop for free until the wall clock ends it.
+    rig = await make_rig(tmp_path, tokens=20_000, wall_clock_s=30 * 86_400)
+    timing_out = ScriptedSession(
+        error=f"{MODEL_DOWN}: timed out (ReadTimeout)",
+        infrastructure=True,
+        tokens=4_000,
+        charge_failure=True,
+    )
+    supervisor = GoalSupervisor(
+        rig.goal_id,
+        store=rig.store,
+        runner=rig.runner(timing_out),
+        verifier=FakeVerifier([0]),
+        clock=rig.clock,
+        health=ScriptedHealth([None]),
+        settings=SupervisorSettings(error_backoff_s=5),
+    )
+    started = rig.clock.now()
+    final = await drive(rig.clock, supervisor.run(), step=5.0)
+    assert final is GoalState.FAILED
+    record = rig.store.load_record(rig.goal_id)
+    assert "token budget" in (record.reason or "")
+    assert (rig.clock.now() - started).total_seconds() < 86_400
+
+
+def test_a_follower_loses_nothing_when_the_stream_rotates(tmp_path: Path) -> None:
+    # #31 review: after a rotation the new stream can grow past the follower's old
+    # offset before it reads again; it must still see every event once, in order.
+    store = GoalStore(tmp_path / "root", tmp_path / "ws", max_event_bytes=400)
+    goal = GoalId("goal_01JDV5Q8K0000000000000000A")
+    seen: list[int] = []
+    cursor = store.events_cursor(goal)
+    for number in range(1, 61):
+        store.append_event(goal, json.dumps({"seq": number, "pad": "y" * 30}))
+        if number % 5 == 0:  # the stream grows past the old offset between reads
+            lines, cursor = store.follow_events(goal, cursor)
+            seen += [json.loads(line)["seq"] for line in lines]
+    lines, cursor = store.follow_events(goal, cursor)
+    seen += [json.loads(line)["seq"] for line in lines]
+    assert seen == list(range(1, 61))
+    assert store.events_path(goal).with_name("events.1.jsonl").is_file()
+    assert store.follow_events(goal, cursor)[0] == []

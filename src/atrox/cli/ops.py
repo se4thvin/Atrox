@@ -857,6 +857,8 @@ async def _gc(
         console.line(f"kept {len(report.live)} file(s) a running session or supervisor holds")
     for error in report.errors:
         console.err(clean_text(f"atrox: warning: {error}"))
+    for what in report.skipped:
+        console.line(clean_text(f"not looked at: {what}"))
     console.line(clean_text(report.summary()))
     return _PROBLEM if report.errors else _OK
 

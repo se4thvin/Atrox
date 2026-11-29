@@ -372,6 +372,7 @@ class Proxy:
         self.mode = "pass"
         self.port = 0
         self.cuts = 0  # connections cut while data flowed (the client may estimate)
+        self.swallowed = 0  # connections refused or blackholed (charged an estimate)
         self._server: asyncio.base_events.Server | None = None
 
     async def start(self) -> None:
@@ -380,6 +381,9 @@ class Proxy:
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
+            if self.mode != "pass":
+                # The request may have been sent: the client charges its estimate.
+                self.swallowed += 1
             if self.mode == "refuse":
                 return
             if self.mode == "blackhole":
@@ -486,6 +490,7 @@ class Soak:
         self.stopping = False
         self.fake_down_since: float | None = None
         self.spawned: list[subprocess.Popen[bytes]] = []
+        self.restarted_drafts: set[str] = set()
         self.fake_port = free_port()
         self.proxy = Proxy(self.fake_port)
         self.caps = {
@@ -735,7 +740,7 @@ temp_max_age_s = 60
 
         self.report.checks += 1
         served, allowance = self.served()
-        cut_by_proxy = self.proxy.cuts * 12_000
+        cut_by_proxy = (self.proxy.cuts + self.proxy.swallowed) * 12_000
         gap = 0
         for state_file in sorted(self.home.glob("goals/*/goal_*/state.json")):
             goal = state_file.parent.name
@@ -855,7 +860,14 @@ temp_max_age_s = 60
                 foreground is None or foreground.poll() is not None
             ):
                 # `goal start` was killed before it activated the goal: a draft waits
-                # for a person (the service never starts drafts), so start it again.
+                # for a person (the service never starts drafts), so start it again,
+                # once. A second time means `goal start` itself fails: say so.
+                if goal in self.restarted_drafts:
+                    code = foreground.returncode if foreground is not None else None
+                    self.violation(f"{goal}: `goal start` failed twice (exit {code})")
+                    self.current = None
+                    return
+                self.restarted_drafts.add(goal)
                 self.report.notes.append(f"{goal}: started again (killed while a draft)")
                 self.foreground = self.spawn(
                     self.atrox("goal", "start", goal),
@@ -992,8 +1004,13 @@ temp_max_age_s = 60
             self.report.leaks.append(f"process left: {line}")
 
     def processes(self) -> list[str]:
-        """Processes whose command line names the soak directory (but not this one)."""
+        """Processes whose command line names the soak directory, but not this one.
+
+        This process and its ancestors (``uv run``, the venv launcher) are left out:
+        their command lines name the directory too when ``--dir`` is given.
+        """
         marker = str(self.base)
+        own = self.ancestry()
         if WINDOWS:
             script = (
                 "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*"
@@ -1011,12 +1028,36 @@ temp_max_age_s = 60
                 ["ps", "-eo", "pid,args"], capture_output=True, text=True, check=False
             ).stdout
             out = "\n".join(line for line in out.splitlines() if marker in line)
-        own = {str(os.getpid())}
         return [
             line.strip()
             for line in out.splitlines()
             if line.strip() and line.split()[0] not in own and "Get-CimInstance" not in line
         ]
+
+    def ancestry(self) -> set[str]:
+        """The ids of this process and of every process above it."""
+        if WINDOWS:
+            script = (
+                f"$p = {os.getpid()}; while ($p) {{ $p; "
+                '$p = (Get-CimInstance Win32_Process -Filter "ProcessId=$p").ParentProcessId }'
+            )
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", script],
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout
+            return {line.strip() for line in out.splitlines() if line.strip().isdigit()}
+        own: set[str] = set()
+        pid = os.getpid()
+        while pid > 1 and str(pid) not in own:
+            own.add(str(pid))
+            try:
+                stat = Path(f"/proc/{pid}/stat").read_text()
+                pid = int(stat.rsplit(")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                break
+        return own
 
     def write_report(self) -> None:
         data = asdict(self.report)

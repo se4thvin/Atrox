@@ -42,6 +42,7 @@ import os
 import shutil
 import socket
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
@@ -65,6 +66,7 @@ __all__ = [
     "GOALS_DIR",
     "MAX_SCRIPT_BYTES",
     "WORKSPACE_FILE",
+    "EventCursor",
     "GoalStore",
     "WitnessFactory",
     "known_workspaces",
@@ -87,6 +89,7 @@ _PROBE_ATTEMPTS: Final[int] = 100
 :meth:`GoalStore.running` holds it for an instant, which must not make a supervisor
 or a user's operation fail."""
 _OWNER: Final[str] = "run.owner"
+_ROTATED: Final[str] = "events.1.jsonl"
 WORKSPACE_FILE: Final[str] = "workspace.json"
 """The file under a workspace's goals root that names the workspace."""
 _VERIFY_LOGS: Final[str] = "verify"
@@ -473,6 +476,44 @@ class GoalStore:
         lines = [line.decode("utf-8", errors="replace") for line in chunk.splitlines() if line]
         return lines, offset + len(chunk)
 
+    def events_cursor(self, goal_id: GoalId) -> "EventCursor":
+        """Where the goal's event stream ends now: new events are those after it."""
+        path = self.events_path(goal_id)
+        identity, size = _identity(path)
+        return EventCursor(identity, size, _last_seq_in(path))
+
+    def follow_events(
+        self, goal_id: GoalId, cursor: "EventCursor"
+    ) -> tuple[list[str], "EventCursor"]:
+        """The complete lines written after ``cursor``, and the cursor after them.
+
+        Survives rotation: when the stream is another file now, the rest of the file
+        the cursor was in is read from ``events.1.jsonl`` (where rotation moved it),
+        then the new stream from its start; lines whose ``seq`` was seen already are
+        skipped, so nothing is shown twice and nothing in between is lost.
+        """
+        path = self.events_path(goal_id)
+        identity, size = _identity(path)
+        lines: list[str] = []
+        offset = cursor.offset
+        if cursor.identity is not None and identity != cursor.identity:
+            rotated = path.with_name(_ROTATED)
+            if _identity(rotated)[0] == cursor.identity:
+                lines += _complete_lines(rotated, cursor.offset)[0]
+            offset = 0
+        elif size < offset:
+            offset = 0
+        new, end = _complete_lines(path, offset)
+        lines += new
+        fresh: list[str] = []
+        last = cursor.seq
+        for line in lines:
+            seq = _seq(line)
+            if seq is None or seq > last:
+                fresh.append(line)
+                last = seq if seq is not None else last
+        return fresh, EventCursor(identity, end, last)
+
     def request(
         self, goal_id: GoalId, request: str, reason: str, *, keep_jobs: bool = False
     ) -> None:
@@ -562,6 +603,63 @@ async def take_lock(lock: FileLock) -> bool:
     return False
 
 
+@dataclass(frozen=True, slots=True)
+class EventCursor:
+    """A reader's place in a goal's event stream (``GoalStore.follow_events``).
+
+    Attributes:
+        identity: The file it points into (device, inode); ``None`` before there is one.
+        offset: The byte after the last complete line read.
+        seq: The highest ``seq`` read.
+    """
+
+    identity: tuple[int, int] | None = None
+    offset: int = 0
+    seq: int = 0
+
+
+def _identity(path: Path) -> tuple[tuple[int, int] | None, int]:
+    try:
+        info = path.stat()
+    except OSError:
+        return None, 0
+    return (info.st_dev, info.st_ino), info.st_size
+
+
+def _complete_lines(path: Path, offset: int) -> tuple[list[str], int]:
+    """The complete lines of ``path`` from byte ``offset``, and the offset after them."""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(offset)
+            data = handle.read()
+    except OSError:
+        return [], offset
+    end = data.rfind(b"\n")
+    if end < 0:
+        return [], offset
+    chunk = data[: end + 1]
+    return [line.decode("utf-8", errors="replace") for line in chunk.splitlines() if line], (
+        offset + len(chunk)
+    )
+
+
+def _seq(line: str) -> int | None:
+    try:
+        value = json.loads(line).get("seq")
+    except (ValueError, AttributeError):
+        return None
+    return value if isinstance(value, int) else None
+
+
+def _last_seq_in(path: Path) -> int:
+    lines, _ = _complete_lines(path, max(0, _identity(path)[1] - 64 * 1024))
+    for line in reversed(lines):
+        seq = _seq(line)
+        if seq is not None:
+            return seq
+    return 0
+
+
 def rotate_events(path: Path, max_bytes: int) -> bool:
     """Move an event stream over ``max_bytes`` to ``<name>.1.jsonl``; return whether it was.
 
@@ -575,7 +673,7 @@ def rotate_events(path: Path, max_bytes: int) -> bool:
             return False
     except OSError:
         return False
-    os.replace(path, path.with_name(path.stem + ".1" + path.suffix))
+    os.replace(path, path.with_name(_ROTATED))
     return True
 
 

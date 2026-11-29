@@ -202,7 +202,19 @@ class RateLimited(ProviderError):  # noqa: N818 - reads as a condition
 
 
 class ProviderUnavailable(ProviderError):  # noqa: N818 - reads as a condition
-    """The provider could not be reached or failed on its side (retryable)."""
+    """The provider could not be reached or failed on its side (retryable).
+
+    Attributes:
+        sent: Whether the request may have reached the server. ``False`` only when
+            it provably did not (the connection was refused, the name did not
+            resolve, connecting timed out): such a request cost nothing. A read
+            timeout or a 5xx comes after the server may have read the prompt.
+    """
+
+    def __init__(self, message: str, *, status_code: int | None = None, sent: bool = True) -> None:
+        """Build the error; ``sent=False`` says the request never left this machine."""
+        super().__init__(message, status_code=status_code)
+        self.sent = sent
 
 
 class SandboxError(AtroxError):

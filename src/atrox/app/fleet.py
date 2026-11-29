@@ -21,7 +21,9 @@ read (a damaged state file) is reported and skipped; the others run.
 
 With ``rescan_s`` the fleet never ends: every ``rescan_s`` it looks again, so a goal
 whose foreground supervisor was stopped (Ctrl+C twice, a closed terminal) or that
-the user resumed after a block is picked up. That is the mode for the service.
+the user resumed after a block is picked up. That is the mode for the service. A
+goal whose supervisor fails (it raised: a damaged file, a bug) is tried again only
+after a back-off, 1 minute doubling to an hour, so it does not fail every rescan.
 """
 
 import asyncio
@@ -35,6 +37,9 @@ from atrox.core import AtroxError, Clock, GoalId, SystemClock
 from atrox.goals import RUNNABLE_STATES, GoalBusyError, GoalState, GoalStore, GoalSupervisor
 
 __all__ = ["FleetEvent", "FleetNotice", "FleetWorkspace", "GoalFleet"]
+
+_RETRY_FIRST_S: Final[float] = 60.0
+_RETRY_MAX_S: Final[float] = 3600.0
 
 
 class FleetWorkspace(Protocol):
@@ -108,6 +113,8 @@ class GoalFleet:
         self._told: Final[set[tuple[GoalId, str]]] = set()
         self._results: Final[dict[GoalId, GoalState | None]] = {}
         self._attempted: Final[set[GoalId]] = set()
+        self._failures: Final[dict[GoalId, int]] = {}
+        self._retry_at: Final[dict[GoalId, float]] = {}
 
     @property
     def running(self) -> tuple[GoalId, ...]:
@@ -136,6 +143,8 @@ class GoalFleet:
                     continue
                 if once and goal_id in self._attempted:
                     continue
+                if self._retry_at.get(goal_id, 0.0) > self._now():
+                    continue  # its supervisor failed a moment ago: back-off
                 try:
                     record = store.load_record(goal_id)
                 except AtroxError as exc:
@@ -209,6 +218,10 @@ class GoalFleet:
                 return
             if error is not None:
                 self._results[goal_id] = None
+                failures = self._failures.get(goal_id, 0) + 1
+                self._failures[goal_id] = failures
+                delay = min(_RETRY_FIRST_S * 2 ** (failures - 1), _RETRY_MAX_S)
+                self._retry_at[goal_id] = self._now() + delay
                 self._notify(
                     FleetNotice(
                         FleetEvent.FAILED, goal_id, workspace, f"{type(error).__name__}: {error}"
@@ -216,10 +229,16 @@ class GoalFleet:
                 )
                 return
             final = done.result()
+            self._failures.pop(goal_id, None)
+            self._retry_at.pop(goal_id, None)
             self._results[goal_id] = final
             self._notify(FleetNotice(FleetEvent.ENDED, goal_id, workspace, final.value, final))
 
         task.add_done_callback(ended)
+
+    def _now(self) -> float:
+        clock = self._workspaces[0].clock if self._workspaces else SystemClock()
+        return clock.monotonic()
 
     def _tell_once(self, event: FleetEvent, goal_id: GoalId, workspace: str, detail: str) -> None:
         key = (goal_id, event.value)
