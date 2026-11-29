@@ -42,6 +42,7 @@ from atrox.sandbox.compose import (
     compose_status,
     compose_stop,
     compose_up,
+    container_name_for,
     inspect_container,
 )
 from atrox.sandbox.docker import DockerBackend, DockerOptions
@@ -83,6 +84,7 @@ __all__ = [
     "compose_status",
     "compose_stop",
     "compose_up",
+    "container_name_for",
     "inspect_container",
     "new_container_machine",
 ]

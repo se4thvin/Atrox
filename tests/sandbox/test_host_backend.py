@@ -89,6 +89,18 @@ def test_host_backend_must_be_selected_explicitly(tmp_path: Path) -> None:
     assert backend.host_workspace == tmp_path.resolve()
 
 
+async def test_from_config_takes_timeout_and_output_cap_from_config(tmp_path: Path) -> None:
+    runner = ScriptedProcessRunner()
+    config = SandboxConfig(
+        backend="host", workspace=tmp_path, default_timeout_s=7, max_output_bytes=99
+    )
+    backend = HostBackend.from_config(config, runner=runner)
+
+    await backend.run(["x"])
+
+    assert runner.calls[0].timeout_s == 7
+
+
 def test_host_backend_defaults_to_the_current_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

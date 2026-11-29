@@ -89,6 +89,11 @@ _ENV_SEPARATOR: Final[str] = "__"
 # is far beyond any real model call; 100 retries is far beyond any useful retry.
 MAX_TIMEOUT_S: Final[float] = 86_400.0
 MAX_RETRIES: Final[int] = 100
+# Sandbox limits: generous ceilings, so a config file cannot switch a limit off by
+# asking for an absurd value.
+MAX_OUTPUT_BYTES: Final[int] = 1024 * 1024 * 1024
+MAX_PIDS_LIMIT: Final[int] = 65_536
+_TMPFS_SIZE_PATTERN: Final[str] = r"^[1-9][0-9]{0,8}[kmg]$"
 
 PROJECT_RESTRICTED_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -99,6 +104,9 @@ PROJECT_RESTRICTED_KEYS: Final[frozenset[str]] = frozenset(
         "sandbox.image",
         "sandbox.container_name",
         "sandbox.workspace",
+        "sandbox.pids_limit",
+        "sandbox.tmp_size",
+        "sandbox.cache_size",
         "provider.base_url",
         "provider.api_key_env",
         "paths",
@@ -169,21 +177,36 @@ class SandboxConfig(_Section):
     Attributes:
         backend: ``docker`` runs commands in a container; ``host`` runs them directly
             on the machine (no isolation).
-        container_name: Name of the container to create or reuse.
+        container_name: Name of the container to create or reuse. ``None`` (the
+            default) gives every workspace its own container, named
+            ``atrox-sandbox-<hash of the workspace path>``.
         image: Image the container is created from.
         workspace: The project directory the agent works on (mounted into the
             container). ``None`` means the directory ``atrox`` was started in.
         gpu: Whether to give the container access to the GPU.
         network: ``open`` allows all outbound traffic; ``allowlist`` routes it through
             the egress proxy.
+        default_timeout_s: Seconds a command may run when the caller gives no
+            timeout. Finite, at most ``MAX_TIMEOUT_S``.
+        max_output_bytes: Most bytes of each output stream (stdout, stderr) kept in
+            memory per command; the rest is dropped and the result marked truncated.
+        pids_limit: Most processes and threads the container may have.
+        tmp_size: Size of the container's ``/tmp`` tmpfs: a whole number followed by
+            ``k``, ``m`` or ``g`` (for example ``2g``).
+        cache_size: Size of the tmpfs at ``~/.cache`` in the container, same format.
     """
 
     backend: Literal["docker", "host"] = "docker"
-    container_name: str = Field(default="atrox-sandbox", min_length=1)
+    container_name: str | None = Field(default=None, min_length=1)
     image: str = Field(default="atrox-sandbox:latest", min_length=1)
     workspace: Path | None = None
     gpu: bool = False
     network: Literal["open", "allowlist"] = "open"
+    default_timeout_s: float = Field(default=120.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    max_output_bytes: int = Field(default=8 * 1024 * 1024, gt=0, le=MAX_OUTPUT_BYTES)
+    pids_limit: int = Field(default=1024, gt=0, le=MAX_PIDS_LIMIT)
+    tmp_size: str = Field(default="2g", pattern=_TMPFS_SIZE_PATTERN)
+    cache_size: str = Field(default="2g", pattern=_TMPFS_SIZE_PATTERN)
 
     @field_validator("workspace")
     @classmethod

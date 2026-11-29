@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +28,7 @@ from atrox.sandbox import (
     compose_status,
     compose_stop,
     compose_up,
+    container_name_for,
 )
 from atrox.sandbox.fake import ProcessCall, ScriptedProcessRunner
 from atrox.sandbox.process import ProcessResult
@@ -45,7 +47,7 @@ class DockerSim:
     """Answers ``docker inspect``, ``docker compose ...`` and ``docker exec ...``."""
 
     workspace: str
-    project: str = "atrox"
+    project: str = "atrox-sandbox"
     status: str = "absent"
     label_project: str | None = None
     label_workspace: str | None = None
@@ -109,7 +111,7 @@ class DockerSim:
 
 @pytest.fixture
 def config(tmp_path: Path) -> SandboxConfig:
-    return SandboxConfig(workspace=tmp_path)
+    return SandboxConfig(workspace=tmp_path, container_name="atrox-sandbox")
 
 
 @pytest.fixture
@@ -184,17 +186,20 @@ def test_shipped_compose_file_keeps_the_hardening() -> None:
 def test_compose_project_for_the_default_config(config: SandboxConfig, tmp_path: Path) -> None:
     project = compose_project(config)
 
-    assert (project.name, project.container_name) == ("atrox", "atrox-sandbox")
+    assert (project.name, project.container_name) == ("atrox-sandbox", "atrox-sandbox")
     assert project.files == ("compose.yaml",)
     assert project.profiles == ()
     assert project.env == {
         "ATROX_WORKSPACE": tmp_path.resolve().as_posix(),
         "ATROX_CONTAINER_NAME": "atrox-sandbox",
         "ATROX_IMAGE": "atrox-sandbox:latest",
+        "ATROX_PIDS_LIMIT": "1024",
+        "ATROX_TMP_SIZE": "2g",
+        "ATROX_CACHE_SIZE": "2g",
     }
     assert "\\" not in project.env["ATROX_WORKSPACE"]
     base = str(project.directory / "compose.yaml")
-    assert project.argv("up", "-d") == ["docker", "compose", "-p", "atrox", "-f", base, "up", "-d"]
+    assert project.argv("up", "-d")[:6] == ["docker", "compose", "-p", "atrox-sandbox", "-f", base]
     assert project.process_env()["ATROX_IMAGE"] == "atrox-sandbox:latest"
     assert project.process_env().get("PATH") == os.environ.get("PATH")
 
@@ -217,7 +222,7 @@ def test_compose_project_requires_an_existing_workspace(tmp_path: Path) -> None:
     config = SandboxConfig(workspace=tmp_path / "missing")
     with pytest.raises(SandboxError, match="does not exist"):
         compose_project(config)
-    assert compose_project(config, require_workspace=False).name == "atrox"
+    assert compose_project(config, require_workspace=False).name.startswith("atrox-sandbox-")
 
 
 def test_compose_project_defaults_to_the_current_directory(
@@ -233,7 +238,7 @@ async def test_compose_status_parses_inspect(config: SandboxConfig, sim: DockerS
 
     sim.running()
     info = await compose_status(config, runner=sim.runner)
-    assert (info.exists, info.running, info.project) == (True, True, "atrox")
+    assert (info.exists, info.running, info.project) == (True, True, "atrox-sandbox")
     assert (info.image, info.workspace) == ("atrox-sandbox:latest", sim.workspace)
     assert sim.runner.calls[-1].argv[:4] == ("docker", "inspect", "--type", "container")
     assert sim.runner.calls[-1].argv[-1] == "atrox-sandbox"
@@ -315,7 +320,7 @@ async def test_compose_stop_down_and_build(config: SandboxConfig, sim: DockerSim
 
 
 async def test_teardown_does_not_need_the_workspace(tmp_path: Path, sim: DockerSim) -> None:
-    config = SandboxConfig(workspace=tmp_path / "deleted")
+    config = SandboxConfig(workspace=tmp_path / "deleted", container_name="atrox-sandbox")
     sim.running()
     await compose_down(config, runner=sim.runner)
     assert sim.status == "absent"
@@ -622,7 +627,8 @@ async def test_bad_arguments_are_refused_before_docker_is_called(
 
 
 async def test_options_are_configurable(config: SandboxConfig, sim: DockerSim) -> None:
-    options = DockerOptions(user="dev", shell=("sh", "-c"), default_timeout_s=7, docker="podman")
+    options = DockerOptions(user="dev", shell=("sh", "-c"), docker="podman")
+    config = config.model_copy(update={"default_timeout_s": 7.0, "max_output_bytes": 99})
     backend = DockerBackend(config, runner=sim.runner, options=options, assets=assets_dir())
     sim.running()
 
@@ -632,6 +638,42 @@ async def test_options_are_configurable(config: SandboxConfig, sim: DockerSim) -
     assert argv[:4] == ("podman", "exec", "--user", "dev")
     assert argv[-3:] == ("sh", "-c", "x")
     assert "7.000" in argv
+    assert backend.container_name == "atrox-sandbox"
+
+
+def test_each_workspace_gets_its_own_container_by_default(tmp_path: Path) -> None:
+    one, two = tmp_path / "one", tmp_path / "two"
+    one.mkdir()
+    two.mkdir()
+    name = container_name_for(SandboxConfig(workspace=one))
+
+    assert re.fullmatch(r"atrox-sandbox-[0-9a-f]{10}", name)
+    assert container_name_for(SandboxConfig(workspace=one / "." / "sub" / "..")) == name
+    assert container_name_for(SandboxConfig(workspace=two)) != name
+    assert container_name_for(SandboxConfig(workspace=one, container_name="mine")) == "mine"
+    project = compose_project(SandboxConfig(workspace=one))
+    assert (project.name, project.container_name) == (name, name)
+    assert project.env["ATROX_CONTAINER_NAME"] == name
+
+
+def test_limits_from_config_reach_compose(tmp_path: Path) -> None:
+    config = SandboxConfig(workspace=tmp_path, pids_limit=64, tmp_size="512m", cache_size="1g")
+    env = compose_project(config).env
+    assert (env["ATROX_PIDS_LIMIT"], env["ATROX_TMP_SIZE"], env["ATROX_CACHE_SIZE"]) == (
+        "64",
+        "512m",
+        "1g",
+    )
+
+
+def test_images_are_pinned_by_digest() -> None:
+    digest = r"@sha256:[0-9a-f]{64}"
+    compose = (assets_dir() / "compose.yaml").read_text(encoding="utf-8")
+    dockerfile = (assets_dir() / "Dockerfile").read_text(encoding="utf-8")
+    assert re.search(r"image: ubuntu/squid:\S+" + digest, compose)
+    base = re.search(r"ARG BASE_IMAGE=(ubuntu:24\.04" + digest + ")", dockerfile)
+    assert base is not None
+    assert "${ATROX_BASE_IMAGE:-" + base.group(1) + "}" in compose
 
 
 # --- jobs ------------------------------------------------------------------------------

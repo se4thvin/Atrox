@@ -2,11 +2,14 @@
 #
 #   ATROX_WORKSPACE=/path/to/project docker compose -p atrox up -d
 #
+# ATROX itself sets all of the variables below from its configuration and uses
+# one container (and compose project) per workspace: atrox-sandbox-<hash>.
+#
 # Variables (all optional except ATROX_WORKSPACE):
 #   ATROX_WORKSPACE        host directory mounted read-write at /workspace
 #   ATROX_CONTAINER_NAME   container name             (default atrox-sandbox)
 #   ATROX_IMAGE            image tag to build and run (default atrox-sandbox:latest)
-#   ATROX_BASE_IMAGE       base image of the build    (default ubuntu:24.04)
+#   ATROX_BASE_IMAGE       base image of the build    (default ubuntu:24.04, pinned by digest)
 #   ATROX_PIDS_LIMIT       max processes + threads    (default 1024)
 #   ATROX_TMP_SIZE         size of the /tmp tmpfs     (default 2g)
 #   ATROX_CACHE_SIZE       size of the ~/.cache tmpfs (default 2g)
@@ -21,7 +24,8 @@ services:
     build:
       context: .
       args:
-        BASE_IMAGE: ${ATROX_BASE_IMAGE:-ubuntu:24.04}
+        # Same pinned default as the Dockerfile; update both together.
+        BASE_IMAGE: ${ATROX_BASE_IMAGE:-ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b}
     user: "1000:1000"
     working_dir: /workspace
     command: ["sleep", "infinity"]
@@ -66,7 +70,9 @@ services:
   egress-proxy:
     profiles: ["egress-proxy"]
     container_name: ${ATROX_CONTAINER_NAME:-atrox-sandbox}-egress
-    image: ubuntu/squid:latest
+    # Pinned by digest. To update: `docker pull ubuntu/squid:latest`, copy the
+    # digest it prints, replace it here, and re-run the docker tests.
+    image: ubuntu/squid:latest@sha256:6a097f68bae708cedbabd6188d68c7e2e7a38cedd05a176e1cc0ba29e3bbe029
     restart: "no"
     stop_grace_period: 3s
     cap_drop:

@@ -84,8 +84,8 @@ npm install                   # project-local node_modules live in the workspace
 ```
 
 `~/.local/bin` is on `PATH`. These installs live in the `home-local` volume, so they
-survive restarts and `down`, and are shared by every project that uses the same
-container name.
+survive restarts and `down`. Each container has its own volume, so by default
+installs are per project.
 
 **System packages cannot be installed at run time.** `apt-get install` needs root and
 a writable root filesystem, and the container has neither. Add system packages to the
@@ -136,14 +136,17 @@ SSH and other raw TCP protocols do not work in this mode.
 
 ## Variables
 
+When ATROX starts the container it sets these from its configuration (the
+`sandbox.*` keys); by hand you set them in the environment.
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `ATROX_WORKSPACE` | (required) | Host directory mounted at `/workspace`. |
 | `ATROX_CONTAINER_NAME` | `atrox-sandbox` | Container name; the proxy is `<name>-egress`. |
 | `ATROX_IMAGE` | `atrox-sandbox:latest` | Image tag to build and run. |
-| `ATROX_BASE_IMAGE` | `ubuntu:24.04` | Base image of the build. |
-| `ATROX_PIDS_LIMIT` | `1024` | Process and thread limit. |
-| `ATROX_TMP_SIZE` / `ATROX_CACHE_SIZE` | `2g` | tmpfs sizes. |
+| `ATROX_BASE_IMAGE` | `ubuntu:24.04`, pinned by digest | Base image of the build. |
+| `ATROX_PIDS_LIMIT` | `1024` | Process and thread limit (`sandbox.pids_limit`). |
+| `ATROX_TMP_SIZE` / `ATROX_CACHE_SIZE` | `2g` | tmpfs sizes (`sandbox.tmp_size`, `sandbox.cache_size`). |
 | `ATROX_ALLOWLIST` | `./egress/allowlist.txt` | Allowlist file for the proxy. |
 
 Build arguments of the image: `BASE_IMAGE`, `NODE_VERSION`, `ATROX_UID`, `ATROX_GID`.
@@ -159,6 +162,21 @@ in `compose.yaml` to match.
   `/workspace/.agent/jobs/<id>/` (`command`, `pid`, `output`, `exit_code`), so they
   outlive the harness and are found again after a restart. Stopping the container
   ends them.
-* One container serves one workspace. ATROX refuses to take over a running container
-  that was started for a different project; stop it first or set a different
-  `sandbox.container_name`.
+* One container serves one workspace. By default ATROX names the container (and its
+  compose project) `atrox-sandbox-<hash>`, where the hash is derived from the
+  workspace path, so every project gets its own container, package volume and
+  network. `docker ps --filter name=atrox-sandbox` lists them; remove one with
+  `docker compose -p <name> down` (add `--volumes` to drop its packages).
+* If you set `sandbox.container_name` yourself and two projects end up with the same
+  name, ATROX refuses to take over a running container that was started for the
+  other project; stop it first.
+* The default command timeout (120 s) and the per-stream output cap (8 MiB) are
+  `sandbox.default_timeout_s` and `sandbox.max_output_bytes`.
+
+## Pinned images
+
+The base image (`ubuntu:24.04`) and the proxy image (`ubuntu/squid`) are pinned by
+digest, so a rebuild cannot silently pick up a different image. Pinned images do not
+receive security updates on their own: refresh them from time to time with
+`docker pull <image>`, copy the digest it prints into `Dockerfile` and `compose.yaml`
+(the comments there mark the places), rebuild and re-run `uv run pytest --run-docker`.

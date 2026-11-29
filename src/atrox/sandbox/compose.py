@@ -11,6 +11,7 @@ so a different container that happens to have the configured name is never stopp
 removed or adopted.
 """
 
+import hashlib
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -22,7 +23,7 @@ from atrox.core.errors import SandboxError
 from atrox.sandbox.process import AsyncioProcessRunner, ProcessResult, ProcessRunner
 
 __all__ = [
-    "DEFAULT_PROJECT",
+    "CONTAINER_NAME_PREFIX",
     "ComposeProject",
     "ContainerInfo",
     "assets_dir",
@@ -32,13 +33,14 @@ __all__ = [
     "compose_status",
     "compose_stop",
     "compose_up",
+    "container_name_for",
     "inspect_container",
 ]
 
-DEFAULT_PROJECT: Final[str] = "atrox"
-"""Compose project name used with the default container name."""
+CONTAINER_NAME_PREFIX: Final[str] = "atrox-sandbox"
+"""Start of every generated container name: ``atrox-sandbox-<workspace hash>``."""
 
-DEFAULT_CONTAINER_NAME: Final[str] = "atrox-sandbox"
+_NAME_HASH_LENGTH: Final[int] = 10
 EGRESS_PROFILE: Final[str] = "egress-proxy"
 STATUS_ABSENT: Final[str] = "absent"
 STATUS_RUNNING: Final[str] = "running"
@@ -147,6 +149,27 @@ def assets_dir() -> Path:
     raise SandboxError("the sandbox compose files are missing from this installation")
 
 
+def _workspace_dir(config: SandboxConfig) -> Path:
+    return (config.workspace if config.workspace is not None else Path.cwd()).resolve()
+
+
+def container_name_for(config: SandboxConfig) -> str:
+    """Return the name of the sandbox container for ``config``.
+
+    An explicit ``sandbox.container_name`` is used as it is. Otherwise every
+    workspace gets its own container, ``atrox-sandbox-<hash>``, where the hash is a
+    short, stable digest of the resolved workspace path. The same directory always
+    maps to the same container (so a restarted harness finds its jobs again) and two
+    projects never share one.
+    """
+    if config.container_name is not None:
+        return config.container_name
+    # normcase: on Windows `C:\Work` and `c:\work` are the same directory.
+    key = os.path.normcase(_workspace_dir(config).as_posix())
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:_NAME_HASH_LENGTH]
+    return f"{CONTAINER_NAME_PREFIX}-{digest}"
+
+
 def compose_project(
     config: SandboxConfig,
     *,
@@ -156,9 +179,9 @@ def compose_project(
 ) -> ComposeProject:
     """Work out the compose invocation for ``config``.
 
-    The default container name maps to the project ``atrox``; any other container
-    name is its own project, so two sandboxes never share a project (and with it a
-    package volume or a network).
+    The compose project is named after the container (see
+    :func:`container_name_for`), so two sandboxes never share a project, and with it
+    a package volume or a network.
 
     Args:
         config: The sandbox settings.
@@ -170,7 +193,7 @@ def compose_project(
     Raises:
         SandboxError: If the workspace is required and is not an existing directory.
     """
-    workspace = (config.workspace if config.workspace is not None else Path.cwd()).resolve()
+    workspace = _workspace_dir(config)
     if require_workspace and not workspace.is_dir():
         # Docker would create a missing bind-mount source itself, owned by root.
         raise SandboxError(f"workspace directory does not exist: {workspace}")
@@ -181,9 +204,9 @@ def compose_project(
     if config.network == "allowlist":
         files.append("compose.egress.yaml")
         profiles.append(EGRESS_PROFILE)
-    name = config.container_name
+    name = container_name_for(config)
     return ComposeProject(
-        name=DEFAULT_PROJECT if name == DEFAULT_CONTAINER_NAME else name.lower(),
+        name=name.lower(),
         container_name=name,
         directory=assets if assets is not None else assets_dir(),
         files=tuple(files),
@@ -194,6 +217,9 @@ def compose_project(
             "ATROX_WORKSPACE": workspace.as_posix(),
             "ATROX_CONTAINER_NAME": name,
             "ATROX_IMAGE": config.image,
+            "ATROX_PIDS_LIMIT": str(config.pids_limit),
+            "ATROX_TMP_SIZE": config.tmp_size,
+            "ATROX_CACHE_SIZE": config.cache_size,
         },
         docker=docker,
     )
@@ -237,7 +263,7 @@ async def compose_status(
     Raises:
         SandboxError: If Docker cannot be reached.
     """
-    return await inspect_container(config.container_name, runner=runner, docker=docker)
+    return await inspect_container(container_name_for(config), runner=runner, docker=docker)
 
 
 async def compose_build(
@@ -293,7 +319,7 @@ async def compose_up(  # noqa: PLR0913 - independent keyword options
     ):
         raise SandboxError(
             f"container {project.container_name} is running for another workspace "
-            f"({current.workspace}); stop it first or use a different container_name"
+            f"({current.workspace}); stop it first or set a different sandbox.container_name"
         )
     args = ["up", "--detach", "--no-color"]
     if build:

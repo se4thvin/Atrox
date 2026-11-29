@@ -8,7 +8,11 @@
 # System packages cannot be installed at run time (no root, read-only root): add them
 # to the apt list below, or extend this image with your own Dockerfile.
 
-ARG BASE_IMAGE=ubuntu:24.04
+# The base is pinned by digest so a rebuild gives the same image. To update (do
+# this regularly, it is how security fixes arrive): `docker pull ubuntu:24.04`,
+# copy the digest it prints, replace it here and in compose.yaml, rebuild and
+# re-run the docker tests.
+ARG BASE_IMAGE=ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
 FROM ${BASE_IMAGE}
 
 ARG NODE_VERSION=24.22.3

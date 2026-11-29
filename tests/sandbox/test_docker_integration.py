@@ -109,6 +109,22 @@ async def test_stop_and_restart(tmp_path: Path) -> None:
     assert not (await compose_status(config)).exists
 
 
+async def test_default_container_is_per_workspace_and_gets_the_configured_limits(
+    tmp_path: Path,
+) -> None:
+    config = SandboxConfig(workspace=tmp_path, image=IMAGE, pids_limit=300, tmp_size="64m")
+    backend = DockerBackend(config)
+    assert backend.container_name.startswith("atrox-sandbox-")
+    assert backend.container_name not in {NAME, "atrox-sandbox"}
+    try:
+        assert (await backend.run("cat /sys/fs/cgroup/pids.max")).stdout_text == "300\n"
+        size = await backend.run("df --output=size -B1M /tmp | tail -1")
+        assert size.stdout_text.strip() == "64"
+        assert (await compose_status(config)).name == backend.container_name
+    finally:
+        await compose_down(config, remove_volumes=True)
+
+
 async def test_container_removed_behind_our_back_fails_then_recovers(tmp_path: Path) -> None:
     config = _config(tmp_path, "-gone")
     backend = DockerBackend(config)

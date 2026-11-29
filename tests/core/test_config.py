@@ -383,6 +383,38 @@ HOSTILE_KEYS = [
 ]
 
 
+def test_sandbox_limits_have_defaults_and_are_validated() -> None:
+    defaults = SandboxConfig()
+    assert defaults.container_name is None
+    assert (defaults.default_timeout_s, defaults.max_output_bytes) == (120.0, 8 * 1024 * 1024)
+    assert (defaults.pids_limit, defaults.tmp_size, defaults.cache_size) == (1024, "2g", "2g")
+    assert {"sandbox.pids_limit", "sandbox.tmp_size", "sandbox.cache_size"} <= (
+        PROJECT_RESTRICTED_KEYS
+    )
+    bad: list[dict[str, object]] = [
+        {"default_timeout_s": 0},
+        {"default_timeout_s": float("inf")},
+        {"default_timeout_s": float("nan")},
+        {"default_timeout_s": MAX_TIMEOUT_S + 1},
+        {"max_output_bytes": 0},
+        {"max_output_bytes": 2**40},
+        {"pids_limit": 0},
+        {"pids_limit": -1},
+        {"pids_limit": 10**9},
+        {"tmp_size": "2g,exec,suid"},
+        {"tmp_size": "0g"},
+        {"tmp_size": "lots"},
+        {"cache_size": ""},
+        {"cache_size": "1G "},
+        {"container_name": ""},
+    ]
+    for settings in bad:
+        with pytest.raises(ValidationError):
+            SandboxConfig.model_validate(settings)
+    tuned = SandboxConfig.model_validate({"tmp_size": "512m", "cache_size": "4g"})
+    assert (tuned.tmp_size, tuned.cache_size) == ("512m", "4g")
+
+
 def test_restricted_keys_cover_the_required_set() -> None:
     required = {
         "guardrails.mode",

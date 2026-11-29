@@ -35,7 +35,6 @@ from atrox.core.ids import IdGenerator
 from atrox.core.statemachine import StateMachine, TransitionObserver
 from atrox.sandbox._common import (
     DEFAULT_MAX_FILE_BYTES,
-    DEFAULT_MAX_OUTPUT_BYTES,
     JOBS_SUBDIR,
     ChunkSink,
     check_command,
@@ -65,6 +64,7 @@ from atrox.sandbox.compose import (
     compose_project,
     compose_stop,
     compose_up,
+    container_name_for,
     inspect_container,
 )
 from atrox.sandbox.lifecycle import ContainerState, new_container_machine
@@ -235,27 +235,26 @@ head -c "$2" "$1"
 class DockerOptions:
     """Tunable behaviour of :class:`DockerBackend`.
 
+    The default command timeout and the output cap are not here: they come from
+    ``SandboxConfig`` (``default_timeout_s``, ``max_output_bytes``).
+
     Attributes:
         user: The non-root user every command runs as inside the container.
         shell: Prefix that turns a command string into an argument vector.
-        default_timeout_s: Timeout for commands that do not give one.
         kill_grace_s: Seconds between SIGTERM and SIGKILL when a command times out
             or a job is killed.
         control_timeout_s: Limit for the backend's own short ``docker exec`` calls
             (job bookkeeping, health).
         transfer_timeout_s: Limit for one ``put_file`` or ``get_file``.
-        max_output_bytes: Cap on captured bytes per output stream.
         max_file_bytes: Largest file ``get_file`` returns.
         docker: The docker executable.
     """
 
     user: str = "atrox"
     shell: tuple[str, ...] = ("bash", "-c")
-    default_timeout_s: float = 120.0
     kill_grace_s: float = 2.0
     control_timeout_s: float = 30.0
     transfer_timeout_s: float = 120.0
-    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
     docker: str = "docker"
 
@@ -276,7 +275,7 @@ class DockerBackend:
         """Create a backend; nothing is started until the first operation.
 
         Args:
-            config: Container name, image, workspace, GPU and network mode.
+            config: Container name, image, workspace, GPU, network mode and limits.
             runner: Runs host processes; default is the real asyncio runner.
             clock: Time source for ``wait_job``; default is the system clock.
             new_id: Returns a fresh unique id (letters and digits) for commands and
@@ -285,6 +284,7 @@ class DockerBackend:
             assets: Directory with the compose files; default is the shipped one.
         """
         self._config: Final[SandboxConfig] = config
+        self._container: Final[str] = container_name_for(config)
         self._clock: Final[Clock] = clock if clock is not None else SystemClock()
         self._runner: Final[ProcessRunner] = (
             runner if runner is not None else AsyncioProcessRunner(self._clock)
@@ -303,6 +303,11 @@ class DockerBackend:
     def workspace_root(self) -> PurePosixPath:
         """The workspace root inside the container (``/workspace``)."""
         return WORKSPACE_ROOT
+
+    @property
+    def container_name(self) -> str:
+        """Name of the container this backend drives."""
+        return self._container
 
     @property
     def state(self) -> ContainerState:
@@ -366,7 +371,7 @@ class DockerBackend:
 
     async def health(self) -> HealthReport:
         """Report whether the container is running, without starting it."""
-        name = self._config.container_name
+        name = self._container
         try:
             info = await inspect_container(name, runner=self._runner, docker=self._options.docker)
         except SandboxError as exc:
@@ -389,7 +394,7 @@ class DockerBackend:
     async def _adopt_or_create(self) -> str:
         """Bring the container to running; return the reason for the transition."""
         before = await inspect_container(
-            self._config.container_name, runner=self._runner, docker=self._options.docker
+            self._container, runner=self._runner, docker=self._options.docker
         )
         # `compose up` is idempotent: it leaves a running container with the same
         # configuration alone (so its jobs survive), recreates one whose settings
@@ -444,7 +449,7 @@ class DockerBackend:
         on_chunk: ChunkSink | None,
     ) -> ExecResult:
         check_command(cmd)
-        limit = check_timeout(timeout_s, self._options.default_timeout_s)
+        limit = check_timeout(timeout_s, self._config.default_timeout_s)
         marker = f"{EXEC_ID_VAR}={self._new_id()}"
         grace = self._options.kill_grace_s
         argv = [
@@ -461,7 +466,7 @@ class DockerBackend:
                 argv,
                 timeout_s=limit + grace + _CLIENT_SLACK_S,
                 stdin=stdin,
-                max_output_bytes=self._options.max_output_bytes,
+                max_output_bytes=self._config.max_output_bytes,
                 on_chunk=on_chunk,
             )
         except asyncio.CancelledError:
@@ -500,7 +505,7 @@ class DockerBackend:
             argv += ["--env", marker]
         for name, value in env.items():
             argv += ["--env", f"{name}={value}"]
-        argv.append(self._config.container_name)
+        argv.append(self._container)
         return argv
 
     async def _control(
@@ -522,7 +527,7 @@ class DockerBackend:
             timeout_s=timeout_s if timeout_s is not None else self._options.control_timeout_s,
             stdin=stdin,
             max_output_bytes=(
-                max_output_bytes if max_output_bytes is not None else self._options.max_output_bytes
+                max_output_bytes if max_output_bytes is not None else self._config.max_output_bytes
             ),
         )
         if result.timed_out:

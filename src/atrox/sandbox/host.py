@@ -219,6 +219,9 @@ class HostBackend:
     ) -> "HostBackend":
         """Create a backend from configuration that explicitly selects the host.
 
+        Without ``options``, the default timeout and the output cap are taken from
+        ``config``.
+
         Raises:
             SandboxError: If ``config.backend`` is not ``"host"``.
         """
@@ -228,6 +231,11 @@ class HostBackend:
                 'explicitly (sandbox.backend = "host")'
             )
         workspace = config.workspace if config.workspace is not None else Path.cwd()
+        if options is None:
+            options = HostOptions(
+                default_timeout_s=config.default_timeout_s,
+                max_output_bytes=config.max_output_bytes,
+            )
         return cls(workspace, runner=runner, clock=clock, options=options)
 
     @property
