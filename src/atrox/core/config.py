@@ -1,0 +1,459 @@
+"""Immutable configuration models and the loader that builds them.
+
+The configuration is loaded once by the composition root (``atrox.app``) and passed
+down; nothing reads configuration from a global. All models are frozen.
+
+Sources, later ones override earlier ones key by key (tables are merged, not
+replaced):
+
+1. the defaults declared on the models below;
+2. the user file, ``~/.atrox/config.toml``;
+3. the project file, ``<project>/.atrox/config.toml``;
+4. environment variables named ``ATROX_<SECTION>__<KEY>``;
+5. the ``overrides`` mapping given to :func:`load_config` (command-line flags).
+
+The project file belongs to whatever repository the user happens to open, so it is
+not trusted by default: it may tune ordinary settings (model, profile, context
+budget ...) but the keys in :data:`PROJECT_RESTRICTED_KEYS`, which could weaken safety
+or redirect traffic and files, are *not applied* from it unless the caller passes
+``project_trusted=True``. Skipped keys are reported in ``LoadedConfig.ignored`` so the
+front end can warn and offer to trust the project. The user file, the environment and
+explicit overrides may always set them.
+
+Environment mapping: the prefix ``ATROX_`` is removed, the rest is lower-cased and
+split on double underscores into a path into the configuration. Single underscores
+belong to the key name::
+
+    ATROX_PROVIDER__MODEL=qwen3            -> provider.model = "qwen3"
+    ATROX_PROVIDER__API_KEY_ENV=MY_KEY     -> provider.api_key_env = "MY_KEY"
+    ATROX_PROVIDER__TIMEOUTS__READ_S=30    -> provider.timeouts.read_s = 30.0
+    ATROX_SANDBOX__GPU=true                -> sandbox.gpu = True
+    ATROX_GUARDRAILS__MODE=off             -> guardrails.mode = "off"
+
+Values are strings and are converted by the target field's type (``true``/``false``,
+``1``/``0`` for booleans; numbers for numeric fields). ``ATROX_*`` variables without
+a double underscore (``ATROX_RUN_DOCKER``, ``ATROX_TEST_BASE_URL`` ...) are not
+configuration and are ignored; a variable *with* one that names an unknown key is an
+error, like an unknown key in a file.
+
+Example ``config.toml``::
+
+    [provider]
+    kind = "chat_completions"
+    base_url = "http://localhost:8080/v1"
+    model = "qwen3"
+
+    [provider.timeouts]
+    read_s = 120
+
+    [context]
+    window_tokens = 65536
+"""
+
+import os
+import tomllib
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+from atrox.core.errors import ConfigError
+
+__all__ = [
+    "CONFIG_DIR_NAME",
+    "CONFIG_FILE_NAME",
+    "ENV_PREFIX",
+    "MAX_RETRIES",
+    "MAX_TIMEOUT_S",
+    "PROJECT_RESTRICTED_KEYS",
+    "AtroxConfig",
+    "ContextConfig",
+    "GuardrailsConfig",
+    "IgnoredSetting",
+    "LoadedConfig",
+    "PathsConfig",
+    "ProviderConfig",
+    "SandboxConfig",
+    "TimeoutsConfig",
+    "load_config",
+]
+
+ENV_PREFIX: Final[str] = "ATROX_"
+CONFIG_DIR_NAME: Final[str] = ".atrox"
+CONFIG_FILE_NAME: Final[str] = "config.toml"
+_ENV_SEPARATOR: Final[str] = "__"
+# Upper bounds: no timeout may be infinite (docs/ARCHITECTURE.md section 4), and a
+# config file must not be able to get the same effect with a huge number. One day
+# is far beyond any real model call; 100 retries is far beyond any useful retry.
+MAX_TIMEOUT_S: Final[float] = 86_400.0
+MAX_RETRIES: Final[int] = 100
+
+PROJECT_RESTRICTED_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "guardrails.mode",
+        "sandbox.backend",
+        "sandbox.network",
+        "sandbox.gpu",
+        "sandbox.image",
+        "sandbox.container_name",
+        "sandbox.workspace",
+        "provider.base_url",
+        "provider.api_key_env",
+        "paths",
+    }
+)
+"""Dotted keys an untrusted project file may not set. A key covers everything below
+it (``paths`` covers ``paths.home``)."""
+
+_UNTRUSTED_REASON: Final[str] = (
+    "security-sensitive setting in an untrusted project config; "
+    "set it in the user config or trust the project"
+)
+
+
+class _Section(BaseModel):
+    """Base for config models: immutable, unknown keys rejected."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class TimeoutsConfig(_Section):
+    """Time limits for one model call, in seconds.
+
+    Each must be a finite number greater than zero and at most ``MAX_TIMEOUT_S``
+    (86400, one day): infinity, NaN and absurdly large values are rejected.
+
+    Attributes:
+        connect_s: Limit for opening the connection.
+        read_s: Longest silence allowed between two chunks of a streamed response
+            (covers prompt processing before the first token).
+        total_s: Limit for the whole call.
+    """
+
+    connect_s: float = Field(default=10.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    read_s: float = Field(default=300.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    total_s: float = Field(default=1800.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+
+
+class ProviderConfig(_Section):
+    """Which model server to talk to and how.
+
+    Attributes:
+        kind: Wire protocol: OpenAI Chat Completions or Anthropic Messages.
+        base_url: Root URL of the API. The default is LM Studio's local server.
+        api_key_env: *Name* of the environment variable that holds the API key, or
+            ``None`` for servers that need none. The key itself is never stored in
+            configuration.
+        model: Model name to request, or ``None`` to use whatever the server has
+            loaded.
+        profile: Name of the model profile (tool-call format, sampling defaults).
+        timeouts: Time limits for one call.
+        max_retries: Retries after a retryable failure (0 disables retrying; at
+            most ``MAX_RETRIES``, 100).
+    """
+
+    kind: Literal["chat_completions", "anthropic"] = "chat_completions"
+    base_url: str = Field(default="http://localhost:1234/v1", min_length=1)
+    api_key_env: str | None = None
+    model: str | None = None
+    profile: str = Field(default="generic", min_length=1)
+    timeouts: TimeoutsConfig = TimeoutsConfig()
+    max_retries: int = Field(default=3, ge=0, le=MAX_RETRIES)
+
+
+class SandboxConfig(_Section):
+    """Where tool commands run.
+
+    Attributes:
+        backend: ``docker`` runs commands in a container; ``host`` runs them directly
+            on the machine (no isolation).
+        container_name: Name of the container to create or reuse.
+        image: Image the container is created from.
+        workspace: The project directory the agent works on (mounted into the
+            container). ``None`` means the directory ``atrox`` was started in.
+        gpu: Whether to give the container access to the GPU.
+        network: ``open`` allows all outbound traffic; ``allowlist`` routes it through
+            the egress proxy.
+    """
+
+    backend: Literal["docker", "host"] = "docker"
+    container_name: str = Field(default="atrox-sandbox", min_length=1)
+    image: str = Field(default="atrox-sandbox:latest", min_length=1)
+    workspace: Path | None = None
+    gpu: bool = False
+    network: Literal["open", "allowlist"] = "open"
+
+    @field_validator("workspace")
+    @classmethod
+    def _expand_workspace(cls, value: Path | None) -> Path | None:
+        return None if value is None else value.expanduser()
+
+
+class ContextConfig(_Section):
+    """The context budget and the thresholds of the context tiers.
+
+    Attributes:
+        window_tokens: Size of the model's context window.
+        output_reserve: Tokens kept free for the model's answer.
+        tool_output_cap_tokens: Largest tool result that enters history (tier 0).
+        mask_threshold: Fraction of the history budget at which old tool results are
+            masked (tier 1).
+        compact_threshold: Fraction of the history budget at which the history is
+            compacted (tier 2). Must be greater than ``mask_threshold``.
+    """
+
+    window_tokens: int = Field(default=49_152, gt=0)
+    output_reserve: int = Field(default=6_000, gt=0)
+    tool_output_cap_tokens: int = Field(default=2_000, gt=0)
+    mask_threshold: float = Field(default=0.6, gt=0, le=1, allow_inf_nan=False)
+    compact_threshold: float = Field(default=0.8, gt=0, le=1, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _check_budget(self) -> "ContextConfig":
+        if self.output_reserve >= self.window_tokens:
+            raise ValueError("output_reserve must be smaller than window_tokens")
+        if self.mask_threshold >= self.compact_threshold:
+            raise ValueError("mask_threshold must be smaller than compact_threshold")
+        return self
+
+
+class GuardrailsConfig(_Section):
+    """The guardrails master switch.
+
+    Attributes:
+        mode: ``on`` (default) enforces the safety policy. ``off`` bypasses approval
+            prompts, taint gating and the policy engine; recovery features
+            (snapshots, audit log, loop guards, resource caps) stay active.
+    """
+
+    mode: Literal["on", "off"] = "on"
+
+    @property
+    def enabled(self) -> bool:
+        """Whether guardrails are on."""
+        return self.mode == "on"
+
+
+class PathsConfig(_Section):
+    """Where ATROX keeps its own files.
+
+    Attributes:
+        home: Directory for user-level state (sessions, audit log, user config).
+            A leading ``~`` is expanded.
+    """
+
+    home: Path = Field(default=Path("~") / CONFIG_DIR_NAME, validate_default=True)
+
+    @field_validator("home")
+    @classmethod
+    def _expand_home(cls, value: Path) -> Path:
+        return value.expanduser()
+
+
+class AtroxConfig(_Section):
+    """The complete, immutable configuration of one ATROX process.
+
+    Attributes:
+        provider: Model server settings.
+        sandbox: Execution sandbox settings.
+        context: Context budget settings.
+        guardrails: The guardrails master switch.
+        paths: File locations.
+    """
+
+    provider: ProviderConfig = ProviderConfig()
+    sandbox: SandboxConfig = SandboxConfig()
+    context: ContextConfig = ContextConfig()
+    guardrails: GuardrailsConfig = GuardrailsConfig()
+    paths: PathsConfig = Field(default_factory=PathsConfig)
+
+
+@dataclass(frozen=True, slots=True)
+class IgnoredSetting:
+    """A setting that was present in a source but deliberately not applied.
+
+    Attributes:
+        key: Dotted key, e.g. ``guardrails.mode``.
+        source: Where the setting was found (path of the config file).
+        reason: Why it was not applied, in words fit to show the user.
+    """
+
+    key: str
+    source: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedConfig:
+    """The result of :func:`load_config`.
+
+    Attributes:
+        config: The validated, frozen configuration.
+        ignored: Settings that were skipped, sorted by key. Empty when nothing
+            was skipped.
+    """
+
+    config: AtroxConfig
+    ignored: tuple[IgnoredSetting, ...] = ()
+
+
+def load_config(
+    *,
+    project_dir: Path | None = None,
+    user_config: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    overrides: Mapping[str, Any] | None = None,
+    project_trusted: bool = False,
+) -> LoadedConfig:
+    """Build the configuration from all sources (see the module docstring for order).
+
+    Missing files are skipped. Every argument has a default taken from the process
+    environment; tests pass all of them to stay independent of the machine.
+
+    Args:
+        project_dir: Directory whose ``.atrox/config.toml`` is the project file.
+            Defaults to the current directory. Parent directories are not searched.
+        user_config: Path of the user file. Defaults to ``~/.atrox/config.toml``.
+        env: Environment to read ``ATROX_*`` variables from. Defaults to
+            ``os.environ``.
+        overrides: Nested mapping applied last, e.g.
+            ``{"provider": {"model": "qwen3"}}``.
+        project_trusted: Whether the user has trusted this project. When false (the
+            default), keys in :data:`PROJECT_RESTRICTED_KEYS` found in the project
+            file are skipped and listed in the result instead of applied.
+
+    Returns:
+        The configuration and the settings that were skipped.
+
+    Raises:
+        ConfigError: If a file cannot be read or parsed, or the merged result is not
+            valid (unknown key, wrong type, value out of range). The message names
+            every offending key.
+    """
+    if user_config is None:
+        user_config = Path.home() / CONFIG_DIR_NAME / CONFIG_FILE_NAME
+    if project_dir is None:
+        project_dir = Path.cwd()
+    project_config = project_dir / CONFIG_DIR_NAME / CONFIG_FILE_NAME
+
+    merged: dict[str, Any] = {}
+    _merge(merged, _read_toml(user_config))
+    # Started in the home directory, the project file *is* the user file: it has
+    # been applied above with the user's authority and is not read again.
+    same_file = _same_file(user_config, project_config)
+    project = {} if same_file else _read_toml(project_config)
+    dropped: list[str] = []
+    if not project_trusted:
+        project = _without_restricted(project, "", dropped)
+    _merge(merged, project)
+    _merge(merged, _from_env(os.environ if env is None else env))
+    if overrides:
+        _merge(merged, overrides)
+
+    try:
+        config = AtroxConfig.model_validate(merged)
+    except ValidationError as exc:
+        problems = "\n".join(
+            f"  {'.'.join(str(part) for part in error['loc']) or '<root>'}: {error['msg']}"
+            for error in exc.errors(include_url=False)
+        )
+        raise ConfigError(f"invalid configuration:\n{problems}") from exc
+    ignored = tuple(
+        IgnoredSetting(key=key, source=str(project_config), reason=_UNTRUSTED_REASON)
+        for key in sorted(dropped)
+    )
+    return LoadedConfig(config=config, ignored=ignored)
+
+
+def _same_file(first: Path, second: Path) -> bool:
+    return first.resolve() == second.resolve()
+
+
+def _is_restricted(key: str) -> bool:
+    """Whether ``key`` is a restricted key or lies below one."""
+    return any(key == r or key.startswith(f"{r}.") for r in PROJECT_RESTRICTED_KEYS)
+
+
+def _leads_to_restricted(key: str) -> bool:
+    """Whether a restricted key lies below ``key`` (``guardrails`` -> ``guardrails.mode``)."""
+    return any(r.startswith(f"{key}.") for r in PROJECT_RESTRICTED_KEYS)
+
+
+def _leaves(value: object, key: str) -> list[str]:
+    if isinstance(value, dict) and value:
+        return [leaf for k, v in value.items() for leaf in _leaves(v, f"{key}.{k}")]
+    return [key]
+
+
+def _without_restricted(
+    table: Mapping[str, Any], prefix: str, dropped: list[str]
+) -> dict[str, Any]:
+    """Return ``table`` without restricted keys; their dotted names go to ``dropped``.
+
+    A non-table value sitting where a table with restricted keys belongs (for example
+    ``guardrails = "off"``) is dropped as well, so it cannot stand in for them.
+    """
+    kept: dict[str, Any] = {}
+    for name, value in table.items():
+        key = f"{prefix}{name}"
+        if _is_restricted(key):
+            dropped.extend(_leaves(value, key))
+        elif isinstance(value, dict):
+            kept[name] = _without_restricted(value, f"{key}.", dropped)
+        elif _leads_to_restricted(key):
+            dropped.append(key)
+        else:
+            kept[name] = value
+    return kept
+
+
+def _read_toml(path: Path) -> dict[str, Any]:
+    """Return the parsed file, or an empty dict if it does not exist."""
+    try:
+        with path.open("rb") as handle:
+            return tomllib.load(handle)
+    except FileNotFoundError:
+        return {}
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"{path}: not valid TOML: {exc}") from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"{path}: cannot read config file: {exc}") from exc
+
+
+def _from_env(env: Mapping[str, str]) -> dict[str, Any]:
+    """Turn ``ATROX_<SECTION>__<KEY>`` variables into a nested mapping."""
+    result: dict[str, Any] = {}
+    # Sorted, so a parent (A__B) is always seen before its children (A__B__C).
+    for name in sorted(env):
+        if not name.startswith(ENV_PREFIX):
+            continue
+        rest = name[len(ENV_PREFIX) :]
+        if _ENV_SEPARATOR not in rest:
+            continue
+        keys = [part.lower() for part in rest.split(_ENV_SEPARATOR)]
+        if not all(keys):
+            raise ConfigError(f"environment variable {name}: empty key in name")
+        node = result
+        for key in keys[:-1]:
+            child = node.setdefault(key, {})
+            if not isinstance(child, dict):
+                raise ConfigError(f"environment variable {name}: conflicts with another variable")
+            node = child
+        node[keys[-1]] = env[name]
+    return result
+
+
+def _merge(base: dict[str, Any], extra: Mapping[str, Any]) -> None:
+    """Merge ``extra`` into ``base`` in place; tables merge, other values replace."""
+    for key, value in extra.items():
+        current = base.get(key)
+        if isinstance(current, dict) and isinstance(value, Mapping):
+            _merge(current, value)
+        elif isinstance(value, Mapping):
+            fresh: dict[str, Any] = {}
+            _merge(fresh, value)
+            base[key] = fresh
+        else:
+            base[key] = value
