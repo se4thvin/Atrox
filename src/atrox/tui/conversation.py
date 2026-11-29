@@ -155,7 +155,6 @@ class EventView:
         self._assistant: AssistantBlock | None = None
         self._reasoning: ReasoningBlock | None = None
         self._reasoning_started: datetime | None = None
-        self._streamed_reasoning = False
         self._compaction: Notice | None = None
         self._turn_started: datetime | None = None
         self._running: dict[str, datetime] = {}
@@ -259,7 +258,6 @@ class EventView:
                 self._reasoning = ReasoningBlock(expanded=False)
                 self._reasoning_started = ts
                 await self.conversation.add(self._reasoning)
-            self._streamed_reasoning = True
             self._reasoning.feed(event.text)
             return
         self._finish_reasoning(ts)
@@ -283,7 +281,6 @@ class EventView:
         self._assistant = None
         self._reasoning = None
         self._reasoning_started = None
-        self._streamed_reasoning = False
 
     async def _response_complete(self, event: ModelResponseComplete, ts: datetime) -> None:
         text = "".join(part.text for part in event.content if isinstance(part, TextPart))
