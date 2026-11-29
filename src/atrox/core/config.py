@@ -276,6 +276,11 @@ class ContextConfig(_Section):
             masked (tier 1).
         compact_threshold: Fraction of the history budget at which the history is
             compacted (tier 2). Must be greater than ``mask_threshold``.
+        compact_target: Fraction of the history budget a compacted history may
+            use at most. A compaction that cannot get below it fails instead of
+            being accepted, because a history that stays near the threshold
+            would be compacted again every few steps. Must be smaller than
+            ``compact_threshold``.
         mask_keep_recent: Number of most recent tool results masking never touches.
         mask_min_freed_tokens: Masking only happens if it frees at least this many
             tokens; it invalidates the server's prompt cache, so a small gain is
@@ -299,6 +304,7 @@ class ContextConfig(_Section):
     tool_output_cap_tokens: int = Field(default=2_000, gt=0)
     mask_threshold: float = Field(default=0.6, gt=0, le=1, allow_inf_nan=False)
     compact_threshold: float = Field(default=0.8, gt=0, le=1, allow_inf_nan=False)
+    compact_target: float = Field(default=0.5, gt=0, le=1, allow_inf_nan=False)
     mask_keep_recent: int = Field(default=6, ge=1)
     mask_min_freed_tokens: int = Field(default=8_000, ge=0)
     mask_min_freed_fraction: float = Field(default=0.25, ge=0, le=1, allow_inf_nan=False)
@@ -315,6 +321,8 @@ class ContextConfig(_Section):
             raise ValueError("output_reserve plus slack_tokens must be smaller than window_tokens")
         if self.mask_threshold >= self.compact_threshold:
             raise ValueError("mask_threshold must be smaller than compact_threshold")
+        if self.compact_target >= self.compact_threshold:
+            raise ValueError("compact_target must be smaller than compact_threshold")
         return self
 
 

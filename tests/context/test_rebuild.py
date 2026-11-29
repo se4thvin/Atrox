@@ -1,5 +1,7 @@
 """Rebuilding the history: the opening message, the kept turns, reasoning."""
 
+import re
+
 import pytest
 from context_fixtures import (
     SUMMARY_TEXT,
@@ -75,7 +77,9 @@ def test_the_opening_message_round_trips() -> None:
 
     text = render_opening("Fix the parser.\n\nIt is in src/.", handoff)
 
-    assert text.startswith('Fix the parser.\n\nIt is in src/.\n\n<handoff n="3">\n')
+    assert re.match(
+        r'Fix the parser\.\n\nIt is in src/\.\n\n<handoff n="3" task="[0-9a-f]{16}">\n', text
+    )
     assert text.endswith("</handoff>")
     assert split_handoff(text) == ("Fix the parser.\n\nIt is in src/.", handoff)
     assert render_opening("Fix the parser.\n\nIt is in src/.", handoff) == text
@@ -92,7 +96,7 @@ def test_empty_blocks_are_left_out_and_an_empty_task_is_fine() -> None:
 
     text = render_opening("", handoff)
 
-    assert text.startswith('<handoff n="1">\n')
+    assert re.match(r'<handoff n="1" task="[0-9a-f]{16}">\n', text)
     assert "<user_messages" not in text
     assert "<harness_facts>" not in text
     assert split_handoff(text) == ("", handoff)
@@ -234,7 +238,7 @@ def test_the_layout_is_task_handoff_then_the_last_turns() -> None:
 
     first, *tail = rebuilt.messages
     assert isinstance(first, UserMessage)
-    assert first.text.startswith('Fix the parser tests.\n\n<handoff n="1">\n')
+    assert first.text.startswith('Fix the parser tests.\n\n<handoff n="1" task="')
     assert "<summary>\n## Goal\nMake the test suite" in first.text
     assert (
         "<harness_facts>\nFiles changed (written or edited), most recent last:\n- src/app.py"
@@ -311,7 +315,7 @@ def test_the_second_compaction_carries_the_first_forward() -> None:
     second = rebuild(grown, keep=0, facts=first.handoff.facts)
 
     text = second.messages[0].text
-    assert text.startswith('Fix the parser tests.\n\n<handoff n="2">\n')
+    assert text.startswith('Fix the parser tests.\n\n<handoff n="2" task="')
     assert text.count("<handoff ") == 1
     assert second.handoff.user_messages == ("Use tabs.", "And add type hints.")
     assert second.handoff.number == 2
@@ -353,3 +357,26 @@ def test_every_result_in_the_rebuilt_history_has_its_call() -> None:
         assert_valid(rebuilt.messages)
         assert not isinstance(rebuilt.messages[1], ToolMessage)
         assert count(rebuilt.messages[1:]) <= max(keep, one_step)
+
+
+def test_a_pasted_handoff_block_stays_part_of_the_task() -> None:
+    # A user pastes the opening message of an earlier session under a new task.
+    earlier = render_opening("Fix the parser.", Handoff(number=2, summary="## Goal\nold goal"))
+    block = earlier.split("\n\n", 1)[1]
+    task = f"Carry on where the last session stopped. Its handoff was:\n\n{block}"
+
+    assert split_handoff(task) == (task, None)
+    assert split_handoff(block) == (block, None)  # the digest is of another task
+
+    # Compacting that session keeps the whole task and writes handoff number 1 ...
+    rebuilt = rebuild([user(task), *session(4)[1:]], keep=0)
+    found_task, handoff = split_handoff(rebuilt.messages[0].text)
+    assert found_task == task
+    assert handoff is not None
+    assert (handoff.number, handoff.summary) == (1, SUMMARY_TEXT.strip())
+    # ... and the next compaction finds the session's own block, not the pasted one.
+    again = rebuild([*rebuilt.messages, *step(8), *step(9)], keep=0)
+    found_task, handoff = split_handoff(again.messages[0].text)
+    assert found_task == task
+    assert handoff is not None
+    assert handoff.number == 2

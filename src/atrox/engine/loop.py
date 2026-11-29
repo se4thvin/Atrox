@@ -124,6 +124,7 @@ from atrox.engine.compaction import (
     CompactionResult,
     CompactionTrigger,
     Compactor,
+    HistorySizer,
     Masker,
 )
 from atrox.engine.dispatch import (
@@ -261,6 +262,9 @@ class AgentDeps:
             ``atrox.engine.compaction``); ``None`` means an overflow ends the turn.
         masker: Replaces old tool results by stubs (same module); ``None`` means
             tool results stay as they are until a compaction.
+        sizer: Scales token estimates by server-reported usage for the check
+            that no over-long prompt is sent (same module); ``None`` means
+            the estimates are used as they are.
         verify: Tracks edits that were not checked; ``None`` uses the default
             (after ``edit``/``write``, a ``bash`` call or a ``read`` of the file).
         verbatim_tools: Tools whose output the pipeline must not clean.
@@ -279,6 +283,7 @@ class AgentDeps:
     approval: ApprovalGate | None = None
     compactor: Compactor | None = None
     masker: Masker | None = None
+    sizer: HistorySizer | None = None
     verify: VerifyTracker | None = None
     verbatim_tools: frozenset[str] = DEFAULT_VERBATIM_TOOLS
 
@@ -1032,6 +1037,12 @@ class Agent:
     def _history_tokens(self) -> int:
         return self._provider.count_tokens(self._history.messages, ())
 
+    def _prompt_tokens(self) -> int:
+        """The size of the next prompt as the server is expected to count it."""
+        estimated = self._prefix_tokens + self._history_tokens()
+        sizer = self._deps.sizer
+        return estimated if sizer is None else sizer.used_tokens(estimated)
+
     async def _compact_if_due(self, turn: _Turn) -> _End | None:
         """At the safe point: mask, compact if due, and refuse to send an overflow.
 
@@ -1050,19 +1061,19 @@ class Agent:
             stopped = await self._compact(turn, compactor, "threshold")
             if stopped is not None:
                 return stopped
-        limit = self._budget.request_limit
-        tokens = self._history_tokens()
+        limit = self._budget.prompt_limit
+        tokens = self._prompt_tokens()
         if tokens <= limit:
             return None
         # Never sent: a server may truncate an over-long prompt without a word.
         stopped = await self._on_context_overflow(
             turn,
             ContextLengthExceeded(
-                f"the history is about {tokens} tokens, the most that fits is {limit}; "
+                f"the prompt is about {tokens} tokens, the most that fits is {limit}; "
                 "the request was not sent"
             ),
         )
-        if stopped is None and self._history_tokens() > limit:
+        if stopped is None and self._prompt_tokens() > limit:
             return self._overflow_end(" and is still too large after compaction")
         return stopped
 

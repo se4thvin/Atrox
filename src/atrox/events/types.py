@@ -755,7 +755,7 @@ class CompactionProgress(Event):
     """
 
     type: Literal["context.compaction_progress"] = "context.compaction_progress"
-    phase: str
+    phase: Literal["preparing", "summarising", "rebuilding"]
     summary_tokens: StrictInt = Field(default=0, ge=0)
     detail: str | None = None
 

@@ -34,6 +34,9 @@ def test_the_default_budget_is_the_split_of_the_design() -> None:
     # 60 % and 80 % of the history budget.
     assert budget.mask_at == budget.history_tokens * 6 // 10
     assert budget.compact_at == budget.history_tokens * 8 // 10
+    # A compacted history may use half of it.
+    assert budget.compact_target == budget.history_tokens // 2
+    assert budget.prompt_limit == 49_152 - 6_000
     # At or above the reference budget the configured sizes apply unscaled.
     assert budget.history_tokens >= REFERENCE_HISTORY_TOKENS
     assert budget.keep_recent_tokens == 6_000
@@ -71,6 +74,10 @@ def test_a_prefix_that_fills_the_window_leaves_no_history_and_nothing_is_due() -
     budget = ContextBudget.from_config(ContextConfig(window_tokens=10_000), prefix_tokens=9_000)
 
     assert budget.history_tokens == 0
+    # The limit is what is really left, not the slack.
+    assert budget.request_limit == 0
+    tight = ContextBudget.from_config(ContextConfig(window_tokens=12_000), prefix_tokens=5_000)
+    assert (tight.history_tokens, tight.request_limit) == (0, 1_000)
     assert not budget.mask_due(5_000)
     assert not budget.compaction_due(5_000)
 
@@ -83,6 +90,19 @@ def test_thresholds_are_inclusive(tokens: int, mask: bool, compact: bool) -> Non
     budget = ContextBudget.for_history(ContextConfig(), 10_000)
 
     assert (budget.mask_due(tokens), budget.compaction_due(tokens)) == (mask, compact)
+
+
+def test_fractions_are_rounded_not_truncated() -> None:
+    # 0.57 * 10_000 is 5699.999... as a float.
+    config = ContextConfig(mask_threshold=0.57, compact_threshold=0.83, compact_target=0.29)
+    budget = ContextBudget.for_history(config, 10_000)
+
+    assert (budget.mask_at, budget.compact_at, budget.compact_target) == (5_700, 8_300, 2_900)
+
+
+def test_the_compaction_target_must_be_below_the_threshold() -> None:
+    with pytest.raises(ValueError, match="compact_target"):
+        ContextConfig(compact_target=0.8)
 
 
 def test_slack_must_leave_room_in_the_window() -> None:

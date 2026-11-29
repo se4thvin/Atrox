@@ -7,7 +7,7 @@ per session::
 
     manager = ContextManager(provider, bus, clock, config.context, hook=progress_writer)
     hooks = ContextHooks(manager)
-    deps = AgentDeps(..., compactor=hooks, masker=hooks)
+    deps = AgentDeps(..., compactor=hooks, masker=hooks, sizer=hooks)
 
 The manager must be given the same provider, bus and context configuration as
 the agent.
@@ -23,7 +23,7 @@ __all__ = ["ContextHooks"]
 
 
 class ContextHooks:
-    """A ``Compactor`` and a ``Masker`` backed by one ``ContextManager``."""
+    """A ``Compactor``, a ``Masker`` and a ``HistorySizer`` backed by one ``ContextManager``."""
 
     def __init__(self, manager: ContextManager) -> None:
         """Wrap ``manager``."""
@@ -42,6 +42,11 @@ class ContextHooks:
         if outcome is None:
             return None
         return MaskResult(messages=outcome.messages, masked_results=outcome.masked_results)
+
+    def used_tokens(self, estimated_tokens: int) -> int:
+        """Scale an estimate by the prompt sizes the server has reported."""
+        self._manager.poll()
+        return self._manager.used_tokens(estimated_tokens)
 
     def due(self, history_tokens: int, history_budget_tokens: int) -> bool:
         """Say whether the history has reached the compaction threshold."""

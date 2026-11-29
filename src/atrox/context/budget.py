@@ -43,7 +43,7 @@ REFERENCE_HISTORY_TOKENS: Final[int] = 33_000
 """History budget the sizes in ``ContextConfig`` are written for (a 49K window)."""
 
 # Thresholds are fractions in the configuration; token counts are integers. One
-# fixed rounding (down, in units of 1/10 000) keeps them the same on every run.
+# fixed rounding (the fraction to 1/10 000, the product down) keeps them the same on every run.
 _FRACTION_UNITS: Final[int] = 10_000
 # A reported/estimated ratio outside this range says the two numbers do not
 # describe the same request; it is clamped rather than believed.
@@ -52,7 +52,7 @@ _MAX_RATIO: Final[tuple[int, int]] = (4, 1)
 
 
 def _fraction(tokens: int, fraction: float) -> int:
-    return tokens * int(fraction * _FRACTION_UNITS) // _FRACTION_UNITS
+    return tokens * round(fraction * _FRACTION_UNITS) // _FRACTION_UNITS
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +67,7 @@ class ContextBudget:
         history_tokens: What the conversation history may use.
         mask_at: History size at which old tool results are masked (tier 1).
         compact_at: History size at which the history is compacted (tier 2).
+        compact_target: Largest history a compaction may leave behind.
         mask_min_freed: Fewest tokens a masking batch must free to be worth it:
             the larger of the scaled ``mask_min_freed_tokens`` and
             ``mask_min_freed_fraction`` of the history budget.
@@ -83,6 +84,7 @@ class ContextBudget:
     history_tokens: int
     mask_at: int
     compact_at: int
+    compact_target: int
     mask_min_freed: int
     keep_recent_tokens: int
     user_messages_tokens: int
@@ -132,6 +134,7 @@ class ContextBudget:
             history_tokens=history,
             mask_at=_fraction(history, config.mask_threshold),
             compact_at=_fraction(history, config.compact_threshold),
+            compact_target=_fraction(history, config.compact_target),
             mask_min_freed=max(
                 scaled(config.mask_min_freed_tokens),
                 _fraction(history, config.mask_min_freed_fraction),
@@ -145,11 +148,17 @@ class ContextBudget:
     def request_limit(self) -> int:
         """Largest history that may be sent at all: the budget plus the slack.
 
-        Beyond it a request would eat into the output reserve, and a server that
-        truncates silently (LM Studio's overflow policies) would start dropping
-        the oldest tokens.
+        That is the window minus the output reserve and the prefix (0 if the
+        prefix leaves no room). Beyond it a request would eat into the output
+        reserve, and a server that truncates silently (LM Studio's overflow
+        policies) would start dropping the oldest tokens.
         """
-        return self.history_tokens + self.slack_tokens
+        return max(0, self.window_tokens - self.output_reserve - self.prefix_tokens)
+
+    @property
+    def prompt_limit(self) -> int:
+        """Largest whole prompt (prefix and history) that may be sent."""
+        return self.window_tokens - self.output_reserve
 
     def mask_due(self, history_tokens: int) -> bool:
         """Whether a history of this size has reached the masking threshold."""

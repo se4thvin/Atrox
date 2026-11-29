@@ -38,7 +38,12 @@ some servers truncate such a prompt silently instead of refusing it. The loop
 treats it like a refused request: compaction with trigger ``"context_exceeded"``,
 and if that does not help the turn ends with ``"context_overflow"``.
 
-The implementation of both hooks is ``atrox.context.ContextManager``, adapted to
+The size that is checked is the harness's estimate of the whole prompt, scaled
+by a :class:`HistorySizer` if there is one (``AgentDeps.sizer``): estimates can
+be well below what the server counts, and the thresholds of the hooks above
+are checked against the scaled size too.
+
+The implementation of the hooks is ``atrox.context.ContextManager``, adapted to
 these protocols by :class:`atrox.engine.ContextHooks`.
 
 Contract for implementations:
@@ -62,6 +67,7 @@ __all__ = [
     "CompactionResult",
     "CompactionTrigger",
     "Compactor",
+    "HistorySizer",
     "MaskResult",
     "Masker",
 ]
@@ -148,4 +154,12 @@ class Masker(Protocol):
             history_tokens: Estimated tokens of ``history``.
             history_budget_tokens: Tokens the history may use.
         """
+        ...
+
+
+class HistorySizer(Protocol):
+    """Turns a token estimate into the size the model server is expected to count."""
+
+    def used_tokens(self, estimated_tokens: int) -> int:
+        """Return ``estimated_tokens`` scaled by what the server has reported so far."""
         ...

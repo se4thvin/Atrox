@@ -52,7 +52,7 @@ manager's own model call and is not a ``model.*`` request of the turn.
 **Masking stays rare.** Every masking is a full prompt re-read on a local
 server, so besides the threshold and the minimum gain there is a minimum
 distance: no masking within ``mask_min_interval_requests`` model requests of
-the last one. The distance is counted from the session's events; a resumed
+the last masking or compaction. The distance is counted from the session's events; a resumed
 session starts with none, so its first masking is only held back by the gain.
 
 **Events.** The manager reads the session's bus instead of being called for
@@ -333,8 +333,8 @@ class ContextManager:
         self._subscription: Subscription = bus.subscribe(name="context")
         self._estimated_prompt: int | None = None
         self._failures = 0
-        # Model requests since old tool results were last masked; `None` until
-        # the first masking of this run of the session.
+        # Model requests since the history was last rewritten (masked or
+        # compacted); `None` until the first rewrite of this run of the session.
         self._requests_since_mask: int | None = None
 
     # --- what others may look at ------------------------------------------------------
@@ -423,11 +423,9 @@ class ContextManager:
             self._estimated_prompt = event.prefix_tokens + event.history_tokens
         elif isinstance(event, ModelResponseComplete):
             self._response(event)
-        elif isinstance(event, ContextMaskApplied):
+        elif isinstance(event, ContextMaskApplied | CompactionCompleted):
             self._cache.history_rewritten()
             self._requests_since_mask = 0
-        elif isinstance(event, CompactionCompleted):
-            self._cache.history_rewritten()
 
     def _response(self, event: ModelResponseComplete) -> None:
         estimated, self._estimated_prompt = self._estimated_prompt, None
@@ -461,9 +459,9 @@ class ContextManager:
 
         Returns:
             The masked history, or ``None`` if the mask threshold is not reached,
-            the last masking was fewer than ``mask_min_interval_requests`` model
-            requests ago, or masking would free less than the minimum (the
-            larger of the scaled ``mask_min_freed_tokens`` and
+            the last masking or compaction was fewer than
+            ``mask_min_interval_requests`` model requests ago, or masking would
+            free less than the minimum (the larger of the scaled ``mask_min_freed_tokens`` and
             ``mask_min_freed_fraction`` of the budget). Applying it is the
             caller's job (the engine replaces its history and publishes
             ``context.mask_applied``).
@@ -542,9 +540,15 @@ class ContextManager:
         budget = self.budget(job.history_budget_tokens)
         before = self._count(job.history)
         _, previous, body = opening(job.history)
-        if tail_start(body, budget.keep_recent_tokens, self._count) is None:
-            # Checked before the model is asked: a summary would be wasted.
+        # Both checked before the model is asked: a summary would be wasted.
+        newest = tail_start(body, 0, self._count)
+        if newest is None:
             raise CompactionError("there is nothing to compact: no model turn in the history yet")
+        if newest == 0:
+            raise CompactionError(
+                "there is nothing to compact: the history holds only the latest model turn"
+            )
+        self._check_floor(job, budget, facts=HarnessFacts())
         number = (previous.number if previous is not None else 0) + 1
         if self._hook is not None:
             self._progress("preparing")
@@ -567,7 +571,12 @@ class ContextManager:
             facts=facts,
         )
 
-    def _progress(self, phase: str, summary_tokens: int = 0, detail: str | None = None) -> None:
+    def _progress(
+        self,
+        phase: Literal["preparing", "summarising", "rebuilding"],
+        summary_tokens: int = 0,
+        detail: str | None = None,
+    ) -> None:
         self._bus.publish(
             CompactionProgress(phase=phase, summary_tokens=summary_tokens, detail=detail)
         )
@@ -660,7 +669,9 @@ class ContextManager:
             async for item in stream:
                 if isinstance(item, TextDelta):
                     pieces.append(item.text)
-                    size += self._estimate(item.text)
+                    # Estimated on the whole text: fragment by fragment, every
+                    # estimate would be rounded up and the figure run ahead.
+                    size = self._estimate("".join(pieces))
                     if size - reported >= _PROGRESS_STEP_TOKENS:
                         reported = size
                         self._progress("summarising", size)
@@ -683,13 +694,23 @@ class ContextManager:
         facts: HarnessFacts,
         before: int,
     ) -> Rebuilt:
-        """Build the new history; make it smaller if the first try is too big."""
-        # A history rebuilt above the compaction threshold would be compacted
-        # again at once. After an overflow, fitting the budget is good enough.
-        limit = budget.history_tokens if job.trigger == "context_exceeded" else budget.compact_at
+        """Build the new history with real headroom, or fail.
+
+        A history rebuilt just under the compaction threshold would be compacted
+        again a few steps later, and again, each time at the price of a summary
+        and a full prompt read, and each time "successfully", so that nothing
+        would ever stop it. The rebuilt history therefore has to fit
+        ``compact_target`` (half the history budget by default). If the first
+        try does not, the kept turns are shortened first (half, then only the
+        latest turn), then the later user messages (half their budget). If that
+        is still too much, the compaction fails and counts towards the stop.
+        """
+        limit = budget.compact_target
         after = before
         for keep_recent, user_messages in (
             (budget.keep_recent_tokens, budget.user_messages_tokens),
+            (budget.keep_recent_tokens // 2, budget.user_messages_tokens),
+            (0, budget.user_messages_tokens),
             (0, budget.user_messages_tokens // 2),
         ):
             rebuilt = rebuild_history(
@@ -704,17 +725,45 @@ class ContextManager:
                 drop_reasoning=self._settings.drop_reasoning,
             )
             after = self._count(rebuilt.messages)
-            if after < before and self.used_tokens(after) < limit:
+            if after < before and self.used_tokens(after) <= limit:
                 return rebuilt
         if after >= before:
             raise CompactionError(
                 f"compacting would not make the history smaller ({before} tokens before, "
                 f"{after} after)"
             )
-        raise CompactionError(
-            f"what has to be kept (the task, the summary and the latest turn) is about "
-            f"{self.used_tokens(after)} tokens, over the limit of {limit}"
+        raise CompactionError(_too_big(self.used_tokens(after), limit))
+
+    def _check_floor(self, job: CompactionJob, budget: ContextBudget, facts: HarnessFacts) -> None:
+        """Fail now if even the smallest possible rebuild is over the target.
+
+        The smallest rebuild is the task, the later user messages cut to half
+        their budget, the latest turn, and a summary, for which its size cap is
+        reserved. If that is too big (a very long task, a huge last turn), no
+        summary can help, so the model is not asked for one.
+        """
+        smallest = rebuild_history(
+            job.history,
+            summary="",
+            facts=facts,
+            keep_recent_tokens=0,
+            user_messages_tokens=budget.user_messages_tokens // 2,
+            count=self._count,
+            estimate=self._estimate,
+            note_prefix=self._settings.note_prefix,
+            drop_reasoning=self._settings.drop_reasoning,
         )
+        floor = self.used_tokens(self._count(smallest.messages) + budget.summary_tokens)
+        if floor > budget.compact_target:
+            raise CompactionError(_too_big(floor, budget.compact_target))
+
+
+def _too_big(tokens: int, limit: int) -> str:
+    return (
+        f"what has to be kept (the task, the summary and the latest turn) is about "
+        f"{tokens} tokens, over the target of {limit} for a compacted history; "
+        "compacting would have to be repeated every few steps"
+    )
 
 
 def _with_instruction(history: Sequence[Message], instruction: str) -> tuple[Message, ...]:

@@ -146,7 +146,7 @@ def with_context(
         rig.deps.provider, rig.bus, rig.clock, rig.deps.context, settings=settings
     )
     hooks = ContextHooks(manager)
-    rig.deps = dataclasses.replace(rig.deps, compactor=hooks, masker=hooks)
+    rig.deps = dataclasses.replace(rig.deps, compactor=hooks, masker=hooks, sizer=hooks)
     rig.agent = Agent(rig.deps, rig.header, **kwargs)
     return manager
 
@@ -659,3 +659,63 @@ async def test_masking_is_rare_on_a_32k_window() -> None:
     )
     assert manager.cache.stats.unexpected_breaks == 0
     assert max(model.reported) <= context.window_tokens - context.output_reserve
+
+
+# --- review regressions ---------------------------------------------------------------
+
+
+class DoublingSizer:
+    """A server that counts twice what the harness estimates."""
+
+    def used_tokens(self, estimated_tokens: int) -> int:
+        return estimated_tokens * 2
+
+
+async def test_the_overflow_guard_uses_the_calibrated_size() -> None:
+    history = worked(15)
+    rig = make_rig([response("Done.")], context=SMALL, extra_tools=[FetchTool()], history=history)
+    prompt = rig.provider.count_tokens((rig.agent.prefix.system, *history), rig.agent.prefix.tools)
+    limit = SMALL.window_tokens - SMALL.output_reserve
+    # By the estimate the prompt fits easily; by the server's count it does not.
+    assert prompt < limit < prompt * 2
+    rig.deps = dataclasses.replace(rig.deps, sizer=DoublingSizer())
+    rig.agent = Agent(rig.deps, rig.header, history=history)
+
+    result = await rig.agent.run_turn("carry on")
+
+    assert result.reason == "context_overflow"
+    assert rig.provider.calls == []
+    assert "the request was not sent" in rig.of(ErrorEvent)[0].message
+
+
+async def test_a_task_too_long_to_compact_fails_once_and_nothing_goes_over_the_limit() -> None:
+    # A task of more than half the history budget, a server that counts 1.25 times
+    # the estimate, and so a compactor that gives up. Before the fix this session
+    # compacted every few steps for ever; and once compaction had stopped, the
+    # guard compared raw estimates and let prompts through that were over the
+    # window by the server's count.
+    task = "Fetch items 1 to 60, one per step.\n" + "background line of the brief\n" * 600
+    model = WorkloadModel(60)
+    rig = make_rig([], context=SMALL, extra_tools=[FetchTool()], config=EngineConfig(max_steps=200))
+    rig.deps = dataclasses.replace(rig.deps, provider=model)
+    manager = with_context(rig)
+
+    result = await rig.agent.run_turn(task)
+
+    assert result.reason == "context_overflow"
+    assert rig.of(CompactionCompleted) == []
+    failed = rig.of(CompactionFailed)
+    # One attempt before there was anything to remove, two that found the task too
+    # long (the second of them when the context was full).
+    assert len(failed) == 3
+    assert "only the latest model turn" in failed[0].reason
+    assert all("over the target of" in event.reason for event in failed[1:])
+    assert [e.code for e in rig.of(ErrorEvent)].count(COMPACTION_STOPPED) == 1
+    assert manager.stopped
+    # Not one summary was generated for a compaction that could not work.
+    assert model.summary_calls == []
+    # By the server's own count, no request left less than the output reserve.
+    assert model.reported
+    assert max(model.reported) <= SMALL.window_tokens - SMALL.output_reserve
+    # The turn ended because the next request would have been over, not after it was.
+    assert result.steps == len(model.reported) < 20

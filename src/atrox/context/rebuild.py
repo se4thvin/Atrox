@@ -3,7 +3,7 @@
 ``docs/DESIGN.md`` section 6. The compacted history is::
 
     user       the original task, word for word
-               <handoff n="2">
+               <handoff n="2" task="...">
                  later user messages, word for word (up to a budget)
                  the handoff summary
                  the facts the harness tracked itself
@@ -22,7 +22,9 @@ before and after every compaction, and a server can keep that part cached.
 opening message is taken apart again (:func:`split_handoff`): the task stays,
 the earlier user messages and facts are carried forward, and the model is
 asked to update the summary. The blocks are delimited by tags; a tag-like
-string inside user text or the summary is defused when it is written.
+string inside user text or the summary is defused when it is written. The
+block carries a digest of the task text (``task="..."``), so a handoff-shaped
+block that a user pasted into a task is not mistaken for the session's own.
 
 **Where the kept turns start** (:func:`tail_start`). Only at an assistant
 message: a tool result is never separated from its call, and a turn is never cut
@@ -37,6 +39,7 @@ carries a signed or redacted block is kept exactly as it is, and for any other
 message the reasoning goes as a whole, never in part.
 """
 
+import hashlib
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -75,8 +78,11 @@ _USER_INTRO: Final[str] = "Messages the user sent after the task, oldest first:"
 _TAGS: Final[str] = "handoff|user_messages|message|summary|harness_facts"
 _TAG: Final[re.Pattern[str]] = re.compile(rf"<(?=/?(?:{_TAGS})\b)")
 _OPEN: Final[str] = '<handoff n="'
+_TASK_DIGEST_CHARS: Final[int] = 16
 _BLOCK: Final[re.Pattern[str]] = re.compile(
-    r'<handoff n="(?P<number>\d+)">\n(?P<body>.*)\n</handoff>\s*', re.DOTALL
+    r'<handoff n="(?P<number>\d+)" task="(?P<task>[0-9a-f]+)">\n'
+    r"(?P<body>.*)\n</handoff>\s*",
+    re.DOTALL,
 )
 _USER_BLOCK: Final[re.Pattern[str]] = re.compile(
     r'<user_messages omitted="(?P<omitted>\d+)">\n(?P<body>.*?)\n</user_messages>', re.DOTALL
@@ -130,12 +136,21 @@ def _defuse(text: str) -> str:
     return _TAG.sub("&lt;", text)
 
 
+def _task_digest(task: str) -> str:
+    return hashlib.sha256(task.encode("utf-8", errors="replace")).hexdigest()[:_TASK_DIGEST_CHARS]
+
+
 def split_handoff(text: str) -> tuple[str, Handoff | None]:
     """Take an opening message apart into the task and the handoff, if it has one.
 
+    A block only counts as this session's handoff if it carries the digest of
+    the text in front of it. A handoff a user pasted at the end of a new task
+    (from an earlier session, say) carries the digest of *that* session's
+    task and stays part of the task.
+
     Returns:
         The task text and the handoff; ``(text, None)`` for a message without a
-        (readable) handoff block.
+        (readable) handoff block of its own.
     """
     start = text.rfind("\n\n" + _OPEN)
     if start >= 0:
@@ -146,7 +161,7 @@ def split_handoff(text: str) -> tuple[str, Handoff | None]:
         return text, None
     match = _BLOCK.fullmatch(block)
     summary = _SUMMARY_BLOCK.search(block) if match is not None else None
-    if match is None or summary is None:
+    if match is None or summary is None or match.group("task") != _task_digest(task):
         return text, None
     users = _USER_BLOCK.search(block)
     facts = _FACTS_BLOCK.search(block)
@@ -165,7 +180,7 @@ def render_opening(task: str, handoff: Handoff) -> str:
     The same arguments always give the same text, and :func:`split_handoff` gets
     them back from it.
     """
-    parts = [f'{_OPEN}{handoff.number}">', _INTRO]
+    parts = [f'{_OPEN}{handoff.number}" task="{_task_digest(task)}">', _INTRO]
     if handoff.user_messages or handoff.omitted_user_messages:
         parts.append(f'<user_messages omitted="{handoff.omitted_user_messages}">')
         parts.append(_USER_INTRO)

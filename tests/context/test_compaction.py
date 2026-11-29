@@ -137,7 +137,7 @@ async def test_the_summary_is_asked_for_by_appending_to_the_history() -> None:
     assert outcome.removed_messages == len(history) - len(outcome.messages)
     # The kept turns respect the (scaled) budget.
     assert count(outcome.messages[1:]) <= bench.manager.budget(BUDGET).keep_recent_tokens
-    assert bench.manager.used_tokens(outcome.tokens_after) < bench.manager.budget(BUDGET).compact_at
+    assert outcome.tokens_after <= bench.manager.budget(BUDGET).compact_target == BUDGET // 2
 
 
 async def test_the_states_are_walked_and_published() -> None:
@@ -359,7 +359,8 @@ async def test_a_history_without_a_model_turn_is_refused_before_asking_the_model
 
 async def test_a_rebuild_that_would_not_shrink_the_history_fails() -> None:
     bench = make_bench([GOOD])
-    history = session(1)  # smaller than the summary that would replace it
+    # Two tiny steps: what would be removed is smaller than the summary.
+    history = [user("Fix it."), *step(1, output="ok"), *step(2, output="ok")]
 
     with pytest.raises(CompactionError, match="would not make the history smaller"):
         await bench.manager.compact(bench.job(history, budget=BUDGET))
@@ -367,13 +368,25 @@ async def test_a_rebuild_that_would_not_shrink_the_history_fails() -> None:
     assert states(bench)[-1] == ("rebuilding", "failed")
 
 
+async def test_a_history_of_one_model_turn_is_refused_before_asking_the_model() -> None:
+    bench = make_bench([])
+
+    with pytest.raises(CompactionError, match="only the latest model turn"):
+        await bench.manager.compact(bench.job(session(1), budget=BUDGET))
+
+    assert bench.provider.calls == []
+
+
 async def test_a_history_that_stays_over_the_threshold_fails_with_the_sizes() -> None:
-    bench = make_bench([GOOD])
-    # The task alone is larger than the compaction threshold.
+    bench = make_bench([])
+    # The task alone is larger than what a compacted history may be.
     history = session(12, task="Fix it. " + "context " * 5_000)
 
-    with pytest.raises(CompactionError, match=r"is about \d+ tokens, over the limit of 4800"):
+    with pytest.raises(CompactionError, match=r"is about \d+ tokens, over the target of 3000"):
         await bench.manager.compact(bench.job(history, budget=BUDGET))
+
+    # Known before the model is asked: no summary is generated for nothing.
+    assert bench.provider.calls == []
 
 
 async def test_a_too_large_last_turn_is_handled_by_keeping_less() -> None:
@@ -386,7 +399,7 @@ async def test_a_too_large_last_turn_is_handled_by_keeping_less() -> None:
 
     outcome = await bench.manager.compact(bench.job(history, budget=budget))
 
-    assert bench.manager.used_tokens(outcome.tokens_after) < bench.manager.budget(budget).compact_at
+    assert outcome.tokens_after <= bench.manager.budget(budget).compact_target
     assert_valid(outcome.messages)
 
 
@@ -603,3 +616,84 @@ async def test_progress_says_when_the_model_is_shown_a_reduced_history() -> None
     assert (progress[0].phase, progress[0].detail) == ("summarising", "reduced history")
     assert {p.phase for p in progress} == {"summarising", "rebuilding"}
     assert progress[-1].phase == "rebuilding"
+
+
+# --- headroom ------------------------------------------------------------------------
+
+
+def brief(lines_of_text: int) -> str:
+    return (
+        "Port the service. Details follow.\n"
+        + "requirement line of the long brief\n" * lines_of_text
+    )
+
+
+async def test_a_15k_task_fails_clearly_instead_of_compacting_every_few_steps() -> None:
+    # Regression: with a 33K history budget and a 15K-token task, every compaction
+    # used to "succeed" at 21K of 26K and was due again six steps later, for ever.
+    budget = 33_000
+    history = session(40, task=brief(1_400), output_lines=30)
+    tokens = count(history)
+    assert 15_000 < count(history[:1]) < 16_000
+    bench = make_bench([GOOD, GOOD])
+    assert bench.manager.compaction_due(tokens, budget)
+
+    for _ in range(2):
+        with pytest.raises(CompactionError, match=r"over the target of 16500 for a compacted"):
+            await bench.manager.compact(bench.job(history, budget=budget))
+
+    # No summary was generated for it, and after two failures compaction is given
+    # up: nothing repeats.
+    assert bench.provider.calls == []
+    assert bench.manager.stopped
+    assert [e.code for e in bench.of(ErrorEvent)] == [COMPACTION_STOPPED]
+    assert not bench.manager.compaction_due(tokens, budget)
+
+
+async def test_an_accepted_compaction_leaves_room_for_many_steps() -> None:
+    # A 12K task still fits; what is accepted is at most half the budget, so the
+    # next compaction is at least 30 % of the budget away.
+    budget = 33_000
+    history = session(40, task=brief(1_100), output_lines=30)
+    one_step = count(history[-2:])
+    bench = make_bench([GOOD])
+
+    outcome = await bench.manager.compact(bench.job(history, budget=budget))
+
+    limits = bench.manager.budget(budget)
+    assert outcome.tokens_after <= limits.compact_target == 16_500
+    assert not bench.manager.compaction_due(outcome.tokens_after, budget)
+    steps_until_next = (limits.compact_at - outcome.tokens_after) // one_step
+    assert steps_until_next >= 30
+
+
+async def test_the_kept_turns_shrink_before_the_user_messages_do() -> None:
+    budget = 20_000  # target 10K; kept turns 3.6K; user messages 2.4K
+    said = [f"requirement {number}: " + "word " * 470 for number in range(1, 4)]
+
+    async def compacted(task_words: int) -> tuple[int, int] | str:
+        history: list[Message] = [user("Fix the parser. " + "detail " * task_words)]
+        for number, text in enumerate(said, start=1):
+            history += [user(text), *step(number)]
+        for number in range(5, 30):
+            history += step(number)
+        bench = make_bench([GOOD])
+        try:
+            outcome = await bench.manager.compact(bench.job(history, budget=budget))
+        except CompactionError as exc:
+            assert bench.provider.calls == []
+            return str(exc)
+        assert outcome.tokens_after <= bench.manager.budget(budget).compact_target
+        assert_valid(outcome.messages)
+        _, handoff = split_handoff(opening_text(outcome.messages))
+        assert handoff is not None
+        return len(outcome.messages) - 1, len(handoff.user_messages)
+
+    # (messages of kept turns, user messages kept), for a task of 2K, 5K, 6.5K, 7K tokens.
+    assert await compacted(900) == (16, 3)  # everything fits
+    assert await compacted(2_300) == (8, 3)  # half the turns
+    assert await compacted(2_950) == (2, 3)  # only the latest turn
+    assert await compacted(3_200) == (2, 1)  # and then fewer user messages
+    failure = await compacted(3_700)  # an 8K task: nothing helps
+    assert isinstance(failure, str)
+    assert "over the target of 10000" in failure

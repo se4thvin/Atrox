@@ -28,6 +28,7 @@ from atrox.engine.compaction import (
     CompactionResult,
     CompactionTrigger,
     Compactor,
+    HistorySizer,
     Masker,
     MaskResult,
 )
@@ -115,6 +116,7 @@ __all__ = [
     "GuardAction",
     "GuardFinding",
     "History",
+    "HistorySizer",
     "LoopGuard",
     "LoopState",
     "MaskResult",
