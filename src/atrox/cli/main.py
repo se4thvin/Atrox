@@ -72,7 +72,7 @@ def run(invocation: Invocation, runtime: "Runtime", console: "Console") -> int:
         return _EXIT_INTERNAL
 
 
-def _dispatch(  # noqa: PLR0911, PLR0912 - one return per command
+def _dispatch(  # noqa: PLR0911 - one return per command
     invocation: Invocation, runtime: "Runtime", console: "Console"
 ) -> int:
     from atrox.cli import commands  # noqa: PLC0415
@@ -97,13 +97,7 @@ def _dispatch(  # noqa: PLR0911, PLR0912 - one return per command
     if command.startswith("trust."):
         return commands.trust_command(invocation, runtime, console)
     if command.startswith("eval."):
-        from atrox.cli import evalcmd  # noqa: PLC0415
-
-        if command == "eval.run":
-            return asyncio.run(evalcmd.eval_run(invocation, runtime, console))
-        if command == "eval.report":
-            return evalcmd.eval_report(invocation, console)
-        return evalcmd.eval_compare(invocation, console)
+        return _eval(invocation, runtime, console)
     if command.startswith("goal."):
         from atrox.cli.goalcmd import run_goal  # noqa: PLC0415
 
@@ -113,6 +107,22 @@ def _dispatch(  # noqa: PLR0911, PLR0912 - one return per command
 
         return asyncio.run(run_ops(invocation, runtime, console))
     return asyncio.run(commands.sandbox_command(invocation, runtime, console))
+
+
+def _eval(invocation: Invocation, runtime: "Runtime", console: "Console") -> int:
+    """Run an ``atrox eval`` command."""
+    command = invocation.command
+    if command == "eval.tbench":
+        from atrox.cli.tbenchcmd import eval_tbench  # noqa: PLC0415
+
+        return asyncio.run(eval_tbench(invocation, runtime, console))
+    from atrox.cli import evalcmd  # noqa: PLC0415
+
+    if command == "eval.run":
+        return asyncio.run(evalcmd.eval_run(invocation, runtime, console))
+    if command == "eval.report":
+        return evalcmd.eval_report(invocation, console)
+    return evalcmd.eval_compare(invocation, console)
 
 
 if __name__ == "__main__":  # pragma: no cover

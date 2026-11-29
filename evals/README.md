@@ -72,3 +72,26 @@ Writing a task:
 - The verifier runs in the container the agent used: background jobs the agent started are still alive, `~/.local` is writable by the agent, and the network is open unless configured otherwise. That is fine for a cooperative model and these suites; a safety suite needs the verifier in a second container.
 - `run.json` is built from the session's history. After a compaction the early tool calls are no longer in it, so tasks that judge behaviour must stay short.
 - A workspace that could not be removed is reported in the record (`leftover_workspace`) and below the summary table.
+
+## Terminal-Bench (`atrox eval tbench`)
+
+[Terminal-Bench](https://www.tbench.ai) is the public benchmark for terminal agents: each task has its own container image, instruction and verifier. It runs on [Harbor](https://github.com/harbor-framework/harbor), and ATROX plugs into Harbor as a custom agent (`atrox.evals.tbench.agent:AtroxAgent`). Harbor is an optional extra (Python 3.12+, Docker):
+
+```bash
+uv sync --extra tbench                     # in a checkout; or: pip install 'atrox[tbench]'
+uv run atrox eval tbench --list            # the weekly subset and the equivalent harbor command
+uv run atrox eval tbench --subset 5        # the first 5 tasks of the weekly subset
+uv run atrox eval tbench                   # the weekly 20-task subset
+uv run atrox eval tbench --tasks fix-git,regex-log --model <id> --base-url http://localhost:1234/v1
+uv run atrox eval tbench --dataset terminal-bench/terminal-bench@4.1.0 --subset 10
+```
+
+Or with Harbor directly: `harbor run -d terminal-bench/terminal-bench-2-1@6 -a atrox.evals.tbench.agent:AtroxAgent -n 1 -i 'terminal-bench/fix-git'` (agent options with `--ak`, see the module docstring). Keep `--parallel 1` (the default) against a single-slot model server.
+
+- **Datasets.** The default is Terminal-Bench 2.1 (`terminal-bench/terminal-bench-2-1@6`, 89 tasks, registry revision 6), the version the model cards report. The current major version is Terminal-Bench 4 (`terminal-bench/terminal-bench@4.1.0`); the legacy registry still has `terminal-bench@2.0`. Any Harbor registry dataset works with `--dataset name@version`.
+- **How ATROX runs.** As an *external* agent: the harness runs on the host next to Harbor, and every command, file transfer and background job goes into the task's container through Harbor's environment (`TaskContainerBackend`). The workspace root is the task's working directory (usually `/app`), and the system prompt says so. Nothing is installed into the task image, the model server is reached from the host, and the session and trace stay in the trial's directory.
+- **The weekly subset.** The 20 tasks are the first of the dataset's task names ordered by `sha256("atrox-tbench-weekly-v1/" + name)` (`atrox.evals.tbench.subset`, where the list is kept). `--subset N` is the first N of that order. The command warns if the dataset no longer reproduces the list.
+- **Results.** Harbor's job directory (`--out`) holds one directory per trial (agent logs, verifier output, `result.json`) plus ATROX's `summary.md`: pass rate with a Wilson interval, tokens and time. A trial without a reward that is not an agent timeout is an infrastructure error and not counted. Running again with the same `--out` resumes the job.
+- **Settings.** As for `eval run`, the user's config is not read: defaults, then `<eval home>/config.toml`, `ATROX_*` variables and the flags. Nobody watches a benchmark run, so a dedicated responder answers the approval questions. Anything a built-in always-ask rule stops is **denied**, never approved, and the model is told so. That covers outward-facing commands and tools, `git push`, HTTP writes, new network domains and secrets, and also unparseable shell and writes to host-executed files. Benchmark tasks need none of these. Ordinary work in the container does not ask at all: shell commands, package installs and edits (`accept-edits`). Any other question is allowed once. Snapshots are off, because they would snapshot only the empty host directory. Hard denials stay denials.
+- **Verdicts.** A trial whose ATROX turn could not reach the model server (`provider_unavailable`), or that failed before the first model request, is an infrastructure error even though the verifier ran, unless it passed anyway.
+- **Licence.** The task set is Apache-2.0 and carries a canary string: download and run it, but never copy task content into this repository (only task names are kept here).
