@@ -47,8 +47,17 @@ OverrunKind = Literal["tokens", "seconds", "repetition", "degenerate"]
 # pass over the whole reasoning, so not on every delta).
 _TOKEN_STRIDE: Final[int] = 256
 # Sentence boundaries: after . ! ? or : followed by space, or a line break.
-_SENTENCE_END: Final[re.Pattern[str]] = re.compile(r"(?<=[.!?:])\s+|\n+")
-_NOT_WORD: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
+_SENTENCE_END: Final[re.Pattern[str]] = re.compile(r"(?<=[.!?:])\s+")
+_WORD: Final[re.Pattern[str]] = re.compile(r"[a-z]{2,}")
+_ALNUM: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]+")
+_FENCES: Final[tuple[str, ...]] = ("```", "~~~")
+_STRUCTURE: Final[tuple[str, ...]] = ("`", "~", "|")
+# Letters must be at least this share of a sentence's visible characters.
+_MIN_LETTER_SHARE: Final[float] = 0.6
+# Degeneration counts only once the reasoning is this long (estimated tokens):
+# a real loop goes on for thousands of tokens, and short reasoning that repeats
+# itself is cheap and harmless.
+_DEGENERATE_MIN_TOKENS: Final[int] = 1_024
 _EFFORT_RANK: Final[MappingProxyType[ThinkingEffort, int]] = MappingProxyType(
     {
         ThinkingEffort.OFF: 0,
@@ -71,6 +80,9 @@ class ReasoningBudget:
             :func:`retry_effort`).
         max_retries: Most retries in a row for one request.
         default_effort: The effort the model uses when a request names none.
+        wire: For each effort, the effort its request really carries
+            (``ModelProfile.wire_thinking``); efforts missing from it are taken
+            as they are. A retry whose request would be the same is skipped.
     """
 
     max_tokens: int | None = None
@@ -78,6 +90,14 @@ class ReasoningBudget:
     retry_efforts: tuple[ThinkingEffort, ...] = (ThinkingEffort.LOW, ThinkingEffort.OFF)
     max_retries: int = 2
     default_effort: ThinkingEffort | None = None
+    wire: tuple[tuple[ThinkingEffort | None, ThinkingEffort | None], ...] = ()
+
+    def on_wire(self, effort: ThinkingEffort | None) -> ThinkingEffort | None:
+        """The effort a request for ``effort`` really carries."""
+        for asked, sent in self.wire:
+            if asked is effort:
+                return sent
+        return effort if effort is not None else self.default_effort
 
 
 def resolve_budget(config: EngineConfig, profile: ModelProfile | None) -> ReasoningBudget:
@@ -112,6 +132,7 @@ def resolve_budget(config: EngineConfig, profile: ModelProfile | None) -> Reason
         retry_efforts=profile.reasoning_retry_efforts,
         max_retries=config.reasoning_budget_retries,
         default_effort=profile.default_thinking,
+        wire=tuple((effort, profile.wire_thinking(effort)) for effort in (None, *ThinkingEffort)),
     )
 
 
@@ -128,15 +149,17 @@ def retry_effort(
         retries: Retries already made for this request.
 
     Returns:
-        The first of ``budget.retry_efforts`` that is lower than ``effort``, or
-        ``None`` when there is none or the retries are used up.
+        The first of ``budget.retry_efforts`` that is lower than ``effort`` and
+        does not send the same request again (``budget.on_wire``), or ``None``
+        when there is none or the retries are used up.
     """
     if retries >= budget.max_retries:
         return None
     current = effort if effort is not None else budget.default_effort
     rank = _EFFORT_RANK[ThinkingEffort.HIGH] + 1 if current is None else _EFFORT_RANK[current]
+    sent = budget.on_wire(effort)
     for candidate in budget.retry_efforts:
-        if _EFFORT_RANK[candidate] < rank:
+        if _EFFORT_RANK[candidate] < rank and budget.on_wire(candidate) != sent:
             return candidate
     return None
 
@@ -147,18 +170,24 @@ class DegenerationDetector:
     :class:`~atrox.engine.guard.RepetitionDetector` catches text that is exactly
     periodic. A thinking model that is stuck is usually less regular: "Wait, let
     me check the test again." returns every few sentences, with other sentences
-    in between that vary. This detector splits the reasoning into sentences,
-    normalises them (lower case, letters and digits only) and looks at the last
-    ``window`` of them that are at least ``min_chars`` long: it reports
-    degeneration when one sentence occurs ``min_repeats`` times or more *and* at
-    most ``max_distinct`` of the window's sentences are different.
+    in between that vary. This detector looks at the last ``window`` *prose*
+    sentences and calls the reasoning degenerate when one of them occurs
+    ``min_repeats`` times or more *and* at most ``max_distinct`` of the window's
+    sentences are different.
 
-    The defaults never fired on any of the 1,163 reasoning texts of the eval
+    Only prose counts, because legitimate reasoning repeats structured content
+    all the time (writing the same grid, table, log or code out again to compare
+    it): lines inside a code fence (```), table rows (starting with ``|``) and
+    sentences with fewer than ``min_words`` words of letters, or with letters
+    making up less than 60% of their characters, are skipped. The loop also uses
+    the detector only once the reasoning is long (see :class:`ReasoningWatch`).
+
+    The defaults never fired on any of the 1,254 reasoning texts of the eval
     traces (the longest 77,000 characters of real planning).
 
     Args:
-        window: Sentences looked at.
-        min_chars: Shortest sentence (normalised) that counts.
+        window: Prose sentences looked at.
+        min_words: Fewest words of two or more letters a sentence needs to count.
         min_repeats: Occurrences of one sentence that count as a loop.
         max_distinct: Fraction of different sentences in a full window at or
             below which it counts as degenerate.
@@ -167,36 +196,69 @@ class DegenerationDetector:
     def __init__(
         self,
         *,
-        window: int = 40,
-        min_chars: int = 12,
-        min_repeats: int = 6,
-        max_distinct: float = 0.5,
+        window: int = 48,
+        min_words: int = 4,
+        min_repeats: int = 8,
+        max_distinct: float = 0.4,
     ) -> None:
         """Create a detector with no text seen."""
         if window < min_repeats or min_repeats < 2 or not 0 < max_distinct <= 1:  # noqa: PLR2004
             raise ValueError("need window >= min_repeats >= 2 and 0 < max_distinct <= 1")
         self._window: Final[int] = window
-        self._min_chars: Final[int] = min_chars
+        self._min_words: Final[int] = min_words
         self._min_repeats: Final[int] = min_repeats
         self._max_distinct: Final[int] = int(window * max_distinct)
         self._recent: deque[str] = deque()
         self._counts: Counter[str] = Counter()
         self._pending = ""
+        # The opening fence of the code block being read, if inside one.
+        self._fence: str | None = None
+
+    @property
+    def looping(self) -> bool:
+        """Whether the last ``window`` prose sentences look like a loop."""
+        if len(self._recent) < self._window:
+            return False
+        ((_, top),) = self._counts.most_common(1)
+        return top >= self._min_repeats and len(self._counts) <= self._max_distinct
 
     def feed(self, text: str) -> bool:
-        """Add ``text`` and return whether the reasoning has degenerated."""
-        pieces = _SENTENCE_END.split(self._pending + text)
-        # The last piece may be a sentence still being written.
-        self._pending = pieces.pop()
-        found = False
-        for piece in pieces:
-            found = self._add(piece) or found
-        return found
+        """Add ``text`` and return whether the reasoning now looks like a loop."""
+        self._pending += text
+        while "\n" in self._pending:
+            line, self._pending = self._pending.split("\n", 1)
+            self._line(line)
+        # The unfinished line: take its finished sentences, unless it may turn out
+        # to be structure (a fence or a table row) once more of it has arrived.
+        if self._fence is None and not self._pending.lstrip().startswith(_STRUCTURE):
+            *done, self._pending = _SENTENCE_END.split(self._pending)
+            for sentence in done:
+                self._add(sentence)
+        return self.looping
 
-    def _add(self, sentence: str) -> bool:
-        normal = _NOT_WORD.sub(" ", sentence.lower()).strip()
-        if len(normal) < self._min_chars:
-            return False
+    def _line(self, line: str) -> None:
+        stripped = line.strip()
+        if stripped.startswith(_FENCES):
+            opener = stripped[:3]
+            if self._fence is None:
+                self._fence = opener
+            elif opener == self._fence:
+                self._fence = None
+            return
+        if self._fence is not None or stripped.startswith("|"):
+            return
+        for sentence in _SENTENCE_END.split(line):
+            self._add(sentence)
+
+    def _add(self, sentence: str) -> None:
+        lowered = sentence.lower()
+        words = _WORD.findall(lowered)
+        if len(words) < self._min_words:
+            return
+        visible = sum(not char.isspace() for char in lowered)
+        if sum(len(word) for word in words) < _MIN_LETTER_SHARE * visible:
+            return
+        normal = " ".join(_ALNUM.findall(lowered))
         self._recent.append(normal)
         self._counts[normal] += 1
         if len(self._recent) > self._window:
@@ -204,10 +266,6 @@ class DegenerationDetector:
             self._counts[old] -= 1
             if not self._counts[old]:
                 del self._counts[old]
-        if len(self._recent) < self._window:
-            return False
-        ((_, top),) = self._counts.most_common(1)
-        return top >= self._min_repeats and len(self._counts) <= self._max_distinct
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,18 +339,20 @@ class ReasoningWatch:
         self._text.append(text)
         self._chars += len(text)
         kind: OverrunKind | None = None
-        if self._repetition.feed(text):
-            kind = "repetition"
-        elif self._degeneration.feed(text):
-            kind = "degenerate"
-        limit = self._budget.max_tokens
-        if limit is not None and self._chars - self._checked_chars >= _TOKEN_STRIDE:
+        repeating = self._repetition.feed(text)
+        looping = self._degeneration.feed(text)
+        if self._chars - self._checked_chars >= _TOKEN_STRIDE:
             self._checked_chars = self._chars
             joined = "".join(self._text)
             self._text = [joined]
             self._tokens = estimate_text_tokens(joined)
-            if kind is None and self._tokens > limit:
-                kind = "tokens"
+        limit = self._budget.max_tokens
+        if repeating:
+            kind = "repetition"
+        elif looping and self._tokens >= _DEGENERATE_MIN_TOKENS:
+            kind = "degenerate"
+        elif limit is not None and self._tokens > limit:
+            kind = "tokens"
         deadline = self.deadline()
         if kind is None and deadline is not None and now >= deadline:
             kind = "seconds"

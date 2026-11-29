@@ -93,7 +93,15 @@ keeps that effort, since a model that overthought one step of a task tends to do
 it again at the next; the next turn starts at the configured one. With no lower effort
 left the response counts as unusable: a note tells the model to act now (or, for
 repetition, the loop guard nudges it), bounded by ``max_recovery_nudges``. The
-budget comes from the model profile unless ``EngineConfig`` sets one.
+budget comes from the model profile unless ``EngineConfig`` sets one. Each stopped
+response gets ``model.response_discarded`` and is charged with the server's token
+counts or, as there usually are none, estimates.
+
+A retry whose request would be the same as the one that overran (the profile maps
+both efforts to one wire value, ``ModelProfile.wire_thinking``) is skipped. The
+retry keeps a local server's prompt cache, since only the end of the prompt
+changes; on the Anthropic Messages API changing the thinking settings invalidates
+the cached messages, so the Claude profiles list no retry efforts and get the note.
 
 Malformed calls
 ---------------
@@ -221,6 +229,7 @@ from atrox.events import (
     ModelReasoningDelta,
     ModelRequestStarted,
     ModelResponseComplete,
+    ModelResponseDiscarded,
     ModelTextDelta,
     ModelTimings,
     ModelToolCallComplete,
@@ -1164,6 +1173,11 @@ class Agent:
                 continue
 
             if response.repetition:
+                self._publish(
+                    ModelResponseDiscarded(
+                        turn_id=turn.turn_id, step=turn.steps, reason="repetition"
+                    )
+                )
                 turn.recoveries += 1
                 stop = turn.recoveries > config.max_recovery_nudges
                 self._publish(
@@ -1269,6 +1283,15 @@ class Agent:
         model to act now. Returns how the turn ends, or ``None`` to go on.
         """
         effort = retry_effort(self._reasoning_budget, response.effort, turn.budget_retries)
+        self._publish(
+            ModelResponseDiscarded(
+                turn_id=turn.turn_id,
+                step=turn.steps,
+                reason=_BUDGET_FINISH,
+                kind=overrun.kind,
+                retry_effort=None if effort is None else effort.value,
+            )
+        )
         self._publish(
             WarningEvent(
                 code="engine.reasoning_budget",
@@ -1843,7 +1866,11 @@ class Agent:
             finish_text = _BUDGET_FINISH
         finally:
             content = parts.all()
-            self._account(turn, messages, content, usage)
+            charged = self._account(turn, messages, content, usage)
+            if usage is None and (repetition or overrun is not None):
+                # Stopped by the harness: the server never reported usage, but the
+                # tokens were spent. Charge the estimate (goal budgets, totals).
+                usage = charged
             self._publish(
                 ModelResponseComplete(
                     turn_id=turn.turn_id,
@@ -1879,8 +1906,13 @@ class Agent:
         messages: Sequence[Message],
         content: Sequence[AssistantContentPart],
         usage: Usage | None,
-    ) -> None:
-        """Add one request's tokens to the turn; estimate what the server did not report."""
+    ) -> Usage:
+        """Add one request's tokens to the turn; estimate what the server did not report.
+
+        Returns:
+            The counts charged: the server's where it reported them, estimates
+            otherwise.
+        """
         reported_in = usage.input_tokens if usage is not None else None
         reported_out = usage.output_tokens if usage is not None else None
         if reported_in is None:
@@ -1893,6 +1925,14 @@ class Agent:
             reported_out = estimate_text_tokens(produced)
         turn.input_tokens += reported_in
         turn.output_tokens += reported_out
+        reasoning = usage.reasoning_tokens if usage is not None else None
+        if reasoning is None:
+            reasoning = estimate_text_tokens(
+                "".join(part.text for part in content if isinstance(part, ReasoningPart))
+            )
+        return Usage(
+            input_tokens=reported_in, output_tokens=reported_out, reasoning_tokens=reasoning
+        )
 
     def _timings(
         self, started: float, first_token: float | None, timings: Timings | None

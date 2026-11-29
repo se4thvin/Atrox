@@ -93,6 +93,7 @@ __all__ = [
     "ModelReasoningDelta",
     "ModelRequestStarted",
     "ModelResponseComplete",
+    "ModelResponseDiscarded",
     "ModelTextDelta",
     "ModelTimings",
     "ModelToolCallComplete",
@@ -503,6 +504,35 @@ class ModelResponseComplete(Event):
         return AssistantMessage(
             content=tuple(part for part in self.content if not isinstance(part, UnknownPart))
         )
+
+
+class ModelResponseDiscarded(Event):
+    """The harness stopped a model response and dropped it.
+
+    Follows the response's ``model.response_complete``. Nothing of the response
+    (reasoning, text or tool calls) is in the history, so a front end that showed
+    its deltas should mark them as dropped. Its tokens are still charged: the
+    ``usage`` of that ``model.response_complete`` holds what the server reported or,
+    when it reported nothing, an estimate.
+
+    Attributes:
+        type: ``"model.response_discarded"``.
+        turn_id: Id of the turn.
+        step: Request number within the turn.
+        reason: Why: ``"reasoning_budget"`` (it reasoned for too long or in
+            circles) or ``"repetition"`` (its text kept repeating itself).
+        kind: For ``reasoning_budget``, which limit: ``"tokens"``, ``"seconds"``,
+            ``"repetition"`` or ``"degenerate"``.
+        retry_effort: The thinking effort the same request is sent again with;
+            ``None`` if it is not sent again as it was.
+    """
+
+    type: Literal["model.response_discarded"] = "model.response_discarded"
+    turn_id: TurnId
+    step: StrictInt = Field(ge=1)
+    reason: str
+    kind: str | None = None
+    retry_effort: str | None = None
 
 
 # --- tool call lifecycle ------------------------------------------------------------
@@ -1327,6 +1357,7 @@ KnownEvent: TypeAlias = Annotated[
     | ModelToolCallDelta
     | ModelToolCallComplete
     | ModelResponseComplete
+    | ModelResponseDiscarded
     | ToolCallRequested
     | ToolCallAwaitingApproval
     | ToolCallApproved

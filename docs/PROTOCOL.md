@@ -85,6 +85,7 @@ So a consumer may see **gaps in `seq`** (deltas merged or dropped for it) but ne
 | [`model.tool_call_delta`](#modeltool_call_delta) | delta | A piece of a tool call arrived from the model. |
 | [`model.tool_call_complete`](#modeltool_call_complete) | lifecycle | The model finished one tool call and the harness parsed it. |
 | [`model.response_complete`](#modelresponse_complete) | lifecycle | A model request ended. |
+| [`model.response_discarded`](#modelresponse_discarded) | lifecycle | The harness stopped a model response and dropped it from the history. |
 | [`tool.requested`](#toolrequested) | lifecycle | The engine accepted a tool call from the model and is about to check policy. |
 | [`tool.awaiting_approval`](#toolawaiting_approval) | lifecycle | A tool call is paused until a person decides. |
 | [`tool.approved`](#toolapproved) | lifecycle | A tool call may run. |
@@ -281,6 +282,22 @@ A request that failed, was cancelled or was aborted by the harness still gets th
 
 ```json
 {"content":[{"redacted_data":null,"signature":null,"text":"Run the tests first.","type":"reasoning"},{"text":"Running the tests.","type":"text"},{"arguments":"{\"command\":\"pytest -q\"}","id":"call_01JDV5Q8K0000000000000000C","name":"bash","parsed":{"command":"pytest -q"},"type":"tool_call"}],"finish_reason":"tool_calls","protocol_version":1,"purpose":"turn","seq":11,"session_id":"ses_01JDV5Q8K0000000000000000A","step":1,"timings":{"first_token_ms":950,"server_generation_ms":1200,"server_prompt_ms":900,"total_ms":2150},"ts":"2026-11-28T12:00:02.500000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"model.response_complete","usage":{"cache_creation_input_tokens":null,"cached_input_tokens":4800,"input_tokens":6000,"output_tokens":40,"reasoning_tokens":6}}
+```
+
+### `model.response_discarded`
+
+The harness stopped a model response and dropped it. Follows the response's `model.response_complete`. Nothing of the response (reasoning, text or tool calls) is in the history, so a front end that showed its deltas should mark them as dropped. Its tokens are still charged: the `usage` of that `model.response_complete` holds what the server reported or, when it reported nothing, an estimate (`input_tokens` from the prompt estimate, `output_tokens` and `reasoning_tokens` from the text received).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `turn_id` | string | yes | Id of the turn. |
+| `step` | integer | yes | Request number within the turn. |
+| `reason` | string | yes | Why: `"reasoning_budget"` (it reasoned for too long or in circles) or `"repetition"` (its text kept repeating itself). |
+| `kind` | string \| null | no | For `reasoning_budget`, which limit: `"tokens"`, `"seconds"`, `"repetition"` or `"degenerate"`. |
+| `retry_effort` | string \| null | no | The thinking effort the same request is sent again with; `null` if it is not sent again as it was. |
+
+```json
+{"kind":"seconds","protocol_version":1,"reason":"reasoning_budget","retry_effort":"off","seq":47,"session_id":"ses_01JDV5Q8K0000000000000000A","step":2,"ts":"2026-11-28T12:00:11.500000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"model.response_discarded"}
 ```
 
 ## Events: tool call lifecycle
@@ -1014,4 +1031,5 @@ Further fields of a `"record":"session"` line:
 | 1 | Added the event type `session.tainted`. `approval.requested`: the `payload` of a tool call in a tainted session also carries `taint`. Error codes `taint.audit_failed` and `session.taint_not_saved`. `approval.requested`: kind `file_change` (an instruction file changed in a tool step; payload `path`, `change`, `tool`, `diff`, `rule`, `reason`). Warning codes `integrity.restored` and `integrity.changed`; error codes `integrity.unrestorable`, `integrity.audit_failed`, `integrity.check_failed`. The `file_change` payload also carries `diff`. |
 | 1 | Added the event types `subagent.started`, `subagent.event` and `subagent.ended` (the `explore` subagent); `session.started` with `parent_relation: "subagent"`. |
 | 1 | Integrity of host-executed files: warning `integrity.restored` and `integrity.changed` details carry `files: "host-executed"`, `quarantined` (path -> quarantine id of the rejected version) and `quarantine_dropped` (older kept versions dropped to stay within the cap); `integrity.changed` is also published with guardrails off when a host-executed file changes. Startup notice `integrity.host_changed` (host-executed files changed since the last session). Audit action `integrity.quarantine_restored` (`atrox integrity restore`). Warning code `integrity.unverifiable` (details `problems`, `tool`): a scan may have missed something; host-executed writes need a person for the rest of the session. |
+| 1 | Added the event type `model.response_discarded`; `model.response_complete`: new `finish_reason` value `reasoning_budget`, and a response the harness stopped carries estimated `usage` when the server reported none. Warning code `engine.reasoning_budget`. |
 | 1 | Goals (M7): the goal event stream (envelope `session_id` is the goal id). Added the event type `goal.verified`; `goal.started`: optional field `status`; `goal.progress`: optional fields `previous`, `work_session_id`, `sessions` and `tokens`. Warning codes `goal.*`; state machine `goal`. |

@@ -143,6 +143,9 @@ EVENTS_MISSED: Final[str] = "context.events_missed"
 
 # Requests that ended without a usable usage report.
 _NO_USAGE: Final[frozenset[str]] = frozenset({"error", "cancelled"})
+# Responses the engine stopped itself: their usage is its own estimate, which says
+# nothing about the server's counts.
+_ESTIMATED_USAGE: Final[frozenset[str]] = frozenset({"reasoning_budget", "repetition"})
 # A reduced summary input aims at half the history budget: when the server has
 # just refused the prompt, the estimates that said it would fit were wrong.
 _REDUCED_DIVISOR: Final[int] = 2
@@ -434,6 +437,8 @@ class ContextManager:
             self._requests_since_mask += 1
         usage = event.usage
         if usage.input_tokens is None and event.finish_reason in _NO_USAGE:
+            return
+        if event.finish_reason in _ESTIMATED_USAGE:
             return
         if estimated is not None:
             self._calibration.observe(estimated, usage.input_tokens)

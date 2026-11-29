@@ -194,6 +194,26 @@ class ModelProfile:
             return self.sampling_no_thinking
         return self.sampling_thinking
 
+    def wire_thinking(self, effort: ThinkingEffort | None) -> ThinkingEffort | None:
+        """The effort a request for ``effort`` really carries.
+
+        Two efforts with the same result send the same request, so asking again
+        with the second one would only repeat the first. ``None`` means no thinking
+        field is sent (a profile without thinking controls sends the same request
+        for every effort). The profile default stands in for ``None``; an Anthropic
+        model that cannot switch thinking off sends its lowest effort for ``OFF``.
+        """
+        effort = effort if effort is not None else self.default_thinking
+        if effort is None or not self.thinking_controls:
+            return None
+        if (
+            effort is ThinkingEffort.OFF
+            and ThinkingControl.ADAPTIVE in self.thinking_controls
+            and self.thinking_off is ThinkingOff.LOWEST_EFFORT
+        ):
+            return ThinkingEffort.LOW
+        return effort
+
     def matches(self, model_id: str) -> bool:
         """Whether ``model_id`` matches one of this profile's patterns."""
         return any(re.search(pattern, model_id, re.IGNORECASE) for pattern in self.id_patterns)
@@ -241,7 +261,10 @@ GENERIC: Final[ModelProfile] = ModelProfile(name="generic")
 
 # Claude models. No sampling values: API version 2026-10-21 rejects them. No
 # default effort either: each model's own default applies ("medium" on Claude
-# Opus 5.5 and Claude Haiku 5.5, "high" elsewhere). Signed thinking blocks are
+# Opus 5.5 and Claude Haiku 5.5, "high" elsewhere). No reasoning retry efforts:
+# changing the thinking settings invalidates the cached messages of the
+# Messages API, so a response the agent loop stops for its reasoning is answered
+# with a note instead of a retry at another effort. Signed thinking blocks are
 # always sent back (the API requires it inside a tool loop and bills only the
 # blocks the model reads). The matching order below matters: the specific
 # profiles come before ``claude``, which takes every other Claude id.
@@ -257,6 +280,7 @@ CLAUDE_BETWEEN_TOOLS: Final[ModelProfile] = ModelProfile(
     thinking_display="summarized",
     forced_tool_choice=False,
     eager_tool_input=True,
+    reasoning_retry_efforts=(),
 )
 """Claude Sonnet 5.5: adaptive thinking; "off" means thinking between tools only."""
 
@@ -276,6 +300,7 @@ CLAUDE_SWITCHABLE: Final[ModelProfile] = ModelProfile(
     thinking_off=ThinkingOff.DISABLED,
     thinking_display="summarized",
     eager_tool_input=True,
+    reasoning_retry_efforts=(),
 )
 """Claude models whose adaptive thinking can be disabled."""
 
@@ -292,6 +317,7 @@ CLAUDE_LEGACY: Final[ModelProfile] = ModelProfile(
     context_window=200_000,
     output_reserve=32_000,
     thinking_off=ThinkingOff.DISABLED,
+    reasoning_retry_efforts=(),
 )
 """Claude models before adaptive thinking: thinking is off unless a call asks."""
 
@@ -307,6 +333,7 @@ CLAUDE: Final[ModelProfile] = ModelProfile(
     thinking_display="summarized",
     forced_tool_choice=False,
     eager_tool_input=True,
+    reasoning_retry_efforts=(),
 )
 """Current Claude models (Claude Opus 5.5, Claude Fable): thinking is always on."""
 

@@ -1,6 +1,7 @@
 """The ``explore`` subagent: isolation, read-only tools, caps, report, events, cancel, resume."""
 
 import asyncio
+import dataclasses
 import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -73,7 +74,13 @@ from atrox.events import (
 )
 from atrox.events.types import Envelope
 from atrox.extensions.hooks import HookEvent, HookOutcome
-from atrox.providers import estimate_text_tokens
+from atrox.providers import (
+    QWEN3,
+    ModelProfile,
+    ReasoningDelta,
+    ThinkingEffort,
+    estimate_text_tokens,
+)
 from atrox.providers.fake import RawToolCall, ScriptedProvider, ScriptStep, response
 from atrox.safety import TaintSources, TaintTracker
 from atrox.tools import (
@@ -176,6 +183,7 @@ def make_rig(  # noqa: PLR0913 - one keyword per thing a test changes
     header: SessionHeader | None = None,
     agents_md: str | None = None,
     hooks: Any = None,
+    profile: ModelProfile | None = None,
 ) -> Rig:
     clock = FakeClock()
     sandbox = FakeSandbox(FILES, clock=clock)
@@ -206,6 +214,7 @@ def make_rig(  # noqa: PLR0913 - one keyword per thing a test changes
             agents_md=StaticSlot(agents_md) if agents_md is not None else None,
             taint=taint,
             hooks=hooks,
+            profile=profile,
         )
     )
     registry = default_registry().extended((tool,))
@@ -905,3 +914,32 @@ async def test_waiting_for_the_explore_slot_does_not_use_up_the_call_timeout() -
     results = [m for m in rig.agent.history if isinstance(m, ToolMessage)]
     assert [r.text.split("\n")[0] for r in results] == ["report one", "report two"]
     assert not any(r.is_error for r in results)
+
+
+async def test_an_overrun_of_the_helper_is_retried_and_its_tokens_are_counted() -> None:
+    thinking = [
+        ReasoningDelta(f"Looking at file {n} for the retry setting now. ") for n in range(150)
+    ]
+    rig = make_rig(
+        [
+            response(tool_calls=[explore()]),
+            thinking,
+            response(REPORT),
+            response("done"),
+        ],
+        profile=dataclasses.replace(QWEN3, reasoning_budget_tokens=500),
+    )
+
+    result = await rig.agent.run_turn("go")
+
+    assert result.completed
+    (ended,) = rig.of(SubagentEnded)
+    assert ended.reason == "completed"
+    # The helper's stopped response is charged to it.
+    assert ended.output_tokens > 500
+    nested = [e.envelope for e in rig.of(SubagentEvent)]
+    discarded = [e for e in nested if e["type"] == "model.response_discarded"]
+    assert [(e["reason"], e["retry_effort"]) for e in discarded] == [("reasoning_budget", "off")]
+    helper_efforts = [c.settings.thinking for c in rig.provider.calls[1:3]]
+    assert helper_efforts == [ThinkingEffort.LOW, ThinkingEffort.OFF]
+    assert explore_result(rig).text.startswith(REPORT)
