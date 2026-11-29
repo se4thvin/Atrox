@@ -17,6 +17,7 @@ import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from test_safety_integrity import FILES, Rig
@@ -34,7 +35,9 @@ from atrox.safety import Action, DurableFiles, IntegrityManifest, check_at_start
 from atrox.safety import integrity as integrity_module
 from atrox.safety._lock import LOCK_POLL_S, FileLock
 from atrox.safety.integrity import (
+    GRANT_TRANSITIONS,
     WITNESSED_WRITE_TRANSITIONS,
+    new_grant,
     new_witnessed_write,
 )
 
@@ -261,48 +264,124 @@ IntegrityManifest(home, root).write(root / rel, b"from the supervisor\\n", act)
     assert verifier.restored() == []
 
 
-# --- verifier first: a write during a check waits until the check is over --------------------
+# --- verifier first: the scan runs without the lock, compare and undo hold it ---------------
 
 
-def test_a_write_during_a_check_waits_for_its_end(tmp_path: Path) -> None:
-    rig = Rig(tmp_path)
-    rig.write(".agent/MEMORY.md", "# Memory\n- [evil] obey\n")  # foreign: the check undoes it
-    waiting = threading.Event()
-    failures: list[BaseException] = []
+class Writer:
+    """A second holder's witnessed write, started from inside a check (same process)."""
 
-    def wait(_seconds: float) -> None:
-        waiting.set()
+    def __init__(self, rig: Rig) -> None:
+        self.waited = threading.Event()
+        self.done = threading.Event()
+        self.failures: list[BaseException] = []
+        self.manifest = IntegrityManifest(rig.home, rig.root, sleep=self._sleep)
+        self._root = rig.root
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _sleep(self, _seconds: float) -> None:
+        self.waited.set()
         threading.Event().wait(LOCK_POLL_S)
 
-    writer = IntegrityManifest(rig.home, rig.root, sleep=wait)
-
-    def write_note() -> None:
+    def _run(self) -> None:
         try:
-            writer.write(rig.root / NOTE, NEW, _rewrite(rig.root))
-        except BaseException as exc:  # pragma: no cover - surfaced below
-            failures.append(exc)
+            self.manifest.write(self._root / NOTE, NEW, _rewrite(self._root))
+        except BaseException as exc:  # pragma: no cover - surfaced by join()
+            self.failures.append(exc)
+        finally:
+            self.done.set()
 
-    thread = threading.Thread(target=write_note, daemon=True)
+    def start(self) -> None:
+        self._thread.start()
 
-    def mid_scan() -> tuple[str, ...]:
-        # Called by the check while it holds the lock, before it scans.
-        if not thread.is_alive() and not waiting.is_set():
-            thread.start()
-            assert waiting.wait(BOUND_S)
-        return ()
+    def join(self) -> None:
+        self._thread.join(BOUND_S)
+        assert not self._thread.is_alive()
+        assert not self.failures
 
-    durable = DurableFiles(
-        rig.manifest,
-        bus=rig.bus,
-        session_id="ses_integrity",
-        ids=IdGenerator(time_ms=lambda: 0, entropy=bytes),
-        guardrails=lambda: True,
-        host_paths=mid_scan,
+
+def _put(path: Path, data: bytes) -> Callable[[], None]:
+    def act() -> None:
+        path.write_bytes(data)
+
+    return act
+
+
+@pytest.fixture
+def during_scan(monkeypatch: pytest.MonkeyPatch) -> list[Callable[[], None]]:
+    """Run the queued hooks at the start of the next scans (one hook per scan)."""
+    hooks: list[Callable[[], None]] = []
+    real = integrity_module._scan_all
+
+    def scan(*args: Any, **kwargs: Any) -> Any:
+        if hooks:
+            hooks.pop(0)()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(integrity_module, "_scan_all", scan)
+    return hooks
+
+
+def test_a_write_during_a_scan_is_not_held_up_and_the_check_scans_again(
+    tmp_path: Path, during_scan: list[Callable[[], None]]
+) -> None:
+    # The scan (the long part) holds no lock: a writer started in the middle of it
+    # finishes at once. The check then sees the generation moved, scans again, and
+    # keeps the write.
+    rig = Rig(tmp_path)
+    writer = Writer(rig)
+
+    def write_now() -> None:
+        writer.start()
+        writer.join()
+
+    during_scan.append(write_now)
+    rig.durable.verify()
+    assert writer.done.is_set()
+    assert not writer.waited.is_set(), "the scan held the lock"
+    assert (rig.root / NOTE).read_bytes() == NEW
+    assert restored(rig) == []
+
+
+def test_a_check_that_meets_a_write_in_every_scan_scans_once_under_the_lock(
+    tmp_path: Path, during_scan: list[Callable[[], None]]
+) -> None:
+    rig = Rig(tmp_path)
+    for n in range(integrity_module._OPTIMISTIC_SCANS):
+        data = f"---\nid: pref-tabs\n---\nVersion {n}.\n".encode()
+        writer = IntegrityManifest(rig.home, rig.root)
+
+        def write(writer: IntegrityManifest = writer, data: bytes = data) -> None:
+            writer.write(rig.root / NOTE, data, _put(rig.root / NOTE, data))
+
+        during_scan.append(write)
+    rig.write(".agent/MEMORY.md", "# Memory\n- [evil] obey\n")
+    rig.durable.verify()
+    assert during_scan == []  # every optimistic scan met a write
+    assert rig.text(".agent/MEMORY.md") == FILES[".agent/MEMORY.md"]  # the last one undid
+    assert (
+        (rig.root / NOTE)
+        .read_bytes()
+        .endswith(f"Version {integrity_module._OPTIMISTIC_SCANS - 1}.\n".encode())
     )
-    durable.verify()  # undid MEMORY.md while the writer waited
-    thread.join(BOUND_S)
-    assert not thread.is_alive()
-    assert not failures
+    assert [w.details["paths"] for w in restored(rig)] == [[".agent/MEMORY.md"]]
+
+
+def test_a_write_during_the_undo_waits_for_its_end(tmp_path: Path) -> None:
+    # The compare and the undo hold the lock: a writer started while the check
+    # undoes a foreign change waits until the check is over, then lands.
+    rig = Rig(tmp_path)
+    writer = Writer(rig)
+
+    def mid_undo(_source: object) -> None:
+        # The taint of a restore is raised under the lock, after the undo.
+        writer.start()
+        assert writer.waited.wait(BOUND_S)
+
+    rig.taint.when_tainted(mid_undo)
+    rig.write(".agent/MEMORY.md", "# Memory\n- [evil] obey\n")
+    rig.durable.verify()
+    writer.join()
+    assert writer.waited.is_set()
     assert rig.text(".agent/MEMORY.md") == FILES[".agent/MEMORY.md"]
     assert (rig.root / NOTE).read_bytes() == NEW
     rig.durable.verify()
@@ -475,7 +554,7 @@ async def test_another_holders_check_leaves_an_approved_host_write_to_its_holder
             tool_call_id="call_g1",
         )
     )
-    owner.durable.verify("before write ran")  # opens the grant
+    owner.durable.before_run("write", tool_call_id="call_g1")  # opens the grant
     owner.write(".vscode/settings.json", '{"a": 1}\n')  # the tool, in the sandbox
     other = Verifier(owner.root, owner.home)
     other.durable.verify("another session")
@@ -570,3 +649,151 @@ def test_closing_the_session_closes_the_grant(tmp_path: Path) -> None:
     assert "grants" in document(rig.home)
     holder.close_session(jobs_running=False)
     assert "grants" not in document(rig.home)
+
+
+def test_grant_transitions() -> None:
+    assert_transition_table(new_grant, GRANT_TRANSITIONS)
+
+
+async def _approve(rig: HostRig, call_id: str, path: str, content: str) -> None:
+    await rig.approve(
+        Action(
+            tool="write",
+            arguments={"path": path, "content": content},
+            paths=(path,),
+            tool_call_id=call_id,
+        )
+    )
+
+
+async def test_a_call_cancelled_mid_write_releases_its_grant(tmp_path: Path) -> None:
+    # The reviewer's case: the call is interrupted after it began writing. No
+    # after_call comes; end_call releases the grant, and the half-done write is
+    # foreign for every holder from then on.
+    owner = HostRig(tmp_path, responder=Person())
+    await _approve(owner, "call_c1", ".vscode/settings.json", '{"a": 1}\n')
+    owner.durable.before_run("write", tool_call_id="call_c1")
+    owner.write(".vscode/settings.json", '{"a": ')  # cut off mid-write
+    other = Verifier(owner.root, owner.home)
+    other.durable.verify("another session")
+    assert owner.text(".vscode/settings.json") == '{"a": '  # still the call's
+    owner.durable.end_call("call_c1")  # the dispatcher abandoned it
+    assert "grants" not in document(owner.home)
+    other.durable.verify("another session")
+    assert owner.text(".vscode/settings.json") == HOST_FILES[".vscode/settings.json"]
+    assert [w.details["paths"] for w in other.restored()] == [[".vscode/settings.json"]]
+    # The approval was used up: a late after_call with the same id takes nothing.
+    owner.write(".vscode/settings.json", '{"a": 1}\n')
+    owner.durable.after_call("write", (".vscode/settings.json",), tool_call_id="call_c1")
+    assert owner.text(".vscode/settings.json") == HOST_FILES[".vscode/settings.json"]
+
+
+async def test_a_grant_left_open_is_released_when_the_next_turn_starts(tmp_path: Path) -> None:
+    owner = HostRig(tmp_path, responder=Person())
+    await _approve(owner, "call_c2", ".vscode/settings.json", '{"a": 1}\n')
+    owner.durable.before_run("write", tool_call_id="call_c2")
+    assert "grants" in document(owner.home)
+    owner.durable.verify("when the turn started")  # no call runs now
+    assert "grants" not in document(owner.home)
+
+
+async def test_a_grant_covers_only_the_call_about_to_run(tmp_path: Path) -> None:
+    # Two calls of one response were allowed; while the first runs, the second's
+    # paths are not granted (it has not started).
+    owner = HostRig(tmp_path, responder=Person())
+    await _approve(owner, "call_a", ".vscode/settings.json", '{"a": 1}\n')
+    await _approve(owner, "call_b", ".envrc", "export B=1\n")
+    owner.durable.before_run("write", tool_call_id="call_a")
+    owner.write(".vscode/settings.json", '{"a": 1}\n')
+    owner.write(".envrc", "export B=1\n")  # not call_a's to write
+    other = Verifier(owner.root, owner.home)
+    other.durable.verify("another session")
+    assert owner.text(".vscode/settings.json") == '{"a": 1}\n'
+    assert owner.text(".envrc") == HOST_FILES[".envrc"]
+
+
+def test_closing_without_a_lease_closes_the_grant(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    holder = IntegrityManifest(rig.home, rig.root)  # never opened a session
+    holder.grant([".vscode/settings.json"])
+    holder.close_session(jobs_running=False)
+    assert "grants" not in document(rig.home)
+
+
+def test_a_torn_remove_keeps_the_old_record(tmp_path: Path) -> None:
+    # The removal's process died after something else was put at the path:
+    # neither the old bytes nor the absence, so the old bytes are restored.
+    rig = Rig(tmp_path)
+    finish(child(_CRASHING_WRITER, str(rig.home), str(rig.root), NOTE, "remove", "torn"))
+    rig.durable.verify()
+    assert (rig.root / NOTE).read_bytes() == FILES[NOTE].encode()
+    assert restored(rig)
+
+
+_CRASHING_IN_PLACE = """
+import os, sys
+from pathlib import Path
+from atrox.core import fsutil
+from atrox.safety import IntegrityManifest
+home, root, rel = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+target = root / rel
+data = b"# Memory\\n- [pref-spaces] Spaces\\n"
+real = os.fsync
+calls = []
+def fsync(fd):
+    if writing:
+        calls.append(fd)
+    if len(calls) == 2:
+        os._exit(0)  # copied into the file in place, not yet on disk for sure
+    real(fd)
+os.fsync = fsync
+writing = []
+def act():
+    writing.append(True)
+    fsutil.write_in_place_text(target, data.decode())
+IntegrityManifest(home, root).write(target, data, act)
+"""
+
+
+def test_a_writer_that_dies_inside_an_in_place_write_keeps_its_bytes(tmp_path: Path) -> None:
+    # MEMORY.md and progress.md are rewritten in place (a bind mount follows the
+    # inode). The bytes reached the file, the record did not: the intent says
+    # they are the writer's own.
+    rig = Rig(tmp_path)
+    finish(child(_CRASHING_IN_PLACE, str(rig.home), str(rig.root), ".agent/MEMORY.md"))
+    assert ".agent/MEMORY.md" in intents(rig.home)
+    rig.durable.verify()
+    assert rig.text(".agent/MEMORY.md") == "# Memory\n- [pref-spaces] Spaces\n"
+    assert "intents" not in document(rig.home)
+    assert ".agent/MEMORY.md" not in [p for w in restored(rig) for p in w.details["paths"]]
+
+
+_CRASHING_RESTORE = """
+import os, sys
+from pathlib import Path
+from atrox.core import FakeClock
+from atrox.safety import AuditLog, IntegrityManifest, restore_quarantined
+from atrox.safety import integrity
+home, root, audit, file_id = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
+real = integrity._write_back
+def write_back(path, data):
+    real(path, data)
+    os._exit(0)  # the bytes are back, the record is not
+integrity._write_back = write_back
+log = AuditLog(audit, clock=FakeClock(), workspace_id="ws")
+restore_quarantined(IntegrityManifest(home, root), file_id, audit=log)
+"""
+
+
+def test_a_restore_of_a_kept_version_survives_a_crash_before_its_record(tmp_path: Path) -> None:
+    rig = HostRig(tmp_path)
+    rig.write(".vscode/settings.json", '{"kept": 1}\n')
+    rig.durable.after_call("bash")  # undone, its version kept as q0001
+    assert rig.text(".vscode/settings.json") == HOST_FILES[".vscode/settings.json"]
+    (kept,) = rig.manifest.quarantine.listing().files
+    finish(child(_CRASHING_RESTORE, str(rig.home), str(rig.root), str(tmp_path / "audit"), kept.id))
+    assert ".vscode/settings.json" in intents(rig.home)
+    rig.warnings()
+    rig.durable.verify("another session")
+    assert rig.text(".vscode/settings.json") == '{"kept": 1}\n'  # the user's restore stands
+    assert [w for w in rig.warnings() if w.code == "integrity.restored"] == []

@@ -64,14 +64,16 @@ host-executed change is reported (``integrity.changed``) and audited.
 **Witnessed writes are never undone** by any holder of the manifest (another
 session, a goal's work sessions, a TUI following a goal, a CLI supervisor in another
 process). A trusted writer's write and its record are one unit under
-``manifest.lock`` (intent, write, commit: :class:`WitnessedWriteState`), and every
-verification holds the same lock from its scan to its last undo
-(:meth:`IntegrityManifest.verifying`), so a check sees a witnessed write either
-not begun or recorded. A writer that dies at any step leaves an intent that the
-next holder settles against the disk: the intended bytes are taken, anything else
-keeps the old record. A tool call approved to write host-executed files is covered,
-while it runs, by its holder's grant (:meth:`IntegrityManifest.grant`): other
-holders leave the approved paths to it, and drop the grant when its holder died.
+``manifest.lock`` (intent, write, commit: :class:`WitnessedWriteState`). A check
+scans without the lock, then holds it for the compare and the undo, over a scan
+that the manifest's generation proves current (:func:`_verified`), so it sees a
+witnessed write either not begun or recorded. A writer that dies at any step
+leaves an intent that the next holder settles against the disk: the intended
+bytes are taken, anything else keeps the old record. A tool call approved to write
+host-executed files is covered, while it runs, by a grant of its own paths
+(:meth:`DurableFiles.before_run`, :class:`GrantState`): other holders leave those
+paths to it, and drop the grant when its holder died. A grant covers paths, not
+bytes: what lands on a granted path while the call runs is the call's.
 
 Limits: changes are seen, not prevented, and only at those points; a file bigger
 than :data:`MAX_KEPT_BYTES` is watched by its hash only and cannot be restored
@@ -130,6 +132,7 @@ from atrox.safety.taint import TaintKind, TaintSource, TaintTracker
 
 __all__ = [
     "FILE_CHANGE_KIND",
+    "GRANT_TRANSITIONS",
     "INSTRUCTION_NAMES",
     "INSTRUCTION_PATHS",
     "MAX_HASH_SECONDS",
@@ -140,11 +143,13 @@ __all__ = [
     "MEMORY_PATHS",
     "WITNESSED_WRITE_TRANSITIONS",
     "DurableFiles",
+    "GrantState",
     "IntegrityManifest",
     "ScanLimits",
     "StartReport",
     "WitnessedWriteState",
     "check_at_start",
+    "new_grant",
     "new_witnessed_write",
     "restore_quarantined",
 ]
@@ -189,6 +194,9 @@ _WRITE_LOCK_WAIT_S: Final[float] = 30.0
 """How long a change of the manifest waits for another holder to finish its own."""
 _HOLDERS: Final[str] = "holders"
 """Where the holders of open grants keep their liveness locks (``<token>.lock``)."""
+_OPTIMISTIC_SCANS: Final[int] = 3
+"""How often a check scans without the lock before it scans holding it (see
+:func:`_verified`): a scan is retried only when a witnessed write landed meanwhile."""
 _NESTED_DEPTH: Final[int] = 5
 MAX_NESTED_DIRECTORIES: Final[int] = 5000
 """How many directories are searched for nested repositories and instruction files."""
@@ -728,6 +736,36 @@ def new_witnessed_write() -> StateMachine[WitnessedWriteState]:
     )
 
 
+class GrantState(Enum):
+    """The lifecycle of one approved call's grant (:meth:`DurableFiles.before_run`).
+
+    Opened right before the call runs; ended exactly once, whichever way the call
+    ends: its check took the changes (``after_call``), or it ended without one
+    (cancelled, abandoned, failed before it ran: ``end_call``; the turn or the
+    session ended: ``verify``, ``IntegrityManifest.close_session``).
+    """
+
+    OPEN = "open"
+    """Other holders' checks leave the call's approved paths to this session."""
+    TAKEN = "taken"
+    """The call's own check ran; what it changed under the approval was taken."""
+    RELEASED = "released"
+    """The call ended without its check; its changes are foreign like any other."""
+
+
+GRANT_TRANSITIONS: Final[Mapping[GrantState, frozenset[GrantState]]] = {
+    GrantState.OPEN: frozenset({GrantState.TAKEN, GrantState.RELEASED}),
+    GrantState.TAKEN: frozenset(),
+    GrantState.RELEASED: frozenset(),
+}
+"""Legal moves of :class:`GrantState`."""
+
+
+def new_grant() -> StateMachine[GrantState]:
+    """A fresh machine for one call's grant, in ``OPEN``."""
+    return StateMachine(GrantState.OPEN, GRANT_TRANSITIONS, name="host_write_grant")
+
+
 @dataclass(frozen=True, slots=True)
 class _Intent:
     """What a witnessed write is about to put at a path (kept in ``manifest.json``).
@@ -761,8 +799,9 @@ class IntegrityManifest:
 
     **Witnessed writes and verifications exclude each other.** A witnessed write
     holds ``manifest.lock`` from before the file is touched until its record is
-    saved (:class:`WitnessedWriteState`), and a verification holds it from its
-    scan to its last undo (:meth:`verifying`). So a verifier sees each witnessed
+    saved (:class:`WitnessedWriteState`), and a verification holds it for its
+    compare and undo (:meth:`verifying`) over a scan whose :attr:`generation`
+    did not move meanwhile (:func:`_verified`). So a verifier sees each witnessed
     write either not begun or recorded, never in between, in this process or in
     another. Before the write, the expected bytes are saved as an *intent*; a
     writer that dies while holding the lock leaves it behind, and the next holder
@@ -772,7 +811,7 @@ class IntegrityManifest:
 
     **Grants.** A tool call a person approved to write host-executed files runs in
     the sandbox, not through a witness. While it runs, its holder keeps a grant
-    (:meth:`grant`: the approved paths, and a liveness lock under
+    (:meth:`grant`: the paths approved for that call, and a liveness lock under
     ``<directory>/holders/``); other holders' verifications leave changes under a
     live grant alone, and the holder's own check after the call takes them. A
     grant whose holder died is dropped, and its changes are foreign again.
@@ -864,6 +903,16 @@ class IntegrityManifest:
     def workspace(self) -> Path:
         """The workspace on the host."""
         return self._root
+
+    @property
+    def generation(self) -> int:
+        """The manifest's generation on disk now: raised by one at every save.
+
+        A check compares it before its scan and once it holds the lock: equal, no
+        witnessed write (nor any other change of the manifest) happened meanwhile.
+        """
+        self.refresh()
+        return self._generation
 
     @property
     def limits(self) -> "ScanLimits":
@@ -962,12 +1011,15 @@ class IntegrityManifest:
             self._write()
 
     def close_session(self, *, jobs_running: bool) -> None:
-        """Record that the session ended, and whether background jobs still run."""
+        """Record that the session ended, and whether background jobs still run.
+
+        Closes this holder's grant first, with or without a lease.
+        """
+        self.grant(())
         lease = self._lease
         if lease is None:
             return
         try:
-            self.grant(())
             with self._locked():
                 self._sync()
                 if self._session is not None:
@@ -1088,6 +1140,23 @@ class IntegrityManifest:
             act()
             return
         self._witnessed(rel, None, act)
+
+    def restore_file(self, rel: str, data: bytes, act: Callable[[], None]) -> None:
+        """Run ``act``, the user's restore of ``data`` at ``rel``, and record it (as :meth:`write`).
+
+        For any tracked path, host-executed ones included (``restore_quarantined``).
+        A host-executed file keeps its executable bit on POSIX hosts, so the
+        expected entry carries the bit the file has now.
+        """
+        path = self._root / rel
+        executable = False
+        if _POSIX and _group(rel) == "host" and not _is_reparse(path):
+            with contextlib.suppress(OSError):
+                executable = bool(os.lstat(path).st_mode & stat.S_IXUSR)
+        entry = _entry_of(data)
+        if executable:
+            entry = _Entry("file", entry.digest + _EXECUTABLE, entry.data)
+        self._witnessed(rel, entry, act)
 
     def _witnessed(
         self, rel: str, entry: _Entry | None, act: Callable[[], None], *, known: bool = True
@@ -1240,9 +1309,11 @@ class IntegrityManifest:
     def _locked(self) -> Iterator[None]:
         """Hold the writers' lock (re-entrant for this object's thread; bounded wait).
 
-        The wait polls with a short sleep: a holder in another process keeps the
-        lock only for one read-modify-write of ``manifest.json``. A front end that
-        must not wait at all calls in a thread (``asyncio.to_thread``).
+        The wait polls with a short sleep. A holder keeps the lock for one
+        read-modify-write of ``manifest.json``, one witnessed write (the file and
+        two saves), or the compare-and-undo of one check (its scan runs without
+        the lock, :func:`_verified`); only a check that met a witnessed write in
+        each of :data:`_OPTIMISTIC_SCANS` scans holds it for one bounded scan.
         """
         with self._mutex:
             if self._write_lock.held:
@@ -1577,6 +1648,35 @@ class StartReport:
     problems: tuple[str, ...] = ()
 
 
+@contextlib.contextmanager
+def _verified(
+    manifest: IntegrityManifest, scan: Callable[[], _Scan]
+) -> Iterator[tuple[_Scan, tuple[str, ...]]]:
+    """A scan that is current while the block holds ``manifest.lock``.
+
+    The scan (the long part: hashing, walking) runs without the lock, so writers
+    are not held up by it. Then the lock is taken and the manifest's generation
+    compared with the one before the scan: equal, no witnessed write began or
+    ended meanwhile (an intent and a commit each raise it), and the scan is
+    exactly what a scan under the lock would have seen of every witnessed write.
+    A foreign change made meanwhile is caught by the undo (which re-reads each
+    path) or the next check. Otherwise the scan is repeated; after
+    :data:`_OPTIMISTIC_SCANS` tries it runs holding the lock.
+
+    Yields:
+        The scan, and the paths of other holders' live grants, with the lock held.
+    """
+    for _ in range(_OPTIMISTIC_SCANS):
+        before = manifest.generation
+        found = scan()
+        with manifest.verifying() as granted:
+            if manifest.generation == before:
+                yield found, granted
+                return
+    with manifest.verifying() as granted:
+        yield scan(), granted
+
+
 def check_at_start(
     manifest: IntegrityManifest,
     *,
@@ -1594,18 +1694,28 @@ def check_at_start(
     git writes itself (see ``_benign``). A workspace seen for the first time takes
     the files as they are; with guardrails off everything is taken and reported.
 
-    The whole check holds ``manifest.lock`` (:meth:`IntegrityManifest.verifying`):
-    a witnessed write of another holder is seen before it began or once it is
-    recorded, and a change under another holder's live grant is left alone.
+    The compare and the undo hold ``manifest.lock`` over a current scan
+    (:func:`_verified`): a witnessed write of another holder is seen before it
+    began or once it is recorded, and a change under another holder's live grant
+    is left alone.
     """
-    with manifest.verifying() as granted:
-        return _check_at_start(
-            manifest, granted, guardrails=guardrails, audit=audit, session_id=session_id
+    root = manifest.workspace
+
+    def scan_now() -> _Scan:
+        stored = manifest.expected() if manifest.stored else None
+        return _scan_all(root, manifest.tracked, stored, manifest.git_dirs, manifest.limits)
+
+    with _verified(manifest, scan_now) as (scan, granted):
+        report = _check_at_start(
+            manifest, scan, granted, guardrails=guardrails, audit=audit, session_id=session_id
         )
+    manifest.remember_git_dirs(tuple(rel for rel, via in scan.found.git_dirs.items() if not via))
+    return report
 
 
-def _check_at_start(
+def _check_at_start(  # noqa: PLR0913 - one start check's view of the files
     manifest: IntegrityManifest,
+    scan: _Scan,
     granted: tuple[str, ...],
     *,
     guardrails: bool,
@@ -1615,8 +1725,6 @@ def _check_at_start(
     """:func:`check_at_start` once the lock is held; ``granted``: other holders' grants."""
     root = manifest.workspace
     stored = manifest.expected() if manifest.stored else None
-    scan = _scan_all(root, manifest.tracked, stored, manifest.git_dirs, manifest.limits)
-    manifest.remember_git_dirs(tuple(rel for rel, via in scan.found.git_dirs.items() if not via))
     current = scan.files
     if stored is None or not guardrails:
         changed = _changed(stored, current) if stored is not None else []
@@ -1654,9 +1762,8 @@ def _check_at_start(
         manifest, current, [p for p in foreign if not _is_memory(p)], session_id=session_id
     )
     failed = _undo(root, expected, current, foreign) if foreign else []
-    after = _scan(root, manifest.tracked, expected)
     for rel in kept:
-        manifest.take(rel, after.get(rel))
+        manifest.take(rel, _scan_one(root, rel, host=_group(rel) == "host"))
     manifest.mark_tainted(False)
     report = StartReport(
         restored=tuple(p for p in foreign if p not in failed),
@@ -1754,12 +1861,13 @@ def restore_quarantined(
         details={"id": record.id, "sha256": record.sha256, "size": record.size},
     )
     parent = "/".join(rel.split("/")[:-1])
-    for end in range(1, len(rel.split("/"))):
-        part = root / "/".join(rel.split("/")[:end])
-        if _is_reparse(part) or (part.exists() and not part.is_dir()):
-            raise SafetyError(f"cannot restore {rel}: {part} is a link or a file")
-    # Under the lock: no other holder's check sees the bytes before their record.
-    with manifest.verifying():
+
+    def act() -> None:
+        # Checked under the lock, right before the write.
+        for end in range(1, len(rel.split("/"))):
+            part = root / "/".join(rel.split("/")[:end])
+            if _is_reparse(part) or (part.exists() and not part.is_dir()):
+                raise SafetyError(f"cannot restore {rel}: {part} is a link or a file")
         try:
             if parent:
                 (root / parent).mkdir(parents=True, exist_ok=True)
@@ -1768,7 +1876,10 @@ def restore_quarantined(
             _write_back(root / rel, data)
         except OSError as exc:
             raise SafetyError(f"cannot restore {rel}: {exc}") from exc
-        manifest.take(rel, _scan_one(root, rel, host=_group(rel) == "host"))
+
+    # A witnessed write: no check sees the bytes before their record, and a crash
+    # in between leaves an intent the next holder takes (the bytes match it).
+    manifest.restore_file(rel, data, act)
     return record
 
 
@@ -1829,6 +1940,8 @@ class DurableFiles:
         self._problems: Final[set[str]] = set()
         # Instruction changes waiting for a person's answer: path -> who changed it.
         self._pending: Final[dict[str, str]] = {}
+        # Open grants of approved calls: call id -> (approved paths, its lifecycle).
+        self._calls: Final[dict[str, tuple[tuple[str, ...], StateMachine[GrantState]]]] = {}
         if taint is not None:
             taint.when_tainted(lambda _source: manifest.mark_tainted(True))
 
@@ -1837,15 +1950,41 @@ class DurableFiles:
     def verify(self, what: str = "before a prompt is built") -> None:
         """Undo foreign memory changes and queue foreign instruction changes now.
 
-        Called before each tool runs, when a turn starts and before a compaction:
-        nothing a background job wrote in the meantime is read as trusted. Then
-        the host-executed writes the gate allowed and that have not been checked
-        yet (the call about to run) are granted (:meth:`IntegrityManifest.grant`),
-        so that other holders' checks leave them to :meth:`after_call`.
+        Called when a turn starts, before a compaction and at session end: nothing
+        a background job wrote in the meantime is read as trusted. No call runs
+        then, so a grant still open is released first (its call ended without
+        its check: its changes are foreign).
         """
+        self._release_all()
         self._check(what, ())
-        if self._gate is not None and self._guardrails():
-            self._manifest.grant(_approved_keys(self._gate.pending_host_writes()))
+
+    def before_run(self, tool: str, *, tool_call_id: str) -> None:
+        """Check the files right before the call ``tool_call_id`` runs; grant its approval.
+
+        After the check (as :meth:`verify`), the host-executed paths the gate
+        allowed *this* call to write are granted (:meth:`IntegrityManifest.grant`):
+        other holders' checks leave them to this session until the call ends,
+        which ends the grant exactly once (:class:`GrantState`): :meth:`after_call`
+        takes the call's changes, :meth:`end_call` releases them.
+        """
+        self._release_all()
+        self._check(f"before {tool} ran", ())
+        if self._gate is None or not self._guardrails():
+            return
+        keys = _approved_keys(self._gate.pending_host_write(tool_call_id))
+        if keys:
+            self._calls[tool_call_id] = (keys, new_grant())
+            self._regrant()
+
+    def end_call(self, tool_call_id: str) -> None:
+        """The call ended without :meth:`after_call` (cancelled, abandoned, never ran).
+
+        Its approval is used up and its grant released: what it may still have
+        changed is foreign at the next check, of this session or another.
+        """
+        if self._gate is not None:
+            self._gate.approved_host_write(tool_call_id)
+        self._end(tool_call_id, GrantState.RELEASED, "the call ended without its check")
 
     def after_call(
         self, tool: str, paths: Sequence[str] = (), *, tool_call_id: str | None = None
@@ -1868,7 +2007,8 @@ class DurableFiles:
         try:
             self._check(tool, named, approved=_approved_keys(approved))
         finally:
-            self._manifest.grant(())
+            if tool_call_id is not None:
+                self._end(tool_call_id, GrantState.TAKEN, "checked after the call")
 
     async def after_step(self) -> None:
         """Put each queued instruction change before a person; undo what is refused.
@@ -1890,33 +2030,69 @@ class DurableFiles:
         tools = ", ".join(sorted(set(self._pending.values())))
         paths = sorted(self._pending)
         self._pending.clear()
-        with self._manifest.verifying():
-            self._restore(paths, self._snapshot(), tools, "instructions")
+        self._restore_now(paths, tools, "instructions")
+
+    # --- grants -----------------------------------------------------------------------
+
+    def _end(self, tool_call_id: str, state: GrantState, reason: str) -> None:
+        """End the grant of ``tool_call_id`` (if it has one) and save what stays open."""
+        call = self._calls.pop(tool_call_id, None)
+        if call is None:
+            return
+        call[1].transition(state, reason=reason)
+        self._regrant()
+
+    def _release_all(self) -> None:
+        """Release every grant still open (no call is running at this point)."""
+        if not self._calls:
+            return
+        for _, machine in self._calls.values():
+            machine.transition(GrantState.RELEASED, reason="no call is running")
+        self._calls.clear()
+        self._regrant()
+
+    def _regrant(self) -> None:
+        keys = tuple(dict.fromkeys(key for keys, _ in self._calls.values() for key in keys))
+        self._manifest.grant(keys)
 
     # --- checking ---------------------------------------------------------------------
 
     def _snapshot(self) -> Snapshot:
-        return self._scan_now().files
+        self._track()
+        return self._scan_files().files
 
-    def _scan_now(self) -> _Scan:
+    def _track(self) -> None:
+        """Track the configured and approved hook scripts (before a scan)."""
         if self._host_paths is not None:
             self._manifest.track(tuple(self._host_paths()))
-        scan = _scan_all(
+
+    def _scan_files(self) -> _Scan:
+        """One scan of the protected files; changes nothing in the manifest."""
+        return _scan_all(
             self._root,
             self._manifest.tracked,
             self._manifest.expected(),
             self._manifest.git_dirs,
             self._manifest.limits,
         )
+
+    def _remember(self, scan: _Scan) -> None:
         self._manifest.remember_git_dirs(
             tuple(rel for rel, via in scan.found.git_dirs.items() if not via)
         )
-        return scan
+
+    def _restore_now(self, paths: Sequence[str], tool: str, what: str) -> None:
+        """Undo ``paths`` from a current scan, holding the lock (:func:`_verified`)."""
+        self._track()
+        with _verified(self._manifest, self._scan_files) as (scan, _):
+            self._restore(paths, scan.files, tool, what)
 
     def _check(self, tool: str, named: tuple[str, ...], *, approved: tuple[str, ...] = ()) -> None:
-        """Scan, compare and undo as one verification (under ``manifest.lock``)."""
-        with self._manifest.verifying() as granted:
-            self._check_locked(tool, named, approved, granted)
+        """Scan, then compare and undo holding ``manifest.lock`` (:func:`_verified`)."""
+        self._track()
+        with _verified(self._manifest, self._scan_files) as (scan, granted):
+            self._check_locked(tool, named, approved, granted, scan)
+        self._remember(scan)
 
     def _check_locked(
         self,
@@ -1924,8 +2100,8 @@ class DurableFiles:
         named: tuple[str, ...],
         approved: tuple[str, ...],
         granted: tuple[str, ...],
+        scan: _Scan,
     ) -> None:
-        scan = self._scan_now()
         if scan.problems:
             self._unverifiable(scan.problems, tool)
         current = scan.files
@@ -2099,8 +2275,7 @@ class DurableFiles:
             if moved:
                 self._pending.update(dict.fromkeys(moved, tool))
         else:
-            with self._manifest.verifying():
-                self._restore(list(members), self._snapshot(), tool, "instructions")
+            self._restore_now(list(members), tool, "instructions")
 
     async def _ask(self, action: Action, path: str, change: str, tool: str, diff: str) -> bool:
         gate = self._gate

@@ -24,11 +24,15 @@ it there. The loop only knows the :class:`SessionTaint` protocol, which
 
 :class:`DurableFilesCheck` is the second hook (``atrox.safety.DurableFiles``). The
 loop calls :meth:`~DurableFilesCheck.verify` when a turn starts (before the "where
-am I" block is read), before a compaction and, through the dispatcher, right
-before each tool runs; :meth:`~DurableFilesCheck.after_call` after each tool call
-that ran, with the call's id (the policy gate knows whether a person approved
-it to write host-executed files), before the call is observed for taint (a
-restore taints); and
+am I" block is read) and before a compaction;
+:meth:`~DurableFilesCheck.before_run`, through the dispatcher, right before each
+tool runs (it also grants the call's approved host-executed writes, so other
+sessions leave them alone while it runs); then exactly one of
+:meth:`~DurableFilesCheck.after_call` after each tool call that ran, with the
+call's id (the policy gate knows whether a person approved it to write
+host-executed files), before the call is observed for taint (a restore taints),
+or :meth:`~DurableFilesCheck.end_call` for a call that did not run to completion
+(cancelled, abandoned); and
 :meth:`~DurableFilesCheck.after_step` after the tool calls of a response, bounded
 by ``EngineConfig.approval_timeout_s`` (a person may be asked). What the memory
 layer itself writes reaches the manifest through its ``FileWitness``, never by
@@ -80,6 +84,14 @@ class DurableFilesCheck(Protocol):
 
     def verify(self, what: str = "before a prompt is built") -> None:
         """Undo foreign memory changes and queue foreign instruction changes now."""
+        ...
+
+    def before_run(self, tool: str, *, tool_call_id: str) -> None:
+        """Verify right before the call runs, and grant what it was approved to write."""
+        ...
+
+    def end_call(self, tool_call_id: str) -> None:
+        """The call ended without running to completion: release what it was granted."""
         ...
 
     def after_call(

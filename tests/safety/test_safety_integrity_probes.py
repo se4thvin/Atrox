@@ -218,7 +218,7 @@ def test_an_approved_git_config_covers_its_includes(tmp_path: Path) -> None:
     files[".git/config"] = "[include]\n\tpath = ../cfg/x.inc\n"
     files["cfg/x.inc"] = "[user]\n\tname = me\n"
     rig = Rig(tmp_path, files=files)
-    scan = rig.durable._scan_now()
+    scan = rig.durable._scan_files()
     from atrox.safety.integrity import _approved_keys, _is_approved  # noqa: PLC0415
 
     keys = _approved_keys((".git/config",))

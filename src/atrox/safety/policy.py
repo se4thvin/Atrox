@@ -1229,14 +1229,14 @@ class PolicyGate:
         self._host_writes.clear()
         return paths
 
-    def pending_host_writes(self) -> tuple[str, ...]:
-        """The protected paths of every allowed host write not yet asked about.
+    def pending_host_write(self, tool_call_id: str) -> tuple[str, ...]:
+        """The protected paths the call ``tool_call_id`` was allowed to write, kept.
 
-        What :meth:`approved_host_write` will give for the calls allowed so far,
-        without consuming it: ``atrox.safety.integrity`` grants these paths while
-        the call runs, so another holder's check does not undo the approved write.
+        What :meth:`approved_host_write` will give for that call, without using it
+        up: ``atrox.safety.integrity`` grants these paths while the call runs, so
+        another holder's check does not undo the approved write.
         """
-        return tuple(dict.fromkeys(path for paths in self._host_writes.values() for path in paths))
+        return self._host_writes.get(tool_call_id, ())
 
     def _note_host_write(self, action: Action, decision: PolicyDecision, *, human: bool) -> None:
         if decision.effect is not Effect.ALLOW or action.tool_call_id is None:

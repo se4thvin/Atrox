@@ -637,7 +637,9 @@ class Agent:
             config=deps.config,
             loop=self._machine,
             verbatim_tools=deps.verbatim_tools,
-            before_run=lambda name: self._durable("verify", f"before {name} ran"),
+            before_run=lambda name, call_id: self._durable(
+                "before_run", name, tool_call_id=call_id
+            ),
             hooks=self._hooks,
         )
         self._guard: Final[LoopGuard] = LoopGuard(
@@ -1984,7 +1986,10 @@ class Agent:
                 )
             except (AtroxError, OSError, ValueError, TypeError):
                 files = ()
-        if outcome.ran:
+        if not outcome.ran:
+            # Cancelled or abandoned (it may have started): its grant ends here.
+            self._durable("end_call", tool_call_id=call.id)
+        else:
             # What the call changed on disk is checked first: a restore taints.
             self._durable("after_call", outcome.tool_name, files, tool_call_id=call.id)
             if self._deps.taint is not None:
@@ -2007,7 +2012,7 @@ class Agent:
 
     def _durable(
         self,
-        step: Literal["verify", "after_call", "restore_pending"],
+        step: Literal["verify", "before_run", "after_call", "end_call", "restore_pending"],
         tool: str = "",
         files: Sequence[str] = (),
         *,
@@ -2020,6 +2025,10 @@ class Agent:
         try:
             if step == "after_call":
                 durable.after_call(tool, files, tool_call_id=tool_call_id)
+            elif step == "before_run":
+                durable.before_run(tool, tool_call_id=tool_call_id or "")
+            elif step == "end_call":
+                durable.end_call(tool_call_id or "")
             elif step == "verify":
                 durable.verify(tool)
             else:
