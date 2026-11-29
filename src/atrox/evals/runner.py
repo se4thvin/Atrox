@@ -51,7 +51,6 @@ Model servers with one slot want ``parallel=1`` (the default).
 """
 
 import asyncio
-import contextlib
 import io
 import json
 import os
@@ -175,7 +174,7 @@ def exit_status_for(result: TurnResult | None) -> int:
 class EvalRunner:
     """Runs tasks through an :class:`~atrox.evals.environments.EvalEnvironment`."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - keyword-only options
         self,
         config: AtroxConfig,
         environment: EvalEnvironment,
@@ -183,6 +182,7 @@ class EvalRunner:
         clock: Clock | None = None,
         work_dir: Path | None = None,
         max_consecutive_infra_errors: int = MAX_CONSECUTIVE_INFRA_ERRORS,
+        on_leftover: Callable[[Path], None] | None = None,
     ) -> None:
         """Create a runner.
 
@@ -199,12 +199,17 @@ class EvalRunner:
                 Docker may mount.
             max_consecutive_infra_errors: Infrastructure errors in a row after
                 which :meth:`run` starts no further run.
+            on_leftover: Called with the workspace of a cancelled run that is
+                still there afterwards (a second cancellation, such as a second
+                Ctrl+C, stops waiting for its removal). A run that ends normally
+                reports that in its record's ``leftover_workspace`` instead.
         """
         self._config: Final[AtroxConfig] = config
         self._environment: Final[EvalEnvironment] = environment
         self._clock: Final[Clock] = clock if clock is not None else SystemClock()
         self._work_dir: Final[Path | None] = work_dir
         self._max_infra: Final[int] = max(1, max_consecutive_infra_errors)
+        self._on_leftover: Final[Callable[[Path], None] | None] = on_leftover
 
     async def run(  # noqa: PLR0913 - independent keyword options
         self,
@@ -303,7 +308,12 @@ class EvalRunner:
             try:
                 await self._environment.dispose(workspace, config)
             finally:
-                removed = await self._remove(workspace)
+                try:
+                    removed = await self._remove(workspace)
+                except asyncio.CancelledError:
+                    if self._on_leftover is not None and workspace.exists():
+                        self._on_leftover(workspace)
+                    raise
         if not removed:
             record = record.model_copy(update={"leftover_workspace": str(workspace)})
         return record
@@ -522,18 +532,28 @@ async def _in_thread(
     given: undo what it made, such as a new directory), and only then re-raises
     the cancellation. ``asyncio.to_thread`` alone would raise at once and leave the
     thread working on files the caller's clean-up is about to remove.
+
+    Only the first cancellation waits. Another one while waiting (a second Ctrl+C)
+    gives up on the thread and raises at once: the user asked to stop now.
     """
     job = asyncio.ensure_future(asyncio.to_thread(function))
     try:
         return await asyncio.shield(job)
     except asyncio.CancelledError:
-        while not job.done():
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.wait({job})
+        try:
+            await asyncio.wait({job})
+        except asyncio.CancelledError:
+            job.add_done_callback(_retrieve)
+            raise
         if not job.cancelled() and job.exception() is None and discard is not None:
-            with contextlib.suppress(asyncio.CancelledError):
-                await _in_thread(partial(discard, job.result()))
+            await _in_thread(partial(discard, job.result()))
         raise
+
+
+def _retrieve(job: "asyncio.Future[Any]") -> None:
+    """Mark the outcome of an abandoned thread job as seen (it is of no use any more)."""
+    if not job.cancelled():
+        job.exception()
 
 
 def _remove_tree(path: Path) -> bool:

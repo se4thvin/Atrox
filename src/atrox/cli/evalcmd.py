@@ -217,7 +217,13 @@ async def _run(  # noqa: PLR0913, PLR0917 - private; everything eval_run prepare
     """Make the runs that are missing from ``results`` and return the finished results."""
     progress = _Progress(results=results, file=out / RESULTS_FILE, console=console)
     save_results(progress.file, results)
-    runner = EvalRunner(config, environment, clock=clock, work_dir=invocation.work_dir)
+    runner = EvalRunner(
+        config,
+        environment,
+        clock=clock,
+        work_dir=invocation.work_dir,
+        on_leftover=lambda path: console.err(f"    could not remove the workspace {path}"),
+    )
     await runner.run(
         tasks,
         repeat=invocation.repeat,
