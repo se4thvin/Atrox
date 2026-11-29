@@ -66,6 +66,7 @@ __all__ = [
     "RESTORE_ACTION",
     "SNAPSHOT_FAILED",
     "SNAPSHOT_UNAVAILABLE",
+    "RewindOutcome",
     "SnapshotGate",
     "SnapshotsOverview",
     "audit_log",
@@ -332,6 +333,22 @@ async def snapshots_overview(
         undoable=tuple(snapshot.id for snapshot in undo_targets(snapshots)),
         size=await store.size(),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class RewindOutcome:
+    """What an undo or rewind did (``Session.undo`` / ``Session.rewind``).
+
+    Attributes:
+        result: The snapshot restored and the one taken of the state it replaced
+            (an undo of the undo restores that one).
+        restored: The snapshot the workspace now matches.
+        audit_problem: Why the audit record could not be written; ``None`` if it was.
+    """
+
+    result: RestoreResult
+    restored: Snapshot
+    audit_problem: str | None = None
 
 
 async def rewind_workspace(

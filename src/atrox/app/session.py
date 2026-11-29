@@ -122,10 +122,26 @@ from pathlib import Path
 from types import MappingProxyType, TracebackType
 from typing import Any, Final, TypeVar
 
-from atrox.app.parts import Contribution, Extension, Notice, SessionParts
+from atrox.app.mcpctl import TrustOutcome, approve_servers, revoke_servers
+from atrox.app.memoryctl import MemoryOverview, memory_overview
+from atrox.app.parts import (
+    Contribution,
+    Extension,
+    McpServerState,
+    Notice,
+    SessionParts,
+    SkillsSummary,
+)
 from atrox.app.paths import AppPaths, workspace_key
+from atrox.app.safetyctl import (
+    RewindOutcome,
+    SnapshotsOverview,
+    rewind_workspace,
+    snapshots_overview,
+)
 from atrox.app.sandboxctl import check_docker, image_exists
 from atrox.app.standard import standard_extensions
+from atrox.app.trust import TrustedProject, TrustStore, fingerprint, read_project_config
 from atrox.context import (
     DEFAULT_SPILL_DIR,
     ContextManager,
@@ -161,6 +177,8 @@ from atrox.engine import (
     AgentDeps,
     AllowAll,
     ApprovalGate,
+    CompactionRequest,
+    CompactionResult,
     Compactor,
     ContextHooks,
     HistorySizer,
@@ -229,6 +247,8 @@ _SINGLE_SLOTS: Final[tuple[str, ...]] = (
     "skills",
     "memory_index",
     "memory",
+    "mcp_status",
+    "skills_summary",
 )
 """Contributions only one extension may make."""
 
@@ -299,6 +319,34 @@ class Wiring:
     system_prompt: str | None = None
 
 
+class _CompactOnRequest:
+    """A compactor that is also due at the next safe point after :meth:`request`.
+
+    Wraps the session's compactor so that ``Session.compact_now`` needs nothing
+    from the engine: the loop asks ``due`` at every safe point and compacts
+    through the same path as at the threshold.
+    """
+
+    def __init__(self, inner: Compactor) -> None:
+        self._inner: Final[Compactor] = inner
+        self._requests = 0
+
+    def request(self) -> None:
+        """Make the next ``due`` say yes (requests do not add up)."""
+        self._requests = 1
+
+    def due(self, history_tokens: int, history_budget_tokens: int) -> bool:
+        """Yes once after a request; otherwise whatever the wrapped compactor says."""
+        if self._requests:
+            self._requests = 0
+            return True
+        return self._inner.due(history_tokens, history_budget_tokens)
+
+    async def compact(self, request: CompactionRequest) -> CompactionResult | None:
+        """Compact through the wrapped compactor."""
+        return await self._inner.compact(request)
+
+
 @dataclass(frozen=True, slots=True)
 class _Live:
     """Everything a started session holds."""
@@ -317,6 +365,9 @@ class _Live:
     memory: SessionMemory | None
     after_turn: tuple[Callable[[], None], ...]
     deps: AgentDeps
+    compaction: _CompactOnRequest | None
+    mcp_status: Callable[[], tuple[McpServerState, ...]] | None
+    skills_summary: SkillsSummary | None
 
 
 @dataclass(slots=True)
@@ -332,6 +383,8 @@ class _Slots:
     skills: PromptSlot | None = None
     memory_index: PromptSlot | None = None
     memory: SessionMemory | None = None
+    mcp_status: Callable[[], tuple[McpServerState, ...]] | None = None
+    skills_summary: SkillsSummary | None = None
     wrappers: list[Callable[[ApprovalGate], ApprovalGate]] = field(default_factory=list)
     after_turn: list[Callable[[], None]] = field(default_factory=list)
 
@@ -500,6 +553,160 @@ class Session:
     def memory(self) -> SessionMemory | None:
         """The session's memory (``.agent/``), or ``None`` without one. Once started."""
         return self._started().memory
+
+    # --- controls for front ends (slash commands) -------------------------------------
+    #
+    # Thin wrappers over the subsystems, for the TUI's /compact, /undo, /rewind,
+    # /snapshots, /mcp, /memory, /skills and /trust. The same operations back the
+    # `atrox` subcommands (atrox.app.safetyctl, mcpctl, memoryctl, skillsctl).
+
+    def compact_now(self) -> bool:
+        """Ask for a compaction at the next safe point.
+
+        The engine compacts only at a safe point of a turn (before a model
+        request), through the same path as at the threshold: if no turn is
+        running, the compaction happens when the next one starts. Asking twice
+        before it happens asks once.
+
+        Returns:
+            ``False`` if the session has no compactor, ``True`` otherwise.
+
+        Raises:
+            IllegalTransition: If the session is not started.
+        """
+        compaction = self._ready().compaction
+        if compaction is None:
+            return False
+        compaction.request()
+        return True
+
+    async def undo(self, *, force: bool = False) -> RewindOutcome:
+        """Take back the last write step of the agent (``atrox undo``); see :meth:`rewind`."""
+        return await self.rewind(1, force=force)
+
+    async def rewind(self, steps: int, *, force: bool = False) -> RewindOutcome:
+        """Restore the workspace to before the last ``steps`` write steps (``atrox rewind``).
+
+        The steps of every session on this workspace count, newest first. The
+        state replaced is snapshotted first, so the rewind can itself be undone,
+        and the restore is recorded in the audit log as the user's act. The
+        conversation history is not changed: tell the model what was undone.
+
+        Args:
+            steps: How many write steps (at least 1).
+            force: Also overwrite files that are in the way although no snapshot
+                holds them (their content is lost).
+
+        Raises:
+            IllegalTransition: If the session is not started.
+            AtroxError: If a turn is running (interrupt it first).
+            NothingToUndo: If fewer than ``steps`` steps can be undone.
+            SafetyError: If the restore fails; the workspace is then unchanged.
+        """
+        self._ready()
+        if self._turn_lock.locked():
+            raise AtroxError("a turn is running: interrupt it before undoing")
+        result, restored, problem = await rewind_workspace(
+            self._config, self.workspace, steps, force=force, env=self._env
+        )
+        return RewindOutcome(result=result, restored=restored, audit_problem=problem)
+
+    async def snapshots(self) -> SnapshotsOverview:
+        """List the workspace's snapshots and which ones undo would restore.
+
+        Raises:
+            SafetyError: If git fails or the store is busy for too long.
+        """
+        return await snapshots_overview(self._config, self.workspace, env=self._env)
+
+    def mcp_status(self) -> tuple[McpServerState, ...]:
+        """The live state of the session's MCP servers, by name; empty without any.
+
+        Raises:
+            IllegalTransition: If the session is not started.
+        """
+        status = self._started().mcp_status
+        return status() if status is not None else ()
+
+    async def memory_overview(self) -> MemoryOverview:
+        """The workspace's memory: index, note and inbox counts, handoff entries.
+
+        Read from disk, so a note written in this session is counted (the index
+        in this session's prompt stays as it was at the start).
+
+        Raises:
+            MemoryStoreError: If the files cannot be read.
+        """
+        return await asyncio.to_thread(memory_overview, self.workspace, clock=self._clock)
+
+    def skills_overview(self) -> SkillsSummary:
+        """The skills of this session: listed ones, those held back, problems.
+
+        Empty when skills are off or the search timed out.
+
+        Raises:
+            IllegalTransition: If the session is not started.
+        """
+        summary = self._started().skills_summary
+        return summary if summary is not None else SkillsSummary()
+
+    async def approve_mcp_servers(
+        self, names: Sequence[str] = (), *, everything: bool = False
+    ) -> TrustOutcome:
+        """Approve project MCP servers that wait for it (``atrox mcp trust``).
+
+        Takes effect from the next session on: this one's tool list is fixed.
+
+        Raises:
+            OSError: If the approvals file cannot be written.
+        """
+        return await asyncio.to_thread(
+            approve_servers,
+            self._config,
+            self.workspace,
+            names,
+            env=self._env,
+            everything=everything,
+        )
+
+    async def revoke_mcp_servers(
+        self, names: Sequence[str] = (), *, everything: bool = False
+    ) -> TrustOutcome:
+        """Take back approvals of project MCP servers, from the next session on.
+
+        Raises:
+            OSError: If the approvals file cannot be written.
+        """
+        return await asyncio.to_thread(
+            revoke_servers, self._config, self.workspace, names, everything=everything
+        )
+
+    async def trust_project(self) -> TrustedProject:
+        """Trust the workspace as it is now (``atrox trust``), from the next session on.
+
+        Trust is pinned to the bytes of ``.atrox/config.toml``: if the file
+        changes, the project must be trusted again. Project skills and the
+        project's security-sensitive settings apply to sessions started after
+        this one.
+
+        Raises:
+            AtroxError: If the trust store cannot be written.
+            OSError: If the project file cannot be read.
+        """
+
+        def trust() -> TrustedProject:
+            content = read_project_config(self.workspace)
+            store = TrustStore(self.paths.trust_file)
+            return store.trust(
+                self.workspace.resolve(), format_ts(self._clock.now()), fingerprint(content)
+            )
+
+        return await asyncio.to_thread(trust)
+
+    async def revoke_project_trust(self) -> bool:
+        """Stop trusting the workspace (``atrox trust --revoke``); ``False`` if it was not."""
+        store = TrustStore(self.paths.trust_file)
+        return await asyncio.to_thread(store.revoke, self.workspace.resolve())
 
     # --- lifecycle --------------------------------------------------------------------
 
@@ -708,8 +915,9 @@ class Session:
         # 6. Context manager, tools, pipeline, prompt prefix, session file, agent.
         if slots.tools:
             registry = registry.extended(slots.tools)
-        if slots.compactor is None:
-            _add_context_manager(stack, slots, ContextManager(provider, bus, clock, context))
+        compaction = _compaction(
+            stack, slots, lambda: ContextManager(provider, bus, clock, context)
+        )
         sink = (
             wiring.sink
             if wiring.sink is not None
@@ -736,7 +944,7 @@ class Session:
             context=context,
             profile=profile,
             approval=approval,
-            compactor=slots.compactor,
+            compactor=compaction,
             masker=slots.masker,
             sizer=slots.sizer,
             memory=slots.memory,
@@ -790,6 +998,9 @@ class Session:
             memory=slots.memory,
             after_turn=tuple(slots.after_turn),
             deps=deps,
+            compaction=compaction,
+            mcp_status=slots.mcp_status,
+            skills_summary=slots.skills_summary,
         )
 
     def _approval(
@@ -1239,6 +1450,15 @@ async def _alongside(first: Coroutine[Any, Any, None], second: Coroutine[Any, An
             if error is not None:
                 raise error
     return two.result()
+
+
+def _compaction(
+    stack: AsyncExitStack, slots: _Slots, manager: Callable[[], ContextManager]
+) -> _CompactOnRequest | None:
+    """Give the session the context manager unless an extension brought a compactor."""
+    if slots.compactor is None:
+        _add_context_manager(stack, slots, manager())
+    return _CompactOnRequest(slots.compactor) if slots.compactor is not None else None
 
 
 def _add_context_manager(stack: AsyncExitStack, slots: _Slots, manager: ContextManager) -> None:

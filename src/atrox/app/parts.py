@@ -29,7 +29,15 @@ from atrox.providers import ModelProfile, Provider
 from atrox.sandbox import ExecBackend
 from atrox.tools import Tool
 
-__all__ = ["Contribution", "Extension", "Notice", "SessionParts", "Warn"]
+__all__ = [
+    "Contribution",
+    "Extension",
+    "McpServerState",
+    "Notice",
+    "SessionParts",
+    "SkillsSummary",
+    "Warn",
+]
 
 Warn = Callable[[str, str, Mapping[str, Any]], None]
 """Tells the user something that stops nothing: ``warn(code, message, details)``.
@@ -54,6 +62,38 @@ class Notice:
     code: str
     message: str
     details: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class McpServerState:
+    """One MCP server of a running session, as ``Session.mcp_status`` reports it.
+
+    Attributes:
+        name: The server's name.
+        state: Its connection state (``ready``, ``connecting``, ``failed`` ...).
+        tools: Number of tools it lists.
+        error: Why the last attempt failed, if it did; empty otherwise.
+    """
+
+    name: str
+    state: str
+    tools: int = 0
+    error: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SkillsSummary:
+    """The skills of a session, as ``Session.skills_overview`` reports them.
+
+    Attributes:
+        active: Names of the skills the session lists and can load.
+        pending_trust: Names of project skills held back (untrusted project).
+        problems: Skipped or doubtful skill directories, as sentences.
+    """
+
+    active: tuple[str, ...] = ()
+    pending_trust: tuple[str, ...] = ()
+    problems: tuple[str, ...] = ()
 
 
 def _unheard(code: str, message: str, details: Mapping[str, Any]) -> None:
@@ -126,6 +166,8 @@ class Contribution:
         memory_index: Provider of the memory index in the prompt prefix.
         memory: The session's memory (per-turn block, action log, handoff).
         after_turn: Called after every turn, whatever its outcome.
+        mcp_status: Reports the live state of the session's MCP servers.
+        skills_summary: What the session's skill discovery found.
         close: Awaited when the session closes (extensions close in reverse order).
     """
 
@@ -140,6 +182,8 @@ class Contribution:
     memory_index: PromptSlot | None = None
     memory: SessionMemory | None = None
     after_turn: Callable[[], None] | None = None
+    mcp_status: Callable[[], tuple[McpServerState, ...]] | None = None
+    skills_summary: SkillsSummary | None = None
     close: Callable[[], Awaitable[None]] | None = None
 
 

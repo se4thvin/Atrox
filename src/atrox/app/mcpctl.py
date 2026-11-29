@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 from atrox import __version__
-from atrox.app.parts import Contribution, SessionParts
+from atrox.app.parts import Contribution, McpServerState, SessionParts
 from atrox.app.paths import AppPaths
 from atrox.app.safetyctl import record_user_action
 from atrox.app.skillsctl import user_home
@@ -194,7 +194,18 @@ async def mcp_extension(parts: SessionParts) -> Contribution:
     async def close() -> None:
         await _close_fully(manager)
 
-    return Contribution(tools=setup.tools, close=close)
+    def status() -> tuple[McpServerState, ...]:
+        return tuple(
+            McpServerState(
+                name=item.name,
+                state=item.state.value,
+                tools=item.tool_count,
+                error=item.error or "",
+            )
+            for item in manager.status()
+        )
+
+    return Contribution(tools=setup.tools, close=close, mcp_status=status)
 
 
 def _report_startup(parts: SessionParts, statuses: "Sequence[ServerStatus]") -> None:

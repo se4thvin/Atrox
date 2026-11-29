@@ -23,7 +23,11 @@ Front ends (``cli``, ``tui``) import from here and from ``atrox.core`` /
 """
 
 from atrox.app.doctor import CheckResult, CheckStatus, run_doctor
+from atrox.app.mcpctl import TrustOutcome
+from atrox.app.memoryctl import MemoryOverview
+from atrox.app.parts import McpServerState, SkillsSummary
 from atrox.app.paths import AppPaths, workspace_key
+from atrox.app.safetyctl import RewindOutcome, SnapshotsOverview
 from atrox.app.sandboxctl import (
     DockerInfo,
     check_docker,
@@ -74,13 +78,19 @@ __all__ = [
     "Contribution",
     "DockerInfo",
     "Extension",
+    "McpServerState",
+    "MemoryOverview",
     "Notice",
+    "RewindOutcome",
     "ServerProber",
     "Session",
     "SessionParts",
     "SessionState",
     "SessionSummary",
+    "SkillsSummary",
+    "SnapshotsOverview",
     "StatusCallback",
+    "TrustOutcome",
     "TrustState",
     "TrustStore",
     "TrustedProject",

@@ -20,7 +20,7 @@ from atrox.app.safetyctl import (
     SnapshotGate,
     snapshots_extension,
 )
-from atrox.app.session import _alongside
+from atrox.app.session import _alongside, _CompactOnRequest
 from atrox.app.skillsctl import SKILLS_PENDING_TRUST, skills_extension
 from atrox.app.standard import standard_extensions
 from atrox.app.testing import fake_wiring
@@ -86,9 +86,9 @@ async def test_a_session_gets_a_context_manager_when_no_extension_brings_a_compa
     )
     async with session:
         deps = session._started().deps
-        assert isinstance(deps.compactor, ContextHooks)
-        assert deps.masker is deps.compactor
-        assert deps.sizer is deps.compactor
+        assert isinstance(deps.compactor, _CompactOnRequest)
+        assert isinstance(deps.masker, ContextHooks)
+        assert deps.sizer is deps.masker
         await session.run("hello")
 
 

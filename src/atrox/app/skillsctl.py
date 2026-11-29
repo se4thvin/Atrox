@@ -26,7 +26,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Final
 
-from atrox.app.parts import Contribution, SessionParts
+from atrox.app.parts import Contribution, SessionParts, SkillsSummary
 from atrox.extensions.instructions import ProjectInstructions, load_project_instructions
 from atrox.extensions.skills import SkillCatalog, SkillsListSlot, SkillTool, discover_skills
 
@@ -38,6 +38,7 @@ __all__ = [
     "find_instructions",
     "find_skills",
     "skills_extension",
+    "summarize_skills",
     "user_home",
 ]
 
@@ -128,7 +129,24 @@ async def skills_extension(parts: SessionParts) -> Contribution:
         return Contribution(agents_md=instructions)
     _report(parts, catalog)
     tools = (SkillTool(catalog),) if catalog.skills else ()
-    return Contribution(tools=tools, agents_md=instructions, skills=SkillsListSlot(catalog))
+    return Contribution(
+        tools=tools,
+        agents_md=instructions,
+        skills=SkillsListSlot(catalog),
+        skills_summary=summarize_skills(catalog),
+    )
+
+
+def summarize_skills(catalog: SkillCatalog) -> SkillsSummary:
+    """Return the names and problems of ``catalog`` (``Session.skills_overview``)."""
+    return SkillsSummary(
+        active=tuple(skill.name for skill in catalog.skills),
+        pending_trust=tuple(pending.skill.name for pending in catalog.pending_trust),
+        problems=tuple(
+            f"{problem.name or '?'} ({problem.source}): {problem.reason}"
+            for problem in catalog.problems
+        ),
+    )
 
 
 def _report(parts: SessionParts, catalog: SkillCatalog) -> None:
