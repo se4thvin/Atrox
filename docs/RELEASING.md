@@ -58,10 +58,15 @@ Publishing. No API token is stored anywhere.
 6. Approve the `pypi` environment when the workflow asks. A tag with a hyphen
    (`v0.2.0-rc1`) is marked as a pre-release on GitHub.
 
-The workflow refuses a tag that does not match the version in `pyproject.toml`, and
-a version without a section in `CHANGELOG.md`. A failed publish can be re-run from
+The build job refuses a tag that does not match the version in `pyproject.toml`, a
+version without a section in `CHANGELOG.md`, and a section still marked
+`Unreleased`; the GitHub release and the PyPI publish both depend on that job, and
+the publish also waits for the GitHub release. Every action in the workflow is pinned
+to a commit, and the release build uses no shared cache. Nothing checks that the tag
+is on `main`: the `pypi` environment's required reviewer is that check. A failed publish can be re-run from
 the Actions tab; PyPI never accepts the same file twice, so a broken release is
 fixed with a new version, not by replacing files.
 
 A manual run of the workflow (Actions → Release → Run workflow) only builds and
-checks the distributions.
+checks the distributions, whatever ref it is started on: releasing and publishing
+happen for tag pushes alone.

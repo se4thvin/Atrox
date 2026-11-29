@@ -1,9 +1,10 @@
 # Command reference
 
 `atrox --help` and `atrox COMMAND --help` (or `atrox COMMAND ACTION --help`) print
-the authoritative list of options. Every command accepts the configuration flags
+the authoritative list of options. Most commands accept the configuration flags
 (`--workspace`, `--model`, `--provider`, `--base-url`, `--sandbox`, `--max-steps`,
-`--no-guardrails`, `--permission-mode`, `--trust-project`); commands that act on a
+`--no-guardrails`, `--permission-mode`, `--trust-project`); `atrox eval report` and
+`atrox eval compare`, which only read results files, do not. Commands that act on a
 project use the current directory unless `--workspace` is given.
 
 ## Running

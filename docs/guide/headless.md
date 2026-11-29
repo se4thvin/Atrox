@@ -63,7 +63,7 @@ Every run is a stored session. Continue it, in the TUI or headless:
 
 ```bash
 atrox --continue -p "now add a test for it"    # this directory's most recent session
-atrox --resume ses_01M8 -p "..."               # a session by id (or an unambiguous part)
+atrox --resume ses_01M8 -p "..."               # a session by id, or an unambiguous start or end of one
 atrox sessions list                            # this directory's sessions (--all: every directory)
 atrox sessions show ses_01M8                   # a session's turns (--json)
 atrox sessions fork ses_01M8 --at 12           # copy the first 12 messages into a new session

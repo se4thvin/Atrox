@@ -100,7 +100,7 @@ jobs:
       - name: Check the distributions
         run: |
           uv run --no-project python scripts/check_dist.py dist
-          uvx twine check --strict dist/*
+          uvx twine@7.0.0 check --strict dist/*
 
       - name: Install the wheel in a clean environment
         run: |

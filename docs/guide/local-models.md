@@ -80,7 +80,8 @@ status line shows the cache figures.
 (any id matching `qwen3`, `qwen-3`, `qwen3.8` ...) sets the model card's sampling,
 keeps reasoning in history within a task, parses calls leaked in Qwen XML, Hermes or
 JSON form, and bounds runaway reasoning in a single response (an `8192`-token or
-300-second budget, then a retry with thinking off). Other models get a generic
+300-second budget, then a retry with thinking off). Claude models get one of the
+`claude` profiles (chosen by model generation). Every other model gets the generic
 profile: server-default sampling and reasoning stripped from history. `/model` in the
 TUI shows the active profile.
 

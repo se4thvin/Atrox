@@ -34,7 +34,8 @@ run without Docker, `--sandbox host` is possible but gives up the isolation; rea
 built, once; it takes a few minutes and needs network access to Ubuntu's and
 Node.js's servers. `atrox sandbox up --build` shows the build.
 
-**"this workspace is not trusted"** — expected for every new directory. Run
+**"this workspace is not trusted", or skills "held back because the project is not
+trusted"** — expected for every new directory. Run
 `atrox trust` if it is your own project; see
 [Permissions](safety.md#trusting-a-project).
 

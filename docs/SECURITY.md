@@ -43,7 +43,7 @@ In scope: everything a model can do through the tools ATROX gives it (shell, fil
 
 Out of scope, by design:
 
-- **The user's own choices.** `--sandbox host` runs commands on the machine with no isolation; `guardrails = "off"` makes the policy engine allow everything and turns the read-only mounts below off. Both are explicit and only the user's own configuration, the environment or the command line can set them (`USER_ONLY_KEYS`). The container and its limits stay on with guardrails off.
+- **The user's own choices.** `--sandbox host` runs commands on the machine with no isolation; `guardrails.mode = "off"` makes the policy engine allow everything and turns the read-only mounts below off. Both are explicit and only the user's own configuration, the environment or the command line can set them (`USER_ONLY_KEYS`). The container and its limits stay on with guardrails off.
 - **Content inside the workspace.** The agent is there to change the project. It can break or delete it; snapshots and `/undo` are the recovery path, not a prevention.
 - **Kernel and container-runtime escapes.** A container shares the host kernel. A kernel bug that escapes any unprivileged container escapes this one. gVisor or a VM (below) narrows that.
 - **A malicious model server.** The harness trusts the model server it is pointed at to be the server, not to give good answers.

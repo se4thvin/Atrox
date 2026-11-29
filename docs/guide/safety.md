@@ -15,7 +15,9 @@ classifier can turn a "no" into a "yes". This page is the practical summary;
 3. **Read-only mounts** for files your host later runs (`.git/hooks`, `.git/config`,
    `.vscode`, CI workflows, `.envrc`, MCP config ...) while guardrails are on, and an
    integrity check that undoes changes to them nobody approved.
-4. **The optional egress proxy** (`sandbox.network = "allowlist"`).
+4. **The optional egress proxy** (`sandbox.network = "allowlist"`). Without it the
+   network is open: the container limits access to your files and machine, not what
+   leaves over the network.
 
 The approval questions sit on top of that. The shell classifier that decides when a
 `bash` command asks is a best-effort tripwire: it makes pushes, publishes, HTTP
@@ -35,7 +37,8 @@ in the TUI. Interactive sessions start in `default`; headless runs (`-p`) use
 `accept-edits` unless you set a mode. A goal's sessions use the configured mode, so
 start a goal that must edit files with `--permission-mode accept-edits`.
 
-Whatever the mode, the **built-in always-ask rules** ask with the exact payload:
+Whatever the mode, the **built-in always-ask rules** ask with the exact payload (for
+shell commands: when the classifier recognises the action):
 `git push` and other remote writes, `gh`/`glab` write commands, HTTP requests that
 send data (unless to `permissions.trusted_hosts`), `ssh`/`scp`/`rsync` to a remote,
 email, package publishing, deploys, writes to files the host runs (including
@@ -112,7 +115,8 @@ atrox --no-guardrails            # one run
 ATROX_GUARDRAILS__MODE=off atrox
 ```
 
-or `guardrails.mode = "off"` in **your** config, or `/guardrails off` in the TUI. No
+or `guardrails.mode = "off"` in **your** config, or `/guardrails off confirm` in the
+TUI. No
 project file can set it, and the model cannot either.
 
 With guardrails off, the policy allows every action: no prompts, no rules, no

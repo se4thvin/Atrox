@@ -101,9 +101,10 @@ Created `/workspace/hello.py` with `print("hello")` and ran it with `python3`. .
 
 You will also see a warning that the workspace **is not trusted**. That is
 deliberate: ATROX treats every repository as someone else's until you say otherwise.
-In an untrusted workspace the session starts *tainted*, so outward-facing actions
-(pushes, HTTP writes, MCP tools ...) always need a person's approval, and memory
-writes wait in an inbox. If this is your own project:
+In an untrusted workspace the session starts *tainted*, so the outward-facing actions
+ATROX recognises (pushes, HTTP writes, MCP tools ...) need a person's approval every
+time, and memory writes wait in an inbox. This is a tripwire, not a wall: the sandbox
+network is open by default ([Sandbox](sandbox.md#network)). If this is your own project:
 
 ```bash
 atrox trust

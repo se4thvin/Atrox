@@ -79,8 +79,10 @@ the audit log, and says what to fix. See [Troubleshooting](troubleshooting.md).
 ## Uninstall
 
 ```bash
+atrox sandbox down             # in each project: remove its sandbox container
 uv tool uninstall atrox        # or: pipx uninstall atrox
-docker ps -a --filter name=atrox-sandbox    # sandbox containers, one per project
+docker ps -a --filter name=atrox-sandbox       # containers left over (docker rm NAME)
+docker volume ls --filter name=atrox-sandbox   # their package volumes (docker volume rm NAME)
 docker image rm atrox-sandbox:latest
 ```
 

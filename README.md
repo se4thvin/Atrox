@@ -17,12 +17,14 @@ AGENTS.md, hooks and Claude Code / Codex plugins.
   summary replaces the history near the limit. MCP tools are found through
   `tool_search` so the prompt prefix never changes.
 - **Safety in code, not in the model.** A deterministic permission engine, a hardened
-  sandbox container, taint tracking for untrusted content, snapshots before every
-  write step with undo, and a hash-chained audit log. One switch turns the guardrails
+  sandbox container (open network by default; an allowlist proxy is opt-in), taint
+  tracking for untrusted content, snapshots before every write step with undo, and a
+  hash-chained audit log. One switch turns the guardrails
   off when you want full autonomy; undo and the audit log stay on.
 - **Goals.** Hand it an objective and a `verify.sh`; a supervisor runs fresh sessions,
   sleeps through long jobs, and completes the goal only when the verifier passes.
-- **Measured.** Every claim below comes from the eval suites in this repository.
+- **Measured.** The numbers below come from the eval suites in this repository, with
+  their caveats.
 
 ### Measured so far
 
@@ -35,9 +37,13 @@ Docker sandbox:
 | `long-horizon` suite (5 tasks × 2 runs, each sized past one 49K window) | 8/10 | 49–94% |
 | Terminal-Bench 2.1, first 5 tasks of the weekly subset, default timeouts | 2/5 | 12–77% |
 
-The first two suites are a regression net (they pass every time at this size), not a
-score. Five Terminal-Bench tasks are far too few for a stable figure; four of them hit
-the task's time limit at about 36 tokens/s. Details and how to reproduce:
+Caveats: the 45/45 combines two context sizes: 39 runs at a 32,768-token context, and
+6 re-runs at 49,152 for two tasks changed after review. The first two suites pass
+every time at this size, so they are a regression net, not a score. The
+Terminal-Bench run had n = 5 (interval 12–77%) on a single-slot model server that was
+shared with another agent's eval runs at the time; four of the five trials hit the
+task's time limit at about 36 tokens/s, and one of the two passes got its reward
+although it had run into the agent timeout. Details and how to reproduce:
 [Evals](docs/guide/evals.md).
 
 ## Quickstart
@@ -125,14 +131,19 @@ atrox trust
 
 ## Safety model
 
-Assume the model can be hijacked. Only deterministic harness code grants an action:
-commands run in a hardened container (non-root, read-only root file system, no
-capabilities, only the workspace mounted, no credentials inside) with an optional
-allowlist egress proxy; outward-facing actions (pushes, HTTP writes, MCP tools,
-writes to files the host runs) always ask with the exact payload; untrusted content
-marks the session tainted, after which those actions need a person every time; and
-every write step is snapshotted and every decision audited. The shell classifier is a
-tripwire, not the boundary; the container is. Read
+Assume the model can be hijacked. Only deterministic harness code grants an action.
+Commands run in a hardened container (non-root, read-only root file system, no
+capabilities, only the workspace mounted, no credentials inside), which limits what
+the agent can do to your files and your machine. **It does not stop data from
+leaving:** the sandbox network is open by default, so a hijacked agent can send the
+workspace out, for example from a script or `python -c`. To contain that, use the
+allowlist egress proxy (`sandbox.network = "allowlist"`). The harness's own outward
+tools (MCP tools, web tools) always ask; for shell commands, a classifier asks
+before the outward-facing and host-executed actions it recognises (pushes, HTTP
+writes, `ssh`, writes to git hooks ...), showing the exact command. That classifier
+is a tripwire: a script file or code in another language gets past it. Untrusted
+content marks the session tainted, after which those actions need a person every
+time; every write step is snapshotted and every decision audited. Read
 [Permissions and guardrails](docs/guide/safety.md), then
 [SECURITY.md](docs/SECURITY.md) for the threat model and known limits.
 

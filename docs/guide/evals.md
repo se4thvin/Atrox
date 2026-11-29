@@ -55,9 +55,11 @@ GPU, default configuration (`thinking = low`), Docker sandbox, `--parallel 1`:
 | `protocol` + `coding-small`, `--repeat 3` | 45/45 | 92–100% |
 | `long-horizon`, `--repeat 2` | 8/10 | 49–94% |
 
-The first two suites pass every time at this model size, so they are a regression
-net, not a score. The long-horizon failures were both `ledger-migration`, which
-exposed compaction problems that are being fixed.
+The 45/45 combines two context sizes: 39 runs at a 32,768-token context, and 6 re-runs
+at 49,152 for two tasks that were changed after review. The first two suites pass
+every time at this model size, so they are a regression net, not a score. The
+long-horizon failures were both `ledger-migration`, which ran into the context limit
+after failed compactions; fixes are in progress (#81).
 
 ## Terminal-Bench
 
@@ -82,7 +84,9 @@ writes, secrets ...), and nothing is installed into the task image. The result i
 Harbor's job directory, with ATROX's `summary.md`.
 
 First measured result, same local model and server, 5-task subset, default timeouts:
-**2/5 passed (40%, 95% CI 12–77%)**, no infrastructure errors. Four of the five
-trials ran into the task's agent timeout at about 36 tokens/s; a local model probably
+**2/5 passed (40%, 95% CI 12–77%)**, no infrastructure errors. The single-slot server
+was shared with another agent's eval runs during the run. Four of the five trials ran
+into the task's agent timeout at about 36 tokens/s (one of the two passes got its
+reward although it had run into the timeout); a local model probably
 needs `--timeout-multiplier` 2–3 to be comparable with hosted runs (leaderboard
 submissions must keep 1.0). Five tasks are far too few for a stable figure.

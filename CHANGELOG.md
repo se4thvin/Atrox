@@ -138,10 +138,14 @@ safety layer, the extension ecosystem, the terminal UI, evals and goals.
 
 - Compaction summaries can be cut at the output cap and rejected; fixes from the
   long-horizon evals are in progress (#81).
+- After masking or a compaction, the agent can re-read every file it had read
+  before and run out of time (`ledger-migration` in the long-horizon suite) (#82).
+- Inline programs in shell commands (`python3 - <<'EOF' ... EOF`) can be denied in
+  unattended runs, because the heredoc body is read as a path argument (#86).
 - Multi-day operation (model-server watchdog and restart, crash resume, log
   rotation) is in progress (#31).
 - On Docker Desktop for Windows, a very long ATROX home path (around 190
   characters) makes the goal verifier's single-file bind mount fail with
-  `Input/output error`. The default `~/.atrox` is not affected.
+  `Input/output error`. The default `~/.atrox` is not affected (#92).
 
 [0.1.0]: https://github.com/se4thvin/Atrox/releases/tag/v0.1.0

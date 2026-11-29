@@ -38,9 +38,10 @@ changes the prompt prefix (which would force a local server to re-read the whole
 context). See [MCP](mcp.md#how-the-model-sees-mcp-tools).
 
 **Will it run out of context on a long task?**
-It is designed not to: tool output is capped and spilled to files, old tool output is
-masked in batches, and near the limit the history is replaced by a structured handoff
-summary. For work that spans hours, use [goals](goals.md): each session starts from a
+It can. Tool output is capped and spilled to files, old tool output is masked in
+batches, and near the limit the history is replaced by a structured handoff summary,
+but in the long-horizon evals one task still hit the context limit after two failed
+compactions; that is a known issue being fixed (#81). For work that spans hours, use [goals](goals.md): each session starts from a
 fresh context built from the goal, the handoff and the todo list.
 
 **Can I use my Claude Code skills, hooks and plugins?**
@@ -50,12 +51,16 @@ need your approval first. Plugin subagents run only if they are read-only.
 
 **Where is my data?**
 Sessions, traces, snapshots, the audit log and settings in `~/.atrox/`; the project's
-memory in its `.agent/`. Nothing is sent anywhere except to the model server.
+memory in its `.agent/`. ATROX itself sends your prompts and the context to the model
+server, tool calls to the MCP servers you configured, and git fetches for plugins you
+install. Commands the agent runs in the sandbox can reach the network too, unless you
+use `sandbox.network = "allowlist"`.
 
 **Is it safe to run on an untrusted repository?**
-Safer than running an agent on your host: the sandbox, the absence of credentials
-inside it and taint tracking are designed for that. Use
-`sandbox.network = "allowlist"` as well, and read [SECURITY.md](../SECURITY.md) for
+Safer than running an agent on your host: the sandbox keeps it away from your other
+files and credentials, and taint tracking makes the outward-facing actions it
+recognises ask a person. It does not stop data leaving with the default open network:
+use `sandbox.network = "allowlist"`, and read [SECURITY.md](../SECURITY.md) for
 what is and is not covered.
 
 **How do I report a security problem?**
