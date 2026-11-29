@@ -292,6 +292,25 @@ def test_unclosed_think_block_is_all_reasoning() -> None:
     assert texts(items) == ""
 
 
+def test_lone_closing_think_tag_then_leaked_call() -> None:
+    content = 'I will ping.\n</think>\n<tool_call>{"name": "ping", "arguments": {}}</tool_call>'
+    assembler = ResponseAssembler(
+        TOOLS, QWEN3.leaked_call_formats, ids(), content_may_start_in_think=True
+    )
+    items = [item for char in content for item in assembler.accept(delta(content=char))]
+    items += assembler.finish(done=True)
+    assert reasonings(items) == "I will ping.\n"
+    assert texts(items) == ""
+    assert [c.call.name for c in completes(items)] == ["ping"]
+
+    # reasoning on its own channel: content is not kept waiting
+    assembler = ResponseAssembler(
+        TOOLS, QWEN3.leaked_call_formats, ids(), content_may_start_in_think=True
+    )
+    assert assembler.accept(delta(reasoning_content="hm")) == [ReasoningDelta("hm")]
+    assert assembler.accept(delta(content="Hi")) == [TextDelta("Hi")]
+
+
 def test_think_tag_later_in_the_answer_is_text() -> None:
     content = "Use <think> tags to reason. <think>like this</think>"
     items = run([*(delta(content=char) for char in content), delta(finish="stop")])

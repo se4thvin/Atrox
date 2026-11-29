@@ -91,6 +91,8 @@ class ResponseAssembler:
         tools: Sequence[ToolSpec],
         leaked_call_formats: Sequence[CallFormat],
         new_call_id: Callable[[], ToolCallId],
+        *,
+        content_may_start_in_think: bool = False,
     ) -> None:
         """Create the assembler for one response.
 
@@ -98,6 +100,8 @@ class ResponseAssembler:
             tools: The tools offered in the request (for validation and repair).
             leaked_call_formats: Formats to look for when no native call arrived.
             new_call_id: Makes an id for a call the server gave none.
+            content_may_start_in_think: Whether the content may begin inside a
+                think block opened by the prompt, closed by a lone ``</think>``.
         """
         self._tools: Final[tuple[ToolSpec, ...]] = tuple(tools)
         self._formats: Final[tuple[CallFormat, ...]] = tuple(leaked_call_formats)
@@ -106,7 +110,9 @@ class ResponseAssembler:
             fmt for fmt in self._formats if fmt in _REASONING_FORMATS
         )
         # Without tools nothing can be a call, so nothing is held back.
-        self._think: Final[ThinkSplitter] = ThinkSplitter()
+        self._think: Final[ThinkSplitter] = ThinkSplitter(
+            may_be_unopened=content_may_start_in_think
+        )
         self._text_hold: Final[Holdback] = Holdback(self._formats if self._tools else ())
         self._reasoning_hold: Final[Holdback] = Holdback(
             self._reasoning_formats if self._tools else ()
@@ -141,6 +147,7 @@ class ResponseAssembler:
         delta = _mapping(choice.get("delta") or choice.get("message"))
         reasoning = delta.get("reasoning_content") or delta.get("reasoning")
         if isinstance(reasoning, str) and reasoning:
+            self._think.reasoning_seen()
             items.extend(self._show_reasoning(reasoning))
         content = delta.get("content")
         if isinstance(content, str) and content:

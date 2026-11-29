@@ -86,6 +86,9 @@ class ModelProfile:
             text when the server delivered no native call.
         keep_reasoning_in_history: Whether earlier reasoning is sent back to the
             model (``reasoning_content`` on assistant messages) or stripped.
+        think_opened_in_prompt: Whether the chat template opens the think block
+            in the prompt, so that a server which does not split reasoning sends
+            content of the form ``reasoning</think>answer``.
         context_window: Default context size in tokens, when configuration does
             not say.
         output_reserve: Default number of tokens kept free for the answer.
@@ -103,6 +106,7 @@ class ModelProfile:
         CallFormat.JSON,
     )
     keep_reasoning_in_history: bool = False
+    think_opened_in_prompt: bool = False
     context_window: int = 32_768
     output_reserve: int = 4_096
 
@@ -134,6 +138,7 @@ QWEN3: Final[ModelProfile] = ModelProfile(
     default_thinking=ThinkingEffort.LOW,
     leaked_call_formats=(CallFormat.QWEN_XML, CallFormat.HERMES, CallFormat.JSON),
     keep_reasoning_in_history=True,
+    think_opened_in_prompt=True,
     context_window=49_152,
     output_reserve=6_000,
 )

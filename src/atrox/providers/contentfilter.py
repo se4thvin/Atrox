@@ -3,7 +3,9 @@
 Two small incremental parsers, used by ``assembly.ResponseAssembler``:
 
 * :class:`ThinkSplitter` separates a leading ``<think>...</think>`` block from the
-  answer, for servers that leave the model's reasoning inside ``content``.
+  answer, for servers that leave the model's reasoning inside ``content``. It also
+  handles content that has only the closing ``</think>`` (chat templates that
+  open the block in the prompt).
 * :class:`Holdback` keeps back text that may be the start of a tool call written
   into the text (``<tool_call>``, ``<function=``, a fenced or bare JSON call), so
   a front end never shows text that later turns out to be a call. Text is
@@ -22,10 +24,13 @@ from typing import Final
 
 from atrox.providers.toolcalls import CallFormat
 
-__all__ = ["MAX_HELD_CHARS", "Holdback", "ThinkSplitter"]
+__all__ = ["MAX_HELD_CHARS", "MAX_UNOPENED_THINK_CHARS", "Holdback", "ThinkSplitter"]
 
 MAX_HELD_CHARS: Final[int] = 65_536
 """Most text :class:`Holdback` keeps back; beyond it the text is released as text."""
+
+MAX_UNOPENED_THINK_CHARS: Final[int] = 32_768
+"""Most content :class:`ThinkSplitter` keeps while waiting for a lone ``</think>``."""
 
 _THINK_OPEN: Final[str] = "<think>"
 _THINK_CLOSE: Final[str] = "</think>"
@@ -55,6 +60,7 @@ def _partial_suffix(text: str, markers: Sequence[str]) -> int:
 class _ThinkMode(Enum):
     START = "start"  # nothing but whitespace seen yet
     THINK = "think"  # inside <think>
+    UNOPENED = "unopened"  # maybe inside a block the prompt opened: wait for </think>
     AFTER = "after"  # just after </think>: skip the whitespace that follows
     TEXT = "text"  # the answer; no more splitting
 
@@ -65,12 +71,38 @@ class ThinkSplitter:
     Only a block at the very start of the content is treated as reasoning (leading
     whitespace allowed); ``<think>`` later in an answer is ordinary text. An
     unclosed block is reasoning to the end.
+
+    Some chat templates (Qwen) open the think block in the prompt, so a server
+    that does not split reasoning sends ``reasoning...</think>answer`` with no
+    opening tag. Whether content is of that kind is only known when ``</think>``
+    arrives, and shown text is never taken back, so with ``may_be_unopened`` the
+    content is kept until the tag is seen (everything before it is then
+    reasoning), the response ends, or the size limit is passed (it is then text).
     """
 
-    def __init__(self) -> None:
-        """Create a splitter at the start of a response."""
+    def __init__(
+        self, *, may_be_unopened: bool = False, max_unopened_chars: int = MAX_UNOPENED_THINK_CHARS
+    ) -> None:
+        """Create a splitter at the start of a response.
+
+        Args:
+            may_be_unopened: Whether the content may start inside a think block
+                that the prompt opened (model profile says so and thinking is on).
+            max_unopened_chars: How much content to keep while waiting for a lone
+                ``</think>`` before giving up and releasing it as text.
+        """
         self._mode = _ThinkMode.START
         self._pending = ""
+        self._may_be_unopened = may_be_unopened
+        self._max_unopened_chars: Final[int] = max_unopened_chars
+
+    def reasoning_seen(self) -> None:
+        """Tell the splitter the server sent reasoning on its own channel.
+
+        A server that splits reasoning does not leave a lone ``</think>`` in the
+        content, so content is no longer kept waiting for one.
+        """
+        self._may_be_unopened = False
 
     def feed(self, text: str) -> list[tuple[bool, str]]:
         """Take the next piece of content.
@@ -89,9 +121,12 @@ class ThinkSplitter:
         pending, self._pending = self._pending, ""
         if not pending or self._mode is _ThinkMode.AFTER:
             return []
+        # Content kept waiting for a </think> that never came is the answer.
         return [(self._mode is _ThinkMode.THINK, pending)]
 
-    def _step(self, out: list[tuple[bool, str]]) -> bool:  # noqa: PLR0911 - one per state
+    def _step(  # noqa: PLR0911 - one branch per state
+        self, out: list[tuple[bool, str]]
+    ) -> bool:
         """Consume what can be decided; return whether another step may help."""
         pending = self._pending
         if self._mode is _ThinkMode.TEXT:
@@ -106,7 +141,7 @@ class ThinkSplitter:
                 return True
             if _THINK_OPEN.startswith(stripped):
                 return False  # whitespace or an unfinished tag: wait
-            self._mode = _ThinkMode.TEXT
+            self._mode = _ThinkMode.UNOPENED if self._may_be_unopened else _ThinkMode.TEXT
             return True
         if self._mode is _ThinkMode.AFTER:
             self._pending = pending.lstrip()
@@ -120,6 +155,11 @@ class ThinkSplitter:
             self._pending = pending[end + len(_THINK_CLOSE) :]
             self._mode = _ThinkMode.AFTER
             return True
+        if self._mode is _ThinkMode.UNOPENED:
+            if not self._may_be_unopened or len(pending) > self._max_unopened_chars:
+                self._mode = _ThinkMode.TEXT
+                return True
+            return False
         keep = _partial_suffix(pending, (_THINK_CLOSE,))
         if len(pending) > keep:
             out.append((True, pending[: len(pending) - keep]))

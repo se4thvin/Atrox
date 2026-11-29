@@ -42,6 +42,9 @@ from atrox.providers import (
 Handler = Callable[[httpx.Request], httpx.Response]
 MESSAGES: tuple[Message, ...] = (UserMessage.from_text("hi"),)
 SSE_HEADERS = {"content-type": "text/event-stream"}
+# Thinking off: with the qwen3 profile and thinking on, content is kept back until
+# it is known not to end a think block (see the tests at the end of this file).
+PLAIN = StreamSettings(thinking=ThinkingEffort.OFF)
 
 
 def chunk(finish: str | None = None, **delta: Any) -> dict[str, Any]:
@@ -119,7 +122,7 @@ async def collect(
     """Consume a stream while driving the fake clock through any backoff sleeps."""
 
     async def consume() -> list[StreamItem]:
-        stream = provider.stream(MESSAGES, tools, settings=settings or StreamSettings())
+        stream = provider.stream(MESSAGES, tools, settings=settings or PLAIN)
         return [item async for item in stream]
 
     task = asyncio.create_task(consume())
@@ -135,7 +138,7 @@ async def collect(
 
 async def drain(provider: Provider, seen: list[StreamItem]) -> None:
     """Consume a stream into ``seen``, so a test can check what arrived before an error."""
-    async for item in provider.stream(MESSAGES, (), settings=StreamSettings()):
+    async for item in provider.stream(MESSAGES, (), settings=PLAIN):
         seen.append(item)
 
 
@@ -516,7 +519,7 @@ async def test_cancelling_the_consumer_closes_the_response() -> None:
     got_first = asyncio.Event()
 
     async def consume() -> None:
-        async for _ in provider.stream(MESSAGES, (), settings=StreamSettings()):
+        async for _ in provider.stream(MESSAGES, (), settings=PLAIN):
             got_first.set()
 
     task = asyncio.create_task(consume())
@@ -533,7 +536,7 @@ async def test_closing_the_iterator_early_closes_the_response() -> None:
     clock = FakeClock()
     body = ScriptedBody([sse(chunk(content="first"), done=False)], hang=True)
     provider = make(Server(httpx.Response(200, stream=body, headers=SSE_HEADERS)), clock)
-    stream = provider.stream(MESSAGES, (), settings=StreamSettings())
+    stream = provider.stream(MESSAGES, (), settings=PLAIN)
     async with aclosing(stream) as items:
         async for item in items:
             assert item == TextDelta("first")
@@ -548,7 +551,7 @@ async def test_cancelling_during_backoff_stops_retrying() -> None:
     provider = make(server, clock)
 
     async def consume() -> None:
-        async for _ in provider.stream(MESSAGES, (), settings=StreamSettings()):
+        async for _ in provider.stream(MESSAGES, (), settings=PLAIN):
             pass
 
     task = asyncio.create_task(consume())
@@ -559,4 +562,56 @@ async def test_cancelling_during_backoff_stops_retrying() -> None:
     with pytest.raises(asyncio.CancelledError):
         await task
     assert len(server.requests) == 1
+    await provider.close()
+
+
+# --- content that starts inside a think block the prompt opened ----------------------
+
+THINKING = StreamSettings(thinking=ThinkingEffort.LOW)
+UNOPENED = sse(
+    chunk(content="The user greets"),
+    chunk(content=" me.\n</thi"),
+    chunk(content="nk>\n\nHel"),
+    chunk(content="lo!"),
+    chunk(finish="stop"),
+)
+
+
+async def test_content_with_only_a_closing_think_tag_is_split() -> None:
+    clock = FakeClock()
+    provider = make(Server(ok(UNOPENED)), clock)
+    assert await collect(provider, clock, settings=THINKING) == [
+        ReasoningDelta("The user greets me.\n"),
+        TextDelta("Hel"),
+        TextDelta("lo!"),
+        Finish(FinishReason.STOP, "stop"),
+    ]
+    await provider.close()
+
+
+async def test_closing_think_tag_is_text_when_thinking_is_off() -> None:
+    clock = FakeClock()
+    provider = make(Server(ok(UNOPENED)), clock)
+    items = await collect(provider, clock, settings=PLAIN)
+    assert not any(isinstance(item, ReasoningDelta) for item in items)
+    assert items[0] == TextDelta("The user greets")
+    await provider.close()
+
+
+async def test_answer_without_any_think_tag_is_released_at_the_end() -> None:
+    clock = FakeClock()
+    body = sse(chunk(content="Just "), chunk(content="an answer."), chunk(finish="stop"))
+    provider = make(Server(ok(body)), clock)
+    assert await collect(provider, clock, settings=THINKING) == [
+        TextDelta("Just an answer."),
+        Finish(FinishReason.STOP, "stop"),
+    ]
+    await provider.close()
+
+
+async def test_content_streams_at_once_when_the_server_splits_reasoning() -> None:
+    clock = FakeClock()
+    provider = make(Server(ok(HELLO)), clock)
+    items = await collect(provider, clock, settings=THINKING)
+    assert items[:3] == [ReasoningDelta("Think."), TextDelta("Hel"), TextDelta("lo")]
     await provider.close()

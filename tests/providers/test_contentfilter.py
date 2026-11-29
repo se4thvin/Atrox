@@ -5,7 +5,12 @@ from collections.abc import Sequence
 import pytest
 
 from atrox.providers import CallFormat
-from atrox.providers.contentfilter import MAX_HELD_CHARS, Holdback, ThinkSplitter
+from atrox.providers.contentfilter import (
+    MAX_HELD_CHARS,
+    MAX_UNOPENED_THINK_CHARS,
+    Holdback,
+    ThinkSplitter,
+)
 
 ALL = (CallFormat.QWEN_XML, CallFormat.HERMES, CallFormat.JSON)
 TAGGED = (CallFormat.QWEN_XML, CallFormat.HERMES)
@@ -62,6 +67,62 @@ def test_think_splitter_streams_reasoning_and_answer_as_they_arrive() -> None:
     assert splitter.feed("ink>\n\nHel") == [(False, "Hel")]
     assert splitter.feed("lo") == [(False, "lo")]
     assert splitter.flush() == []
+
+
+def split_unopened(pieces: Sequence[str], limit: int = 1000) -> tuple[str, str]:
+    splitter = ThinkSplitter(may_be_unopened=True, max_unopened_chars=limit)
+    out = [part for piece in pieces for part in splitter.feed(piece)] + splitter.flush()
+    reasoning = "".join(text for is_reasoning, text in out if is_reasoning)
+    answer = "".join(text for is_reasoning, text in out if not is_reasoning)
+    return reasoning, answer
+
+
+UNOPENED_CASES = [
+    # the template opened the block in the prompt: only the closing tag arrives
+    ("plan the reply\n</think>\n\nanswer", "plan the reply\n", "answer"),
+    ("plan</think>answer </think> again", "plan", "answer </think> again"),
+    ("plan</think>", "plan", ""),
+    ("</think>answer", "", "answer"),
+    # no tag at all: it was the answer
+    ("just an answer", "", "just an answer"),
+    ("cut </thi", "", "cut </thi"),
+    # an explicit opening tag still works
+    ("<think>plan</think>answer", "plan", "answer"),
+    ("", "", ""),
+]
+
+
+@pytest.mark.parametrize(("text", "reasoning", "answer"), UNOPENED_CASES)
+def test_unopened_think_block_for_every_chunking(text: str, reasoning: str, answer: str) -> None:
+    for pieces in chunkings(text):
+        assert split_unopened(pieces) == (reasoning, answer), pieces
+
+
+def test_unopened_think_block_shows_nothing_until_it_is_decided() -> None:
+    splitter = ThinkSplitter(may_be_unopened=True)
+    assert splitter.feed("thinking about it") == []
+    assert splitter.feed(" more</think>Hi") == [(True, "thinking about it more"), (False, "Hi")]
+    assert splitter.feed(" there") == [(False, " there")]
+
+
+def test_unopened_wait_is_bounded() -> None:
+    splitter = ThinkSplitter(may_be_unopened=True, max_unopened_chars=20)
+    assert splitter.feed("x" * 20) == []
+    assert splitter.feed("y") == [(False, "x" * 20 + "y")]
+    # decided: it is text from here on, a later closing tag included
+    assert splitter.feed("z</think>") == [(False, "z</think>")]
+    assert MAX_UNOPENED_THINK_CHARS >= 8_192
+
+
+def test_reasoning_on_its_own_channel_ends_the_wait() -> None:
+    splitter = ThinkSplitter(may_be_unopened=True)
+    splitter.reasoning_seen()
+    assert splitter.feed("answer") == [(False, "answer")]
+
+    late = ThinkSplitter(may_be_unopened=True)
+    assert late.feed("held") == []
+    late.reasoning_seen()
+    assert late.feed(" text") == [(False, "held text")]
 
 
 # --- Holdback -------------------------------------------------------------------------

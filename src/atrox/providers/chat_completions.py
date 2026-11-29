@@ -38,7 +38,7 @@ from atrox.core.ids import IdGenerator, ToolCallId
 from atrox.core.messages import Message, ToolSpec
 from atrox.core.serialization import canonical_json
 from atrox.providers.assembly import ResponseAssembler
-from atrox.providers.base import StreamItem, StreamSettings
+from atrox.providers.base import StreamItem, StreamSettings, ThinkingEffort
 from atrox.providers.errormap import error_from_status
 from atrox.providers.profiles import ModelProfile
 from atrox.providers.sse import SseDecoder, SseEvent
@@ -138,13 +138,15 @@ class ChatCompletionsProvider:
         See ``Provider.stream`` for the contract and the errors raised.
         """
         body = self.request_body(messages, tools, settings)
+        effort = settings.thinking or self._profile.default_thinking
+        unopened_think = self._profile.think_opened_in_prompt and effort is not ThinkingEffort.OFF
         attempt = 0
         while True:
             started = False
             try:
                 # aclosing: when the caller closes this generator early, the inner
                 # one (which holds the HTTP response) must be closed with it, now.
-                async with aclosing(self._attempt(body, tools)) as items:
+                async with aclosing(self._attempt(body, tools, unopened_think)) as items:
                     async for item in items:
                         started = True
                         yield item
@@ -181,11 +183,16 @@ class ChatCompletionsProvider:
             )
 
     async def _attempt(
-        self, body: bytes, tools: Sequence[ToolSpec]
+        self, body: bytes, tools: Sequence[ToolSpec], unopened_think: bool
     ) -> AsyncGenerator[StreamItem, None]:
         """Make one request and yield its items; raise typed errors."""
         deadline = self._clock.monotonic() + self._config.timeouts.total_s
-        assembler = ResponseAssembler(tools, self._profile.leaked_call_formats, self._new_call_id)
+        assembler = ResponseAssembler(
+            tools,
+            self._profile.leaked_call_formats,
+            self._new_call_id,
+            content_may_start_in_think=unopened_think,
+        )
         try:
             async with (
                 self._client.stream(
