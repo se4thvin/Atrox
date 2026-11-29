@@ -361,6 +361,9 @@ class _Turn:
     recoveries: int = 0
     # Unusable calls in a row, per tool name.
     malformed: dict[str, int] = field(default_factory=dict)
+    # For each of those tools, the name the model called it by (a router's, for a
+    # deferred tool).
+    malformed_via: dict[str, str] = field(default_factory=dict)
     # One-request overrides, consumed by the next request.
     constrain_tool: str | None = None
     thinking: ThinkingEffort | None = None
@@ -1018,10 +1021,14 @@ class Agent:
         for outcome in outcomes:
             name = outcome.call.name
             self._verify.record(name, outcome.result)
+            # A streak belongs to the tool the call was about: bad arguments to two
+            # different deferred tools are not two failures of `call_tool`.
+            target = outcome.tool_name
             if outcome.malformed:
-                turn.malformed[name] = turn.malformed.get(name, 0) + 1
+                turn.malformed[target] = turn.malformed.get(target, 0) + 1
+                turn.malformed_via[target] = name
             else:
-                turn.malformed.pop(name, None)
+                turn.malformed.pop(target, None)
             finding = self._guard.record(outcome.call, outcome.result)
             if finding is None:
                 continue
@@ -1052,7 +1059,8 @@ class Agent:
         if self._constrained_retry != "off":
             for name, failures in turn.malformed.items():
                 if failures >= config.malformed_calls_before_constrained:
-                    turn.constrain_tool = name
+                    # Constrain to the tool the model can call (the router).
+                    turn.constrain_tool = turn.malformed_via.get(name, name)
                     self._publish(
                         WarningEvent(
                             code="engine.constrained_retry",

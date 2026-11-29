@@ -505,8 +505,11 @@ class ToolCallRequested(Event):
         type: ``"tool.requested"``.
         turn_id: Id of the turn.
         tool_call_id: Id of the call.
-        name: Name of the tool.
+        name: Name of the tool, as the model called it.
         arguments: The parsed arguments, or ``null`` if they could not be parsed.
+        routed_name: For a call made through a router (``call_tool``): the name of
+            the tool it stands for. ``null`` for a direct call, and for a routed
+            call that names no known tool.
     """
 
     type: Literal["tool.requested"] = "tool.requested"
@@ -514,6 +517,7 @@ class ToolCallRequested(Event):
     tool_call_id: ToolCallId
     name: str
     arguments: dict[str, Any] | None = None
+    routed_name: str | None = None
 
 
 class ToolCallAwaitingApproval(Event):
@@ -578,13 +582,17 @@ class ToolCallStarted(Event):
         type: ``"tool.started"``.
         turn_id: Id of the turn.
         tool_call_id: Id of the call.
-        name: Name of the tool.
+        name: Name of the tool, as the model called it.
+        routed_name: For a call made through a router (``call_tool``): the name of
+            the tool it stands for. ``null`` for a direct call, and for a routed
+            call that names no known tool.
     """
 
     type: Literal["tool.started"] = "tool.started"
     turn_id: TurnId
     tool_call_id: ToolCallId
     name: str
+    routed_name: str | None = None
 
 
 class ToolOutputChunk(Event):
@@ -631,7 +639,7 @@ class ToolCallCompleted(Event):
         type: ``"tool.completed"``.
         turn_id: Id of the turn.
         tool_call_id: Id of the call.
-        name: Name of the tool.
+        name: Name of the tool, as the model called it.
         is_error: Whether the call failed (the model sees the error text).
         content: The result as shown to the model, after the output cap.
         capped: Whether ``content`` was shortened by the output pipeline.
@@ -641,6 +649,9 @@ class ToolCallCompleted(Event):
         pinned: Whether the tool marked the result as lasting guidance (the
             instructions of a skill): it had the larger output cap and is never
             replaced by a stub.
+        routed_name: For a call made through a router (``call_tool``): the name of
+            the tool it stands for. ``null`` for a direct call, and for a routed
+            call that names no known tool.
     """
 
     type: Literal["tool.completed"] = "tool.completed"
@@ -654,6 +665,7 @@ class ToolCallCompleted(Event):
     exit_code: StrictInt | None = None
     duration_ms: StrictInt = Field(ge=0)
     pinned: StrictBool = False
+    routed_name: str | None = None
 
 
 # --- state --------------------------------------------------------------------------

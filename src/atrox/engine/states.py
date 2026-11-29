@@ -47,7 +47,9 @@ Tool call
         └──► cancelled
 
 ``FAILED`` straight from ``REQUESTED`` is a call that cannot run at all (the
-arguments could not be parsed, the tool does not exist). ``COMPLETED`` means the
+arguments could not be parsed, the tool does not exist); ``FAILED`` from
+``APPROVED`` (not drawn) is a routed call whose tool was removed or redefined while
+the approval was pending, so it is not run after all. ``COMPLETED`` means the
 tool ran and returned a result that is not an error; ``FAILED`` after ``RUNNING``
 that it ran and failed, timed out or raised. ``CANCELLED`` is an interrupt.
 Whatever the final state, the call gets a result in the history.
@@ -150,7 +152,9 @@ TOOL_CALL_TRANSITIONS: Final[Mapping[ToolCallState, frozenset[ToolCallState]]] =
     ToolCallState.AWAITING_APPROVAL: frozenset(
         {ToolCallState.APPROVED, ToolCallState.DENIED, ToolCallState.CANCELLED}
     ),
-    ToolCallState.APPROVED: frozenset({ToolCallState.RUNNING, ToolCallState.CANCELLED}),
+    ToolCallState.APPROVED: frozenset(
+        {ToolCallState.RUNNING, ToolCallState.FAILED, ToolCallState.CANCELLED}
+    ),
     ToolCallState.DENIED: frozenset(),
     ToolCallState.RUNNING: frozenset(
         {ToolCallState.COMPLETED, ToolCallState.FAILED, ToolCallState.CANCELLED}
