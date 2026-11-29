@@ -1027,3 +1027,22 @@ def test_the_session_reports_notes_that_do_not_parse_at_its_start(tmp_path: Path
     assert warning.startswith("3 file(s) in .agent/notes/ are not valid notes")
     assert ".agent/notes/fact-0.md: `title` is too long" in warning
     assert "never overwritten" in warning
+
+
+def test_memory_index_and_progress_are_rewritten_in_place(tmp_path: Path) -> None:
+    # The sandbox bind-mounts these two files on their own; such a mount follows the
+    # inode, so a write must keep the same file (issue #23, PR #64).
+    store, _ = make_store(tmp_path)
+    progress = ProgressFile(store.agent_dir, store.limits)
+    progress.record(entry("ses_a", done=("first",)))
+    index = tmp_path / ".agent" / "MEMORY.md"
+    progress_file = tmp_path / ".agent" / "progress.md"
+    inodes = (index.stat().st_ino, progress_file.stat().st_ino)
+
+    store.write(draft(), session="ses_a")
+    progress.record(entry("ses_a", done=("second",)))
+
+    assert (index.stat().st_ino, progress_file.stat().st_ino) == inodes
+    assert "dec-db-sqlite" in read(tmp_path, "MEMORY.md")
+    assert "second" in read(tmp_path, "progress.md")
+    assert [p.name for p in (tmp_path / ".agent").iterdir() if p.name.endswith(".tmp")] == []

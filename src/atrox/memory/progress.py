@@ -48,7 +48,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal
 
-from atrox.core.fsutil import atomic_write_text
+from atrox.core.fsutil import write_in_place_text
 from atrox.memory.actionlog import Action
 from atrox.memory.errors import MemoryStoreError
 from atrox.memory.layout import AGENT_DIR, PROGRESS_FILE, TASKS_FILE, AgentDir, MemoryLimits
@@ -529,7 +529,9 @@ class ProgressFile:
             others = [item for item in existing if item.session != entry.session]
             keep = max(self._limits.progress_sessions - 1, 0)
             try:
-                atomic_write_text(
+                # In place, not renamed: the sandbox may bind-mount this file on its
+                # own, and such a mount follows the inode.
+                write_in_place_text(
                     self._dir.path(PROGRESS_FILE), render_progress((merged, *others[:keep]))
                 )
             except OSError as exc:

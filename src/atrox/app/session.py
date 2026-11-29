@@ -1006,7 +1006,7 @@ class Session:
         # 2. The sandbox backend (checked, not started yet).
         runner = wiring.runner if wiring.runner is not None else AsyncioProcessRunner(self._clock)
         sandbox = config.sandbox.model_copy(update={"workspace": workspace})
-        backend = await self._open_backend(sandbox, runner)
+        backend = await self._open_backend(sandbox, runner, guardrails=config.guardrails.enabled)
 
         # 3. The stored session, the bus and the tracer.
         store = SessionStore(self.paths.sessions)
@@ -1327,14 +1327,25 @@ class Session:
         )
         return context.model_copy(update={"window_tokens": loaded_tokens})
 
-    async def _open_backend(self, sandbox: SandboxConfig, runner: ProcessRunner) -> ExecBackend:
-        """Build the backend the configuration asks for; Docker is checked first."""
+    async def _open_backend(
+        self, sandbox: SandboxConfig, runner: ProcessRunner, *, guardrails: bool
+    ) -> ExecBackend:
+        """Build the backend the configuration asks for; Docker is checked first.
+
+        With guardrails on, the container mounts the files the host runs read-only.
+        """
         if self._wiring.backend is not None:
             return self._wiring.backend
         if sandbox.backend == "host":
             return HostBackend.from_config(sandbox, runner=runner, clock=self._clock)
         await check_docker(runner)
-        return DockerBackend(sandbox, runner=runner, clock=self._clock, new_id=self._ids.ulid)
+        return DockerBackend(
+            sandbox,
+            runner=runner,
+            clock=self._clock,
+            new_id=self._ids.ulid,
+            protect_host_paths=guardrails,
+        )
 
     async def _start_container(
         self,
