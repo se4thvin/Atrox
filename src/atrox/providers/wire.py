@@ -151,7 +151,7 @@ def build_request(
         for control in profile.thinking_controls:
             if control is ThinkingControl.REASONING_EFFORT:
                 optional["reasoning_effort"] = _REASONING_EFFORT[effort]
-            else:
+            elif control is ThinkingControl.ENABLE_THINKING:
                 optional["chat_template_kwargs"] = {
                     "enable_thinking": effort is not ThinkingEffort.OFF
                 }

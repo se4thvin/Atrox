@@ -4,8 +4,18 @@ A profile is immutable data: sampling defaults, how to switch thinking on and of
 which leaked tool-call formats to look for, whether reasoning stays in history, and
 default context numbers. The client reads it; nothing in it is behaviour.
 
-Two profiles ship: ``qwen3`` (the Qwen3.x family, the primary local target) and
+Local profiles: ``qwen3`` (the Qwen3.x family, the primary local target) and
 ``generic`` (any OpenAI-compatible model: send nothing model-specific).
+
+Claude profiles, for the Anthropic Messages client. They differ in how thinking
+is switched, which the API fixes per model:
+
+* ``claude``: adaptive thinking that cannot be switched off (Claude Opus 5.5, the
+  Claude Fable and Claude Mythos models, and any Claude id not matched below);
+* ``claude-between-tools``: Claude Sonnet 5.5, where "off" is ``between_tools``;
+* ``claude-switchable``: adaptive thinking that can be disabled (Claude Haiku
+  5.5, Claude Opus 5, Claude Sonnet 5, Claude Opus 4.6 to 4.8, Claude Sonnet 4.6);
+* ``claude-legacy``: thinking with a token budget (Claude Haiku 4.5 and older).
 
 Selection (:func:`select_profile`): a profile named in the configuration wins;
 with no name, or the name ``auto`` (the configuration default), the model id is
@@ -24,13 +34,19 @@ from atrox.providers.base import ThinkingEffort
 from atrox.providers.toolcalls import CallFormat
 
 __all__ = [
+    "ANTHROPIC_PROFILES",
     "AUTO_PROFILE",
     "BUILTIN_PROFILES",
+    "CLAUDE",
+    "CLAUDE_BETWEEN_TOOLS",
+    "CLAUDE_LEGACY",
+    "CLAUDE_SWITCHABLE",
     "GENERIC",
     "QWEN3",
     "ModelProfile",
     "SamplingParams",
     "ThinkingControl",
+    "ThinkingOff",
     "select_profile",
 ]
 
@@ -62,15 +78,38 @@ class ThinkingControl(StrEnum):
     ``medium`` / ``high``); honoured by LM Studio and hosted OpenAI-style servers.
     ``ENABLE_THINKING``: ``chat_template_kwargs.enable_thinking`` (on / off only);
     honoured by llama-server and vLLM for Qwen templates.
+    ``ADAPTIVE``: Anthropic adaptive thinking, ``thinking: {"type": "adaptive"}``,
+    scaled with ``output_config.effort``.
+    ``BUDGET``: Anthropic extended thinking with a token budget, ``thinking:
+    {"type": "enabled", "budget_tokens": N}`` (models before adaptive thinking).
     """
 
     REASONING_EFFORT = "reasoning_effort"
     ENABLE_THINKING = "enable_thinking"
+    ADAPTIVE = "adaptive"
+    BUDGET = "budget"
+
+
+class ThinkingOff(StrEnum):
+    """What an Anthropic model accepts for "do not think" (``ThinkingEffort.OFF``).
+
+    ``DISABLED``: ``thinking: {"type": "disabled"}``.
+    ``BETWEEN_TOOLS``: ``thinking: {"type": "between_tools"}``: no thinking before
+    the answer, short progress notes between tool calls.
+    ``LOWEST_EFFORT``: thinking cannot be switched off; the lowest effort is sent.
+    """
+
+    DISABLED = "disabled"
+    BETWEEN_TOOLS = "between_tools"
+    LOWEST_EFFORT = "lowest_effort"
 
 
 @dataclass(frozen=True, slots=True)
 class ModelProfile:
-    """Everything model-specific the Chat Completions client needs.
+    """Everything model-specific a model client needs.
+
+    The fields from ``thinking_off`` to ``eager_tool_input`` are read by the
+    Anthropic client only; the Chat Completions client ignores them.
 
     Attributes:
         name: Profile name, as used in configuration.
@@ -91,7 +130,21 @@ class ModelProfile:
             content of the form ``reasoning</think>answer``.
         context_window: Default context size in tokens, when configuration does
             not say.
-        output_reserve: Default number of tokens kept free for the answer.
+        output_reserve: Default number of tokens kept free for the answer. The
+            Anthropic client also sends it as ``max_tokens`` when a call sets no
+            output limit (that API requires one).
+        thinking_off: How ``ThinkingEffort.OFF`` is expressed.
+        thinking_display: The ``thinking.display`` value to request
+            (``"summarized"`` makes the reasoning readable); ``None`` leaves the
+            model's default.
+        thinking_budgets: ``budget_tokens`` for the efforts low, medium and high,
+            for ``ThinkingControl.BUDGET``.
+        forced_tool_choice: Whether the model accepts being forced to call a
+            tool. If not, ``tool_choice="required"`` is sent as ``auto``.
+        eager_tool_input: Whether tool definitions ask for tool input to be
+            streamed while it is generated (``eager_input_streaming``) instead of
+            buffered per key; the input then arrives unvalidated and goes through
+            the same repair and validation as any other tool call.
     """
 
     name: str
@@ -109,6 +162,11 @@ class ModelProfile:
     think_opened_in_prompt: bool = False
     context_window: int = 32_768
     output_reserve: int = 4_096
+    thinking_off: ThinkingOff = ThinkingOff.DISABLED
+    thinking_display: str | None = None
+    thinking_budgets: tuple[int, int, int] = (2_048, 8_192, 24_576)
+    forced_tool_choice: bool = True
+    eager_tool_input: bool = False
 
     def sampling(self, effort: ThinkingEffort | None) -> SamplingParams:
         """Return the sampling defaults that go with a thinking effort."""
@@ -147,13 +205,97 @@ QWEN3: Final[ModelProfile] = ModelProfile(
 GENERIC: Final[ModelProfile] = ModelProfile(name="generic")
 """Any OpenAI-compatible model: server-default sampling, reasoning stripped."""
 
+# Claude models. No sampling values: API version 2026-10-21 rejects them. No
+# default effort either: each model's own default applies ("medium" on Claude
+# Opus 5.5 and Claude Haiku 5.5, "high" elsewhere). Signed thinking blocks are
+# always sent back (the API requires it inside a tool loop and bills only the
+# blocks the model reads). The matching order below matters: the specific
+# profiles come before ``claude``, which takes every other Claude id.
+CLAUDE_BETWEEN_TOOLS: Final[ModelProfile] = ModelProfile(
+    name="claude-between-tools",
+    id_patterns=(r"claude-sonnet-5-5",),
+    thinking_controls=(ThinkingControl.ADAPTIVE,),
+    leaked_call_formats=(),
+    keep_reasoning_in_history=True,
+    context_window=1_000_000,
+    output_reserve=64_000,
+    thinking_off=ThinkingOff.BETWEEN_TOOLS,
+    thinking_display="summarized",
+    forced_tool_choice=False,
+    eager_tool_input=True,
+)
+"""Claude Sonnet 5.5: adaptive thinking; "off" means thinking between tools only."""
+
+CLAUDE_SWITCHABLE: Final[ModelProfile] = ModelProfile(
+    name="claude-switchable",
+    id_patterns=(
+        r"claude-haiku-5",
+        r"claude-(?:opus|sonnet)-5(?!-5)",
+        r"claude-opus-4-[678]",
+        r"claude-sonnet-4-6",
+    ),
+    thinking_controls=(ThinkingControl.ADAPTIVE,),
+    leaked_call_formats=(),
+    keep_reasoning_in_history=True,
+    context_window=1_000_000,
+    output_reserve=64_000,
+    thinking_off=ThinkingOff.DISABLED,
+    thinking_display="summarized",
+    eager_tool_input=True,
+)
+"""Claude models whose adaptive thinking can be disabled."""
+
+CLAUDE_LEGACY: Final[ModelProfile] = ModelProfile(
+    name="claude-legacy",
+    id_patterns=(
+        r"claude-(?:haiku|sonnet|opus)-4-5",
+        r"claude-(?:sonnet|opus)-4-(?:0|1|20)",
+        r"claude-3",
+    ),
+    thinking_controls=(ThinkingControl.BUDGET,),
+    leaked_call_formats=(),
+    keep_reasoning_in_history=True,
+    context_window=200_000,
+    output_reserve=32_000,
+    thinking_off=ThinkingOff.DISABLED,
+)
+"""Claude models before adaptive thinking: thinking is off unless a call asks."""
+
+CLAUDE: Final[ModelProfile] = ModelProfile(
+    name="claude",
+    id_patterns=(r"claude", r"fable", r"mythos"),
+    thinking_controls=(ThinkingControl.ADAPTIVE,),
+    leaked_call_formats=(),
+    keep_reasoning_in_history=True,
+    context_window=1_000_000,
+    output_reserve=64_000,
+    thinking_off=ThinkingOff.LOWEST_EFFORT,
+    thinking_display="summarized",
+    forced_tool_choice=False,
+    eager_tool_input=True,
+)
+"""Current Claude models (Claude Opus 5.5, Claude Fable): thinking is always on."""
+
 BUILTIN_PROFILES: Final[tuple[ModelProfile, ...]] = (QWEN3, GENERIC)
+"""The profiles of the Chat Completions client, in matching order."""
+
+ANTHROPIC_PROFILES: Final[tuple[ModelProfile, ...]] = (
+    CLAUDE_BETWEEN_TOOLS,
+    CLAUDE_SWITCHABLE,
+    CLAUDE_LEGACY,
+    CLAUDE,
+    *BUILTIN_PROFILES,
+)
+"""The profiles of the Anthropic client, in matching order. The local profiles
+are included so they can be named (a local server that speaks this API)."""
 
 
 def select_profile(
     name: str | None,
     model_id: str | None,
     profiles: Sequence[ModelProfile] = BUILTIN_PROFILES,
+    *,
+    fallback: ModelProfile = GENERIC,
 ) -> ModelProfile:
     """Choose the profile for a model.
 
@@ -161,12 +303,15 @@ def select_profile(
         name: Profile name from configuration; ``None`` or ``"auto"`` selects by
             model id.
         model_id: The model id, if known.
-        profiles: The profiles to choose from, in matching order.
+        profiles: The profiles to choose from, in matching order. For the
+            Anthropic client pass :data:`ANTHROPIC_PROFILES` (with
+            ``fallback=CLAUDE``).
+        fallback: The profile for a model id that matches nothing.
 
     Returns:
         The named profile; otherwise the first profile with a pattern that
-        matches ``model_id``; otherwise :data:`GENERIC`. With ``auto`` and no
-        model id the result is ``generic`` whatever the server has loaded, so the
+        matches ``model_id``; otherwise ``fallback``. With ``auto`` and no
+        model id the result is ``fallback`` whatever the server has loaded, so the
         composition root should ask the server for its model id first.
 
     Raises:
@@ -182,4 +327,4 @@ def select_profile(
         for profile in profiles:
             if profile.matches(model_id):
                 return profile
-    return GENERIC
+    return fallback

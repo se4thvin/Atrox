@@ -15,6 +15,18 @@ Order of items in one response:
 3. at most one :class:`UsageReport`;
 4. exactly one :class:`Finish`, always last.
 
+A provider whose wire format is made of ordered blocks (Anthropic Messages) emits
+the items that become history parts *in block order*, between the deltas: a
+:class:`ReasoningComplete` when a reasoning block ends and each
+:class:`ToolCallComplete` where its call stands in the response. Such a response
+must be replayed with its blocks in the same order, so a consumer builds the
+``AssistantMessage`` in arrival order: text deltas between two part items form
+one ``TextPart``, a :class:`ReasoningComplete` is a ``ReasoningPart`` that
+replaces the reasoning deltas received since the previous part, and a
+:class:`ToolCallComplete` is a ``ToolCallPart``. Reasoning deltas that are never
+followed by a :class:`ReasoningComplete` (Chat Completions) form a part of their
+own, without a signature.
+
 Deltas are final: text that might be a tool call written into the answer is held
 back by the provider until it is known to be a call or plain text, so nothing a
 front end has shown is ever taken back. The concatenated deltas of a channel are
@@ -32,13 +44,14 @@ from enum import StrEnum
 from typing import Any, Literal, Protocol, TypeAlias, runtime_checkable
 
 from atrox.core.ids import ToolCallId
-from atrox.core.messages import Message, ToolCallPart, ToolSpec, Usage
+from atrox.core.messages import Message, ReasoningPart, ToolCallPart, ToolSpec, Usage
 from atrox.providers.toolcalls import CallStatus, ParsedToolCall
 
 __all__ = [
     "Finish",
     "FinishReason",
     "Provider",
+    "ReasoningComplete",
     "ReasoningDelta",
     "StreamItem",
     "StreamSettings",
@@ -90,7 +103,8 @@ class StreamSettings:
         stop: Stop sequences.
         tool_choice: ``auto`` lets the model decide, ``none`` forbids tool calls,
             ``required`` forces one. ``None`` sends nothing (server default:
-            ``auto``).
+            ``auto``). A model that cannot be forced (see
+            ``ModelProfile.forced_tool_choice``) gets ``auto`` for ``required``.
         response_format: Constrains the output; passed through unchanged as the
             request's ``response_format`` (e.g. ``{"type": "json_schema",
             "json_schema": {...}}``). Meant for constrained retries after
@@ -122,6 +136,23 @@ class ReasoningDelta:
     """A piece of the model's reasoning ("thinking")."""
 
     text: str
+
+
+@dataclass(frozen=True, slots=True)
+class ReasoningComplete:
+    """One finished reasoning block, as the history part to store for it.
+
+    Only providers that sign their reasoning emit this (Anthropic thinking
+    blocks): the part carries the signature, or the opaque data of a redacted
+    block, which must be sent back unchanged and in the same position. Its
+    ``text`` is what the preceding :class:`ReasoningDelta` items added up to (it
+    is empty when the provider keeps the reasoning to itself).
+
+    Attributes:
+        part: The reasoning block as a history content part.
+    """
+
+    part: ReasoningPart
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,14 +254,20 @@ class Finish:
 
 
 StreamItem: TypeAlias = (
-    TextDelta | ReasoningDelta | ToolCallDelta | ToolCallComplete | UsageReport | Finish
+    TextDelta
+    | ReasoningDelta
+    | ReasoningComplete
+    | ToolCallDelta
+    | ToolCallComplete
+    | UsageReport
+    | Finish
 )
 """Anything a provider yields while streaming one response."""
 
 
 @runtime_checkable
 class Provider(Protocol):
-    """A model client. Implementations: Chat Completions, the scripted fake."""
+    """A model client. Implementations: Chat Completions, Anthropic, the scripted fake."""
 
     def stream(
         self,

@@ -547,3 +547,33 @@ def test_other_project_errors_are_still_reported(tmp_path: Path) -> None:
 
 def test_no_project_file_means_nothing_ignored(tmp_path: Path) -> None:
     assert load_full(tmp_path, user='[guardrails]\nmode = "off"').ignored == ()
+
+
+def test_untrusted_project_cannot_switch_to_a_hosted_provider(tmp_path: Path) -> None:
+    project = '[provider]\nkind = "anthropic"\nmodel = "claude-opus-5-5"\n'
+    result = load_full(tmp_path, project=project)
+    assert result.config.provider.kind == "chat_completions"
+    assert result.config.provider.base_url == AtroxConfig().provider.base_url
+    assert result.config.provider.api_key_env is None
+    assert result.config.provider.model == "claude-opus-5-5"
+    assert [item.key for item in result.ignored] == ["provider.kind"]
+
+
+def test_anthropic_kind_brings_its_address_and_key_variable(tmp_path: Path) -> None:
+    hosted = load(tmp_path, user='[provider]\nkind = "anthropic"\n').provider
+    assert (hosted.base_url, hosted.api_key_env) == (
+        "https://api.anthropic.com",
+        "ANTHROPIC_API_KEY",
+    )
+    assert hosted.prompt_caching is True
+    gateway = '[provider]\nkind = "anthropic"\nbase_url = "https://gw.test"\n'
+    custom = load(
+        tmp_path,
+        user=gateway + "prompt_caching = false\n",
+        env={"ATROX_PROVIDER__API_KEY_ENV": "GW_KEY"},
+    ).provider
+    assert (custom.base_url, custom.api_key_env, custom.prompt_caching) == (
+        "https://gw.test",
+        "GW_KEY",
+        False,
+    )
