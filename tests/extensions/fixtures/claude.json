@@ -1,0 +1,29 @@
+{
+  "numStartups": 12,
+  "mcpServers": {
+    "github": {
+      "type": "http",
+      "url": "https://api.example.com/mcp/",
+      "headers": {"Authorization": "Bearer ${GITHUB_TOKEN}"}
+    },
+    "files": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@example/server-filesystem", "${HOME:-/tmp}"],
+      "env": {"LOG_LEVEL": "warn"}
+    },
+    "legacy": {"type": "sse", "url": "https://old.example.com/sse"}
+  },
+  "projects": {
+    "/work/demo": {
+      "allowedTools": [],
+      "mcpServers": {
+        "files": {"command": "local-files", "args": []},
+        "db": {"command": "uvx", "args": ["mcp-server-sqlite", "--db", "demo.db"]}
+      }
+    },
+    "/work/other": {
+      "mcpServers": {"unrelated": {"command": "nope"}}
+    }
+  }
+}

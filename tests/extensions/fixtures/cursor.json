@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "search": {
+      "command": "npx",
+      "args": ["-y", "search-mcp", "--key", "${env:SEARCH_KEY}"],
+      "env": {"API_KEY": "${env:SEARCH_KEY}", "PLAIN": "x"}
+    },
+    "remote": {
+      "url": "https://mcp.example.com/mcp",
+      "headers": {"Authorization": "Bearer ${env:REMOTE_TOKEN}"}
+    },
+    "weird": "not an object"
+  }
+}

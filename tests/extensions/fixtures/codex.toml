@@ -1,0 +1,29 @@
+model = "some-model"
+
+[mcp_servers.context7]
+command = "npx"
+args = ["-y", "@upstash/context7-mcp"]
+cwd = "/srv"
+env_vars = ["LOCAL_TOKEN", { name = "REMOTE_TOKEN", source = "remote" }]
+startup_timeout_sec = 20
+tool_timeout_sec = 45.5
+
+[mcp_servers.context7.env]
+MY_VAR = "value"
+
+[mcp_servers.figma]
+url = "https://mcp.example.com/mcp"
+bearer_token_env_var = "FIGMA_OAUTH_TOKEN"
+http_headers = { "X-Region" = "us-east-1" }
+env_http_headers = { "X-Team" = "FIGMA_TEAM" }
+enabled = false
+
+[mcp_servers.linear]
+url = "https://linear.example.com/mcp"
+scopes = ["read", "write"]
+
+[mcp_servers.linear.oauth]
+client_id = "codex-client"
+
+[mcp_servers.nothing]
+args = ["no command or url"]
