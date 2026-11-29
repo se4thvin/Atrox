@@ -626,14 +626,11 @@ class AtroxApp(App[int]):
             await self._subsystem(name, argument)
 
     async def _plugin_command(self, name: str, argument: str) -> None:
-        """Send the prompt of the plugin command ``name`` as the user's message.
+        """Send the plugin command ``name`` (``Session.plugin_message``: fenced, tainting).
 
         Not a plugin's command either: say that there is no such command.
         """
-        prompt = (
-            self.session.render_command(f"/{name} {argument}".rstrip()) if ":" in name else None
-        )
-        if prompt is None:
+        if ":" not in name or self.session.render_command(f"/{name}") is None:
             await self.say(
                 f"no command /{name}: /help lists them (start with // to send it as text)",
                 NoticeKind.WARNING,
@@ -645,8 +642,11 @@ class AtroxApp(App[int]):
                 NoticeKind.WARNING,
             )
             return
+        message = self.session.plugin_message(f"/{name} {argument}".rstrip())
+        if message is None:
+            return
         plugin = name.split(":", 1)[0]
-        await self.send(prompt, tag=f"/{name} from plugin {plugin}")
+        await self.send(message, tag=f"/{name} from plugin {plugin}")
 
     async def _subsystem(self, name: str, argument: str) -> None:
         """The commands that act on the session's subsystems (``atrox.tui.controls``)."""

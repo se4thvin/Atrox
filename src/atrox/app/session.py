@@ -148,7 +148,12 @@ from atrox.app.parts import (
     ToolChange,
 )
 from atrox.app.paths import AppPaths, workspace_key
-from atrox.app.pluginsctl import active_plugins, agent_definitions
+from atrox.app.pluginsctl import (
+    active_plugins,
+    agent_definitions,
+    plugin_command_message,
+    plugin_command_source,
+)
 from atrox.app.safetyctl import (
     RewindOutcome,
     SnapshotsOverview,
@@ -221,6 +226,7 @@ from atrox.engine import (
     build_prefix,
 )
 from atrox.events import ErrorEvent, EventBus, Subscription, WarningEvent, format_ts
+from atrox.extensions.plugins import PluginCommand
 from atrox.providers import ModelProfile, Provider, build_provider
 from atrox.providers.health import ServerProbe, probe_server, start_hint
 from atrox.safety import (
@@ -799,12 +805,40 @@ class Session:
         Raises:
             IllegalTransition: If the session is not started.
         """
+        found = self._plugin_command(text)
+        return found[0].render(found[1]) if found is not None else None
+
+    def plugin_message(self, text: str) -> str | None:
+        """Return the message to send for a plugin slash command, or ``None`` if ``text`` is none.
+
+        The command's rendered prompt is third-party text, so it is never sent as
+        the user's own words: the message says which command the user ran and
+        quotes the prompt in a fence (:func:`atrox.app.pluginsctl.plugin_command_message`),
+        and it is kept like that in the history, so a resumed session shows the
+        same provenance. Running one also taints the session (source
+        ``plugin_command:<plugin>:<command>``; ``permissions.trusted_sources``
+        can lift it, e.g. ``plugin_command:kit:*``). Send the message with :meth:`run`.
+
+        Raises:
+            IllegalTransition: If the session is not started.
+        """
+        found = self._plugin_command(text)
+        if found is None:
+            return None
+        command, arguments = found
+        taint = self._started().deps.taint
+        if taint is not None:
+            taint.observe(plugin_command_source(command), {"arguments": arguments})
+        return plugin_command_message(command, arguments)
+
+    def _plugin_command(self, text: str) -> tuple[PluginCommand, str] | None:
+        """The plugin command ``text`` runs and its arguments, if it runs one."""
         if not text.startswith("/"):
             return None
         name, _, arguments = text[1:].partition(" ")
         for command in self.plugins_overview().commands:
             if command.name == name:
-                return command.render(arguments.strip())
+                return command, arguments.strip()
         return None
 
     async def pending_mcp_servers(self) -> tuple[ServerRow, ...]:

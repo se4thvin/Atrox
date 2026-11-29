@@ -29,6 +29,7 @@ from atrox.extensions.plugins.active import ActivePlugins, load_installed
 from atrox.extensions.plugins.guard import PluginGuard, TreeVerifier, plugin_of
 from atrox.extensions.plugins.install import (
     DEFAULT_GIT_MAX_BYTES,
+    DEFAULT_GIT_MAX_FILES,
     DEFAULT_GIT_TIMEOUT_S,
     GitFetcher,
     GitRequest,
@@ -102,6 +103,7 @@ __all__ = [
     "AGENT_PLUGINS_SCHEMA",
     "AGENT_TOOL_NAMES",
     "DEFAULT_GIT_MAX_BYTES",
+    "DEFAULT_GIT_MAX_FILES",
     "DEFAULT_GIT_TIMEOUT_S",
     "HOST_CAPABILITIES",
     "MARKETPLACE_FILES",

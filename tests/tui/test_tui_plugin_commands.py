@@ -69,22 +69,26 @@ async def test_a_plugin_command_completes_and_sends_its_prompt(tmp_path: Path) -
         await ui.pilot.press("enter")
         await ui.settle()
         sent = ui.fakes.provider.calls[0].messages[-1].text
-        assert sent == "Review the changes with a focus on perf."
+        # The model gets the template fenced as the plugin's, never as the user's words.
+        assert sent.startswith("[The user ran the plugin command `/kit:review perf`")
+        assert "<<< BEGIN PLUGIN-PROVIDED CONTENT from kit:review" in sent
+        assert "| Review the changes with a focus on perf." in sent
+        assert sent.endswith("<<< END PLUGIN-PROVIDED CONTENT >>>")
         blocks = list(ui.app.conversation.query(UserBlock))
         assert [(block.text, block.tag) for block in blocks] == [
-            ("Review the changes with a focus on perf.", "/kit:review from plugin kit")
+            (sent, "/kit:review from plugin kit")
         ]
         assert "from plugin kit" in ui.screen_text()
+        source = ui.app.session.taint_source
+        assert source is not None
+        assert source.name == "plugin_command:kit:review"
 
 
 async def test_help_lists_plugin_commands_and_unknown_ones_are_not_sent(tmp_path: Path) -> None:
     async with running(tmp_path, extensions=(_plugin_commands,)) as ui:
         await ui.send("/help")
-        await ui.pilot.pause()
-        text = ui.screen_text()
-        assert "/kit:review [focus]" in text
-        assert "/kit:git:log" in text
+        await ui.wait_for(lambda: "/kit:review [focus]" in ui.screen_text())
+        assert "/kit:git:log" in ui.screen_text()
         await ui.send("/kit:nothing here")
-        await ui.pilot.pause()
-        assert "no command /kit:nothing" in ui.screen_text()
+        await ui.wait_for(lambda: "no command /kit:nothing" in ui.screen_text())
         assert ui.fakes.provider.calls == []

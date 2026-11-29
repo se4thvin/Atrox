@@ -23,9 +23,11 @@ These functions block (they call ``fsync``). From async code, call them through
 import contextlib
 import os
 import secrets
+import shutil
 import stat
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from types import TracebackType
 from typing import BinaryIO, Final, Protocol
@@ -37,6 +39,7 @@ __all__ = [
     "FileWitness",
     "atomic_write_bytes",
     "atomic_write_text",
+    "remove_tree",
     "truncate_torn_line",
     "write_in_place_text",
 ]
@@ -386,3 +389,29 @@ else:
     def _unlock(handle: BinaryIO) -> None:
         with contextlib.suppress(OSError):
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def remove_tree(path: Path) -> bool:
+    """Remove the directory tree ``path``, read-only parts too; return whether it is gone.
+
+    git for Windows writes its pack files read-only, and on Windows a read-only
+    file cannot be deleted: each file or directory that refuses is made writable
+    by its owner and tried once more. A missing ``path`` counts as gone.
+    """
+
+    def writable_and_retry(function: Callable[[str], object], target: str, _: object) -> None:
+        for blocked in (os.path.dirname(target), target):
+            with contextlib.suppress(OSError):
+                os.chmod(blocked, stat.S_IRWXU)
+        function(target)
+
+    try:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=writable_and_retry)
+        else:  # pragma: no cover - Python 3.11
+            shutil.rmtree(path, onerror=writable_and_retry)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return not path.exists()
+    return not path.exists()

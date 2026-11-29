@@ -535,11 +535,13 @@ class PluginsConfig(_Section):
             may take, all git commands together.
         clone_max_mb: Most disk space one such clone may take (the checkout and
             its ``.git`` together); a larger one is stopped and removed.
+        clone_max_files: Most files and directories one such clone may hold.
     """
 
     agents: bool = True
     clone_timeout_s: float = Field(default=300.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
     clone_max_mb: int = Field(default=100, ge=1, le=10_000)
+    clone_max_files: int = Field(default=20_000, ge=100, le=1_000_000)
 
 
 class ToolsConfig(_Section):

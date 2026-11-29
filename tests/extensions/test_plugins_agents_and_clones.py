@@ -2,7 +2,9 @@
 
 import asyncio
 import dataclasses
+import os
 import shutil
+import stat
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -20,7 +22,7 @@ from atrox.extensions.plugins import (
     agent_runs_with,
     load_plugin,
 )
-from atrox.extensions.plugins.install import tree_bytes
+from atrox.extensions.plugins.install import tree_usage
 from atrox.extensions.plugins.marketplace import GitSource
 from atrox.extensions.toolsearch import ToolSearchSettings, plan_loading
 from atrox.sandbox import AsyncioProcessRunner
@@ -86,11 +88,16 @@ def test_a_deferred_entry_stays_out_of_the_prefix_even_from_a_small_source() -> 
 
 
 class GrowingGit(FakeGit):
-    """A git whose clone writes ``size`` bytes and then hangs until it is stopped."""
+    """A git whose clone writes ``size`` bytes (and ``files`` empty files) and then hangs.
 
-    def __init__(self, size: int) -> None:
+    With ``read_only`` the pack file is read-only, as git for Windows writes it.
+    """
+
+    def __init__(self, size: int, *, files: int = 0, read_only: bool = False) -> None:
         super().__init__({})
         self.size = size
+        self.files = files
+        self.read_only = read_only
         self.stopped = False
         self.started = asyncio.Event()
 
@@ -110,7 +117,13 @@ class GrowingGit(FakeGit):
         self.calls.append(list(argv))
         destination = Path(argv[-1])
         (destination / ".git").mkdir(parents=True)
-        (destination / ".git" / "pack").write_bytes(b"x" * self.size)
+        pack = destination / ".git" / "pack"
+        pack.write_bytes(b"x" * self.size)
+        for index in range(self.files):
+            (destination / f"f{index}").write_bytes(b"")
+        if self.read_only:
+            os.chmod(pack, stat.S_IREAD)
+            os.chmod(destination / ".git", stat.S_IREAD | stat.S_IEXEC)
         self.started.set()
         try:
             await asyncio.Event().wait()
@@ -211,14 +224,38 @@ async def test_the_installer_cleans_up_after_a_bounded_failure(tmp_path: Path) -
     assert not staging.exists() or not any(staging.iterdir())
 
 
-def test_tree_bytes_counts_files_and_stops_past_the_limit(tmp_path: Path) -> None:
+def test_tree_usage_counts_bytes_and_entries_and_stops_past_a_bound(tmp_path: Path) -> None:
     (tmp_path / "a").write_bytes(b"x" * 100)
     (tmp_path / "d").mkdir()
     (tmp_path / "d" / "b").write_bytes(b"y" * 50)
 
-    assert tree_bytes(tmp_path) == 150
-    assert tree_bytes(tmp_path, limit=10) > 10
-    assert tree_bytes(tmp_path / "missing") == 0
+    assert tree_usage(tmp_path) == (150, 3)
+    assert tree_usage(tmp_path, max_bytes=10)[0] > 10
+    assert tree_usage(tmp_path, max_entries=1)[1] == 2
+    assert tree_usage(tmp_path / "missing") == (0, 0)
+
+
+async def test_a_clone_with_too_many_files_is_stopped_and_removed(tmp_path: Path) -> None:
+    git = GrowingGit(size=10, files=150)
+    fetcher = GitFetcher(git, env={}, max_files=100, poll_s=0.01)
+    destination = tmp_path / "clone"
+
+    with pytest.raises(PluginError, match=r"plugins\.clone_max_files"):
+        await asyncio.wait_for(fetcher.fetch(GitSource(URL), destination), timeout=10)
+
+    assert git.stopped
+    assert not destination.exists()
+
+
+async def test_read_only_git_files_are_removed_after_a_failure(tmp_path: Path) -> None:
+    git = GrowingGit(size=4096, read_only=True)
+    fetcher = GitFetcher(git, env={}, max_bytes=1024, poll_s=0.01)
+    destination = tmp_path / "clone"
+
+    with pytest.raises(PluginError, match="clone_max_mb"):
+        await asyncio.wait_for(fetcher.fetch(GitSource(URL), destination), timeout=10)
+
+    assert not destination.exists()
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
