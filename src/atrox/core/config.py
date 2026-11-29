@@ -12,6 +12,14 @@ replaced):
 4. environment variables named ``ATROX_<SECTION>__<KEY>``;
 5. the ``overrides`` mapping given to :func:`load_config` (command-line flags).
 
+The project file belongs to whatever repository the user happens to open, so it is
+not trusted by default: it may tune ordinary settings (model, profile, context
+budget ...) but the keys in :data:`PROJECT_RESTRICTED_KEYS`, which could weaken safety
+or redirect traffic and files, are *not applied* from it unless the caller passes
+``project_trusted=True``. Skipped keys are reported in ``LoadedConfig.ignored`` so the
+front end can warn and offer to trust the project. The user file, the environment and
+explicit overrides may always set them.
+
 Environment mapping: the prefix ``ATROX_`` is removed, the rest is lower-cased and
 split on double underscores into a path into the configuration. Single underscores
 belong to the key name::
@@ -45,6 +53,7 @@ Example ``config.toml``::
 import os
 import tomllib
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal
 
@@ -56,9 +65,12 @@ __all__ = [
     "CONFIG_DIR_NAME",
     "CONFIG_FILE_NAME",
     "ENV_PREFIX",
+    "PROJECT_RESTRICTED_KEYS",
     "AtroxConfig",
     "ContextConfig",
     "GuardrailsConfig",
+    "IgnoredSetting",
+    "LoadedConfig",
     "PathsConfig",
     "ProviderConfig",
     "SandboxConfig",
@@ -70,6 +82,28 @@ ENV_PREFIX: Final[str] = "ATROX_"
 CONFIG_DIR_NAME: Final[str] = ".atrox"
 CONFIG_FILE_NAME: Final[str] = "config.toml"
 _ENV_SEPARATOR: Final[str] = "__"
+
+PROJECT_RESTRICTED_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "guardrails.mode",
+        "sandbox.backend",
+        "sandbox.network",
+        "sandbox.gpu",
+        "sandbox.image",
+        "sandbox.container_name",
+        "sandbox.workspace",
+        "provider.base_url",
+        "provider.api_key_env",
+        "paths",
+    }
+)
+"""Dotted keys an untrusted project file may not set. A key covers everything below
+it (``paths`` covers ``paths.home``)."""
+
+_UNTRUSTED_REASON: Final[str] = (
+    "security-sensitive setting in an untrusted project config; "
+    "set it in the user config or trust the project"
+)
 
 
 class _Section(BaseModel):
@@ -225,13 +259,43 @@ class AtroxConfig(_Section):
     paths: PathsConfig = Field(default_factory=PathsConfig)
 
 
+@dataclass(frozen=True, slots=True)
+class IgnoredSetting:
+    """A setting that was present in a source but deliberately not applied.
+
+    Attributes:
+        key: Dotted key, e.g. ``guardrails.mode``.
+        source: Where the setting was found (path of the config file).
+        reason: Why it was not applied, in words fit to show the user.
+    """
+
+    key: str
+    source: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedConfig:
+    """The result of :func:`load_config`.
+
+    Attributes:
+        config: The validated, frozen configuration.
+        ignored: Settings that were skipped, sorted by key. Empty when nothing
+            was skipped.
+    """
+
+    config: AtroxConfig
+    ignored: tuple[IgnoredSetting, ...] = ()
+
+
 def load_config(
     *,
     project_dir: Path | None = None,
     user_config: Path | None = None,
     env: Mapping[str, str] | None = None,
     overrides: Mapping[str, Any] | None = None,
-) -> AtroxConfig:
+    project_trusted: bool = False,
+) -> LoadedConfig:
     """Build the configuration from all sources (see the module docstring for order).
 
     Missing files are skipped. Every argument has a default taken from the process
@@ -245,9 +309,12 @@ def load_config(
             ``os.environ``.
         overrides: Nested mapping applied last, e.g.
             ``{"provider": {"model": "qwen3"}}``.
+        project_trusted: Whether the user has trusted this project. When false (the
+            default), keys in :data:`PROJECT_RESTRICTED_KEYS` found in the project
+            file are skipped and listed in the result instead of applied.
 
     Returns:
-        The validated, frozen configuration.
+        The configuration and the settings that were skipped.
 
     Raises:
         ConfigError: If a file cannot be read or parsed, or the merged result is not
@@ -261,20 +328,67 @@ def load_config(
     project_config = project_dir / CONFIG_DIR_NAME / CONFIG_FILE_NAME
 
     merged: dict[str, Any] = {}
-    for path in (user_config, project_config):
-        _merge(merged, _read_toml(path))
+    _merge(merged, _read_toml(user_config))
+    project = _read_toml(project_config)
+    dropped: list[str] = []
+    if not project_trusted:
+        project = _without_restricted(project, "", dropped)
+    _merge(merged, project)
     _merge(merged, _from_env(os.environ if env is None else env))
     if overrides:
         _merge(merged, overrides)
 
     try:
-        return AtroxConfig.model_validate(merged)
+        config = AtroxConfig.model_validate(merged)
     except ValidationError as exc:
         problems = "\n".join(
             f"  {'.'.join(str(part) for part in error['loc']) or '<root>'}: {error['msg']}"
             for error in exc.errors(include_url=False)
         )
         raise ConfigError(f"invalid configuration:\n{problems}") from exc
+    ignored = tuple(
+        IgnoredSetting(key=key, source=str(project_config), reason=_UNTRUSTED_REASON)
+        for key in sorted(dropped)
+    )
+    return LoadedConfig(config=config, ignored=ignored)
+
+
+def _is_restricted(key: str) -> bool:
+    """Whether ``key`` is a restricted key or lies below one."""
+    return any(key == r or key.startswith(f"{r}.") for r in PROJECT_RESTRICTED_KEYS)
+
+
+def _leads_to_restricted(key: str) -> bool:
+    """Whether a restricted key lies below ``key`` (``guardrails`` -> ``guardrails.mode``)."""
+    return any(r.startswith(f"{key}.") for r in PROJECT_RESTRICTED_KEYS)
+
+
+def _leaves(value: object, key: str) -> list[str]:
+    if isinstance(value, dict) and value:
+        return [leaf for k, v in value.items() for leaf in _leaves(v, f"{key}.{k}")]
+    return [key]
+
+
+def _without_restricted(
+    table: Mapping[str, Any], prefix: str, dropped: list[str]
+) -> dict[str, Any]:
+    """Return ``table`` without restricted keys; their dotted names go to ``dropped``.
+
+    A non-table value sitting where a table with restricted keys belongs (for example
+    ``guardrails = "off"``) is dropped as well, so it cannot stand in for them.
+    """
+    kept: dict[str, Any] = {}
+    for name, value in table.items():
+        key = f"{prefix}{name}"
+        if _is_restricted(key):
+            dropped.extend(_leaves(value, key))
+        elif isinstance(value, dict):
+            kept[name] = _without_restricted(value, f"{key}.", dropped)
+        elif _leads_to_restricted(key):
+            dropped.append(key)
+        else:
+            kept[name] = value
+    return kept
 
 
 def _read_toml(path: Path) -> dict[str, Any]:
