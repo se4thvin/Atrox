@@ -63,11 +63,19 @@ everything else:
   files (``cp x "$GIT_DIR/hooks/pre-commit"``). Targets under ``/tmp/`` or
   ``$TMPDIR/`` and the ``/dev/null`` family are exempt.
 
-**Limits.** This is text analysis, not a shell. It can still be evaded by an alias
-defined in a file, a script file, code in another language, or a path assembled
-inside such code. The findings make the *usual* form of an outward action visible
-to the user with its exact text; they are not what contains a hijacked model. The
-sandbox, its network profile and the absence of credentials in it are.
+**What this is, and what it is not.** A best-effort *tripwire* for the common forms
+of outward-facing and host-executed actions, so that the user sees them with their
+exact text before they happen. It is **not the security boundary**. It reads text;
+it cannot see a script file, code in another language (``python -c``), an alias in
+a config file it does not read, or what ``git pull`` and ``tar xf`` put on disk, and
+no list of programs and option spellings is complete. What contains a hijacked
+model is, in this order: the sandbox, the absence of credentials in the container,
+read-only mounts for host-executed paths (issue #23), and the optional egress
+proxy. A new evasion found here is a reason to add a case, never a reason to rely
+on this module for containment.
+
+Analysis is bounded (:mod:`atrox.safety.shell`): a command line over the size cap,
+nested too deeply or with too many commands is not analysed and asks.
 """
 
 import fnmatch
@@ -82,10 +90,12 @@ from urllib.parse import urlsplit
 from atrox.safety.paths import host_executed, host_executed_in_text
 from atrox.safety.shell import (
     SHELLS,
+    TOO_MANY_COMMANDS,
     WRAPPERS,
     Invocation,
     ShellAnalysis,
     analyse,
+    command_name,
     is_interpreter,
 )
 
@@ -154,21 +164,171 @@ _FILE_WRITERS: Final[frozenset[str]] = frozenset(
         "unzip",
     }
 )
-_GIT_HARMLESS_CONFIG: Final[frozenset[str]] = frozenset(
+_GIT_COMMANDS: Final[frozenset[str]] = frozenset(
     {
-        "user.name",
-        "user.email",
-        "color.ui",
-        "core.quotepath",
-        "core.autocrlf",
-        "core.filemode",
-        "init.defaultbranch",
-        "commit.gpgsign",
-        "tag.gpgsign",
-        "advice.detachedhead",
-        "safe.directory",
+        "add",
+        "am",
+        "annotate",
+        "apply",
+        "archive",
+        "bisect",
+        "blame",
+        "branch",
+        "bundle",
+        "cat-file",
+        "check-attr",
+        "check-ignore",
+        "check-ref-format",
+        "checkout",
+        "checkout-index",
+        "cherry",
+        "cherry-pick",
+        "clean",
+        "clone",
+        "commit",
+        "commit-tree",
+        "config",
+        "count-objects",
+        "credential",
+        "describe",
+        "diff",
+        "diff-files",
+        "diff-index",
+        "diff-tree",
+        "fetch",
+        "for-each-ref",
+        "format-patch",
+        "fsck",
+        "gc",
+        "grep",
+        "hash-object",
+        "help",
+        "http-push",
+        "init",
+        "lfs",
+        "log",
+        "ls-files",
+        "ls-remote",
+        "ls-tree",
+        "maintenance",
+        "merge",
+        "merge-base",
+        "mv",
+        "name-rev",
+        "notes",
+        "p4",
+        "pack-refs",
+        "prune",
+        "pull",
+        "push",
+        "range-diff",
+        "read-tree",
+        "rebase",
+        "reflog",
+        "remote",
+        "repack",
+        "replace",
+        "request-pull",
+        "rerere",
+        "reset",
+        "restore",
+        "rev-list",
+        "rev-parse",
+        "revert",
+        "rm",
+        "send-email",
+        "send-pack",
+        "shortlog",
+        "show",
+        "show-ref",
+        "sparse-checkout",
+        "stash",
+        "status",
+        "stripspace",
+        "submodule",
+        "subtree",
+        "svn",
+        "switch",
+        "symbolic-ref",
+        "tag",
+        "update-index",
+        "update-ref",
+        "var",
+        "verify-commit",
+        "verify-tag",
+        "version",
+        "whatchanged",
+        "worktree",
+        "write-tree",
     }
 )
+"""The git subcommands this reader knows. Anything else may be an alias from a config
+file it cannot see, so it asks."""
+_GIT_PATH_READERS: Final[frozenset[str]] = frozenset(
+    {
+        "add",
+        "annotate",
+        "blame",
+        "cat-file",
+        "check-ignore",
+        "commit",
+        "describe",
+        "diff",
+        "grep",
+        "log",
+        "ls-files",
+        "ls-tree",
+        "reset",
+        "rev-list",
+        "rev-parse",
+        "rm",
+        "shortlog",
+        "show",
+        "stash",
+        "status",
+    }
+)
+"""git subcommands whose path arguments name what to read or stage, not where to
+write; only their ``--output``/``-o`` value is checked against protected paths."""
+_GIT_RUNS_COMMANDS: Final[tuple[str, ...]] = ("-x", "--exec", "--upload-pack", "--receive-pack")
+_HARMLESS_ENV: Final[frozenset[str]] = frozenset(
+    {
+        "GIT_TERMINAL_PROMPT",
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_AUTHOR_DATE",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+        "GIT_COMMITTER_DATE",
+        "GIT_OPTIONAL_LOCKS",
+        "GIT_TRACE",
+    }
+)
+_PROGRAM_ENV: Final[frozenset[str]] = frozenset({"PAGER", "GIT_PAGER", "EDITOR", "VISUAL"})
+_HARMLESS_PROGRAMS: Final[frozenset[str]] = frozenset({"", "cat", "less", "more", "true", ":"})
+_RISKY_ENV: Final[frozenset[str]] = frozenset(
+    {
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "PAGER",
+        "EDITOR",
+        "VISUAL",
+        "CURL_HOME",
+        "WGETRC",
+        "PROMPT_COMMAND",
+        "BASH_ENV",
+        "ENV",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "FTP_PROXY",
+    }
+)
+_ENV_ASSIGNMENT: Final[re.Pattern[str]] = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
+_COMPRESSED: Final[tuple[str, ...]] = (".gz", ".xz", ".bz2", ".Z", ".zst", ".lz4", ".lzma", ".br")
+_SED_WRITES: Final[re.Pattern[str]] = re.compile(r"(^|[;{}\s/])[we]\s")
+_SUFFIX_SCAN_CHARS: Final[int] = 256
+_CODE_ARGUMENT_EXEMPT: Final[frozenset[str]] = frozenset({"git", "gh", "glab", "hub"})
 _GIT_GROUPS: Final[frozenset[str]] = frozenset(
     {"remote", "submodule", "lfs", "svn", "subtree", "p4", "maintenance", "config", "push"}
 )
@@ -189,6 +349,7 @@ _GIT_VALUE_OPTIONS: Final[frozenset[str]] = frozenset(
 _GIT_REMOTE_WRITE: Final[frozenset[tuple[str, ...]]] = frozenset(
     {
         ("push",),
+        ("http-push",),
         ("send-pack",),
         ("send-email",),
         ("svn", "dcommit"),
@@ -302,7 +463,6 @@ _CURL_HARMLESS_FLAGS: Final[frozenset[str]] = frozenset(
         "--no-progress-meter",
         "--progress-bar",
         "--remote-name",
-        "--remote-header-name",
         "--create-dirs",
         "--globoff",
         "--no-buffer",
@@ -334,6 +494,7 @@ _CURL_HARMLESS_LONG_WITH_VALUE: Final[frozenset[str]] = frozenset(
     }
 )
 _WGET_BODY: Final[tuple[str, ...]] = ("--post-data", "--post-file", "--body-data", "--body-file")
+_WGET_WRITE_PREFIXES: Final[tuple[str, ...]] = ("--post", "--body", "--meth")
 _HTTPIE: Final[frozenset[str]] = frozenset({"http", "https", "xh", "xhs"})
 _HTTPIE_BODY_FLAGS: Final[frozenset[str]] = frozenset({"-f", "--form", "--multipart", "--raw"})
 _HTTPIE_ITEM: Final[re.Pattern[str]] = re.compile(r"^[^=:@]*(:=@|:=|=@|@|=)(?!=)")
@@ -539,7 +700,10 @@ def classify_shell(
         findings.append(
             Finding(RULE_UNPARSEABLE_SHELL, f"cannot be read with confidence: {problems}")
         )
-    for invocation in analysis.invocations:
+    # Past the reader's bounds the line asks whatever else is in it; classifying
+    # what was read up to there would only cost time.
+    bounded = TOO_MANY_COMMANDS in analysis.problems
+    for invocation in () if bounded else analysis.invocations:
         findings.extend(
             replace(finding, argv=invocation.argv)
             for finding in _classify(invocation, trusted_hosts)
@@ -550,14 +714,15 @@ def classify_shell(
     return tuple(unique.values())
 
 
-def _classify(inv: Invocation, trusted_hosts: tuple[str, ...]) -> list[Finding]:  # noqa: PLR0912 - one branch per command family
+def _classify(inv: Invocation, trusted_hosts: tuple[str, ...], depth: int = 0) -> list[Finding]:  # noqa: PLR0912 - one branch per command family
     found: list[Finding] = []
     for redirect in inv.redirects:
         if redirect.writes:
             found.extend(_redirect_findings(redirect.target, redirect.dynamic))
-    for assignment in inv.assignments:
-        if assignment.startswith("GIT_CONFIG"):
-            found.append(_not_understood(f"{assignment.split('=')[0]} changes what git does"))
+    for word in (*inv.assignments, *inv.argv[1:]):
+        risky = _risky_assignment(word)
+        if risky is not None:
+            found.append(_not_understood(f"{risky} changes what later programs do"))
     if not inv.argv:
         return found
     name, args = inv.name, inv.args
@@ -566,6 +731,9 @@ def _classify(inv: Invocation, trusted_hosts: tuple[str, ...]) -> list[Finding]:
     found.extend(_unknown_values(inv))
     if name == "git":
         found.extend(_git(args))
+    elif name.startswith("git-"):
+        # `git-push`, `/usr/lib/git-core/git-send-pack`: the subcommand as a program.
+        found.extend(_git((name[4:], *args)))
     elif name in ("gh", "glab"):
         found.extend(_forge(name, args))
     elif name == "hub":
@@ -591,9 +759,73 @@ def _classify(inv: Invocation, trusted_hosts: tuple[str, ...]) -> list[Finding]:
         found.append(Finding(RULE_EMAIL, f"{name} sends email"))
     else:
         found.extend(_tables(name, args))
-    if any(arg.startswith("GIT_CONFIG") and "=" in arg for arg in args):
-        found.append(_not_understood("GIT_CONFIG_* changes what git does"))
     found.extend(_path_mentions(inv))
+    if depth == 0 and name not in _READ_ONLY_COMMANDS:
+        found.extend(_inner_commands(inv, trusted_hosts))
+    return found
+
+
+def _risky_assignment(word: str) -> str | None:
+    """Return the variable a ``NAME=value`` word sets, if it redirects what programs do.
+
+    Configuration directories (``HOME``, ``XDG_CONFIG_HOME``, ``CURL_HOME``,
+    ``WGETRC``), proxies, programs to run (``GIT_EDITOR``, ``PAGER`` ...) and every
+    ``GIT_*`` variable outside a short harmless list: a later, innocent-looking
+    command then pushes, posts or runs something else.
+    """
+    match = _ENV_ASSIGNMENT.match(word)
+    if match is None:
+        return None
+    name, value = match.group(1), match.group(2)
+    if name in _PROGRAM_ENV and value in _HARMLESS_PROGRAMS:
+        return None
+    if name in _HARMLESS_ENV:
+        return None
+    if name.startswith("GIT_") or name.upper() in _RISKY_ENV or name.lower().endswith("_proxy"):
+        return name
+    return None
+
+
+def _inner_commands(inv: Invocation, trusted_hosts: tuple[str, ...]) -> list[Finding]:
+    """Findings for a sensitive command carried in the arguments of another program.
+
+    No list of wrappers is complete (``taskset``, ``chroot``, ``bundle exec``,
+    ``nix develop -c`` ...), so for every program: if a known sensitive program
+    name appears among the arguments with at least one word after it, the rest is
+    classified as that command; and an argument (or ``--option=value``) that
+    contains a space is read as a command line (``flock f -c "git push"``,
+    ``watch "git push"``). Only definite findings count: text that merely cannot
+    be read is prose, not code.
+    """
+    found: list[Finding] = []
+    argv = inv.argv
+    for start in range(1, len(argv) - 1):
+        word = command_name(argv[start])
+        if word in _SENSITIVE_NAMES or word.startswith("git-"):
+            inner = Invocation(
+                argv=argv[start:], dynamic=inv.dynamic[start:], piped=inv.piped, derived=True
+            )
+            found.extend(
+                finding
+                for finding in _classify(inner, trusted_hosts, depth=1)
+                if finding.rule_id != RULE_UNPARSEABLE_SHELL
+            )
+    if inv.name in _CODE_ARGUMENT_EXEMPT:
+        return found
+    for word in (*inv.assignments, *argv[1:]):
+        text = word.split("=", 1)[1] if word.startswith("-") and "=" in word else word
+        match = _ENV_ASSIGNMENT.match(text)
+        if match is not None:
+            text = match.group(2)
+        if " " not in text or len(text) > _SUFFIX_SCAN_CHARS * 16:
+            continue
+        analysis = analyse(text)
+        for invocation in analysis.invocations:
+            found.extend(
+                finding
+                for finding in _classify(invocation, trusted_hosts, depth=1)
+                if finding.rule_id != RULE_UNPARSEABLE_SHELL
+            )
     return found
 
 
@@ -619,7 +851,7 @@ def _redirect_findings(target: str, dynamic: bool) -> list[Finding]:
     """Findings for a redirection that writes to ``target``."""
     if target.startswith(_NETWORK_DEVICES):
         return [Finding(RULE_REMOTE_SHELL, f"opens a network connection through {target}")]
-    name = host_executed_in_text(target)
+    name = host_executed_in_text(target, short_names=True)
     if name is not None:
         return [Finding(RULE_HOST_EXECUTED_FILE, f"writes {target} ({name})")]
     if _unknown(target, dynamic) and not _is_safe_target(target):
@@ -724,6 +956,17 @@ def _tables(name: str, args: tuple[str, ...]) -> list[Finding]:
         hit = _has_sequence(positionals, sequences)
         if hit is None and ("--prod",) in sequences and "--prod" in args:
             hit = ("--prod",)
+        if hit is None and name in ("npm", "pnpm") and positionals:
+            # npm resolves abbreviations of its commands: `npm pub`, `npm publ`.
+            short = positionals[0]
+            hit = next(
+                (
+                    sequence
+                    for sequence in sorted(sequences)
+                    if len(short) >= 3 and sequence[0].startswith(short)  # noqa: PLR2004
+                ),
+                None,
+            )
         if hit is not None:
             return [Finding(rule, f"{name} {' '.join(hit)}")]
     if name in ("docker", "podman", "nerdctl") and ("--push" in args or "push" in positionals[:3]):
@@ -769,11 +1012,10 @@ def _git_options(args: tuple[str, ...]) -> list[Finding]:
             option, value = "-c", arg[2:]
         position += 1
         if option in ("-c", "--config-env"):
+            # Any key: `alias.*`, `core.pager`, `core.editor`, `core.sshCommand`,
+            # `remote.*.pushurl`, `credential.helper` ... all change what runs.
             key = value.split("=", 1)[0].lower()
-            if key not in _GIT_HARMLESS_CONFIG:
-                found.append(
-                    _not_understood(f"git {option} {key} changes what the git command does")
-                )
+            found.append(_not_understood(f"git {option} {key} changes what the git command does"))
         elif option in ("-C", "--work-tree"):
             protected = host_executed(value, directories=True)
             if protected is not None:
@@ -791,8 +1033,9 @@ def _git(args: tuple[str, ...]) -> list[Finding]:
     return [*options, *_git_command(rest)]
 
 
-def _git_command(rest: list[str]) -> list[Finding]:
-    words = [rest[0], *_positionals(tuple(rest[1:]))]
+def _git_command(rest: list[str]) -> list[Finding]:  # noqa: PLR0911 - one exit per finding
+    command = rest[0]
+    words = [command, *_positionals(tuple(rest[1:]))]
     for sequence in sorted(_GIT_REMOTE_WRITE):
         if tuple(words[: len(sequence)]) == sequence:
             return [Finding(RULE_GIT_REMOTE_WRITE, f"git {' '.join(sequence)}")]
@@ -801,10 +1044,28 @@ def _git_command(rest: list[str]) -> list[Finding]:
             return [
                 Finding(RULE_HOST_EXECUTED_FILE, f"git {' '.join(sequence)} changes git config")
             ]
-    if rest[0] == "config" and _git_config_writes(rest[1:]):
+    if command == "config" and _git_config_writes(rest[1:]):
         return [Finding(RULE_HOST_EXECUTED_FILE, "git config changes git config")]
-    if rest[0] in ("init", "clone") and any(a.startswith("--template") for a in rest[1:]):
-        return [Finding(RULE_HOST_EXECUTED_FILE, f"git {rest[0]} --template installs hooks")]
+    if command in ("init", "clone") and any(a.startswith("--template") for a in rest[1:]):
+        return [Finding(RULE_HOST_EXECUTED_FILE, f"git {command} --template installs hooks")]
+    if command == "credential":
+        return [Finding(RULE_SECRET_USE, "git credential reads or stores credentials")]
+    if command not in _GIT_COMMANDS:
+        return [
+            _not_understood(f"git {command} is not a git command this reader knows (an alias?)")
+        ]
+    runs = next(
+        (
+            arg
+            for arg in rest[1:]
+            if arg.startswith(_GIT_RUNS_COMMANDS) or "ext::" in arg or arg.startswith("-u=")
+        ),
+        None,
+    )
+    if runs is None and tuple(words[:2]) in (("bisect", "run"), ("submodule", "foreach")):
+        runs = " ".join(words[:2])
+    if runs is not None:
+        return [_not_understood(f"git {command} {runs} makes git run another command")]
     return []
 
 
@@ -844,17 +1105,36 @@ def _forge(name: str, args: tuple[str, ...]) -> list[Finding]:  # noqa: PLR0911 
             return []
         return [Finding(RULE_SECRET_USE, f"{name} auth {verb}")]
     if group == "api":
-        method = _option_value(args, ("-X", "--method"))
+        method = _option_value(args, ("-X", "--method")) or _cluster_value(args, "X")
         writes = (
             method.upper() not in _SAFE_METHODS
             if method is not None
             # `-f k=v`, `-fk=v`, `--field=k=v`, `--input f`: a field makes it a POST.
-            else any(a.startswith(_API_FIELD_PREFIXES) for a in args)
+            else any(a.startswith(_API_FIELD_PREFIXES) for a in args) or _cluster_has(args, "fF")
         )
         return [Finding(RULE_FORGE_WRITE, f"{name} api (write)")] if writes else []
     if verb is None or verb in _FORGE_READ_VERBS:
         return []
     return [Finding(RULE_FORGE_WRITE, f"{name} {group} {verb}")]
+
+
+def _cluster_has(args: tuple[str, ...], letters: str) -> bool:
+    """Whether a short-option cluster (``-if``, ``-iXPOST``) contains one of ``letters``."""
+    return any(
+        arg.startswith("-") and not arg.startswith("--") and any(c in arg[1:] for c in letters)
+        for arg in args
+    )
+
+
+def _cluster_value(args: tuple[str, ...], letter: str) -> str | None:
+    """Return the value of ``letter`` inside a short-option cluster (``-iXPOST`` -> ``POST``)."""
+    for position, arg in enumerate(args):
+        if arg.startswith("-") and not arg.startswith("--") and letter in arg[2:]:
+            value = arg[arg.index(letter, 2) + 1 :]
+            if value:
+                return value
+            return args[position + 1] if position + 1 < len(args) else ""
+    return None
 
 
 def _hub(args: tuple[str, ...]) -> list[Finding]:
@@ -958,6 +1238,8 @@ def _curl(args: tuple[str, ...], trusted: tuple[str, ...]) -> list[Finding]:  # 
                 position += 1
             if option == "--request":
                 method = value
+            elif option == "--write-out" and "%output{" in value:
+                not_understood = not_understood or "--write-out %output{...} (writes a file)"
             elif option in _CURL_DATA_LONG:
                 body = True
                 upload_or_mail = upload_or_mail or option == "--upload-file"
@@ -979,6 +1261,8 @@ def _curl(args: tuple[str, ...], trusted: tuple[str, ...]) -> list[Finding]:  # 
             for index, letter in enumerate(letters):
                 if letter == "G":
                     as_query = True
+                if letter == "J":
+                    not_understood = not_understood or "-J (the server names the file written)"
                 if letter not in _CURL_SHORT_WITH_VALUE:
                     continue
                 value = letters[index + 1 :]
@@ -987,6 +1271,8 @@ def _curl(args: tuple[str, ...], trusted: tuple[str, ...]) -> list[Finding]:  # 
                     position += 1
                 if letter == "X":
                     method = value
+                elif letter == "w" and "%output{" in value:
+                    not_understood = not_understood or "-w %output{...} (writes a file)"
                 elif letter in _CURL_DATA_SHORT:
                     body = True
                     upload_or_mail = upload_or_mail or letter == "T"
@@ -1002,12 +1288,23 @@ def _curl(args: tuple[str, ...], trusted: tuple[str, ...]) -> list[Finding]:  # 
     writes = (method is not None and method.upper() not in _SAFE_METHODS) or (body and not as_query)
     if not_understood is not None:
         return [_not_understood(f"curl {not_understood} is not an option this reader knows")]
+    other = next(
+        (
+            t
+            for t in targets
+            if _URL.match(t) and not t.lower().startswith(("http://", "https://", "smtp"))
+        ),
+        None,
+    )
+    if other is not None:
+        return [_http_finding("curl", "request over another protocol", [other])]
     if not (writes or upload_or_mail or config):
         return []
     if any(target.lower().startswith(("smtp://", "smtps://")) for target in targets):
         return [Finding(RULE_EMAIL, "curl sends email")]
     hosts = [url_host(target) for target in targets]
-    if targets and all(_host_exempt(host, trusted) for host in hosts):
+    # A config file may name other targets: no loopback or trusted-host exemption.
+    if targets and not config and all(_host_exempt(host, trusted) for host in hosts):
         return []
     safe_with_body = method is not None and method.upper() in _SAFE_METHODS
     what = (
@@ -1019,13 +1316,32 @@ def _curl(args: tuple[str, ...], trusted: tuple[str, ...]) -> list[Finding]:  # 
 
 
 def _wget(args: tuple[str, ...], trusted: tuple[str, ...]) -> list[Finding]:
+    for arg in args:
+        option = arg.split("=", 1)[0]
+        if option == "--execute" or (
+            arg.startswith("-") and not arg.startswith("--") and "e" in arg[1:]
+        ):
+            return [_not_understood("wget -e runs a wgetrc command (it can post a file)")]
     method = _option_value(args, ("--method",))
-    body = any(arg == flag or arg.startswith(flag + "=") for arg in args for flag in _WGET_BODY)
-    writes = method.upper() not in _SAFE_METHODS if method is not None else body
+    # wget accepts unique prefixes of its long options: `--post-fil`, `--meth`.
+    abbreviated = [
+        arg
+        for arg in args
+        if arg.startswith(_WGET_WRITE_PREFIXES)
+        and arg.split("=", 1)[0] not in (*_WGET_BODY, "--method")
+    ]
+    body = bool(abbreviated) or any(
+        arg == flag or arg.startswith(flag + "=") for arg in args for flag in _WGET_BODY
+    )
+    writes = body or (method is not None and method.upper() not in _SAFE_METHODS)
     if not writes:
         return []
     targets = _positionals(args)
-    if targets and all(_host_exempt(url_host(target), trusted) for target in targets):
+    if (
+        targets
+        and not abbreviated
+        and all(_host_exempt(url_host(target), trusted) for target in targets)
+    ):
         return []
     urls = [target for target in targets if _URL.match(target)]
     return [_http_finding("wget", (method or "POST").upper(), urls)]
@@ -1042,6 +1358,8 @@ def _httpie(inv: Invocation, trusted: tuple[str, ...]) -> list[Finding]:
     target, items = words[0], words[1:]
     has_body = (
         inv.piped
+        # `http host < .env`, `http host <<< x`: standard input is the body.
+        or any(redirect.op.startswith("<") for redirect in inv.redirects)
         or any(arg in _HTTPIE_BODY_FLAGS for arg in inv.args)
         or any(_HTTPIE_ITEM.match(item) for item in items)
     )
@@ -1080,14 +1398,31 @@ def _reads_only(name: str, args: tuple[str, ...]) -> bool:
         return not any(
             arg.startswith("--in-place")
             or (arg.startswith("-") and not arg.startswith("--") and "i" in arg)
+            # The `w file` command (and `e`, which runs a command) inside a script.
+            or (not arg.startswith("-") and _SED_WRITES.search(arg) is not None)
             for arg in args
         )
     return False
 
 
+def _path_forms(arg: str) -> list[str]:
+    """Return the spellings of ``arg`` under which a path may hide in it.
+
+    The argument itself; for ``-ovalue``/``-sovalue`` every tail after the dash
+    (``unzip -d.vscode``, ``curl -so.envrc``); and the name a decompressor would
+    write (``gunzip .envrc.gz``).
+    """
+    forms = [arg]
+    if arg.startswith("-") and not arg.startswith("--") and len(arg) <= _SUFFIX_SCAN_CHARS:
+        forms.extend(arg[start:] for start in range(2, len(arg)))
+    forms.extend(arg[: -len(suffix)] for suffix in _COMPRESSED if arg.endswith(suffix))
+    return forms
+
+
 def _path_mentions(inv: Invocation) -> list[Finding]:
     """Findings for arguments of ``inv`` that name a host-executed file."""
     name, args = inv.name, inv.args
+    short_names = True
     if name in ("cd", "pushd"):
         candidates = args
         verb = "enters"
@@ -1102,21 +1437,36 @@ def _path_mentions(inv: Invocation) -> list[Finding]:
         or _reads_only(name, args)
     ):
         return []
-    elif name == "git":
-        rest = _git_subcommand(args)
-        if not rest or rest[0] not in _GIT_PATH_WRITERS:
+    elif name == "git" or name.startswith("git-"):
+        rest = _git_subcommand(args) if name == "git" else [name[4:], *args]
+        if not rest:
             return []
-        candidates = tuple(rest[1:])
+        if rest[0] in _GIT_PATH_READERS:
+            # Their path arguments are read; only an output file is a write.
+            candidates = tuple(
+                value
+                for position, arg in enumerate(rest[1:], start=1)
+                for value in (
+                    [arg.split("=", 1)[1]]
+                    if arg.startswith("--output=")
+                    else rest[position + 1 : position + 2]
+                    if arg in ("--output", "-o")
+                    else []
+                )
+            )
+        else:
+            candidates = tuple(rest[1:])
         verb = "touches"
+        short_names = False  # `HEAD~1` is a revision, not a Windows short name
     else:
         candidates = args
         verb = "writes" if name in _TEE else "touches"
-    texts = list(candidates)
+    texts = [form for arg in candidates for form in _path_forms(arg)]
     if is_interpreter(name):
         # `python - <<EOF ... EOF`: the program text is in the here-document.
         texts.extend(r.body for r in inv.redirects if r.body is not None)
     for arg in texts:
-        found = host_executed_in_text(arg)
+        found = host_executed_in_text(arg, short_names=short_names)
         if found is not None:
             shown = arg if len(arg) <= 80 else arg[:79] + "…"  # noqa: PLR2004 - display width
             return [Finding(RULE_HOST_EXECUTED_FILE, f"{verb} {shown} ({found})")]

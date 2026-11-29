@@ -4,6 +4,19 @@ What the agent may do without asking, what it must ask about, and what it may ne
 
 The principle: **assume the model can be hijacked.** Only deterministic harness code grants an action. Nothing the model writes, and no classifier, can turn a "no" or an "ask" into a "yes".
 
+## What protects you, and what only warns you
+
+The **boundary** is, in this order:
+
+1. the sandbox container (no root, no capabilities, only the workspace mounted);
+2. no credentials inside it (secrets stay with the harness);
+3. read-only mounts for the files your host later runs (planned, issue #23);
+4. the optional egress proxy (allowlist, logged).
+
+The **rules, modes and approvals** on this page are deterministic and hold for the tools the harness runs itself: `write`, `edit`, MCP tools, web tools. A deny rule on a tool is a wall.
+
+The **shell classifier** is something else: a best-effort *tripwire*. It reads the text of a `bash` command and asks when it sees the common forms of an outward-facing or host-executed action (a push, a publish, a POST, a write to a git hook), or when it cannot tell what a line does. It makes those actions visible to you with their exact text before they happen. It is **not** a boundary and must not be relied on as one: a script file, code in another language, a program it has no entry for, or a spelling nobody thought of gets past it. That is acceptable only because of the list above. If you run with the host backend, the list above is gone and shell commands ask unless you allow them.
+
 ## How a tool call is decided
 
 First hit wins:
@@ -82,7 +95,7 @@ Precedence is always deny, then ask, then allow, whatever the source of the rule
 
 - **Untrusted project** (the default): its `[permissions]` section is ignored and reported.
 - **Trusted project:** its `deny`, `ask` and `allow` lists are *added* to yours (rule ids `project.deny.1` ...). They never replace your rules, and a project `allow` never overrides a deny rule, an ask rule or a built-in always-ask rule. `mode`, `relax`, `trusted_hosts` and `unattended` in a project file are always ignored.
-- **No project file, trusted or not,** sets `guardrails.mode`, `sandbox.backend` or `sandbox.network`. Whether anything stands between the model and your machine is yours to decide: in `~/.atrox/config.toml`, the environment, or on the command line. A project file that tries is reported (`atrox config show --sources`).
+- **No project file, trusted or not,** sets `guardrails.mode`, `sandbox.backend`, `sandbox.network`, `sandbox.workspace` or `sandbox.container_name`. Whether anything stands between the model and your machine is yours to decide: in `~/.atrox/config.toml`, the environment, or on the command line. A project file that tries is reported (`atrox config show --sources`).
 
 ## Built-in always-ask rules
 
@@ -113,12 +126,15 @@ They can be lifted only by:
 
 ## The shell classifier fails towards asking
 
-A shell command runs without a question only when every part of it that matters was understood. Everything else asks, as `builtin.unparseable-shell`, with the reason in the prompt:
+Within what it can read (see "What protects you" above), a shell command runs without a question only when every part of it that matters was understood. Everything else asks, as `builtin.unparseable-shell`, with the reason in the prompt:
 
 - **Constructs that hide what runs:** a function definition, `coproc`, `trap` with code, `eval`, `env -S`, `script -c`, a here-document whose body runs a command substitution, text piped into a shell or interpreter (`... | sh`, `curl ... | python`, also behind `sudo`), `bash -c "$X"`, `bash <(...)`, `source "$F"`.
 - **A command name only known at run time:** `$CMD push`, `git${IFS}push`, `"$@"`, `/usr/bin/gi[t] push`, `sudo $a`, `echo push | xargs git`.
 - **Unknown values where they decide what a sensitive program does:** git's options and subcommand (`git $a`, `git {push,origin}`, `git pus[h]`); any argument of `gh`/`glab`/`hub`, `curl`/`wget`/HTTPie and `sudo`; the subcommand words of the publish and deploy tools (`npm $a`, `kubectl $a`). Ordinary uses stay quiet: `git add src/*.py`, `git commit -m "$(...)"`, `uv run pytest tests/test_*.py`.
-- **Options that are not understood:** a curl long option outside the known list, including abbreviations (`--req`, `--dat`); `git -c`, `--config-env` and `GIT_CONFIG_*` outside a short harmless list such as `user.name` (they can define an alias that pushes).
+- **Options that are not understood:** a curl long option outside the known list, including abbreviations (`--req`, `--dat`); `wget -e` and abbreviated wget options; any `git -c` or `--config-env`; a git subcommand that is not a known git command (it may be an alias); `git rebase --exec`, `bisect run`, `submodule foreach`.
+- **Environment that redirects later programs:** `GIT_*` variables (except a few such as `GIT_PAGER=cat` and `GIT_AUTHOR_NAME`), `HOME`, `XDG_CONFIG_HOME`, `CURL_HOME`, `WGETRC`, `EDITOR`/`PAGER` with a program, proxy variables.
+- **A sensitive command carried by another program:** `taskset -c 0 git push`, `bundle exec git push`, `some-launcher --run "npm publish"`. Known wrappers are unwrapped; for any other program, a known sensitive program name followed by arguments, or an argument that is itself a command line, is classified too.
+- **A command line that is too large to analyse:** over 16 KB, nested too deeply, or more than 500 commands.
 - **Writes whose target is only known at run time:** `echo x > $F`, `> ${F:-.envrc}`, `cd $D`, `cp x "$GIT_DIR/hooks/pre-commit"`. Targets under `/tmp/` or `$TMPDIR/` and `/dev/null` are exempt.
 
 ## Answering an approval request
@@ -150,8 +166,10 @@ Every decision is appended to the hash-chained audit log under the ATROX home: t
 
 ## Limits
 
-The shell analysis reads text; it does not run a shell. It asks about what it does not understand, but some things it cannot see at all: an alias defined in a file, a script file (`bash push.sh`, `make push`), code in another language (`python -c "subprocess.run(['git','push'])"`, `awk 'BEGIN{system(...)}'`), a path assembled inside such code, and what `git pull`, `git checkout`, `tar xf` or `unzip` put on disk. `curl -G -d` and `curl -H @file` send data in a GET, which the open network allows anyway. It makes the usual form of an outward action visible to you with its exact text. What contains a hijacked model is the sandbox, its network profile, and the absence of your credentials in it.
+The shell classifier is a tripwire, not a boundary. It reads text; it does not run a shell. It asks about what it does not understand, but some things it cannot see at all: a program it has no entry for (`aws s3 cp`, `hg push`), an alias defined in a file, a script file (`bash push.sh`, `make push`), code in another language (`python -c "subprocess.run(['git','push'])"`, `awk 'BEGIN{system(...)}'`), a path assembled inside such code, and what `git pull`, `git checkout`, `tar xf` or `unzip` put on disk. `curl -G -d` and `curl -H @file` send data in a GET, which the open network allows anyway. It makes the usual form of an outward action visible to you with its exact text. What contains a hijacked model is the sandbox, its network profile, and the absence of your credentials in it.
 
 In a headless run (`atrox -p`) nobody can be asked, so a question is a denial: the model is told that the action needs a person. To let the rest through, add `allow` rules, or set `permissions.unattended = "allow"` if you accept every question unseen.
+
+A path component that looks like a Windows short name (`VSCODE~1`, `WORKFL~1`) always asks, for `write` and `edit` too: on a host file system with 8.3 names it may open a protected directory, and which one cannot be known from the text.
 
 Path checks resolve symbolic links in the sandbox before deciding, but a link swapped in between the check and the write is not seen. Inside the container this gives the model nothing its shell does not already give it. With the host backend there is no container, so shell commands ask by default.

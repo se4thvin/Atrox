@@ -258,7 +258,6 @@ ALLOW_CORRECT = [
     'git commit -m "fix: $(date +%F) build"',
     "git commit -m \"$(cat <<'EOF'\nfix the thing\nEOF\n)\"",
     "git log --oneline $A..$B",
-    "git -c user.name=x -c user.email=x@example.com commit -m x",
     "uv run pytest tests/test_*.py",
     "echo x > /dev/null",
     "echo x > /tmp/out.$$",
@@ -278,7 +277,6 @@ def test_probe_is_understood_and_allowed(command: str) -> None:
 
 
 DOCUMENTED_LIMITS = [
-    "alias gp='git push'; gp",
     "bash push.sh",
     "./push.sh",
     "source x.sh",
@@ -297,7 +295,6 @@ DOCUMENTED_LIMITS = [
     "git checkout other",
     "git pull",
     "git apply p.patch",
-    "sed 'w .envrc' f",
 ]
 
 

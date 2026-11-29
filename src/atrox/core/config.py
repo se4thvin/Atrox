@@ -54,7 +54,8 @@ Example ``config.toml``::
 
 Three settings are the user's alone and are never applied from a project file,
 trusted or not (:data:`USER_ONLY_KEYS`): the guardrails master switch
-(``guardrails``), ``sandbox.backend`` and ``sandbox.network``. They decide whether
+(``guardrails``), ``sandbox.backend``, ``sandbox.network``, ``sandbox.workspace`` and
+``sandbox.container_name``. They decide whether
 anything stands between the model and the machine; a project file that sets them is
 reported in ``LoadedConfig.ignored``.
 
@@ -185,10 +186,17 @@ PROJECT_RESTRICTED_KEYS: Final[frozenset[str]] = frozenset(
 it (``paths`` covers ``paths.home``)."""
 
 USER_ONLY_KEYS: Final[frozenset[str]] = frozenset(
-    {"guardrails", "sandbox.backend", "sandbox.network"}
+    {
+        "guardrails",
+        "sandbox.backend",
+        "sandbox.network",
+        "sandbox.workspace",
+        "sandbox.container_name",
+    }
 )
 """Dotted keys no project file may set, trusted or not: the guardrails master switch
-and the choice of sandbox. They decide whether anything stands between the model and
+and the choice of sandbox (backend, network, the directory it mounts and the
+container it uses). They decide whether anything stands between the model and
 the machine, so only the user's own file, the environment and the command line set
 them. (Trusting a project means running its tools and settings *inside* that choice.)
 A key covers everything below it."""

@@ -21,7 +21,11 @@ one of them is a way out of the sandbox, so it always needs a person
 at any depth (a nested repository counts). Names are compared the way a
 case-insensitive host file system would: ignoring case, trailing dots and spaces,
 NTFS stream suffixes (``.git::$INDEX_ALLOCATION``), the short name ``git~1`` and
-zero-width characters. The list covers what runs *implicitly*; a ``Makefile`` or
+zero-width characters; any other component that looks like a short name
+(``VSCODE~1``) is treated as protected too, because what it stands for cannot be
+known. Git configuration outside the workspace form counts as well (``git/config``
+under any directory, ``gitconfig``), as do ``.curlrc`` and ``.wgetrc``. The list
+covers what runs *implicitly*; a ``Makefile`` or
 ``package.json`` script the user runs on purpose is not on it.
 
 **Real locations.** ``Tool.touches_paths`` is textual and does not see symbolic
@@ -43,6 +47,7 @@ from atrox.core.errors import SandboxError
 from atrox.sandbox.backend import ExecBackend
 
 __all__ = [
+    "SHORT_NAME",
     "PathResolver",
     "SandboxPathResolver",
     "glob_matches",
@@ -69,6 +74,7 @@ _PROTECTED_DIRS: Final[frozenset[str]] = frozenset(
 )
 _PROTECTED_PAIRS: Final[frozenset[tuple[str, str]]] = frozenset(
     {
+        ("git", "config"),
         (".github", "workflows"),
         (".github", "actions"),
         (".gitea", "workflows"),
@@ -94,14 +100,25 @@ _PROTECTED_FILES: Final[frozenset[str]] = frozenset(
         "bitbucket-pipelines.yml",
         ".woodpecker.yml",
         ".drone.yml",
+        "gitconfig",
+        ".curlrc",
+        ".wgetrc",
     }
 )
 # Sorted, so the name reported for a glob that fits several is always the same.
 _PAIRS: Final[tuple[tuple[str, str], ...]] = tuple(sorted(_PROTECTED_PAIRS))
-_PAIR_PARENTS: Final[tuple[str, ...]] = tuple(sorted({parent for parent, _ in _PAIRS}))
+# Only the dot-directories: a directory merely called `git` is an ordinary one.
+_PAIR_PARENTS: Final[tuple[str, ...]] = tuple(
+    sorted({parent for parent, _ in _PAIRS if parent.startswith(".")})
+)
 _SINGLE_NAMES: Final[tuple[str, ...]] = tuple(sorted(_PROTECTED_DIRS | _PROTECTED_FILES))
 _IGNORABLE: Final[re.Pattern[str]] = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
 _SHORT_NAME: Final[re.Pattern[str]] = re.compile(r"^git~[0-9]+$")
+_ANY_SHORT_NAME: Final[re.Pattern[str]] = re.compile(r"~[0-9]")
+SHORT_NAME: Final[str] = "a Windows short name"
+"""What :func:`host_executed` reports for a component such as ``VSCODE~1``: on a
+host file system with 8.3 names it may open ``.vscode``, and which name it stands
+for cannot be known from the text."""
 _GLOB_CHARS: Final[frozenset[str]] = frozenset("*?[")
 _TEXT_SPLIT: Final[re.Pattern[str]] = re.compile(r"""[\s=,:;"'()<>|&`@]+""")
 _BRACES: Final[re.Pattern[str]] = re.compile(r"\{([^{}]*,[^{}]*)\}")
@@ -148,7 +165,7 @@ def _could_be(component: str, name: str) -> bool:
     return fnmatch.fnmatchcase(name, component)
 
 
-def host_executed(path: str, *, directories: bool = False) -> str | None:
+def host_executed(path: str, *, directories: bool = False, short_names: bool = True) -> str | None:
     """Return why ``path`` is a host-executed file, or ``None`` if it is not.
 
     Args:
@@ -156,11 +173,16 @@ def host_executed(path: str, *, directories: bool = False) -> str | None:
         directories: Also match a path that *is* one of the directories whose
             content is protected only in part (``.github``): moving or linking
             the directory itself reaches the protected files.
+        short_names: Also match any component that looks like a Windows 8.3
+            short name (``VSCODE~1``, ``WORKFL~1``). Callers turn it off for text
+            where ``~1`` means something else (git revisions such as ``HEAD~1``).
 
     Returns:
         The matched name (``".git"``, ``".github/workflows"``, ``".envrc"``).
     """
     parts = path_components(path)
+    if short_names and any(_ANY_SHORT_NAME.search(part) for part in parts):
+        return SHORT_NAME
     for index, part in enumerate(parts):
         for name in _SINGLE_NAMES:
             if _could_be(part, name):
@@ -175,7 +197,7 @@ def host_executed(path: str, *, directories: bool = False) -> str | None:
     return None
 
 
-def host_executed_in_text(text: str) -> str | None:
+def host_executed_in_text(text: str, *, short_names: bool = False) -> str | None:
     """Return the first host-executed path mentioned anywhere in ``text``, if any.
 
     ``text`` is one shell word or a piece of code (``open('.git/hooks/x', 'w')``,
@@ -186,7 +208,7 @@ def host_executed_in_text(text: str) -> str | None:
         for piece in _TEXT_SPLIT.split(expanded):
             if not piece:
                 continue
-            found = host_executed(piece, directories=True)
+            found = host_executed(piece, directories=True, short_names=short_names)
             if found is not None:
                 return found
     return None

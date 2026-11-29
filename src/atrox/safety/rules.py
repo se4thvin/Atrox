@@ -63,7 +63,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Final, Literal
 
-from atrox.core.errors import ConfigError
+from atrox.core.errors import AtroxError, ConfigError
 from atrox.core.serialization import canonical_json
 from atrox.safety.commands import host_matches, url_host
 from atrox.safety.paths import glob_matches
@@ -189,7 +189,13 @@ def action_digest(action: Action) -> str:
     arguments in the audit log, which may be large or hold file contents.
     """
     body = {"kind": action.kind, "tool": action.tool, "arguments": dict(action.arguments)}
-    return hashlib.sha256(canonical_json(body).encode("utf-8")).hexdigest()
+    try:
+        text = canonical_json(body)
+    except AtroxError:
+        # Arguments that are not valid JSON text (a lone surrogate): still one
+        # stable digest per call, so the call can be decided and recorded.
+        text = repr(sorted(body.items(), key=repr)).encode("utf-8", "backslashreplace").decode()
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)

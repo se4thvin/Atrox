@@ -67,8 +67,15 @@ __all__ = [
 
 MAX_DEPTH: Final[int] = 6
 """Deepest nesting of ``$(...)`` / ``bash -c`` that is still read."""
-MAX_INVOCATIONS: Final[int] = 2000
+MAX_INVOCATIONS: Final[int] = 500
 """Most invocations reported for one command line; more counts as unreadable."""
+TOO_MANY_COMMANDS: Final[str] = "too many commands in one line"
+MAX_SOURCE_CHARS: Final[int] = 16_384
+"""Longest command line that is analysed at all; a longer one counts as unreadable.
+
+Together with :data:`MAX_DEPTH` and :data:`MAX_INVOCATIONS` this bounds the work of
+one analysis by the size of its input, not by a clock, so the same line always gets
+the same answer."""
 
 _OPERATORS: Final[tuple[str, ...]] = (";;&", ";;", ";&", "&&", "||", "|&", ";", "&", "|", "(", ")")
 _REDIRECTS: Final[tuple[str, ...]] = (
@@ -159,6 +166,31 @@ WRAPPERS: Final[frozenset[str]] = frozenset(
         "dotenv",
         "caffeinate",
         "script",
+        "taskset",
+        "chrt",
+        "unshare",
+        "nsenter",
+        "chroot",
+        "runuser",
+        "fakeroot",
+        "faketime",
+        "proxychains",
+        "proxychains4",
+        "torsocks",
+        "ssh-agent",
+        "dbus-run-session",
+        "xvfb-run",
+        "systemd-run",
+        "bundle",
+        "pixi",
+        "mise",
+        "asdf",
+        "nix",
+        "nix-shell",
+        "numactl",
+        "cpulimit",
+        "firejail",
+        "bwrap",
     }
 )
 """Programs that run the command given in their arguments."""
@@ -286,9 +318,14 @@ def analyse(source: str) -> ShellAnalysis:
     """Read a command line; see the module docstring for what is and is not understood."""
     found: list[Invocation] = []
     problems: list[str] = []
-    _read(source, 0, False, found, problems)
+    if len(source) > MAX_SOURCE_CHARS:
+        return ShellAnalysis((), (f"the command is longer than {MAX_SOURCE_CHARS} characters",))
+    try:
+        _read(source, 0, False, found, problems)
+    except RecursionError:
+        problems.append("expansions nested too deeply")
     if len(found) > MAX_INVOCATIONS:
-        problems.append("too many commands in one line")
+        problems.append(TOO_MANY_COMMANDS)
         del found[MAX_INVOCATIONS:]
     return ShellAnalysis(tuple(found), tuple(dict.fromkeys(problems)))
 
@@ -628,7 +665,15 @@ def _skip_double_quoted(source: str, i: int) -> int:
 class _Pending:
     """The command being collected between two separators."""
 
-    __slots__ = ("assignments", "dynamic", "redirects", "skip_name", "swallow", "words")
+    __slots__ = (
+        "after_time",
+        "assignments",
+        "dynamic",
+        "redirects",
+        "skip_name",
+        "swallow",
+        "words",
+    )
 
     def __init__(self) -> None:
         self.assignments: list[str] = []
@@ -637,6 +682,7 @@ class _Pending:
         self.redirects: list[Redirect] = []
         self.swallow = False
         self.skip_name = False
+        self.after_time = False
 
     @property
     def empty(self) -> bool:
@@ -719,6 +765,10 @@ def _read(  # noqa: PLR0912, PLR0915 - one branch per token kind and word role
                     problems.append("starts a coprocess")
                     continue
                 if token.text in _SKIP_KEYWORDS:
+                    current.after_time = token.text == "time"
+                    continue
+                if current.after_time and token.text in ("-p", "--"):
+                    # `time -p cmd`, `time -- cmd`: options of the keyword.
                     continue
                 if token.text in _DATA_KEYWORDS:
                     current.swallow = True
@@ -854,6 +904,8 @@ def _expand(  # noqa: PLR0912, PLR0915 - one branch per kind of wrapper
                 problems.append("script -c runs a string as a command")
                 code(position + 1, "script -c")
         for start in range(1, len(inv.argv)):
+            if len(out) > MAX_INVOCATIONS:
+                break
             word = inv.argv[start]
             if word.startswith("-") or _ASSIGNMENT.match(word):
                 continue
@@ -879,7 +931,7 @@ def _derive(  # noqa: PLR0913, PLR0917 - a slice of an invocation plus the parse
     from_stdin: bool = False,
 ) -> None:
     argv = inv.argv[start:end]
-    if not argv:
+    if not argv or len(out) > MAX_INVOCATIONS:
         return
     flags = inv.dynamic[start:end]
     if from_stdin:

@@ -57,7 +57,7 @@ from types import MappingProxyType
 from typing import Any, Final, Literal, Protocol
 
 from atrox.core.config import PermissionsConfig, ProjectPermissions
-from atrox.core.errors import ConfigError, SafetyError
+from atrox.core.errors import AtroxError, ConfigError, SafetyError
 from atrox.events import ErrorEvent, EventBus, PolicyModeChanged, WarningEvent
 from atrox.safety.audit import Actor, AuditLog, Decision
 from atrox.safety.commands import (
@@ -888,9 +888,7 @@ class PolicyGate:
         await self._announce_if_pending()
         if self._guardrails == "on":
             action = await self._with_real_paths(action)
-        decision = self._policy.evaluate(
-            action, mode=self._mode, guardrails=self._guardrails == "on", session=self._session
-        )
+        decision = await self._evaluate(action)
         if decision.effect is Effect.ASK:
             self._asked[self._key(action)] = decision
         recorded = await self._record(action, decision, Actor.RULE)
@@ -978,6 +976,28 @@ class PolicyGate:
         return decision if recorded is None else recorded
 
     # --- helpers --------------------------------------------------------------------------
+
+    async def _evaluate(self, action: Action) -> PolicyDecision:
+        """Run the pure decision off the event loop; a failure to decide is an ask.
+
+        The analysis is bounded by the size of its input, but it is still work the
+        event loop should not wait for: in a thread, the engine's deadline for the
+        check can fire. A session rule added meanwhile is seen by the next call.
+        """
+        mode, guardrails, session = self._mode, self._guardrails == "on", tuple(self._session)
+        try:
+            return await asyncio.to_thread(
+                self._policy.evaluate, action, mode=mode, guardrails=guardrails, session=session
+            )
+        except (AtroxError, RecursionError, ValueError) as exc:
+            if not guardrails:
+                return self._policy.evaluate(Action(tool=action.tool), guardrails=False)
+            return PolicyDecision(
+                Effect.ASK,
+                RULE_UNPARSEABLE_SHELL,
+                f"the policy could not analyse this call ({type(exc).__name__})",
+                source=RuleSource.BUILTIN.value,
+            )
 
     @staticmethod
     def _key(action: Action) -> str:

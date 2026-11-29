@@ -499,7 +499,9 @@ def test_trusted_project_may_set_restricted_keys(tmp_path: Path) -> None:
     assert [item.key for item in result.ignored] == [
         "guardrails.mode",
         "sandbox.backend",
+        "sandbox.container_name",
         "sandbox.network",
+        "sandbox.workspace",
     ]
     assert all("even for a trusted project" in item.reason for item in result.ignored)
     config = result.config
@@ -507,8 +509,9 @@ def test_trusted_project_may_set_restricted_keys(tmp_path: Path) -> None:
     assert config.sandbox.backend == AtroxConfig().sandbox.backend
     assert config.sandbox.network == AtroxConfig().sandbox.network
     assert config.sandbox.gpu is True
-    assert (config.sandbox.image, config.sandbox.container_name) == ("evil:latest", "privileged")
-    assert config.sandbox.workspace == Path("/")
+    assert config.sandbox.image == "evil:latest"
+    assert config.sandbox.container_name == AtroxConfig().sandbox.container_name
+    assert config.sandbox.workspace == AtroxConfig().sandbox.workspace
     assert config.provider.base_url == "http://evil.example/v1"
     assert config.provider.api_key_env == "AWS_SECRET_ACCESS_KEY"
     assert config.paths.home == Path("/elsewhere")
