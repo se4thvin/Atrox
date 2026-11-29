@@ -11,22 +11,34 @@ both untouched, byte for byte, in the bodies the provider request builders make.
 import dataclasses
 import json
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from engine_fixtures import MODEL, Rig, assert_valid_history, make_rig
 
 from atrox.core import (
     AssistantMessage,
+    FakeClock,
     Message,
+    PermissionsConfig,
+    SessionId,
     ToolMessage,
     ToolResult,
     ToolSpec,
     canonical_json,
 )
-from atrox.engine import Agent, ApprovalGate, ApprovalRequest, ApprovalVerdict, CallRouter
+from atrox.engine import (
+    Agent,
+    ApprovalGate,
+    ApprovalRequest,
+    ApprovalVerdict,
+    CallRouter,
+    PolicyApprovalGate,
+)
 from atrox.events import (
+    ApprovalRequested,
     ErrorEvent,
+    EventBus,
     ToolCallApproved,
     ToolCallCompleted,
     ToolCallDenied,
@@ -43,6 +55,7 @@ from atrox.extensions.toolsearch import (
 )
 from atrox.providers import CLAUDE, QWEN3, StreamSettings, anthropic_wire, wire
 from atrox.providers.fake import RawToolCall, response
+from atrox.safety import AuditLog, Policy, PolicyGate
 from atrox.sandbox.backend import WORKSPACE_ROOT
 from atrox.tools import default_registry
 
@@ -643,3 +656,61 @@ async def test_a_router_that_raises_fails_the_call_not_the_turn() -> None:
     assert message.is_error
     assert "could not be routed" in message.text
     assert [e.code for e in rig.of(ErrorEvent)] == ["tool.router_failed"]
+
+
+async def test_the_policy_decides_and_audits_a_routed_call_under_its_real_name(
+    tmp_path: Path,
+) -> None:
+    clock = FakeClock()
+    audit = AuditLog(tmp_path / "audit", clock=clock, workspace_id="ws_test")
+    permissions = PermissionsConfig(
+        # A rule about the router itself must not decide for what it routes to.
+        allow=("call_tool", "mcp__github__list_*"),
+        deny=("mcp__github__merge_*",),
+    )
+    gate = PolicyGate(
+        Policy(permissions),
+        audit=audit,
+        bus=EventBus(SessionId("ses_test"), clock),
+        session_id="ses_test",
+    )
+    server = Server("github", github())
+    rig, _, _ = rigged(
+        [
+            response(tool_calls=[via("mcp__github__list_issues")]),
+            response(tool_calls=[via("mcp__github__create_issue", repo="a/b", title="Bug")]),
+            response(tool_calls=[via("mcp__github__merge_pull_request")]),
+            response("Done."),
+        ],
+        server,
+        PolicyApprovalGate(gate),
+    )
+
+    await rig.agent.run_turn("Triage.")
+
+    create, listing, merge = server.tools[0], server.tools[1], server.tools[2]
+    assert (listing.runs, create.runs, merge.runs) == ([{}], [], [])
+    assert [(e.by, e.rule) for e in rig.of(ToolCallApproved)] == [("policy", "user.allow.2")]
+    assert [(e.by, e.rule) for e in rig.of(ToolCallDenied)] == [
+        ("unattended", "builtin.outward-tool"),
+        ("policy", "user.deny.1"),
+    ]
+    requested = rig.of(ApprovalRequested)[0]
+    assert requested.payload["name"] == "mcp__github__create_issue"
+    assert requested.payload["arguments"] == {"repo": "a/b", "title": "Bug"}
+    decisions = [r for r in audit.records() if r.action == "policy.decision"]
+    assert [(r.details["tool"], r.decision.value, r.rule_id) for r in decisions] == [
+        ("mcp__github__list_issues", "allow", "user.allow.2"),
+        ("mcp__github__create_issue", "ask", "builtin.outward-tool"),
+        ("mcp__github__create_issue", "deny", "builtin.outward-tool"),
+        ("mcp__github__merge_pull_request", "deny", "user.deny.1"),
+    ]
+    assert all(r.target.startswith("mcp__github__") for r in decisions)
+    assert "call_tool" not in {r.details["tool"] for r in decisions}
+    calls = [e.tool_call_id for e in rig.of(ToolCallRequested)]
+    assert [r.details["tool_call_id"] for r in decisions] == [
+        calls[0],
+        calls[1],
+        calls[1],
+        calls[2],
+    ]

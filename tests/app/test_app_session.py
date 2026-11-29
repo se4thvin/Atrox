@@ -114,7 +114,7 @@ def test_session_transition_table() -> None:
 
 
 async def test_a_new_session_runs_a_turn_and_persists_it(tmp_path: Path) -> None:
-    config = make_config(tmp_path)
+    config = make_config(tmp_path, permissions={"mode": "accept-edits"})
     workspace = make_workspace(tmp_path)
     fakes = fake_wiring(
         response(tool_calls=[call("write", path="hello.py", content='print("hello")\n')]),

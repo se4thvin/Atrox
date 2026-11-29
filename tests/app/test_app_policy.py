@@ -1,0 +1,122 @@
+"""The session wires the policy gate: responder, status, project rules, audit log."""
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from app_fixtures import make_config, make_workspace
+
+from atrox.app import build_session
+from atrox.app.testing import fake_wiring
+from atrox.core import ConfigError, FakeClock, ProjectPermissions
+from atrox.events import PolicyModeChanged, ToolCallApproved, ToolCallDenied
+from atrox.providers.fake import RawToolCall, response
+from atrox.safety import (
+    ApprovalChoice,
+    ApprovalPrompt,
+    ApprovalResponse,
+    AuditLog,
+    PermissionMode,
+    workspace_id_for,
+)
+
+
+def call(name: str, **arguments: Any) -> RawToolCall:
+    return RawToolCall(name, json.dumps(arguments))
+
+
+class Approver:
+    """A responder that allows everything and remembers the prompts."""
+
+    def __init__(self) -> None:
+        self.prompts: list[ApprovalPrompt] = []
+
+    async def respond(self, prompt: ApprovalPrompt) -> ApprovalResponse:
+        self.prompts.append(prompt)
+        return ApprovalResponse(ApprovalChoice.ALLOW_ONCE)
+
+
+async def test_a_responder_is_asked_and_the_decision_is_audited(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    workspace = make_workspace(tmp_path)
+    fakes = fake_wiring(
+        response(tool_calls=[call("bash", command="git push origin main")]), response("Pushed.")
+    )
+    approver = Approver()
+    session = build_session(config, workspace=workspace, wiring=fakes.wiring, responder=approver)
+
+    async with session:
+        gate = session.policy
+        assert gate is not None
+        assert gate.status.mode is PermissionMode.DEFAULT
+        assert gate.status.indicator is None
+        events = session.subscribe(name="test", maxsize=10_000)
+        result = await session.run("ship it")
+        seen = [envelope.event for envelope in events.drain()]
+
+    assert result.completed
+    assert [p.action.arguments for p in approver.prompts] == [{"command": "git push origin main"}]
+    approved = [e for e in seen if isinstance(e, ToolCallApproved)]
+    assert [(e.by, e.rule) for e in approved] == [("user", "builtin.git-remote-write")]
+    assert [e.mode for e in seen if isinstance(e, PolicyModeChanged)] == ["default"]
+    assert [c.cmd for c in fakes.sandbox.backend.calls] == ["git push origin main"]
+    log = AuditLog(config.paths.home / "audit", clock=FakeClock())
+    records = list(log.records())
+    assert [r.action for r in records] == ["policy.mode", "policy.decision", "policy.decision"]
+    assert {r.workspace_id for r in records} == {workspace_id_for(workspace)}
+    assert {r.session_id for r in records} == {session.session_id}
+    assert records[-1].approver == "user"
+    assert log.verify().ok
+
+
+async def test_guardrails_off_shows_in_the_status_and_changes_are_published(tmp_path: Path) -> None:
+    config = make_config(tmp_path, guardrails={"mode": "off"}, permissions={"deny": ["bash"]})
+    fakes = fake_wiring(response(tool_calls=[call("bash", command="git push")]), response("Done."))
+    session = build_session(config, workspace=make_workspace(tmp_path), wiring=fakes.wiring)
+
+    async with session:
+        gate = session.policy
+        assert gate is not None
+        assert gate.status.indicator == "GUARDRAILS OFF"
+        events = session.subscribe(name="test", maxsize=10_000)
+        await gate.set_mode(PermissionMode.PLAN)
+        result = await session.run("go")
+        seen = [envelope.event for envelope in events.drain()]
+
+    assert result.completed
+    changes = [e for e in seen if isinstance(e, PolicyModeChanged)]
+    assert [(e.previous, e.mode, e.guardrails) for e in changes] == [
+        (None, "default", "off"),
+        ("default", "plan", "off"),
+    ]
+    assert [e.by for e in seen if isinstance(e, ToolCallApproved)] == ["guardrails_off"]
+    assert [n.code for n in session.notices] == ["guardrails.off"]
+
+
+async def test_trusted_project_rules_reach_the_policy(tmp_path: Path) -> None:
+    fakes = fake_wiring(response(tool_calls=[call("bash", command="make deploy")]), response("No."))
+    session = build_session(
+        make_config(tmp_path),
+        workspace=make_workspace(tmp_path),
+        wiring=fakes.wiring,
+        project_permissions=ProjectPermissions(deny=("bash(make deploy:*)",)),
+    )
+
+    async with session:
+        events = session.subscribe(name="test", maxsize=10_000)
+        await session.run("deploy")
+        seen = [envelope.event for envelope in events.drain()]
+
+    assert [e.rule for e in seen if isinstance(e, ToolCallDenied)] == ["project.deny.1"]
+
+
+async def test_an_invalid_rule_fails_the_start_and_leaves_nothing_open(tmp_path: Path) -> None:
+    config = make_config(tmp_path, permissions={"allow": ["bash("]})
+    session = build_session(
+        config, workspace=make_workspace(tmp_path), wiring=fake_wiring(response("Hi.")).wiring
+    )
+
+    with pytest.raises(ConfigError, match="permission rule"):
+        await session.start()
+    assert session.policy is None

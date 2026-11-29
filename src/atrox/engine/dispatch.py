@@ -403,7 +403,7 @@ class ToolDispatcher:
         )
         verdict = await self._check(request)
         if verdict.outcome is ApprovalOutcome.ASK:
-            verdict = await self._ask(request, record)
+            verdict = await self._ask(request, record, verdict)
         if verdict.outcome is ApprovalOutcome.ALLOW:
             record.machine.transition(ToolCallState.APPROVED, reason=verdict.by)
             self._bus.publish(
@@ -520,8 +520,13 @@ class ToolDispatcher:
                 f"the approval check did not answer within {timeout_s:g} s", by="timeout"
             )
 
-    async def _ask(self, request: ApprovalRequest, record: _Record) -> ApprovalVerdict:
-        """Wait for a person's decision, with the loop in ``AWAITING_APPROVAL``."""
+    async def _ask(
+        self, request: ApprovalRequest, record: _Record, asked: ApprovalVerdict
+    ) -> ApprovalVerdict:
+        """Wait for a person's decision, with the loop in ``AWAITING_APPROVAL``.
+
+        The request shows the exact call, and which rule asks and why (``asked``).
+        """
         call = request.call
         approval_id = f"apr_{self._ids.ulid()}"
         record.machine.transition(ToolCallState.AWAITING_APPROVAL, reason="policy asks")
@@ -536,7 +541,12 @@ class ToolDispatcher:
                 approval_id=approval_id,
                 kind="tool_call",
                 summary=request.summary,
-                payload={"name": call.name, "arguments": dict(request.arguments)},
+                payload={
+                    "name": call.name,
+                    "arguments": dict(request.arguments),
+                    "rule": asked.rule,
+                    "reason": asked.reason,
+                },
                 tool_call_id=call.id,
             )
         )

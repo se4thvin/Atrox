@@ -56,13 +56,15 @@ How a turn ends
 ``time_limit``           ``INTERRUPTED`` ``max_turn_seconds`` passed
 ``provider_unavailable`` ``INTERRUPTED`` the model server stayed unreachable
 ``loop_guard``           ``FAILED``      the model kept repeating itself
+``denial_limit``         ``INTERRUPTED`` too many tool calls were denied (3 in a
+                                         row or 20 in the turn; always on)
 ``no_progress``          ``FAILED``      the model kept returning nothing usable
 ``context_overflow``     ``FAILED``      too long, and no (working) compactor
 ``error``                ``FAILED``      any other failure
 ======================== =============== ==========================================
 
-The loop guard, the step, token and time budgets and the nudge counters are per
-turn: a resumed turn starts with fresh ones.
+The loop guard, the denial counter, the step, token and time budgets and the
+nudge counters are per turn: a resumed turn starts with fresh ones.
 
 ``INTERRUPTED`` turns can be continued with :meth:`Agent.resume_turn`; a new
 ``run_turn`` works from every resting state. The limits are fields of
@@ -160,7 +162,7 @@ from atrox.engine.memory import (
 )
 from atrox.engine.prompt import PromptPrefix
 from atrox.engine.sessions import SessionHeader, SessionLog, TurnRecord
-from atrox.engine.states import LOOP_MACHINE_NAME, LoopState, new_loop_machine
+from atrox.engine.states import LOOP_MACHINE_NAME, LoopState, ToolCallState, new_loop_machine
 from atrox.events import (
     CompactionCompleted,
     CompactionFailed,
@@ -206,6 +208,7 @@ from atrox.providers import (
     UsageReport,
     estimate_text_tokens,
 )
+from atrox.safety import DenialTracker
 from atrox.tools import ToolContext, ToolRegistry
 
 __all__ = ["Agent", "AgentDeps", "TurnEndReason", "TurnResult"]
@@ -220,6 +223,7 @@ TurnEndReason = Literal[
     "time_limit",
     "provider_unavailable",
     "loop_guard",
+    "denial_limit",
     "no_progress",
     "context_overflow",
     "error",
@@ -510,6 +514,7 @@ class Agent:
         self._guard: Final[LoopGuard] = LoopGuard(
             deps.config.loop_guard_nudge_after, deps.config.loop_guard_stop_after
         )
+        self._denials: Final[DenialTracker] = DenialTracker()
         self._verify: Final[VerifyTracker] = (
             deps.verify if deps.verify is not None else VerifyTracker()
         )
@@ -720,6 +725,7 @@ class Agent:
         turn = _Turn(turn_id=self._deps.ids.turn_id(), started=self._clock.monotonic())
         self._turn = turn
         self._guard.reset()
+        self._denials.reset()
         self._verify.reset()
         try:
             self._bus.publish(TurnStarted(turn_id=turn.turn_id))
@@ -944,7 +950,7 @@ class Agent:
                     return _interrupted("during a tool call")
                 except DeadlineExceeded:
                     return self._time_limit()
-                stopped = self._review(turn, outcomes)
+                stopped = self._denial_limit(outcomes) or self._review(turn, outcomes)
                 if stopped is not None:
                     return stopped
                 continue
@@ -1071,6 +1077,13 @@ class Agent:
                     )
                     break
         return None
+
+    def _denial_limit(self, outcomes: Sequence[CallOutcome]) -> _End | None:
+        """Count denied calls; return the end of the turn if a denial limit is reached."""
+        stop: str | None = None
+        for outcome in outcomes:
+            stop = self._denials.record(outcome.state is ToolCallState.DENIED) or stop
+        return None if stop is None else _End("denial_limit", LoopState.INTERRUPTED, stop)
 
     def _cap_reached(self, turn: _Turn) -> _End | None:
         config = self._config

@@ -6,6 +6,7 @@ The agent loop, tool dispatch, loop guards and the session store.
 * ``prompt``: the frozen prompt prefix and the default system prompt.
 * ``history``: the append-only history.
 * ``approval``: the ``ApprovalGate`` protocol and the allow-everything default.
+* ``policy``: ``PolicyApprovalGate``, the bridge to the policy engine in ``atrox.safety``.
 * ``dispatch``: tool calls through approval, execution and the output pipeline.
 * ``guard``: loop guard, repeated-text detection, verify tracking, model notes.
 * ``sessions``: the append-only JSONL session store (create, resume, fork).
@@ -63,6 +64,7 @@ from atrox.engine.history import (
 )
 from atrox.engine.loop import Agent, AgentDeps, TurnEndReason, TurnResult
 from atrox.engine.memory import HandoffReason, ModelAsker, SessionMemory, where_note
+from atrox.engine.policy import PolicyApprovalGate
 from atrox.engine.prompt import (
     DEFAULT_SYSTEM_PROMPT,
     EmptySlot,
@@ -128,6 +130,7 @@ __all__ = [
     "MaskResult",
     "Masker",
     "ModelAsker",
+    "PolicyApprovalGate",
     "PromptPrefix",
     "PromptSlot",
     "RepetitionDetector",

@@ -198,10 +198,12 @@ def test_settings_ignored_from_an_untrusted_project_are_warned_about(tmp_path: P
     assert "ignored guardrails.mode" in warnings[0]
     assert "untrusted project" in warnings[0]
 
+    # Trusting the project does not hand over the master switch.
     cli.wiring = fake_wiring(response("Hi.")).wiring
     assert cli("-p", "hello", "--format", "text", "--trust-project") == EXIT_OK
-    assert "ignored" not in cli.err
-    assert cli.err.splitlines()[0].startswith("warning: GUARDRAILS OFF")
+    assert "ignored guardrails.mode" in cli.err
+    assert "even for a trusted project" in cli.err
+    assert "GUARDRAILS OFF" not in cli.err
 
 
 def test_the_workspace_flag_selects_the_project(tmp_path: Path) -> None:

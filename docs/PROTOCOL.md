@@ -101,6 +101,7 @@ So a consumer may see **gaps in `seq`** (deltas merged or dropped for it) but ne
 | [`context.compaction_failed`](#contextcompaction_failed) | lifecycle | Compaction failed. |
 | [`approval.requested`](#approvalrequested) | lifecycle | The harness needs a person to decide something. |
 | [`approval.resolved`](#approvalresolved) | lifecycle | An approval request was answered. |
+| [`policy.mode_changed`](#policymode_changed) | lifecycle | The permission mode or the guardrails master switch was set or changed. |
 | [`memory.written`](#memorywritten) | lifecycle | The harness wrote a memory file under `.agent/`. |
 | [`goal.started`](#goalstarted) | lifecycle | Work on a long-horizon goal began in this session. |
 | [`goal.progress`](#goalprogress) | lifecycle | A goal reported progress or changed status. |
@@ -164,7 +165,7 @@ A turn ended.
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `turn_id` | string | yes | Id of the turn. |
-| `reason` | string | yes | Why: `"completed"` (the model replied without a tool call), `"interrupted"`, `"error"`, `"step_limit"`, `"token_limit"`, `"time_limit"`, `"loop_guard"`, `"no_progress"` (the model kept answering with nothing usable), `"context_overflow"` or `"provider_unavailable"`. |
+| `reason` | string | yes | Why: `"completed"` (the model replied without a tool call), `"denial_limit"` (3 tool calls in a row or 20 in the turn were denied), `"interrupted"`, `"error"`, `"step_limit"`, `"token_limit"`, `"time_limit"`, `"loop_guard"`, `"no_progress"` (the model kept answering with nothing usable), `"context_overflow"` or `"provider_unavailable"`. |
 | `steps` | integer | yes | Number of model requests made in the turn. |
 | `detail` | string \| null | no | Optional human-readable explanation of `reason`. |
 
@@ -505,7 +506,7 @@ The harness needs a person to decide something.
 | `approval_id` | string | yes | Id of the request; `approval.resolved` carries the same value. |
 | `kind` | string | yes | What is asked: `"tool_call"`, `"memory_write"`, `"plugin_install"` and so on. |
 | `summary` | string | yes | One line describing the action. |
-| `payload` | object | no | The exact action to be approved, as JSON data. |
+| `payload` | object | no | The exact action to be approved, as JSON data. For a tool call: `name`, the unchanged `arguments`, and the `rule` and `reason` that make the policy ask. |
 | `tool_call_id` | string \| null | no | The tool call this is about, if any. |
 
 ```json
@@ -525,6 +526,22 @@ An approval request was answered.
 
 ```json
 {"approval_id":"apr_1","by":"user","decision":"approved","protocol_version":1,"reason":null,"seq":15,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:03.500000Z","type":"approval.resolved"}
+```
+
+### `policy.mode_changed`
+
+The permission mode or the guardrails master switch was set or changed. Published once with the starting state (`previous` is `null`; in a session it follows `session.started` and precedes the policy's first decision) and again on every change, so a front end can always show the current state. While `guardrails` is `"off"` every action is allowed without asking, and a front end shows a persistent "GUARDRAILS OFF" indicator; a `warning` with code `guardrails.off` is published as well, and each `tool.approved` carries `by: "guardrails_off"`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `mode` | string | yes | The permission mode now in force: `"default"`, `"accept-edits"` or `"plan"`. |
+| `guardrails` | `"on"` \| `"off"` | yes | `"on"`, or `"off"` when the master switch lets every action through without asking. |
+| `previous` | string \| null | no | The mode before the change; `null` for the first event. |
+| `previous_guardrails` | `"on"` \| `"off"` \| null | no | The guardrails state before the change; `null` for the first event. |
+| `by` | string | yes | Who set it: `"config"` (start-up) or `"user"`. |
+
+```json
+{"by":"config","guardrails":"on","mode":"default","previous":null,"previous_guardrails":null,"protocol_version":1,"seq":38,"session_id":"ses_01JDV5Q8K0000000000000000A","ts":"2026-11-28T12:00:09.250000Z","type":"policy.mode_changed"}
 ```
 
 ## Events: memory
@@ -825,3 +842,4 @@ Further fields of a `"record":"session"` line:
 | 1 | `tool.completed`: added the optional field `pinned`. |
 | 1 | `model.request_started` and `model.response_complete`: added the optional field `purpose` (`"turn"` by default). Warning codes `memory.failed` and `memory.handoff_fallback`. |
 | 1 | `tool.requested`, `tool.started` and `tool.completed`: added the optional field `routed_name` (the real tool behind a `call_tool` call); `name` stays the name the model called. Error codes `tool.router_failed`; `tool.crashed` details name the routed tool in `tool` and the called one in `called_as`. |
+| 1 | Added the event type `policy.mode_changed`. `turn.ended`: new `reason` value `denial_limit`. `approval.requested`: the `payload` of a tool call also carries `rule` and `reason`. |
