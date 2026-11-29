@@ -7,6 +7,7 @@ advance) and counts cached tokens like a server with a prompt cache.
 """
 
 import dataclasses
+import itertools
 import json
 from collections.abc import AsyncGenerator, Sequence
 from pathlib import Path
@@ -612,3 +613,49 @@ async def test_a_long_session_goes_through_several_compactions_and_stays_in_budg
     assert stats.requests == items + 1
     # Outside those breaks, each request only read what was new.
     assert stats.cached_tokens > stats.processed_tokens
+
+
+async def test_masking_is_rare_on_a_32k_window() -> None:
+    # Every masking is a full prompt re-read on a hybrid local model (35 to 45 s at
+    # 40K tokens), so it may only happen when it frees a quarter of the history
+    # budget, and never within ten requests of the last one.
+    items = 250
+    model = WorkloadModel(items)
+    context = ContextConfig(window_tokens=32_768)
+    rig = make_rig(
+        [], context=context, extra_tools=[FetchTool()], config=EngineConfig(max_steps=400)
+    )
+    rig.deps = dataclasses.replace(rig.deps, provider=model)
+    manager = with_context(rig)
+
+    result = await rig.agent.run_turn(f"Fetch items 1 to {items}, one per step.")
+    manager.poll()
+
+    assert result.completed
+    requests = 0
+    rewrites: list[int] = []
+    masks: list[ContextMaskApplied] = []
+    budget = 0
+    for event in rig.events():
+        if isinstance(event, ContextBudgetUpdated):
+            requests += 1
+            budget = event.history_budget_tokens
+        elif isinstance(event, ContextMaskApplied):
+            masks.append(event)
+            rewrites.append(requests)
+        elif isinstance(event, CompactionCompleted):
+            rewrites.append(requests)
+    assert requests == items + 1
+    assert masks
+    assert rig.of(CompactionCompleted)
+    # Rare: at most one masking per 15 requests on average here ...
+    assert len(masks) * 15 <= requests
+    # ... never two rewrites of the history within ten requests ...
+    gaps = [later - earlier for earlier, later in itertools.pairwise(rewrites)]
+    assert min(gaps) >= context.mask_min_interval_requests
+    # ... and each one frees at least a quarter of the history budget.
+    assert all(
+        manager.used_tokens(mask.tokens_before - mask.tokens_after) >= budget // 4 for mask in masks
+    )
+    assert manager.cache.stats.unexpected_breaks == 0
+    assert max(model.reported) <= context.window_tokens - context.output_reserve

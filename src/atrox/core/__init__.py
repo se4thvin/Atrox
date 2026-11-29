@@ -56,6 +56,7 @@ from atrox.core.fsutil import (
 )
 from atrox.core.ids import GoalId, IdGenerator, MessageId, SessionId, ToolCallId, TurnId, ulid
 from atrox.core.messages import (
+    SYSTEM_NOTE_PREFIX,
     AssistantContentPart,
     AssistantMessage,
     Message,
@@ -81,6 +82,7 @@ from atrox.core.serialization import (
 from atrox.core.statemachine import StateMachine, TransitionObserver, TransitionTable
 
 __all__ = [
+    "SYSTEM_NOTE_PREFIX",
     "AssistantContentPart",
     "AssistantMessage",
     "AtroxConfig",

@@ -67,7 +67,9 @@ class ContextBudget:
         history_tokens: What the conversation history may use.
         mask_at: History size at which old tool results are masked (tier 1).
         compact_at: History size at which the history is compacted (tier 2).
-        mask_min_freed: Fewest tokens a masking batch must free to be worth it.
+        mask_min_freed: Fewest tokens a masking batch must free to be worth it:
+            the larger of the scaled ``mask_min_freed_tokens`` and
+            ``mask_min_freed_fraction`` of the history budget.
         keep_recent_tokens: Size of the last turns a compaction keeps verbatim.
         user_messages_tokens: Most tokens of later user messages a compaction
             keeps verbatim.
@@ -130,7 +132,10 @@ class ContextBudget:
             history_tokens=history,
             mask_at=_fraction(history, config.mask_threshold),
             compact_at=_fraction(history, config.compact_threshold),
-            mask_min_freed=scaled(config.mask_min_freed_tokens),
+            mask_min_freed=max(
+                scaled(config.mask_min_freed_tokens),
+                _fraction(history, config.mask_min_freed_fraction),
+            ),
             keep_recent_tokens=scaled(config.compact_keep_recent_tokens),
             user_messages_tokens=scaled(config.user_messages_max_tokens),
             summary_tokens=config.summary_max_tokens,

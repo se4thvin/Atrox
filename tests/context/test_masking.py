@@ -27,6 +27,7 @@ from atrox.context import (
     stub_spill_path,
 )
 from atrox.core import AssistantMessage, ContextConfig, Message, ToolMessage, UserMessage
+from atrox.events import ContextMaskApplied
 
 
 def results(messages: tuple[Message, ...]) -> list[ToolMessage]:
@@ -340,3 +341,59 @@ def test_the_footer_of_the_real_pipeline_is_understood() -> None:
         facts = output_facts(message, tool_call("c", "bash", command="make"))
 
         assert facts == OutputFacts(processed.original_lines, 0, processed.spill_path)
+
+
+# --- masking stays rare ---------------------------------------------------------------
+
+
+def test_masking_must_free_the_configured_fraction_of_the_budget() -> None:
+    history = session(30, output_lines=120)
+    tokens = count(history)
+    freed = mask_tool_results(history, count=count).freed_tokens
+    assert tokens // 2 < freed < tokens * 9 // 10
+
+    half = make_bench(config=ContextConfig(mask_min_freed_tokens=0, mask_min_freed_fraction=0.5))
+    most = make_bench(config=ContextConfig(mask_min_freed_tokens=0, mask_min_freed_fraction=0.9))
+
+    assert half.manager.budget(tokens).mask_min_freed == tokens // 2
+    assert half.manager.mask(history, tokens, tokens) is not None
+    assert most.manager.mask(history, tokens, tokens) is None
+    # The default is a quarter of the history budget, or the scaled 8K if that is more.
+    default = make_bench().manager.budget(20_000)
+    assert default.mask_min_freed == 5_000 > 8_000 * 20_000 // 33_000
+
+
+def test_no_second_masking_within_the_minimum_number_of_requests() -> None:
+    bench = make_bench(config=ContextConfig(mask_min_interval_requests=10))
+    history = session(30, output_lines=120)
+    tokens = count(history)
+
+    first = bench.manager.mask(history, tokens, tokens)
+    assert first is not None
+    bench.bus.publish(
+        ContextMaskApplied(
+            masked_results=first.masked_results,
+            tokens_before=first.tokens_before,
+            tokens_after=first.tokens_after,
+        )
+    )
+    # Plenty to mask again, and the history is over the threshold again.
+    grown: list[Message] = list(first.messages)
+    for number in range(100, 130):
+        grown += step(number, output=lines(120))
+    size = count(grown)
+
+    for _ in range(9):
+        bench.report(estimated=1_000, reported=1_000)
+        assert bench.manager.mask(grown, size, size) is None
+    bench.report(estimated=1_000, reported=1_000)
+    assert bench.manager.mask(grown, size, size) is not None
+
+
+def test_the_interval_can_be_switched_off() -> None:
+    bench = make_bench(config=ContextConfig(mask_min_interval_requests=0))
+    history = session(30, output_lines=120)
+    tokens = count(history)
+    bench.bus.publish(ContextMaskApplied(masked_results=1, tokens_before=2, tokens_after=1))
+
+    assert bench.manager.mask(history, tokens, tokens) is not None

@@ -74,6 +74,7 @@ __all__ = [
     "ApprovalResolved",
     "CompactionCompleted",
     "CompactionFailed",
+    "CompactionProgress",
     "CompactionStarted",
     "ContentPart",
     "ContextBudgetUpdated",
@@ -734,6 +735,31 @@ class CompactionCompleted(Event):
     duration_ms: StrictInt = Field(ge=0)
 
 
+class CompactionProgress(Event):
+    """A running compaction moved on (tier 2).
+
+    Published between ``context.compaction_started`` and the event that ends
+    the compaction, so a front end can show what the harness is doing while the
+    model writes the handoff summary, which takes most of a minute on a local
+    model: once per phase, and during ``summarising`` again every time the
+    summary has grown by about a hundred tokens.
+
+    Attributes:
+        type: ``"context.compaction_progress"``.
+        phase: ``"preparing"`` (the pre-compaction hook runs), ``"summarising"``
+            (the model writes the summary) or ``"rebuilding"`` (the new history
+            is put together).
+        summary_tokens: Estimated tokens of the summary received so far.
+        detail: Optional human-readable note, e.g. ``"reduced history"`` when
+            the model is shown less than the whole history.
+    """
+
+    type: Literal["context.compaction_progress"] = "context.compaction_progress"
+    phase: str
+    summary_tokens: StrictInt = Field(default=0, ge=0)
+    detail: str | None = None
+
+
 class CompactionFailed(Event):
     """Compaction failed; the history is unchanged.
 
@@ -1027,6 +1053,7 @@ KnownEvent: TypeAlias = Annotated[
     | CompactionStarted
     | CompactionCompleted
     | CompactionFailed
+    | CompactionProgress
     | ApprovalRequested
     | ApprovalResolved
     | MemoryWritten

@@ -1,6 +1,7 @@
 """Tier 2: the compaction state machine and the context manager."""
 
 import asyncio
+import itertools
 
 import pytest
 from context_fixtures import (
@@ -40,8 +41,8 @@ from atrox.core import (
     UserMessage,
 )
 from atrox.core.testing import assert_transition_table
-from atrox.events import ErrorEvent, StateChanged, WarningEvent
-from atrox.providers import ThinkingEffort
+from atrox.events import CompactionProgress, ErrorEvent, StateChanged, WarningEvent
+from atrox.providers import TextDelta, ThinkingEffort
 from atrox.providers.fake import Delay, Fail, RawToolCall, response
 
 BUDGET = 6_000
@@ -562,3 +563,43 @@ async def test_compaction_is_deterministic() -> None:
 
     assert one == two
     assert first.provider.calls[0].messages == second.provider.calls[0].messages
+
+
+# --- progress ------------------------------------------------------------------------
+
+
+async def test_progress_is_published_while_the_summary_is_written() -> None:
+    long = SUMMARY_TEXT.replace(
+        "## Done\n", "## Done\n" + "- fixed one more thing in the lexer module\n" * 40
+    )
+    stream = [TextDelta(long[start : start + 150]) for start in range(0, len(long), 150)]
+    hook = RecordingHook()
+    bench = make_bench([stream], hook=hook)
+
+    outcome = await bench.manager.compact(bench.job(session(12), budget=BUDGET))
+
+    progress = bench.of(CompactionProgress)
+    assert [p.phase for p in progress[:2]] == ["preparing", "summarising"]
+    assert (progress[1].summary_tokens, progress[1].detail) == (0, None)
+    assert progress[-1].phase == "rebuilding"
+    assert progress[-1].summary_tokens == outcome.summary_tokens
+    sizes = [p.summary_tokens for p in progress if p.phase == "summarising"]
+    # Throttled: one event per hundred tokens or so, not one per delta.
+    assert 4 <= len(sizes) < len(stream) // 2
+    assert all(later - earlier >= 100 for earlier, later in itertools.pairwise(sizes))
+    # Progress lies between the start of the compaction and its last transition.
+    kinds = [type(event).__name__ for event in bench.events()]
+    assert kinds[0] == "StateChanged"
+    assert kinds[-1] == "StateChanged"
+
+
+async def test_progress_says_when_the_model_is_shown_a_reduced_history() -> None:
+    bench = make_bench([GOOD])
+
+    await bench.manager.compact(bench.job(session(12), budget=BUDGET, trigger="context_exceeded"))
+
+    progress = bench.of(CompactionProgress)
+    # No hook, so no "preparing" phase.
+    assert (progress[0].phase, progress[0].detail) == ("summarising", "reduced history")
+    assert {p.phase for p in progress} == {"summarising", "rebuilding"}
+    assert progress[-1].phase == "rebuilding"

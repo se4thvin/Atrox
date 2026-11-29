@@ -96,6 +96,7 @@ So a consumer may see **gaps in `seq`** (deltas merged or dropped for it) but ne
 | [`context.budget_updated`](#contextbudget_updated) | lifecycle | The context budget was recomputed (normally once per model request). |
 | [`context.mask_applied`](#contextmask_applied) | lifecycle | Old tool results were replaced by one-line stubs (tier 1). |
 | [`context.compaction_started`](#contextcompaction_started) | lifecycle | Compaction of the history began (tier 2). |
+| [`context.compaction_progress`](#contextcompaction_progress) | lifecycle | A running compaction moved on. |
 | [`context.compaction_completed`](#contextcompaction_completed) | lifecycle | Compaction finished and the history was rebuilt. |
 | [`context.compaction_failed`](#contextcompaction_failed) | lifecycle | Compaction failed. |
 | [`approval.requested`](#approvalrequested) | lifecycle | The harness needs a person to decide something. |
@@ -443,6 +444,20 @@ Compaction of the history began (tier 2).
 
 ```json
 {"protocol_version":1,"seq":26,"session_id":"ses_01JDV5Q8K0000000000000000A","tokens_before":27000,"trigger":"threshold","ts":"2026-11-28T12:00:06.250000Z","type":"context.compaction_started"}
+```
+
+### `context.compaction_progress`
+
+A running compaction moved on (tier 2). Published between `context.compaction_started` and the event that ends the compaction, so a front end can show what the harness is doing while the model writes the handoff summary: once per phase and, during `summarising`, again every time the summary has grown by about a hundred tokens. The summary request is the harness's own model call; it has no `model.*` events.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `phase` | string | yes | `"preparing"` (the pre-compaction hook runs), `"summarising"` (the model writes the summary) or `"rebuilding"` (the new history is put together). |
+| `summary_tokens` | integer | no | Estimated tokens of the summary received so far. |
+| `detail` | string \| null | no | Optional human-readable note, e.g. `"reduced history"` when the model is shown less than the whole history. |
+
+```json
+{"detail":null,"phase":"summarising","protocol_version":1,"seq":37,"session_id":"ses_01JDV5Q8K0000000000000000A","summary_tokens":600,"ts":"2026-11-28T12:00:09.000000Z","type":"context.compaction_progress"}
 ```
 
 ### `context.compaction_completed`
@@ -794,3 +809,4 @@ Further fields of a `"record":"session"` line:
 | 1 | Added the event types `steering.queued`, `steering.delivered` and `interrupt.requested`. |
 | 1 | `session.started`: added the optional fields `parent_relation` and `resumed`; `parent_session_id` now names the parent of a fork or a subagent only (a resumed session has no parent). `turn.ended`: added the optional field `detail` and new values of `reason`. |
 | 1 | Readers are stricter: a declared integer or boolean must have exactly that JSON type. Writers always wrote them that way. |
+| 1 | Added the event type `context.compaction_progress`. |

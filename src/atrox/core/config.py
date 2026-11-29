@@ -280,6 +280,12 @@ class ContextConfig(_Section):
         mask_min_freed_tokens: Masking only happens if it frees at least this many
             tokens; it invalidates the server's prompt cache, so a small gain is
             not worth it.
+        mask_min_freed_fraction: Masking must also free at least this fraction of
+            the history budget; the larger of the two minimums applies.
+        mask_min_interval_requests: Fewest model requests between two maskings.
+            Every masking makes a local server read the prompt again (35 to 45
+            seconds at 40K tokens on a hybrid model), so it must stay rare
+            however fast tool output piles up.
         compact_keep_recent_tokens: Size of the most recent turns that compaction
             keeps word for word.
         user_messages_max_tokens: Most tokens of later user messages that compaction
@@ -295,6 +301,8 @@ class ContextConfig(_Section):
     compact_threshold: float = Field(default=0.8, gt=0, le=1, allow_inf_nan=False)
     mask_keep_recent: int = Field(default=6, ge=1)
     mask_min_freed_tokens: int = Field(default=8_000, ge=0)
+    mask_min_freed_fraction: float = Field(default=0.25, ge=0, le=1, allow_inf_nan=False)
+    mask_min_interval_requests: int = Field(default=10, ge=0)
     compact_keep_recent_tokens: int = Field(default=6_000, gt=0)
     user_messages_max_tokens: int = Field(default=4_000, gt=0)
     summary_max_tokens: int = Field(default=1_500, gt=0)

@@ -36,7 +36,9 @@ def test_the_default_budget_is_the_split_of_the_design() -> None:
     assert budget.compact_at == budget.history_tokens * 8 // 10
     # At or above the reference budget the configured sizes apply unscaled.
     assert budget.history_tokens >= REFERENCE_HISTORY_TOKENS
-    assert (budget.mask_min_freed, budget.keep_recent_tokens) == (8_000, 6_000)
+    assert budget.keep_recent_tokens == 6_000
+    # Masking must free a quarter of the history budget, or 8K if that is more.
+    assert budget.mask_min_freed == budget.history_tokens // 4 > 8_000
     assert (budget.user_messages_tokens, budget.summary_tokens) == (4_000, 1_500)
     assert budget.request_limit == budget.history_tokens + 3_000
 
@@ -47,7 +49,8 @@ def test_a_smaller_window_scales_the_sizes_but_not_the_summary() -> None:
 
     history = 32_768 - 2_200 - 6_000 - 3_000
     assert budget.history_tokens == history
-    assert budget.mask_min_freed == 8_000 * history // REFERENCE_HISTORY_TOKENS
+    assert budget.mask_min_freed == history // 4
+    assert budget.mask_min_freed > 8_000 * history // REFERENCE_HISTORY_TOKENS
     assert budget.keep_recent_tokens == 6_000 * history // REFERENCE_HISTORY_TOKENS
     assert budget.user_messages_tokens == 4_000 * history // REFERENCE_HISTORY_TOKENS
     assert budget.summary_tokens == 1_500

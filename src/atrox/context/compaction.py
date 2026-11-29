@@ -43,6 +43,18 @@ alternative is a dead session; a success resets the count. The harness never
 sends a request that is over the limit and lets the server truncate it: the
 engine ends the turn with ``context_overflow`` instead.
 
+**Progress.** While a compaction runs the manager publishes
+``context.compaction_progress``: once per phase (``preparing`` while the hook
+runs, ``summarising``, ``rebuilding``) and, while the model writes the summary,
+again for about every hundred tokens of it. The summary request is the
+manager's own model call and is not a ``model.*`` request of the turn.
+
+**Masking stays rare.** Every masking is a full prompt re-read on a local
+server, so besides the threshold and the minimum gain there is a minimum
+distance: no masking within ``mask_min_interval_requests`` model requests of
+the last one. The distance is counted from the session's events; a resumed
+session starts with none, so its first masking is only held back by the gain.
+
 **Events.** The manager reads the session's bus instead of being called for
 every event: ``tool.completed`` (exit codes and spill paths for the mask
 stubs), ``context.budget_updated`` and ``model.response_complete`` (estimated
@@ -71,6 +83,7 @@ from atrox.context.masking import (
 from atrox.context.rebuild import Rebuilt, opening, rebuild_history, tail_start
 from atrox.context.summary import parse_summary, summary_instruction
 from atrox.core import (
+    SYSTEM_NOTE_PREFIX,
     Clock,
     CompactionError,
     ContextConfig,
@@ -84,6 +97,7 @@ from atrox.core import (
 )
 from atrox.events import (
     CompactionCompleted,
+    CompactionProgress,
     ContextBudgetUpdated,
     ContextMaskApplied,
     ErrorEvent,
@@ -132,6 +146,8 @@ _NO_USAGE: Final[frozenset[str]] = frozenset({"error", "cancelled"})
 # A reduced summary input aims at half the history budget: when the server has
 # just refused the prompt, the estimates that said it would fit were wrong.
 _REDUCED_DIVISOR: Final[int] = 2
+# A progress event while the summary is written, every time it has grown by this.
+_PROGRESS_STEP_TOKENS: Final[int] = 100
 # Room for the last words of a summary that is exactly at the cap.
 _OUTPUT_MARGIN: Final[tuple[int, int]] = (5, 4)
 
@@ -201,8 +217,8 @@ class CompactionSettings:
         thinking: Thinking effort of the summary request. Off by default: the
             summary is a transcription task and every reasoning token is decode
             time. ``None`` leaves the model's default.
-        note_prefix: How the engine's own notes to the model start
-            (``atrox.engine.NOTE_PREFIX``). The summary request starts with it,
+        note_prefix: How the harness's own notes to the model start
+            (``atrox.core.SYSTEM_NOTE_PREFIX``). The summary request starts with it,
             and user messages starting with it are not carried over as "what
             the user said".
         max_consecutive_failures: Failed compactions in a row after which no
@@ -215,7 +231,7 @@ class CompactionSettings:
     """
 
     thinking: ThinkingEffort | None = ThinkingEffort.OFF
-    note_prefix: str = "[system note] "
+    note_prefix: str = SYSTEM_NOTE_PREFIX
     max_consecutive_failures: int = 2
     drop_reasoning: bool = True
     keep_recent_errors: int = 3
@@ -317,6 +333,9 @@ class ContextManager:
         self._subscription: Subscription = bus.subscribe(name="context")
         self._estimated_prompt: int | None = None
         self._failures = 0
+        # Model requests since old tool results were last masked; `None` until
+        # the first masking of this run of the session.
+        self._requests_since_mask: int | None = None
 
     # --- what others may look at ------------------------------------------------------
 
@@ -404,11 +423,16 @@ class ContextManager:
             self._estimated_prompt = event.prefix_tokens + event.history_tokens
         elif isinstance(event, ModelResponseComplete):
             self._response(event)
-        elif isinstance(event, ContextMaskApplied | CompactionCompleted):
+        elif isinstance(event, ContextMaskApplied):
+            self._cache.history_rewritten()
+            self._requests_since_mask = 0
+        elif isinstance(event, CompactionCompleted):
             self._cache.history_rewritten()
 
     def _response(self, event: ModelResponseComplete) -> None:
         estimated, self._estimated_prompt = self._estimated_prompt, None
+        if self._requests_since_mask is not None:
+            self._requests_since_mask += 1
         usage = event.usage
         if usage.input_tokens is None and event.finish_reason in _NO_USAGE:
             return
@@ -436,14 +460,20 @@ class ContextManager:
             history_budget_tokens: Tokens the history may use.
 
         Returns:
-            The masked history, or ``None`` if the mask threshold is not reached
-            or masking would free less than the minimum. Applying it is the
+            The masked history, or ``None`` if the mask threshold is not reached,
+            the last masking was fewer than ``mask_min_interval_requests`` model
+            requests ago, or masking would free less than the minimum (the
+            larger of the scaled ``mask_min_freed_tokens`` and
+            ``mask_min_freed_fraction`` of the budget). Applying it is the
             caller's job (the engine replaces its history and publishes
             ``context.mask_applied``).
         """
         self.poll()
         budget = self.budget(history_budget_tokens)
         if not budget.mask_due(self.used_tokens(history_tokens)):
+            return None
+        since = self._requests_since_mask
+        if since is not None and since < self._config.mask_min_interval_requests:
             return None
         outcome = mask_tool_results(
             history, count=self._count, policy=self._policy, ledger=self._ledger
@@ -516,9 +546,12 @@ class ContextManager:
             # Checked before the model is asked: a summary would be wasted.
             raise CompactionError("there is nothing to compact: no model turn in the history yet")
         number = (previous.number if previous is not None else 0) + 1
-        await self._run_hook(PreCompactionInfo(job.trigger, job.history, before, number))
+        if self._hook is not None:
+            self._progress("preparing")
+            await self._run_hook(PreCompactionInfo(job.trigger, job.history, before, number))
         summary = await self._summarise(job, budget, update=previous is not None)
         self._machine.transition(CompactionState.REBUILDING)
+        self._progress("rebuilding", self._estimate(summary))
         earlier = previous.facts if previous is not None else HarnessFacts()
         rules = self._settings.facts
         facts = earlier.merged(extract_facts(job.history, rules=rules, ledger=self._ledger), rules)
@@ -532,6 +565,11 @@ class ContextManager:
             compaction_number=rebuilt.handoff.number,
             removed_messages=rebuilt.removed_messages,
             facts=facts,
+        )
+
+    def _progress(self, phase: str, summary_tokens: int = 0, detail: str | None = None) -> None:
+        self._bus.publish(
+            CompactionProgress(phase=phase, summary_tokens=summary_tokens, detail=detail)
         )
 
     async def _run_hook(self, info: PreCompactionInfo) -> None:
@@ -571,7 +609,9 @@ class ContextManager:
         inputs = [] if job.trigger == "context_exceeded" else [job.history]
         overflow: ContextLengthExceeded | None = None
         for attempt in range(2):
-            history = inputs[attempt] if attempt < len(inputs) else self._reduced(job, budget)
+            whole = attempt < len(inputs)
+            history = inputs[attempt] if whole else self._reduced(job, budget)
+            self._progress("summarising", detail=None if whole else "reduced history")
             try:
                 text = await self._ask(job, _with_instruction(history, instruction), budget)
             except ContextLengthExceeded as exc:
@@ -612,6 +652,7 @@ class ContextManager:
         )
         pieces: list[str] = []
         calls = 0
+        size = reported = 0
         # The tools are sent as always: leaving them out would change the start of
         # the prompt and throw the server's cache away.
         stream = self._provider.stream((job.system, *history), job.tools, settings=settings)
@@ -619,6 +660,10 @@ class ContextManager:
             async for item in stream:
                 if isinstance(item, TextDelta):
                     pieces.append(item.text)
+                    size += self._estimate(item.text)
+                    if size - reported >= _PROGRESS_STEP_TOKENS:
+                        reported = size
+                        self._progress("summarising", size)
                 elif isinstance(item, ToolCallComplete):
                     calls += 1
         text = "".join(pieces)
