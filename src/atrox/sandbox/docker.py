@@ -294,7 +294,9 @@ class DockerOptions:
 
     Attributes:
         user: The non-root user every command runs as inside the container.
-        shell: Prefix that turns a command string into an argument vector.
+        shell: Prefix that turns a command string into an argument vector. The
+            default is bash with ``pipefail``: a pipeline fails when any command in
+            it fails (``pytest | tail`` reports the exit code of ``pytest``).
         kill_grace_s: Seconds between SIGTERM and SIGKILL when a command times out
             or a job is killed.
         control_timeout_s: Limit for the backend's own short ``docker exec`` calls
@@ -305,7 +307,7 @@ class DockerOptions:
     """
 
     user: str = "atrox"
-    shell: tuple[str, ...] = ("bash", "-c")
+    shell: tuple[str, ...] = ("bash", "-o", "pipefail", "-c")
     kill_grace_s: float = 2.0
     control_timeout_s: float = 30.0
     transfer_timeout_s: float = 120.0

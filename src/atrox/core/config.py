@@ -490,6 +490,10 @@ class ToolsConfig(_Section):
             tools run in the sandbox.
         read_default_lines: Lines ``read`` returns when no ``limit`` is given.
         read_max_line_chars: Longest line ``read`` shows before cutting it.
+        read_page_tokens: Largest ``read`` result, in estimated tokens; ``read``
+            returns fewer lines to stay within it. Keep it below
+            ``context.tool_output_cap_tokens``, or the output pipeline cuts pages
+            in the middle.
         max_text_file_bytes: Largest file ``read`` and ``edit`` load.
         grep_default_limit: Result lines ``grep`` returns when no ``limit`` is given.
         grep_max_limit: Largest ``limit`` ``grep`` accepts. Must not be below
@@ -510,6 +514,7 @@ class ToolsConfig(_Section):
     helper_timeout_s: float = Field(default=30.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
     read_default_lines: int = Field(default=2000, gt=0, le=MAX_TOOL_LINES)
     read_max_line_chars: int = Field(default=2000, gt=0, le=MAX_TOOL_LINES)
+    read_page_tokens: int = Field(default=1800, gt=0, le=MAX_TOOL_LINES)
     max_text_file_bytes: int = Field(default=16 * 1024 * 1024, gt=0, le=MAX_TEXT_FILE_BYTES)
     grep_default_limit: int = Field(default=100, gt=0, le=MAX_TOOL_LINES)
     grep_max_limit: int = Field(default=1000, gt=0, le=MAX_TOOL_LINES)

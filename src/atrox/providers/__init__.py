@@ -58,7 +58,12 @@ from atrox.providers.profiles import (
     ThinkingOff,
     select_profile,
 )
-from atrox.providers.tokens import estimate_request_tokens, estimate_text_tokens
+from atrox.providers.tokens import (
+    estimate_output_tokens,
+    estimate_request_tokens,
+    estimate_text_tokens,
+    lexical_token_count,
+)
 from atrox.providers.toolcalls import (
     CallFormat,
     CallSource,
@@ -106,9 +111,11 @@ __all__ = [
     "UsageReport",
     "build_feedback",
     "build_provider",
+    "estimate_output_tokens",
     "estimate_request_tokens",
     "estimate_text_tokens",
     "extract_leaked_calls",
+    "lexical_token_count",
     "parse_native_call",
     "select_profile",
 ]
