@@ -110,21 +110,28 @@ async def test_reasoning_over_the_token_budget_is_stopped_and_retried_with_think
     assert not notes(rig)
 
 
-async def test_the_next_step_thinks_normally_again() -> None:
+async def test_the_rest_of_the_turn_keeps_thinking_off_and_the_next_turn_thinks_again() -> None:
     rig = make_rig(
         [
             thoughts(200),
             response(tool_calls=[RawToolCall("bash", '{"command": "ls"}')]),
             response("Done."),
+            response("Next."),
         ],
         config=budget(tokens=1_000),
     )
 
-    result = await rig.agent.run_turn("list")
+    first = await rig.agent.run_turn("list")
+    second = await rig.agent.run_turn("and now?")
 
-    assert result.completed
+    assert (first.completed, second.completed) == (True, True)
     efforts = [c.settings.thinking for c in rig.provider.calls]
-    assert efforts == [ThinkingEffort.LOW, ThinkingEffort.OFF, ThinkingEffort.LOW]
+    assert efforts == [
+        ThinkingEffort.LOW,
+        ThinkingEffort.OFF,
+        ThinkingEffort.OFF,
+        ThinkingEffort.LOW,
+    ]
     assert_valid_history(rig.agent.history)
 
 

@@ -88,7 +88,9 @@ repeats itself) is stopped while it streams: the stream is closed, a stalled one
 by an alarm on the loop's clock. Nothing of it enters the history. The loop
 publishes ``engine.reasoning_budget`` and sends the *same* request again with a
 lower thinking effort (the profile's ``reasoning_retry_efforts``; for Qwen3 only
-"off"), at most ``reasoning_budget_retries`` times in a row. With no lower effort
+"off"), at most ``reasoning_budget_retries`` times in a row. The rest of the turn
+keeps that effort, since a model that overthought one step of a task tends to do
+it again at the next; the next turn starts at the configured one. With no lower effort
 left the response counts as unusable: a note tells the model to act now (or, for
 repetition, the loop guard nudges it), bounded by ``max_recovery_nudges``. The
 budget comes from the model profile unless ``EngineConfig`` sets one.
@@ -463,6 +465,9 @@ class _Turn:
     # Times in a row the current request was asked again with less thinking after
     # its reasoning went over budget; reset by a usable response.
     budget_retries: int = 0
+    # The effort the rest of the turn runs at after such a retry (the model
+    # overthinks this task); ``None`` until then.
+    reduced_effort: ThinkingEffort | None = None
     # The interrupt request of this turn, once there is one. It is the latch the
     # loop checks at every safe point, so a request is never lost between sections.
     interrupt: InterruptRequested | None = None
@@ -1257,7 +1262,8 @@ class Agent:
         """After a response stopped for its reasoning: ask again with less thinking.
 
         Nothing of the response was kept, so the retry is the same request with a
-        lower effort, and the server's cached prompt stays valid. With no lower
+        lower effort, and the server's cached prompt stays valid. The lower effort
+        stays for the rest of the turn. With no lower
         effort left (or the retries used up) the response counts as unusable: a
         repetition goes to the loop guard, anything else gets a note telling the
         model to act now. Returns how the turn ends, or ``None`` to go on.
@@ -1279,7 +1285,7 @@ class Agent:
         )
         if effort is not None:
             turn.budget_retries += 1
-            turn.thinking = effort
+            turn.reduced_effort = effort
             return None
         turn.recoveries += 1
         stop = turn.recoveries > self._config.max_recovery_nudges
@@ -1702,6 +1708,8 @@ class Agent:
         config = self._config
         thinking = None if config.thinking == "default" else ThinkingEffort(config.thinking)
         response_format: dict[str, Any] | None = None
+        if turn.reduced_effort is not None:
+            thinking = turn.reduced_effort
         if turn.thinking is not None:
             thinking, turn.thinking = turn.thinking, None
         if turn.constrain_tool is not None:
