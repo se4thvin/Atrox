@@ -14,8 +14,9 @@ job left running in the background change them without naming them.
 bytes). It is kept on the host under the ATROX home, one per workspace
 (:class:`IntegrityManifest`), out of reach of the sandbox, and it changes only
 
-* when a **trusted writer reports the exact bytes it wrote**: the memory layer
-  tells it every write (it is the ``FileWitness`` of ``atrox.memory``), so a note a
+* when a **trusted writer writes through it**: the memory layer and the goal files
+  hand it every write, which it runs and records byte for byte as one unit (it is
+  the ``FileWitness`` of ``atrox.memory``), so a note a
   memory tool saved, the action log line the harness appended or the handoff it
   wrote are taken byte for byte - never "whatever is on disk now";
 * when a **person approves an instruction change**, for the bytes they were shown;
@@ -60,6 +61,20 @@ not end cleanly or left background jobs running (:meth:`IntegrityManifest.open_s
 With guardrails off nothing is enforced: the manifest follows the disk, and a
 host-executed change is reported (``integrity.changed``) and audited.
 
+**Witnessed writes are never undone** by any holder of the manifest (another
+session, a goal's work sessions, a TUI following a goal, a CLI supervisor in another
+process). A trusted writer's write and its record are one unit under
+``manifest.lock`` (intent, write, commit: :class:`WitnessedWriteState`). A check
+scans without the lock, then holds it for the compare and the undo, over a scan
+that the manifest's generation proves current (:func:`_verified`), so it sees a
+witnessed write either not begun or recorded. A writer that dies at any step
+leaves an intent that the next holder settles against the disk: the intended
+bytes are taken, anything else keeps the old record. A tool call approved to write
+host-executed files is covered, while it runs, by a grant of its own paths
+(:meth:`DurableFiles.before_run`, :class:`GrantState`): other holders leave those
+paths to it, and drop the grant when its holder died. A grant covers paths, not
+bytes: what lands on a granted path while the call runs is the call's.
+
 Limits: changes are seen, not prevented, and only at those points; a file bigger
 than :data:`MAX_KEPT_BYTES` is watched by its hash only and cannot be restored
 (``integrity.unrestorable``, and the session is tainted). Host-executed scans are
@@ -81,17 +96,19 @@ import hashlib
 import json
 import os
 import posixpath
+import secrets
 import shutil
 import stat
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, Literal
 
-from atrox.core import IdGenerator, atomic_write_bytes, canonical_json
+from atrox.core import IdGenerator, StateMachine, atomic_write_bytes, canonical_json
 from atrox.core.errors import LockTimeout, SafetyError
 from atrox.core.fsutil import write_in_place_text
 from atrox.events import ApprovalRequested, ApprovalResolved, ErrorEvent, EventBus, WarningEvent
@@ -115,6 +132,7 @@ from atrox.safety.taint import TaintKind, TaintSource, TaintTracker
 
 __all__ = [
     "FILE_CHANGE_KIND",
+    "GRANT_TRANSITIONS",
     "INSTRUCTION_NAMES",
     "INSTRUCTION_PATHS",
     "MAX_HASH_SECONDS",
@@ -123,11 +141,16 @@ __all__ = [
     "MAX_QUARANTINED",
     "MAX_TREE_ENTRIES",
     "MEMORY_PATHS",
+    "WITNESSED_WRITE_TRANSITIONS",
     "DurableFiles",
+    "GrantState",
     "IntegrityManifest",
     "ScanLimits",
     "StartReport",
+    "WitnessedWriteState",
     "check_at_start",
+    "new_grant",
+    "new_witnessed_write",
     "restore_quarantined",
 ]
 
@@ -169,6 +192,13 @@ _FORMAT: Final[int] = 1
 _WRITE_LOCK: Final[str] = "manifest.lock"
 _WRITE_LOCK_WAIT_S: Final[float] = 30.0
 """How long a change of the manifest waits for another holder to finish its own."""
+_GENERATION: Final[str] = "generation"
+"""The manifest generation's high-water mark, beside ``manifest.json``."""
+_HOLDERS: Final[str] = "holders"
+"""Where the holders of open grants keep their liveness locks (``<token>.lock``)."""
+_OPTIMISTIC_SCANS: Final[int] = 3
+"""How often a check scans without the lock before it scans holding it (see
+:func:`_verified`): a scan is retried only when a witnessed write landed meanwhile."""
 _NESTED_DEPTH: Final[int] = 5
 MAX_NESTED_DIRECTORIES: Final[int] = 5000
 """How many directories are searched for nested repositories and instruction files."""
@@ -663,6 +693,98 @@ def _benign(  # noqa: PLR0911 - one answer per kind of file
     return False
 
 
+# --- one witnessed write --------------------------------------------------------------------
+
+
+class WitnessedWriteState(Enum):
+    """The phases of one witnessed write (:meth:`IntegrityManifest.write` and the like).
+
+    The whole lifecycle runs under ``manifest.lock``, so no verification (another
+    session, a TUI, a CLI supervisor, whichever process) sees a phase between
+    ``OPEN`` and a terminal state. The intent is the crash journal: a holder that
+    finds one it did not open itself knows that its writer died while holding
+    the lock, and resolves it against the disk (``IntegrityManifest._settle``).
+    """
+
+    OPEN = "open"
+    """``manifest.lock`` is held; nothing is recorded, the file is untouched."""
+    INTENDED = "intended"
+    """The intent (path, expected bytes, generation) is durable in ``manifest.json``."""
+    WRITTEN = "written"
+    """The writer's own write returned; the record still holds the old bytes."""
+    COMMITTED = "committed"
+    """The record holds the written bytes and the intent is gone."""
+    SETTLED = "settled"
+    """The write raised; the intent was resolved against what is on disk."""
+
+
+WITNESSED_WRITE_TRANSITIONS: Final[Mapping[WitnessedWriteState, frozenset[WitnessedWriteState]]] = {
+    WitnessedWriteState.OPEN: frozenset({WitnessedWriteState.INTENDED}),
+    WitnessedWriteState.INTENDED: frozenset(
+        {WitnessedWriteState.WRITTEN, WitnessedWriteState.SETTLED}
+    ),
+    WitnessedWriteState.WRITTEN: frozenset({WitnessedWriteState.COMMITTED}),
+    WitnessedWriteState.COMMITTED: frozenset(),
+    WitnessedWriteState.SETTLED: frozenset(),
+}
+"""Legal moves of :class:`WitnessedWriteState`; a failure leaves the machine where it
+is and the durable intent says what happened."""
+
+
+def new_witnessed_write() -> StateMachine[WitnessedWriteState]:
+    """A fresh machine for one witnessed write, in ``OPEN``."""
+    return StateMachine(
+        WitnessedWriteState.OPEN, WITNESSED_WRITE_TRANSITIONS, name="witnessed_write"
+    )
+
+
+class GrantState(Enum):
+    """The lifecycle of one approved call's grant (:meth:`DurableFiles.before_run`).
+
+    Opened right before the call runs; ended exactly once, whichever way the call
+    ends: its check took the changes (``after_call``), or it ended without one
+    (cancelled, abandoned, failed before it ran: ``end_call``; the turn or the
+    session ended: ``verify``, ``IntegrityManifest.close_session``).
+    """
+
+    OPEN = "open"
+    """Other holders' checks leave the call's approved paths to this session."""
+    TAKEN = "taken"
+    """The call's own check ran; what it changed under the approval was taken."""
+    RELEASED = "released"
+    """The call ended without its check; its changes are foreign like any other."""
+
+
+GRANT_TRANSITIONS: Final[Mapping[GrantState, frozenset[GrantState]]] = {
+    GrantState.OPEN: frozenset({GrantState.TAKEN, GrantState.RELEASED}),
+    GrantState.TAKEN: frozenset(),
+    GrantState.RELEASED: frozenset(),
+}
+"""Legal moves of :class:`GrantState`."""
+
+
+def new_grant() -> StateMachine[GrantState]:
+    """A fresh machine for one call's grant, in ``OPEN``."""
+    return StateMachine(GrantState.OPEN, GRANT_TRANSITIONS, name="host_write_grant")
+
+
+@dataclass(frozen=True, slots=True)
+class _Intent:
+    """What a witnessed write is about to put at a path (kept in ``manifest.json``).
+
+    Attributes:
+        generation: The manifest generation the intent was recorded at.
+        entry: What the path will hold; ``None``: it will be absent.
+        known: ``False`` for an append to a file too big to keep: the result is
+            known only after the write, so a crashed one cannot be told apart from
+            a foreign change.
+    """
+
+    generation: int
+    entry: _Entry | None
+    known: bool = True
+
+
 # --- the persisted manifest -----------------------------------------------------------------
 
 
@@ -671,9 +793,30 @@ class IntegrityManifest:
 
     ``<directory>/manifest.json`` lists each file's kind and SHA-256; the bytes
     live in ``<directory>/blobs/<sha256>`` (content-addressed; unreferenced blobs
-    are removed). Both are written atomically after every change. It is also the
-    ``FileWitness`` of the memory layer: :meth:`wrote`, :meth:`appended` and
-    :meth:`removed` take the exact bytes a trusted writer reports.
+    are removed). Both are written atomically after every change, and every
+    change raises the manifest's ``generation`` by one. It is also the
+    ``FileWitness`` of the memory layer: :meth:`write`, :meth:`append` and
+    :meth:`remove` run a trusted writer's own write and record its exact bytes
+    as one unit.
+
+    **Witnessed writes and verifications exclude each other.** A witnessed write
+    holds ``manifest.lock`` from before the file is touched until its record is
+    saved (:class:`WitnessedWriteState`), and a verification holds it for its
+    compare and undo (:meth:`verifying`) over a scan whose :attr:`generation`
+    did not move meanwhile (:func:`_verified`). So a verifier sees each witnessed
+    write either not begun or recorded, never in between, in this process or in
+    another. Before the write, the expected bytes are saved as an *intent*; a
+    writer that dies while holding the lock leaves it behind, and the next holder
+    resolves it against the disk: the intended bytes are taken, anything else
+    (the old bytes, a torn write) keeps the old record, so a later check restores
+    the old bytes as for any foreign change.
+
+    **Grants.** A tool call a person approved to write host-executed files runs in
+    the sandbox, not through a witness. While it runs, its holder keeps a grant
+    (:meth:`grant`: the paths approved for that call, and a liveness lock under
+    ``<directory>/holders/``); other holders' verifications leave changes under a
+    live grant alone, and the holder's own check after the call takes them. A
+    grant whose holder died is dropped, and its changes are foreign again.
 
     **More than one holder.** Several objects may hold the manifest of one
     workspace at once: a goal's work sessions next to the terminal UI that
@@ -689,7 +832,12 @@ class IntegrityManifest:
     """
 
     def __init__(
-        self, directory: Path, workspace: Path, *, limits: "ScanLimits | None" = None
+        self,
+        directory: Path,
+        workspace: Path,
+        *,
+        limits: "ScanLimits | None" = None,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         """Open the manifest of ``workspace`` in ``directory``; read it if it exists.
 
@@ -698,6 +846,8 @@ class IntegrityManifest:
             workspace: The workspace on the host.
             limits: The scan caps (``integrity`` in the user's configuration);
                 ``None`` uses the defaults.
+            sleep: Called between two attempts to take ``manifest.lock`` while
+                another holder has it.
 
         Raises:
             SafetyError: If the stored manifest is damaged.
@@ -705,6 +855,7 @@ class IntegrityManifest:
         self._dir: Final[Path] = directory
         self._root: Final[Path] = workspace
         self._limits: Final[ScanLimits | None] = limits
+        self._sleep: Final[Callable[[float], None]] = sleep
         self._entries: Snapshot = {}
         self._tainted = False
         self._tracked: list[str] = []
@@ -721,6 +872,17 @@ class IntegrityManifest:
         # Guards this object across threads; re-entrant for nested calls of one thread.
         self._mutex: Final[threading.RLock] = threading.RLock()
         self._seen: bytes | None = None
+        # Raised by one at every save; intents carry the one they were saved at.
+        self._generation = 0
+        # Witnessed writes under way or left by a writer that died (path -> intent),
+        # and the paths of those this object is making right now (never stale).
+        self._intents: dict[str, _Intent] = {}
+        self._own: Final[set[str]] = set()
+        # Open grants of approved host writes (holder token -> approved paths), and
+        # this object's token and liveness lock for its own grant.
+        self._grants: dict[str, tuple[str, ...]] = {}
+        self._token: Final[str] = secrets.token_hex(8)
+        self._holder: Final[FileLock] = FileLock(directory / _HOLDERS / f"{self._token}.lock")
         raw = self._read_raw()
         self._stored = raw is not None
         if raw is not None:
@@ -743,6 +905,28 @@ class IntegrityManifest:
     def workspace(self) -> Path:
         """The workspace on the host."""
         return self._root
+
+    @property
+    def generation(self) -> int:
+        """The manifest's generation on disk now: raised by one at every save.
+
+        A check compares it before its scan and once it holds the lock: equal, no
+        witnessed write (nor any other change of the manifest) happened meanwhile.
+        It never goes back: its high-water mark is kept beside the manifest
+        (``generation``), so a holder that saves after ``manifest.json`` was lost
+        continues above every generation any holder has seen.
+        """
+        with self._locked():
+            self._sync()
+            return max(self._generation, self._high_water())
+
+    def _high_water(self) -> int:
+        """The highest generation ever saved here (0 if none was recorded)."""
+        try:
+            text = (self._dir / _GENERATION).read_text(encoding="ascii").strip()
+        except (OSError, UnicodeDecodeError):
+            return 0
+        return int(text) if text.isdigit() else 0
 
     @property
     def limits(self) -> "ScanLimits":
@@ -774,7 +958,7 @@ class IntegrityManifest:
                 taken in time.
         """
         with self._locked():
-            self._refresh()
+            self._sync()
 
     def remember_git_dirs(self, found: Sequence[str]) -> None:
         """Add git directories a scan found in place (saved when there are new ones).
@@ -783,7 +967,7 @@ class IntegrityManifest:
         pushed out of the scan budget by a flood of new ones is still scanned.
         """
         with self._locked():
-            self._refresh()
+            self._sync()
             new = [rel for rel in found if rel not in self._git_dirs]
             if new:
                 self._git_dirs.extend(new)
@@ -792,7 +976,7 @@ class IntegrityManifest:
     def track(self, paths: Sequence[str]) -> tuple[str, ...]:
         """Track ``paths`` from now on; their current content is taken. Returns the new ones."""
         with self._locked():
-            self._refresh()
+            self._sync()
             added = tuple(p for p in dict.fromkeys(paths) if p and p not in self._tracked)
             if not added:
                 return ()
@@ -824,7 +1008,7 @@ class IntegrityManifest:
         except OSError:
             taken = False
         with self._locked():
-            self._refresh()
+            self._sync()
             self._unsettled = []
             if self._tainted:
                 self._unsettled.append("the previous session was tainted")
@@ -841,13 +1025,17 @@ class IntegrityManifest:
             self._write()
 
     def close_session(self, *, jobs_running: bool) -> None:
-        """Record that the session ended, and whether background jobs still run."""
+        """Record that the session ended, and whether background jobs still run.
+
+        Closes this holder's grant first, with or without a lease.
+        """
+        self.grant(())
         lease = self._lease
         if lease is None:
             return
         try:
             with self._locked():
-                self._refresh()
+                self._sync()
                 if self._session is not None:
                     self._session = {**self._session, "state": "ended", "jobs": jobs_running}
                 self._write()
@@ -897,7 +1085,7 @@ class IntegrityManifest:
     def take(self, rel: str, entry: _Entry | None) -> None:
         """Record ``entry`` (``None``: absent) as what ``rel`` must hold, and save."""
         with self._locked():
-            self._refresh()
+            self._sync()
             if entry is None:
                 self._entries.pop(rel, None)
             else:
@@ -907,52 +1095,217 @@ class IntegrityManifest:
     def take_all(self, snapshot: Snapshot) -> None:
         """Replace the whole manifest by ``snapshot`` (first use, guardrails off)."""
         with self._locked():
-            self._refresh()
+            self._sync()
             self._entries = dict(snapshot)
             self._write()
 
     def mark_tainted(self, tainted: bool) -> None:
         """Record whether the session using the workspace is tainted, and save."""
         with self._locked():
-            self._refresh()
+            self._sync()
             if self._tainted != tainted:
                 self._tainted = tainted
                 self._write()
 
     # --- the FileWitness --------------------------------------------------------------
 
-    def wrote(self, path: Path, data: bytes) -> None:
-        """A trusted writer replaced ``path`` with ``data``."""
-        rel = self._relative(path)
-        if rel is not None:
-            self.take(rel, _entry_of(data))
+    def write(self, path: Path, data: bytes, act: Callable[[], None]) -> None:
+        """Run ``act``, a trusted writer replacing ``path`` with ``data``, and record it.
 
-    def appended(self, path: Path, data: bytes) -> None:
-        """A trusted writer appended ``data`` to ``path``."""
+        One unit relative to every verification (see the class): ``act`` runs
+        under ``manifest.lock``, after the intent is saved and before the record is.
+
+        Raises:
+            SafetyError: If the manifest cannot be locked in time or is damaged;
+                ``act`` has not run then.
+            OSError: What ``act`` raised, or a failure to save the manifest.
+        """
         rel = self._relative(path)
         if rel is None:
+            act()
+            return
+        self._witnessed(rel, _entry_of(data), act)
+
+    def append(self, path: Path, data: bytes, act: Callable[[], None]) -> None:
+        """Run ``act``, a trusted writer appending ``data`` to ``path``, and record it.
+
+        As :meth:`write`. When the file is too big for its bytes to be kept, the
+        hash cannot be extended without them: the result is read back after
+        ``act``, under the lock.
+        """
+        rel = self._relative(path)
+        if rel is None:
+            act()
             return
         with self._locked():
-            self._refresh()
+            self._sync()
             before = self._entries.get(rel)
             if before is None:
-                entry: _Entry | None = _entry_of(data)
+                self._witnessed(rel, _entry_of(data), act)
             elif before.kind == "file" and before.data is not None:
-                entry = _entry_of(before.data + data)
+                self._witnessed(rel, _entry_of(before.data + data), act)
             else:
-                # Too big to keep: the hash cannot be extended without the bytes.
-                entry = _scan_one(self._root, rel, host=_group(rel) == "host")
-            if entry is None:
-                self._entries.pop(rel, None)
-            else:
-                self._entries[rel] = entry
-            self._write()
+                self._witnessed(rel, None, act, known=False)
 
-    def removed(self, path: Path) -> None:
-        """A trusted writer deleted ``path``."""
+    def remove(self, path: Path, act: Callable[[], None]) -> None:
+        """Run ``act``, a trusted writer deleting ``path``, and record it (as :meth:`write`)."""
         rel = self._relative(path)
-        if rel is not None:
-            self.take(rel, None)
+        if rel is None:
+            act()
+            return
+        self._witnessed(rel, None, act)
+
+    def restore_file(self, rel: str, data: bytes, act: Callable[[], None]) -> None:
+        """Run ``act``, the user's restore of ``data`` at ``rel``, and record it (as :meth:`write`).
+
+        For any tracked path, host-executed ones included (``restore_quarantined``).
+        A host-executed file keeps its executable bit on POSIX hosts, so the
+        expected entry carries the bit the file has now.
+        """
+        path = self._root / rel
+        executable = False
+        if _POSIX and _group(rel) == "host" and not _is_reparse(path):
+            with contextlib.suppress(OSError):
+                executable = bool(os.lstat(path).st_mode & stat.S_IXUSR)
+        entry = _entry_of(data)
+        if executable:
+            entry = _Entry("file", entry.digest + _EXECUTABLE, entry.data)
+        self._witnessed(rel, entry, act)
+
+    def _witnessed(
+        self, rel: str, entry: _Entry | None, act: Callable[[], None], *, known: bool = True
+    ) -> None:
+        """Intent, write, commit: one :class:`WitnessedWriteState` lifecycle under the lock."""
+        machine = new_witnessed_write()
+        with self._locked():
+            self._sync()
+            self._own.add(rel)
+            try:
+                generation = max(self._generation, self._high_water()) + 1
+                self._intents[rel] = _Intent(generation, entry, known)
+                try:
+                    self._write()
+                except BaseException:
+                    del self._intents[rel]
+                    raise
+                machine.transition(WitnessedWriteState.INTENDED)
+                try:
+                    act()
+                except BaseException:
+                    self._settle(rel)
+                    # Unsaved, the intent stays on disk and the next holder settles it.
+                    with contextlib.suppress(OSError):
+                        self._write()
+                    machine.transition(WitnessedWriteState.SETTLED, reason="the write failed")
+                    raise
+                machine.transition(WitnessedWriteState.WRITTEN)
+                if not known:
+                    entry = _scan_one(self._root, rel, host=_group(rel) == "host")
+                del self._intents[rel]
+                if entry is None:
+                    self._entries.pop(rel, None)
+                else:
+                    self._entries[rel] = entry
+                # A crash before this save leaves the intent, and the bytes match it.
+                self._write()
+                machine.transition(WitnessedWriteState.COMMITTED)
+            finally:
+                self._own.discard(rel)
+
+    def _settle(self, rel: str) -> None:
+        """Resolve the intent at ``rel`` against the disk (caller holds the lock).
+
+        Conservative: only the intended bytes (or, for a removal, the absence) are
+        taken. The old bytes mean the write never happened; anything else is a
+        torn write or a foreign change, and the old record stays, so the next
+        check restores the old bytes. An append whose result was not known
+        cannot be told from a foreign change, and is not taken either.
+        """
+        intent = self._intents.pop(rel)
+        if not intent.known:
+            return
+        now = _scan_one(self._root, rel, host=_group(rel) == "host")
+        if intent.entry is None:
+            if now is None:
+                self._entries.pop(rel, None)
+        elif now is not None and now == intent.entry:
+            self._entries[rel] = now
+
+    # --- verifying ------------------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def verifying(self) -> Iterator[tuple[str, ...]]:
+        """Hold ``manifest.lock`` for one verification: scan, compare, undo, record.
+
+        No witnessed write (of this object, another one, another process) runs
+        meanwhile, and every intent a dead writer left is settled first.
+
+        Yields:
+            The paths of live grants of other holders (see the class): changes
+            under them are another holder's approved call at work, not foreign.
+
+        Raises:
+            SafetyError: If the manifest cannot be locked in time or is damaged.
+        """
+        with self._locked():
+            self._sync()
+            yield self._live_grants()
+
+    def grant(self, paths: Sequence[str]) -> None:
+        """Open (or, with no ``paths``, close) this holder's grant for an approved call.
+
+        Raises:
+            SafetyError: If the manifest cannot be locked in time or is damaged.
+            OSError: If the liveness lock cannot be taken.
+        """
+        keys = tuple(dict.fromkeys(paths))
+        if not keys and self._token not in self._grants and not self._holder.held:
+            return
+        if keys and self._holder.held and self._grants.get(self._token) == keys:
+            return  # already open for exactly these paths
+        if keys:
+            self._holder.try_acquire()  # this object's own token: never held elsewhere
+        with self._locked():
+            self._sync()
+            if keys:
+                self._grants[self._token] = keys
+            else:
+                self._grants.pop(self._token, None)
+            self._write()
+        if not keys:
+            self._holder.release()
+            with contextlib.suppress(OSError):
+                self._holder.path.unlink()
+
+    def _live_grants(self) -> tuple[str, ...]:
+        """The paths of other holders' grants whose holder is alive; drop the others.
+
+        A holder is alive while it holds its liveness lock (an operating-system
+        lock, released when its process ends however it ends). A lock that cannot
+        be probed counts as dead: a grant nobody can vouch for is not honoured.
+        """
+        live: list[str] = []
+        dead: list[str] = []
+        for token, keys in self._grants.items():
+            if token == self._token:
+                continue
+            probe = FileLock(self._dir / _HOLDERS / f"{token}.lock")
+            try:
+                free = probe.try_acquire()
+            except OSError:
+                free = True
+            if not free:
+                live.extend(keys)
+                continue
+            probe.release()
+            with contextlib.suppress(OSError):
+                probe.path.unlink()
+            dead.append(token)
+        if dead:
+            for token in dead:
+                del self._grants[token]
+            self._write()
+        return tuple(dict.fromkeys(live))
 
     # --- storage ----------------------------------------------------------------------
 
@@ -964,16 +1317,18 @@ class IntegrityManifest:
                 taken in time.
         """
         with self._locked():
-            self._refresh()
+            self._sync()
             self._write()
 
     @contextlib.contextmanager
     def _locked(self) -> Iterator[None]:
         """Hold the writers' lock (re-entrant for this object's thread; bounded wait).
 
-        The wait polls with a short sleep: a holder in another process keeps the
-        lock only for one read-modify-write of ``manifest.json``. A front end that
-        must not wait at all calls in a thread (``asyncio.to_thread``).
+        The wait polls with a short sleep. A holder keeps the lock for one
+        read-modify-write of ``manifest.json``, one witnessed write (the file and
+        two saves), or the compare-and-undo of one check (its scan runs without
+        the lock, :func:`_verified`); only a check that met a witnessed write in
+        each of :data:`_OPTIMISTIC_SCANS` scans holds it for one bounded scan.
         """
         with self._mutex:
             if self._write_lock.held:
@@ -993,7 +1348,7 @@ class IntegrityManifest:
                         f"the integrity manifest {self._dir} is locked by another process "
                         f"(waited {_WRITE_LOCK_WAIT_S:g} s)"
                     )
-                time.sleep(LOCK_POLL_S)
+                self._sleep(LOCK_POLL_S)
         except OSError as exc:
             raise SafetyError(
                 f"the integrity manifest {self._dir} cannot be locked: {exc}"
@@ -1020,6 +1375,19 @@ class IntegrityManifest:
             return
         self._parse(raw)
 
+    def _sync(self) -> None:
+        """Refresh, then settle every intent a writer that died left (caller holds the lock).
+
+        Writers hold the lock from intent to commit, so an intent seen by another
+        holder of the lock, or by this object outside its own write, is stale.
+        """
+        self._refresh()
+        stale = [rel for rel in self._intents if rel not in self._own]
+        if stale:
+            for rel in stale:
+                self._settle(rel)
+            self._write()
+
     def _write(self) -> None:
         """Write the manifest and its blobs (caller holds the lock and has refreshed)."""
         blobs = self._dir / "blobs"
@@ -1036,14 +1404,25 @@ class IntegrityManifest:
                 blob = blobs / entry.digest
                 if not blob.exists():
                     atomic_write_bytes(blob, entry.data)
+        # Above every generation saved so far, also after manifest.json was lost;
+        # the mark is saved first, so a crash in between only skips a number.
+        self._generation = max(self._generation, self._high_water()) + 1
+        atomic_write_bytes(self._dir / _GENERATION, str(self._generation).encode("ascii"))
         document: dict[str, Any] = {
             "format": _FORMAT,
             "workspace": str(self._root),
+            "generation": self._generation,
             "tainted": self._tainted,
             "entries": entries,
             "tracked": list(self._tracked),
             "git_dirs": list(self._git_dirs),
         }
+        if self._intents:
+            document["intents"] = {
+                rel: _intent_json(intent) for rel, intent in sorted(self._intents.items())
+            }
+        if self._grants:
+            document["grants"] = {token: list(keys) for token, keys in sorted(self._grants.items())}
         if self._session is not None:
             document["session"] = self._session
         raw = canonical_json(document).encode("utf-8")
@@ -1097,6 +1476,19 @@ class IntegrityManifest:
             if isinstance(git_dirs, list)
             else []
         )
+        generation = document.get("generation", 0)
+        self._generation = generation if isinstance(generation, int) else 0
+        self._intents = _intents_of(document.get("intents"), path)
+        grants = document.get("grants", {})
+        self._grants = (
+            {
+                str(token): tuple(str(key) for key in keys if isinstance(key, str))
+                for token, keys in grants.items()
+                if isinstance(keys, list)
+            }
+            if isinstance(grants, dict)
+            else {}
+        )
         if self._lease is None:
             # The holder of the lease owns the record; everyone else follows the disk.
             session = document.get("session")
@@ -1110,6 +1502,39 @@ class IntegrityManifest:
             return None
         text = rel.as_posix()
         return text if _protected(text) else None
+
+
+def _intent_json(intent: _Intent) -> dict[str, Any]:
+    """How an intent is kept in ``manifest.json`` (its bytes are on disk or nowhere)."""
+    item: dict[str, Any] = {"generation": intent.generation, "known": intent.known}
+    if intent.entry is not None:
+        item["kind"] = intent.entry.kind
+        item["sha256"] = intent.entry.digest
+    return item
+
+
+def _intents_of(raw: object, path: Path) -> dict[str, _Intent]:
+    """Read the intents of ``manifest.json``.
+
+    Raises:
+        SafetyError: If one is damaged (it could hide a write that must be settled).
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise SafetyError(f"the integrity manifest {path} is damaged (intents)")
+    intents: dict[str, _Intent] = {}
+    for rel, item in raw.items():
+        if not isinstance(item, dict) or not isinstance(item.get("generation"), int):
+            raise SafetyError(f"the integrity manifest {path} is damaged at intent {rel!r}")
+        kind = item.get("kind")
+        entry: _Entry | None = None
+        if kind is not None:
+            if kind not in ("file", "link", "other"):
+                raise SafetyError(f"the integrity manifest {path} is damaged at intent {rel!r}")
+            entry = _Entry(kind, str(item.get("sha256", "")))
+        intents[str(rel)] = _Intent(item["generation"], entry, item.get("known") is not False)
+    return intents
 
 
 def _scan_one(root: Path, rel: str, *, host: bool = False) -> _Entry | None:
@@ -1241,6 +1666,35 @@ class StartReport:
     problems: tuple[str, ...] = ()
 
 
+@contextlib.contextmanager
+def _verified(
+    manifest: IntegrityManifest, scan: Callable[[], _Scan]
+) -> Iterator[tuple[_Scan, tuple[str, ...]]]:
+    """A scan that is current while the block holds ``manifest.lock``.
+
+    The scan (the long part: hashing, walking) runs without the lock, so writers
+    are not held up by it. Then the lock is taken and the manifest's generation
+    compared with the one before the scan: equal, no witnessed write began or
+    ended meanwhile (an intent and a commit each raise it), and the scan is
+    exactly what a scan under the lock would have seen of every witnessed write.
+    A foreign change made meanwhile is caught by the undo (which re-reads each
+    path) or the next check. Otherwise the scan is repeated; after
+    :data:`_OPTIMISTIC_SCANS` tries it runs holding the lock.
+
+    Yields:
+        The scan, and the paths of other holders' live grants, with the lock held.
+    """
+    for _ in range(_OPTIMISTIC_SCANS):
+        before = manifest.generation
+        found = scan()
+        with manifest.verifying() as granted:
+            if manifest.generation == before:
+                yield found, granted
+                return
+    with manifest.verifying() as granted:
+        yield scan(), granted
+
+
 def check_at_start(
     manifest: IntegrityManifest,
     *,
@@ -1257,11 +1711,38 @@ def check_at_start(
     not end, background jobs left running): then they are restored, except what
     git writes itself (see ``_benign``). A workspace seen for the first time takes
     the files as they are; with guardrails off everything is taken and reported.
+
+    The compare and the undo hold ``manifest.lock`` over a current scan
+    (:func:`_verified`): a witnessed write of another holder is seen before it
+    began or once it is recorded, and a change under another holder's live grant
+    is left alone.
     """
     root = manifest.workspace
-    stored = manifest.expected() if manifest.stored else None
-    scan = _scan_all(root, manifest.tracked, stored, manifest.git_dirs, manifest.limits)
+
+    def scan_now() -> _Scan:
+        stored = manifest.expected() if manifest.stored else None
+        return _scan_all(root, manifest.tracked, stored, manifest.git_dirs, manifest.limits)
+
+    with _verified(manifest, scan_now) as (scan, granted):
+        report = _check_at_start(
+            manifest, scan, granted, guardrails=guardrails, audit=audit, session_id=session_id
+        )
     manifest.remember_git_dirs(tuple(rel for rel, via in scan.found.git_dirs.items() if not via))
+    return report
+
+
+def _check_at_start(  # noqa: PLR0913 - one start check's view of the files
+    manifest: IntegrityManifest,
+    scan: _Scan,
+    granted: tuple[str, ...],
+    *,
+    guardrails: bool,
+    audit: AuditLog | None,
+    session_id: str | None,
+) -> StartReport:
+    """:func:`check_at_start` once the lock is held; ``granted``: other holders' grants."""
+    root = manifest.workspace
+    stored = manifest.expected() if manifest.stored else None
     current = scan.files
     if stored is None or not guardrails:
         changed = _changed(stored, current) if stored is not None else []
@@ -1274,7 +1755,11 @@ def check_at_start(
             problems=scan.problems,
         )
     expected = stored
-    changed = _changed(expected, current)
+    changed = [
+        p
+        for p in _changed(expected, current)
+        if _is_memory(p) or not _is_approved(p, scan.found, granted)
+    ]
     # A scan that may have missed something cannot vouch for what it saw either.
     reasons = (*manifest.unsettled, *scan.problems)
     foreign: list[str] = []
@@ -1295,9 +1780,8 @@ def check_at_start(
         manifest, current, [p for p in foreign if not _is_memory(p)], session_id=session_id
     )
     failed = _undo(root, expected, current, foreign) if foreign else []
-    after = _scan(root, manifest.tracked, expected)
     for rel in kept:
-        manifest.take(rel, after.get(rel))
+        manifest.take(rel, _scan_one(root, rel, host=_group(rel) == "host"))
     manifest.mark_tainted(False)
     report = StartReport(
         restored=tuple(p for p in foreign if p not in failed),
@@ -1395,19 +1879,25 @@ def restore_quarantined(
         details={"id": record.id, "sha256": record.sha256, "size": record.size},
     )
     parent = "/".join(rel.split("/")[:-1])
-    for end in range(1, len(rel.split("/"))):
-        part = root / "/".join(rel.split("/")[:end])
-        if _is_reparse(part) or (part.exists() and not part.is_dir()):
-            raise SafetyError(f"cannot restore {rel}: {part} is a link or a file")
-    try:
-        if parent:
-            (root / parent).mkdir(parents=True, exist_ok=True)
-        if _is_reparse(root / rel):
-            (root / rel).unlink()
-        _write_back(root / rel, data)
-    except OSError as exc:
-        raise SafetyError(f"cannot restore {rel}: {exc}") from exc
-    manifest.take(rel, _scan_one(root, rel, host=_group(rel) == "host"))
+
+    def act() -> None:
+        # Checked under the lock, right before the write.
+        for end in range(1, len(rel.split("/"))):
+            part = root / "/".join(rel.split("/")[:end])
+            if _is_reparse(part) or (part.exists() and not part.is_dir()):
+                raise SafetyError(f"cannot restore {rel}: {part} is a link or a file")
+        try:
+            if parent:
+                (root / parent).mkdir(parents=True, exist_ok=True)
+            if _is_reparse(root / rel):
+                (root / rel).unlink()
+            _write_back(root / rel, data)
+        except OSError as exc:
+            raise SafetyError(f"cannot restore {rel}: {exc}") from exc
+
+    # A witnessed write: no check sees the bytes before their record, and a crash
+    # in between leaves an intent the next holder takes (the bytes match it).
+    manifest.restore_file(rel, data, act)
     return record
 
 
@@ -1468,6 +1958,8 @@ class DurableFiles:
         self._problems: Final[set[str]] = set()
         # Instruction changes waiting for a person's answer: path -> who changed it.
         self._pending: Final[dict[str, str]] = {}
+        # Open grants of approved calls: call id -> (approved paths, its lifecycle).
+        self._calls: Final[dict[str, tuple[tuple[str, ...], StateMachine[GrantState]]]] = {}
         if taint is not None:
             taint.when_tainted(lambda _source: manifest.mark_tainted(True))
 
@@ -1476,10 +1968,41 @@ class DurableFiles:
     def verify(self, what: str = "before a prompt is built") -> None:
         """Undo foreign memory changes and queue foreign instruction changes now.
 
-        Called before each tool runs, when a turn starts and before a compaction:
-        nothing a background job wrote in the meantime is read as trusted.
+        Called when a turn starts, before a compaction and at session end: nothing
+        a background job wrote in the meantime is read as trusted. No call runs
+        then, so a grant still open is released first (its call ended without
+        its check: its changes are foreign).
         """
+        self._release_all()
         self._check(what, ())
+
+    def before_run(self, tool: str, *, tool_call_id: str) -> None:
+        """Check the files right before the call ``tool_call_id`` runs; grant its approval.
+
+        After the check (as :meth:`verify`), the host-executed paths the gate
+        allowed *this* call to write are granted (:meth:`IntegrityManifest.grant`):
+        other holders' checks leave them to this session until the call ends,
+        which ends the grant exactly once (:class:`GrantState`): :meth:`after_call`
+        takes the call's changes, :meth:`end_call` releases them.
+        """
+        self._release_all()
+        self._check(f"before {tool} ran", ())
+        if self._gate is None or not self._guardrails():
+            return
+        keys = _approved_keys(self._gate.pending_host_write(tool_call_id))
+        if keys:
+            self._calls[tool_call_id] = (keys, new_grant())
+            self._regrant()
+
+    def end_call(self, tool_call_id: str) -> None:
+        """The call ended without :meth:`after_call` (cancelled, abandoned, never ran).
+
+        Its approval is used up and its grant released: what it may still have
+        changed is foreign at the next check, of this session or another.
+        """
+        if self._gate is not None:
+            self._gate.approved_host_write(tool_call_id)
+        self._end(tool_call_id, GrantState.RELEASED, "the call ended without its check")
 
     def after_call(
         self, tool: str, paths: Sequence[str] = (), *, tool_call_id: str | None = None
@@ -1499,7 +2022,11 @@ class DurableFiles:
         """
         named = tuple(p.lower() for p in paths) if tool in _EDIT_TOOLS else ()
         approved = self._gate.approved_host_write(tool_call_id) if self._gate is not None else ()
-        self._check(tool, named, approved=_approved_keys(approved))
+        try:
+            self._check(tool, named, approved=_approved_keys(approved))
+        finally:
+            if tool_call_id is not None:
+                self._end(tool_call_id, GrantState.TAKEN, "checked after the call")
 
     async def after_step(self) -> None:
         """Put each queued instruction change before a person; undo what is refused.
@@ -1521,35 +2048,89 @@ class DurableFiles:
         tools = ", ".join(sorted(set(self._pending.values())))
         paths = sorted(self._pending)
         self._pending.clear()
-        self._restore(paths, self._snapshot(), tools, "instructions")
+        self._restore_now(paths, tools, "instructions")
+
+    # --- grants -----------------------------------------------------------------------
+
+    def _end(self, tool_call_id: str, state: GrantState, reason: str) -> None:
+        """End the grant of ``tool_call_id`` (if it has one) and save what stays open."""
+        call = self._calls.pop(tool_call_id, None)
+        if call is None:
+            return
+        call[1].transition(state, reason=reason)
+        self._regrant()
+
+    def _release_all(self) -> None:
+        """Release every grant still open (no call is running at this point)."""
+        if not self._calls:
+            return
+        for _, machine in self._calls.values():
+            machine.transition(GrantState.RELEASED, reason="no call is running")
+        self._calls.clear()
+        self._regrant()
+
+    def _regrant(self) -> None:
+        keys = tuple(dict.fromkeys(key for keys, _ in self._calls.values() for key in keys))
+        self._manifest.grant(keys)
 
     # --- checking ---------------------------------------------------------------------
 
     def _snapshot(self) -> Snapshot:
-        return self._scan_now().files
+        self._track()
+        return self._scan_files().files
 
-    def _scan_now(self) -> _Scan:
+    def _track(self) -> None:
+        """Track the configured and approved hook scripts (before a scan)."""
         if self._host_paths is not None:
             self._manifest.track(tuple(self._host_paths()))
-        scan = _scan_all(
+
+    def _scan_files(self) -> _Scan:
+        """One scan of the protected files; changes nothing in the manifest."""
+        return _scan_all(
             self._root,
             self._manifest.tracked,
             self._manifest.expected(),
             self._manifest.git_dirs,
             self._manifest.limits,
         )
+
+    def _remember(self, scan: _Scan) -> None:
         self._manifest.remember_git_dirs(
             tuple(rel for rel, via in scan.found.git_dirs.items() if not via)
         )
-        return scan
+
+    def _restore_now(self, paths: Sequence[str], tool: str, what: str) -> None:
+        """Undo ``paths`` from a current scan, holding the lock (:func:`_verified`)."""
+        self._track()
+        with _verified(self._manifest, self._scan_files) as (scan, _):
+            self._restore(paths, scan.files, tool, what)
 
     def _check(self, tool: str, named: tuple[str, ...], *, approved: tuple[str, ...] = ()) -> None:
-        scan = self._scan_now()
+        """Scan, then compare and undo holding ``manifest.lock`` (:func:`_verified`)."""
+        self._track()
+        with _verified(self._manifest, self._scan_files) as (scan, granted):
+            self._check_locked(tool, named, approved, granted, scan)
+        self._remember(scan)
+
+    def _check_locked(
+        self,
+        tool: str,
+        named: tuple[str, ...],
+        approved: tuple[str, ...],
+        granted: tuple[str, ...],
+        scan: _Scan,
+    ) -> None:
         if scan.problems:
             self._unverifiable(scan.problems, tool)
         current = scan.files
         expected = self._manifest.expected()
-        changed = _changed(expected, current)
+        # A change under another holder's live grant is its approved call at work:
+        # neither taken nor undone here; that holder's own check takes it.
+        changed = [
+            p
+            for p in _changed(expected, current)
+            if _is_memory(p) or not _is_approved(p, scan.found, granted)
+        ]
         if not changed:
             return
         if not self._guardrails():
@@ -1704,15 +2285,38 @@ class DurableFiles:
         if self._gate is not None:
             allowed = await self._ask(action, path, change, tool, _diff(expected, current, members))
         if allowed:
-            # Exactly what the person was shown; a change made since is foreign again.
-            for member in members:
-                self._manifest.take(member, current.get(member))
-            later = self._snapshot()
-            moved = [m for m in members if later.get(m) != current.get(m)]
-            if moved:
-                self._pending.update(dict.fromkeys(moved, tool))
+            self._take_shown(members, expected, current, tool)
         else:
-            self._restore(list(members), self._snapshot(), tool, "instructions")
+            self._restore_now(list(members), tool, "instructions")
+
+    def _take_shown(
+        self, members: Sequence[str], expected: Snapshot, shown: Snapshot, tool: str
+    ) -> None:
+        """Record what a person allowed: the bytes they were shown, and nothing else.
+
+        Under the lock, each member is read again. A member whose record moved
+        while the person was asked (a witnessed write, ``atrox integrity
+        restore``, another holder's approval) keeps that record: it is newer than
+        the question. A member whose bytes are no longer the ones shown (by hash)
+        was not what the person allowed: it is undone like a refused change. Only
+        the rest is taken.
+        """
+        with self._manifest.verifying():
+            now = self._manifest.expected()
+            declined: list[str] = []
+            current: Snapshot = {}
+            for member in members:
+                if now.get(member) != expected.get(member):
+                    continue
+                entry = _scan_one(self._root, member, host=_group(member) == "host")
+                if entry is not None:
+                    current[member] = entry
+                if entry == shown.get(member):
+                    self._manifest.take(member, entry)
+                else:
+                    declined.append(member)
+            if declined:
+                self._restore(declined, current, tool, "instructions")
 
     async def _ask(self, action: Action, path: str, change: str, tool: str, diff: str) -> bool:
         gate = self._gate

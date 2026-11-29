@@ -533,8 +533,9 @@ class ProgressFile:
             try:
                 # In place, not renamed: the sandbox may bind-mount this file on its
                 # own, and such a mount follows the inode.
-                write_in_place_text(target, text)
+                self._dir.write(
+                    target, text.encode("utf-8"), lambda: write_in_place_text(target, text)
+                )
             except OSError as exc:
                 raise MemoryStoreError(f"cannot write {AGENT_DIR}/{PROGRESS_FILE}: {exc}") from exc
-            self._dir.wrote(target, text.encode("utf-8"))
         return merged, tuple(others[keep:])

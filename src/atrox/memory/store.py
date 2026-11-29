@@ -454,24 +454,26 @@ class MemoryStore:
 
     def _write(self, name: str, text: str) -> None:
         target = self.agent_dir.path(name)
-        try:
+
+        def act() -> None:
             if name == INDEX_FILE:
                 # The sandbox may bind-mount MEMORY.md on its own (read-only); such a
                 # mount follows the inode, so the file is rewritten in place.
                 write_in_place_text(target, text)
             else:
                 atomic_write_text(target, text)
+
+        try:
+            self.agent_dir.write(target, text.encode("utf-8"), act)
         except OSError as exc:
             raise MemoryStoreError(f"cannot write {AGENT_DIR}/{name}: {exc}") from exc
-        self.agent_dir.wrote(target, text.encode("utf-8"))
 
     def _remove(self, name: str) -> None:
         target = self.agent_dir.path(name)
         try:
-            target.unlink(missing_ok=True)
+            self.agent_dir.remove(target, lambda: target.unlink(missing_ok=True))
         except OSError as exc:
             raise MemoryStoreError(f"cannot remove {AGENT_DIR}/{name}: {exc}") from exc
-        self.agent_dir.removed(target)
 
     def _write_index(self, notes: Sequence[Note]) -> str:
         text = render_index(notes, self.limits)

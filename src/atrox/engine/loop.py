@@ -637,7 +637,7 @@ class Agent:
             config=deps.config,
             loop=self._machine,
             verbatim_tools=deps.verbatim_tools,
-            before_run=lambda name: self._durable("verify", f"before {name} ran"),
+            before_run=self._before_run,
             hooks=self._hooks,
         )
         self._guard: Final[LoopGuard] = LoopGuard(
@@ -1984,7 +1984,10 @@ class Agent:
                 )
             except (AtroxError, OSError, ValueError, TypeError):
                 files = ()
-        if outcome.ran:
+        if not outcome.ran:
+            # Cancelled or abandoned (it may have started): its grant ends here.
+            self._durable("end_call", tool_call_id=call.id)
+        else:
             # What the call changed on disk is checked first: a restore taints.
             self._durable("after_call", outcome.tool_name, files, tool_call_id=call.id)
             if self._deps.taint is not None:
@@ -2007,7 +2010,7 @@ class Agent:
 
     def _durable(
         self,
-        step: Literal["verify", "after_call", "restore_pending"],
+        step: Literal["verify", "after_call", "end_call", "restore_pending"],
         tool: str = "",
         files: Sequence[str] = (),
         *,
@@ -2020,6 +2023,8 @@ class Agent:
         try:
             if step == "after_call":
                 durable.after_call(tool, files, tool_call_id=tool_call_id)
+            elif step == "end_call":
+                durable.end_call(tool_call_id or "")
             elif step == "verify":
                 durable.verify(tool)
             else:
@@ -2044,6 +2049,21 @@ class Agent:
         except (AtroxError, OSError) as exc:
             self._durable_failed(exc)
             self._durable("restore_pending")
+
+    def _before_run(self, tool: str, tool_call_id: str) -> None:
+        """The durable-file check right before a call runs; a failure is reported and raised.
+
+        Unlike the other steps it fails closed: the dispatcher does not run the call
+        (its approved writes would run without their grant).
+        """
+        durable = self._deps.durable
+        if durable is None:
+            return
+        try:
+            durable.before_run(tool, tool_call_id=tool_call_id)
+        except (AtroxError, OSError) as exc:
+            self._durable_failed(exc)
+            raise
 
     def _durable_failed(self, exc: Exception) -> None:
         self._publish(

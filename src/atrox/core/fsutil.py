@@ -62,21 +62,24 @@ _NEWLINE: Final[bytes] = b"\n"
 class FileWitness(Protocol):
     """Is told exactly what a trusted writer put into a file (``atrox.safety.integrity``).
 
-    The memory layer reports each of its writes, so that a file it wrote can later be
-    told apart from one something else changed: the witness records the bytes, never
-    "whatever is on disk now".
+    The memory layer hands each of its writes to the witness, so that a file it wrote
+    can later be told apart from one something else changed: the witness records the
+    bytes, never "whatever is on disk now". The writer passes the write itself as
+    ``act``; the witness runs it and records its bytes as one unit, so no check of
+    the files can see the new bytes before their record (or the record before the
+    bytes). ``act`` raises what the write raises.
     """
 
-    def wrote(self, path: Path, data: bytes) -> None:
-        """``path`` was replaced by ``data``."""
+    def write(self, path: Path, data: bytes, act: Callable[[], None]) -> None:
+        """Run ``act``, which replaces ``path`` with ``data``."""
         ...
 
-    def appended(self, path: Path, data: bytes) -> None:
-        """``data`` was appended to ``path`` (created if it did not exist)."""
+    def append(self, path: Path, data: bytes, act: Callable[[], None]) -> None:
+        """Run ``act``, which appends ``data`` to ``path`` (created if it did not exist)."""
         ...
 
-    def removed(self, path: Path) -> None:
-        """``path`` was deleted."""
+    def remove(self, path: Path, act: Callable[[], None]) -> None:
+        """Run ``act``, which deletes ``path``."""
         ...
 
 
