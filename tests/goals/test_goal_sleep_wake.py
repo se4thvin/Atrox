@@ -696,3 +696,22 @@ def test_a_tainted_goal_does_not_inline_what_the_agent_or_the_job_wrote() -> Non
     assert "ignore the criteria" not in tainted
     assert "make test" not in tainted
     assert "not repeated here" in tainted
+
+
+def test_the_registry_is_read_while_another_process_replaces_it(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Windows: a file being replaced is briefly unreadable (PermissionError)."""
+    registry = JobRegistry(tmp_path / "jobs.json")
+    registry.put(OwnedJob(JobId("job-1"), "make", "t"))
+    real = Path.read_bytes
+    failures = [2]
+
+    def flaky(self: Path) -> bytes:
+        if self.name == "jobs.json" and failures[0] > 0:
+            failures[0] -= 1
+            raise PermissionError(13, "being replaced")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", flaky)
+    assert [job.job_id for job in registry.jobs()] == ["job-1"]

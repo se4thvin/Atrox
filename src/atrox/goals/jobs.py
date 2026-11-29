@@ -42,6 +42,7 @@ import asyncio
 import contextlib
 import json
 import threading
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -78,6 +79,8 @@ _MAX_COMMAND: Final[int] = 500
 _TAIL_LINES: Final[int] = 5
 _TAIL_LINE_CHARS: Final[int] = 200
 _RUNNING: Final[str] = "running"
+_READ_ATTEMPTS: Final[int] = 6
+_READ_FIRST_DELAY_S: Final[float] = 0.01
 
 Identify = Callable[[JobId], JobIdentity | None]
 """Gives the identity of a job the session's backend just started."""
@@ -244,7 +247,7 @@ class JobRegistry:
 
     def _read(self) -> tuple[OwnedJob, ...]:
         try:
-            data = json.loads(self.path.read_bytes())
+            data = json.loads(_read_bytes(self.path))
         except FileNotFoundError:
             return ()
         except (OSError, ValueError) as exc:
@@ -257,6 +260,22 @@ class JobRegistry:
             return tuple(OwnedJob.from_json(item) for item in data.get("jobs", ()))
         except (KeyError, TypeError, ValueError) as exc:
             raise GoalFileError(f"the goal's job registry {self.path} is damaged: {exc}") from exc
+
+
+def _read_bytes(path: Path) -> bytes:
+    """Read ``path``; on Windows retried briefly while another process replaces it.
+
+    A file being replaced (``atomic_write_bytes`` in the supervisor, while
+    ``atrox goal status`` reads it) is briefly unreadable there: ``PermissionError``.
+    """
+    delay = _READ_FIRST_DELAY_S
+    for _ in range(_READ_ATTEMPTS - 1):
+        try:
+            return path.read_bytes()
+        except PermissionError:
+            time.sleep(delay)
+            delay *= 2
+    return path.read_bytes()
 
 
 def tail_lines(text: str) -> tuple[str, ...]:
