@@ -34,3 +34,4 @@ uv.lock linguist-generated=true
 
 # Captured tool output for the output pipeline tests: kept byte for byte (CR, CRLF, escapes).
 tests/context/captures/* -text
+docs/guide/config-reference.md linguist-generated=true

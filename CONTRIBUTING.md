@@ -16,6 +16,10 @@ Integration tests are skipped unless enabled: `uv run pytest --run-docker` (need
 
 Evals (`evals/README.md`) measure the agent itself: `uv run atrox eval run --suite protocol --repeat 3` runs the tool-protocol tasks against the configured model in the Docker sandbox and prints pass rates with confidence intervals; `uv run atrox eval compare <before> <after>` compares two runs. Run them before and after a change to the prompt, the tools or the loop. `--replay` needs neither a model nor Docker and is what CI runs. `uv run atrox eval tbench --subset 5` runs Terminal-Bench tasks through Harbor (needs `uv sync --extra tbench`, Python 3.12+ and Docker; see `evals/README.md`).
 
+## Documentation
+
+The user guide is in `docs/guide/`. `docs/guide/config-reference.md` is generated from the configuration models in `atrox.core.config`: after changing a config model or its docstring, run `uv run python scripts/config_reference.py`. `tests/test_docs.py` fails when the reference is stale, when a relative link or `#anchor` in any Markdown file does not resolve, or when a TUI slash command or an `atrox` subcommand is missing from the guide. User-visible changes get a line in `CHANGELOG.md` under `Unreleased`. Releases are described in `docs/RELEASING.md`.
+
 ## Workflow
 
 1. Every change starts from an issue on the [ATROX board](https://github.com/users/se4thvin/projects/2).
