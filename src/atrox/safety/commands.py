@@ -47,6 +47,8 @@ an HTTP client call with a mutating method gets ``builtin.http-write`` unless ev
 URL the program names is loopback or trusted; mail, SSH/FTP and git-push libraries
 get their rules. Path mentions in program text are matched literally, so a regular
 expression such as ``(.*)`` is not taken for a glob that could name ``.atrox``.
+Likewise a glob character in a quoted shell word is literal (``Invocation.globbing``):
+``grep -E 'WARNING.*'`` and ``sed 's/ = .*//'`` name no protected file.
 
 **Fail towards asking.** A command runs without a question only when every part of
 it that matters was understood. ``builtin.unparseable-shell`` is the finding for
@@ -857,25 +859,34 @@ def _inline_findings(inv: Invocation, trusted_hosts: tuple[str, ...]) -> list[Fi
 def _texts_of(inv: Invocation, candidates: tuple[str, ...]) -> list[tuple[str, bool]]:
     """The texts of ``inv`` that may name paths, each with whether globs count in it.
 
-    Shell words count with their glob characters (the shell expands them); an
+    Shell words count with their glob characters only where these stand unquoted
+    (the shell expands them; ``sed 's/ = .*//'`` names no file); an
     interpreter's program text and its here-documents are read literally.
+    ``candidates`` are the words to look at, a subset of the arguments.
     """
+    # A word written both ways counts as globbing (the stricter reading).
+    globbing: dict[str, bool] = {}
+    if len(inv.globbing) == len(inv.argv):
+        for arg, flag in zip(inv.args, inv.globbing[1:], strict=True):
+            globbing[arg] = globbing.get(arg, False) or flag
+
+    def globs(arg: str) -> bool:
+        return globbing.get(arg, True)
+
     code: InlineCode | None = inline_code(inv)
     if code is None:
-        texts = [(form, True) for arg in candidates for form in _path_forms(arg)]
+        texts = [(form, globs(arg)) for arg in candidates for form in _path_forms(arg)]
         if is_interpreter(inv.name):
             texts.extend((r.body, True) for r in inv.redirects if r.body is not None)
         return texts
     offset = len(inv.args) - len(candidates)
     words = [
-        form
+        (form, globs(arg))
         for position, arg in enumerate(candidates, start=offset)
         if position not in code.positions
         for form in _path_forms(arg)
     ]
-    return [(form, True) for form in words] + [
-        (text, False) for text in (*code.texts, *code.stdin_data)
-    ]
+    return words + [(text, False) for text in (*code.texts, *code.stdin_data)]
 
 
 def _risky_assignment(word: str) -> str | None:

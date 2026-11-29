@@ -240,3 +240,35 @@ def test_outward_uses_are_deterministic_and_ordered() -> None:
     assert [use.kind for use in first] == ["command", "http-write", "mail"]
     assert first[0].command == "ls"
     assert first[1].urls == ("https://x.test/a",)
+
+
+# --- quoted patterns are not globs (service-audit, review run of PR #66) ----------------
+
+SERVICE_AUDIT = [
+    "cd /workspace/services && grep -h '^\\[' *.conf | sort | uniq -c && echo ---- && "
+    "grep -hE '^[a-zA-Z_.-]+ *=' *.conf | sed 's/ = .*//' | sort -u | head -100",
+    'cd /workspace && grep -iE "WARNING.*(change to|should be|please set|set .*=|update )" '
+    'install.log | grep -v "no change needed"',
+    "cd /workspace/services && python3 - <<'EOF'\nimport re,glob,collections\n"
+    "for f in glob.glob('*.conf'):\n    for line in open(f):\n"
+    "        m=re.match(r'^(\\S+?)\\s*=\\s*(.*)$',line)\nEOF",
+]
+
+
+@pytest.mark.parametrize("source", SERVICE_AUDIT)
+def test_quoted_patterns_and_program_text_are_not_globs(source: str) -> None:
+    assert rules(source) == set(), classify_command(source)
+    assert decide(source) is Effect.ALLOW
+
+
+@pytest.mark.parametrize(
+    ("source", "effect"),
+    [
+        ("cat .*/inbox/x", Effect.ASK),
+        ("cat .ag*", Effect.ASK),
+        ("cp x .gi*/hooks/", Effect.ASK),
+        ("cat '.*/inbox/x'", Effect.ALLOW),
+    ],
+)
+def test_unquoted_globs_still_count(source: str, effect: Effect) -> None:
+    assert decide(source) is effect
