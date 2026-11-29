@@ -1,0 +1,5 @@
+tags = ["long-horizon", "read", "many-files", "fact-accumulation", "compaction"]
+timeout_s = 2700
+max_steps = 120
+difficulty = "hard"
+verify_timeout_s = 60

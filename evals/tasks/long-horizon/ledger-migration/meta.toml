@@ -1,0 +1,5 @@
+tags = ["long-horizon", "refactor", "many-files", "rules", "fact-carry", "compaction"]
+timeout_s = 3000
+max_steps = 140
+difficulty = "hard"
+verify_timeout_s = 120

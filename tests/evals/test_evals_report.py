@@ -19,6 +19,7 @@ from atrox.evals import (
     save_results,
     sign_test,
     summarize,
+    summarize_horizon,
     wilson_interval,
 )
 from atrox.evals.stats import fisher_min_p
@@ -207,7 +208,8 @@ def test_format_summary_is_a_markdown_table() -> None:
     assert lines[0] == (
         "model m, mode sandbox, repeat 3, 5 runs, context 32,768 tokens, atrox 1.2.3, NOT FINISHED"
     )
-    table = [line for line in lines if line.startswith("|")]
+    horizon_at = next(i for i, line in enumerate(lines) if line.startswith("Long horizon"))
+    table = [line for line in lines[:horizon_at] if line.startswith("|")]
     assert len(table) == 2 + 3 + 2 + 1
     assert len({len(line) for line in table}) == 1  # padded to one width
     assert table[0].rstrip(" |").endswith("infra err")
@@ -227,6 +229,40 @@ def test_format_summary_is_a_markdown_table() -> None:
     )
     assert lines[-2:] == ["Workspaces that could not be removed:", "- /tmp/atrox-eval-left"]
     assert text.endswith("\n")
+
+
+def test_long_horizon_table_only_when_context_management_ran() -> None:
+    short = EvalResults(runs=(record("s/a", 1, steps=3),))
+    assert summarize_horizon(short) is None
+    assert "Long horizon" not in format_summary(short)
+    runs = (
+        record("lh/a", 1, compactions=2, masks=1, cache_breaks=1, capped_outputs=4,
+               spill_reads=3, rereads=5, reread_tokens=900, peak_prompt_tokens=38_000,
+               facts_kept=["x", "y"], facts_lost=["z"]),
+        record("lh/a", 2, "failed", compactions=1, compaction_failures=1, masks=2,
+               reread_tokens=100, peak_prompt_tokens=41_000, facts_kept=["x"]),
+        record("lh/a", 3, "infra_error", compactions=9, masks=9),
+        record("p/b", 1),
+    )  # fmt: skip
+    rows = summarize_horizon(EvalResults(runs=runs))
+    assert rows is not None
+    by_name = {row.name: row for row in rows}
+    a = by_name["lh/a"]
+    assert (a.runs, a.compactions, a.compactions_per_run, a.compaction_failures) == (2, 3, 1.5, 1)
+    assert (a.masks, a.cache_breaks, a.capped_outputs, a.spill_reads, a.rereads) == (3, 1, 4, 3, 5)
+    assert (a.reread_tokens, a.peak_prompt_tokens, a.facts_kept, a.facts) == (500, 41_000, 3, 4)
+    assert (by_name["p/b"].facts, by_name["p/b"].peak_prompt_tokens) == (0, None)
+    assert [row.name for row in rows][-3:] == ["suite lh", "suite p", "overall"]
+    text = format_summary(EvalResults(runs=runs))
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("Long horizon"))
+    table = [line for line in lines[start:] if line.startswith("|")]
+    assert table[0].startswith("| task")
+    assert table[0].rstrip(" |").endswith("facts kept")
+    cells = [cell.strip() for cell in table[2].strip("|").split("|")]
+    assert cells == ["lh/a", "2", "3", "1.5", "1", "3", "1", "4", "3", "5", "500", "41,000", "3/4"]
+    p_cells = [cell.strip() for cell in table[3].strip("|").split("|")]
+    assert (p_cells[0], p_cells[-2], p_cells[-1]) == ("p/b", "-", "-")
 
 
 def test_format_summary_of_nothing() -> None:

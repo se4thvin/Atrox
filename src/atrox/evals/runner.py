@@ -58,7 +58,7 @@ import tarfile
 import tempfile
 from collections import Counter
 from collections.abc import Callable, Collection, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Literal
 
@@ -66,6 +66,7 @@ from atrox.app import Session
 from atrox.core import AssistantMessage, AtroxConfig, AtroxError, Clock, SystemClock
 from atrox.engine import TurnResult
 from atrox.evals.environments import EvalEnvironment, install_command, verify_command
+from atrox.evals.horizon import FactReport, HorizonTally, parse_facts
 from atrox.evals.results import RunRecord
 from atrox.evals.tasks import EVAL_DIR_PREFIX, EvalTask
 from atrox.events import ToolCallRequested, format_ts
@@ -150,6 +151,7 @@ class _Verdict:
     blame: Literal["agent", "infra"] = "agent"
     timed_out: bool = False
     error: str | None = None
+    facts: FactReport = field(default_factory=FactReport)
 
 
 def exit_status_for(result: TurnResult | None) -> int:
@@ -386,6 +388,8 @@ class EvalRunner:
                 "verify_exit_code": verdict.exit_code,
                 "verify_output": verdict.output,
                 "verify_timed_out": verdict.timed_out,
+                "facts_kept": list(verdict.facts.kept),
+                "facts_lost": list(verdict.facts.lost),
                 "error": verdict.error if verdict.error is not None else error,
                 "session_id": str(session.session_id),
                 "model": session.model,
@@ -436,11 +440,12 @@ class EvalRunner:
                 blame="infra",
                 error=f"the verifier could not run: {type(exc).__name__}: {exc}",
             )
-        output = (result.stdout_text + result.stderr_text)[-_OUTPUT_TAIL_CHARS:]
+        output = result.stdout_text + result.stderr_text
         return verdict(
             result.exit_code,
-            output,
+            output[-_OUTPUT_TAIL_CHARS:],
             timed_out=result.timed_out,
+            facts=parse_facts(output),
             error=(
                 f"the verifier did not finish within {task.meta.verify_timeout_s:g}s"
                 if result.timed_out
@@ -528,10 +533,12 @@ def _trace_metrics(session: Session) -> dict[str, Any]:
     if path is None:
         return {}
     collector = MetricsCollector(session.session_id)
+    horizon = HorizonTally()
     tools: Counter[str] = Counter()
     try:
         for envelope in read_trace(path):
             collector.observe(envelope)
+            horizon.observe(envelope)
             if isinstance(envelope.event, ToolCallRequested):
                 tools[envelope.event.name] += 1
     except (AtroxError, OSError):
@@ -555,10 +562,12 @@ def _trace_metrics(session: Session) -> dict[str, Any]:
         "parse_repairs": totals.parse_repairs,
         "loop_guard_triggers": totals.loop_guard_triggers,
         "compactions": totals.compactions,
+        "compaction_failures": totals.compaction_failures,
         "masks": totals.masks,
         "warnings": totals.warnings,
         "errors": totals.errors,
         "tools": dict(sorted(tools.items())),
+        **horizon.fields(),
     }
 
 

@@ -83,10 +83,22 @@ class RunRecord(_Model):
         parse_repairs: Tool calls that parsed only after repair.
         loop_guard_triggers: Times the loop guard fired.
         compactions: Compactions completed.
+        compaction_failures: Compactions that failed.
         masks: Times old tool results were masked.
         warnings: ``warning`` events.
         errors: ``error`` events.
         tools: Tool calls requested, per tool name.
+        cache_breaks: Prompt-cache breaks the masking or compaction did not
+            explain (``context.cache_break`` and ``context.prompt_shrank``
+            warnings).
+        capped_outputs: Tool results cut by the tier-0 cap.
+        spill_reads: Tool calls whose arguments name the spill directory.
+        rereads: ``read`` calls of a file range read before in the run.
+        reread_tokens: Estimated tokens of those re-reads' results.
+        peak_prompt_tokens: The largest prompt of one request, as the server
+            counted it.
+        facts_kept: Facts ``verify.sh`` reported as kept (``FACT kept <name>``).
+        facts_lost: Facts it reported as lost (``FACT lost <name>``).
     """
 
     task: str
@@ -122,10 +134,19 @@ class RunRecord(_Model):
     parse_repairs: int = Field(default=0, ge=0)
     loop_guard_triggers: int = Field(default=0, ge=0)
     compactions: int = Field(default=0, ge=0)
+    compaction_failures: int = Field(default=0, ge=0)
     masks: int = Field(default=0, ge=0)
     warnings: int = Field(default=0, ge=0)
     errors: int = Field(default=0, ge=0)
     tools: dict[str, int] = Field(default_factory=dict)
+    cache_breaks: int = Field(default=0, ge=0)
+    capped_outputs: int = Field(default=0, ge=0)
+    spill_reads: int = Field(default=0, ge=0)
+    rereads: int = Field(default=0, ge=0)
+    reread_tokens: int = Field(default=0, ge=0)
+    peak_prompt_tokens: int | None = Field(default=None, ge=0)
+    facts_kept: list[str] = Field(default_factory=list)
+    facts_lost: list[str] = Field(default_factory=list)
 
     @field_validator("status", mode="before")
     @classmethod

@@ -1,4 +1,4 @@
-tags = ["bash", "long-output", "spill", "grep", "edit"]
-timeout_s = 480
-max_steps = 20
+tags = ["bash", "long-output", "spill", "grep", "edit", "one-shot"]
+timeout_s = 600
+max_steps = 25
 difficulty = "medium"

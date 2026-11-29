@@ -1,0 +1,6 @@
+apiVersion: v2
+name: shopapp
+description: Helm chart of the shop application
+type: application
+version: 12.0.3
+appVersion: "3.7.4"

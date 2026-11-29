@@ -318,6 +318,18 @@ async def test_verifier_exit_status_decides(tmp_path: Path) -> None:
     assert not run.verify_timed_out
 
 
+async def test_facts_and_long_horizon_figures_are_recorded(tmp_path: Path) -> None:
+    task = load_task(write_task(tmp_path / "tasks"))
+    head = "FACT kept tag\nFACT lost early-id\n"
+    verify = fake_result(stdout=head + "x" * 5000 + "\nFAIL: lost one\n", exit_code=1)
+    environment = ScriptedEnvironment(*finishing_scripts(), verify=verify)
+    run = await runner_for(tmp_path, environment).run_one(task)
+    # Facts are read from the whole output, not only from the tail that is kept.
+    assert "FACT" not in run.verify_output
+    assert (run.facts_kept, run.facts_lost) == (["tag"], ["early-id"])
+    assert (run.compactions, run.compaction_failures, run.cache_breaks, run.rereads) == (0, 0, 0, 0)
+
+
 async def test_verifier_timeout_is_a_marked_failure(tmp_path: Path) -> None:
     task = load_task(write_task(tmp_path / "tasks", meta="verify_timeout_s = 4\n"))
     environment = ScriptedEnvironment(

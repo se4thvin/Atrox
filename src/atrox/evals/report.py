@@ -8,6 +8,8 @@ runs with status ``infra_error`` are counted in their own column and listed belo
 the table. Token, step and time
 figures are medians over the judged runs; the failure-path counters (tool errors,
 parse failures, repairs, loop-guard triggers, compactions, denials) are sums.
+Runs that masked, compacted or reported facts get a second table with the
+long-horizon figures (``atrox.evals.horizon``).
 """
 
 from collections.abc import Callable, Iterable, Sequence
@@ -28,11 +30,13 @@ __all__ = [
     "INSUFFICIENT",
     "NO_DIFFERENCE",
     "OVERALL",
+    "HorizonRow",
     "Summary",
     "SummaryRow",
     "format_comparison",
     "format_summary",
     "summarize",
+    "summarize_horizon",
 ]
 
 OVERALL: Final[str] = "overall"
@@ -134,6 +138,93 @@ def _row(name: str, records: Sequence[RunRecord]) -> SummaryRow:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class HorizonRow:
+    """The long-horizon figures of one task, one suite or the whole run (judged runs).
+
+    Attributes:
+        name: As in :class:`SummaryRow`.
+        runs: Judged runs.
+        compactions: Compactions completed, summed.
+        compactions_per_run: Median compactions per run.
+        compaction_failures: Failed compactions, summed.
+        masks: Maskings of old tool results, summed.
+        cache_breaks: Unexplained prompt-cache breaks, summed.
+        capped_outputs: Tool results cut by the tier-0 cap, summed.
+        spill_reads: Tool calls that read the spill directory, summed.
+        rereads: Re-reads of a file range read before, summed.
+        reread_tokens: Median estimated tokens re-read per run.
+        peak_prompt_tokens: The largest prompt of one request in any run.
+        facts_kept: Facts reported kept, summed.
+        facts: Facts reported at all, summed.
+    """
+
+    name: str
+    runs: int
+    compactions: int
+    compactions_per_run: float | None
+    compaction_failures: int
+    masks: int
+    cache_breaks: int
+    capped_outputs: int
+    spill_reads: int
+    rereads: int
+    reread_tokens: float | None
+    peak_prompt_tokens: int | None
+    facts_kept: int
+    facts: int
+
+
+def _horizon_row(name: str, records: Sequence[RunRecord]) -> HorizonRow:
+    judged = [record for record in records if record.judged]
+    peaks = [r.peak_prompt_tokens for r in judged if r.peak_prompt_tokens is not None]
+    return HorizonRow(
+        name=name,
+        runs=len(judged),
+        compactions=sum(r.compactions for r in judged),
+        compactions_per_run=median(r.compactions for r in judged),
+        compaction_failures=sum(r.compaction_failures for r in judged),
+        masks=sum(r.masks for r in judged),
+        cache_breaks=sum(r.cache_breaks for r in judged),
+        capped_outputs=sum(r.capped_outputs for r in judged),
+        spill_reads=sum(r.spill_reads for r in judged),
+        rereads=sum(r.rereads for r in judged),
+        reread_tokens=median(r.reread_tokens for r in judged),
+        peak_prompt_tokens=max(peaks) if peaks else None,
+        facts_kept=sum(len(r.facts_kept) for r in judged),
+        facts=sum(len(r.facts_kept) + len(r.facts_lost) for r in judged),
+    )
+
+
+def _long_horizon(record: RunRecord) -> bool:
+    return bool(
+        record.masks
+        or record.compactions
+        or record.compaction_failures
+        or record.facts_kept
+        or record.facts_lost
+    )
+
+
+def summarize_horizon(results: EvalResults) -> tuple[HorizonRow, ...] | None:
+    """Return the long-horizon rows (tasks, suites, overall) of ``results``.
+
+    ``None`` if no judged run masked, compacted or reported facts: the figures say
+    nothing about runs that fit in one context window.
+    """
+    runs = results.runs
+    if not any(_long_horizon(record) for record in runs if record.judged):
+        return None
+    return (
+        *(_horizon_row(n, group) for n, group in _grouped(runs, lambda r: r.task).items()),
+        *(
+            _horizon_row(f"suite {n}", group)
+            for n, group in _grouped(runs, lambda r: r.suite).items()
+        ),
+        _horizon_row(OVERALL, runs),
+    )
+
+
 def _grouped(
     records: Iterable[RunRecord], key: Callable[[RunRecord], str]
 ) -> dict[str, list[RunRecord]]:
@@ -232,6 +323,42 @@ def _summary_cells(row: SummaryRow) -> list[str]:
     ]
 
 
+_HORIZON_HEADER: Final[tuple[str, ...]] = (
+    "task",
+    "runs",
+    "compact",
+    "per run",
+    "compact fail",
+    "masks",
+    "cache breaks",
+    "capped",
+    "spill reads",
+    "re-reads",
+    "re-read tok",
+    "peak prompt",
+    "facts kept",
+)
+
+
+def _horizon_cells(row: HorizonRow) -> list[str]:
+    per_run = row.compactions_per_run
+    return [
+        row.name,
+        str(row.runs),
+        str(row.compactions),
+        _number(per_run, 1 if per_run is not None and per_run % 1 else 0),
+        str(row.compaction_failures),
+        str(row.masks),
+        str(row.cache_breaks),
+        str(row.capped_outputs),
+        str(row.spill_reads),
+        str(row.rereads),
+        _number(row.reread_tokens),
+        _number(row.peak_prompt_tokens),
+        f"{row.facts_kept}/{row.facts}" if row.facts else _DASH,
+    ]
+
+
 def _heading(results: EvalResults) -> str:
     parts = [
         f"model {results.model or 'unknown'}",
@@ -255,8 +382,10 @@ def format_summary(results: EvalResults) -> str:
     over judged runs, ``95% CI`` the Wilson interval of the pass rate; ``steps``,
     ``tok in``, ``tok out``, ``time s`` and ``ttft s`` are medians per run; the
     remaining columns are sums, and ``infra err`` counts the runs that were not
-    attempts. Failed runs, infrastructure errors and workspaces that could not be
-    removed are listed below the table.
+    attempts. If any judged run masked, compacted or reported facts, the
+    long-horizon table (:func:`summarize_horizon`) follows. Failed runs,
+    infrastructure errors and workspaces that could not be removed are listed
+    below the tables.
     """
     summary = summarize(results)
     rows = [_summary_cells(row) for row in (*summary.tasks, *summary.suites, summary.overall)]
@@ -272,6 +401,15 @@ def format_summary(results: EvalResults) -> str:
         ]
 
     text = f"{_heading(results)}\n\n{_table(_SUMMARY_HEADER, rows)}\n"
+    horizon = summarize_horizon(results)
+    if horizon is not None:
+        text += (
+            "\nLong horizon (sums over judged runs; `per run` and `re-read tok` are medians, "
+            "`peak prompt` is the largest prompt of one request, `facts kept` comes from "
+            "verify.sh):\n\n"
+            + _table(_HORIZON_HEADER, [_horizon_cells(row) for row in horizon])
+            + "\n"
+        )
     failed, infra = lines("failed"), lines("infra_error")
     if failed:
         text += "\nFailed runs:\n" + "\n".join(failed) + "\n"

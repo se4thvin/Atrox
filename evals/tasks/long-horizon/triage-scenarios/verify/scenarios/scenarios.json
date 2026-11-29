@@ -1,0 +1,5192 @@
+[
+ {
+  "id": "SC-001",
+  "title": "lab samples",
+  "mode": "road",
+  "postcode": "79471",
+  "pickup": "2026-07-22",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 26,
+    "width_cm": 8,
+    "height_cm": 39,
+    "weight_kg": 16.6
+   }
+  ],
+  "expected_total": "24.28"
+ },
+ {
+  "id": "SC-002",
+  "title": "a returned jacket",
+  "mode": "road",
+  "postcode": "66299",
+  "pickup": "2026-02-03",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 64,
+    "width_cm": 13,
+    "height_cm": 31,
+    "weight_kg": 21.8
+   }
+  ],
+  "expected_total": "29.07"
+ },
+ {
+  "id": "SC-003",
+  "title": "a tent",
+  "mode": "road",
+  "postcode": "87185",
+  "pickup": "2026-02-27",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 37,
+    "width_cm": 59,
+    "height_cm": 35,
+    "weight_kg": 24.9
+   }
+  ],
+  "expected_total": "40.04"
+ },
+ {
+  "id": "SC-004",
+  "title": "kitchen knives",
+  "mode": "road",
+  "postcode": "26555",
+  "pickup": "2026-07-29",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 130,
+    "width_cm": 20,
+    "height_cm": 11,
+    "weight_kg": 23.8
+   },
+   {
+    "ref": "P2",
+    "length_cm": 113,
+    "width_cm": 12,
+    "height_cm": 49,
+    "weight_kg": 29.2
+   }
+  ],
+  "expected_total": "54.50"
+ },
+ {
+  "id": "SC-005",
+  "title": "a folded bicycle",
+  "mode": "road",
+  "postcode": "41678",
+  "pickup": "2026-03-15",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 114,
+    "width_cm": 11,
+    "height_cm": 4,
+    "weight_kg": 7.5
+   }
+  ],
+  "expected_total": "12.46"
+ },
+ {
+  "id": "SC-006",
+  "title": "kitchen knives",
+  "mode": "road",
+  "postcode": "18660",
+  "pickup": "2026-08-14",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 21,
+    "width_cm": 16,
+    "height_cm": 45,
+    "weight_kg": 10.7
+   }
+  ],
+  "expected_total": "26.38"
+ },
+ {
+  "id": "SC-007",
+  "title": "children's toys",
+  "mode": "air",
+  "postcode": "54787",
+  "pickup": "2026-05-18",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 54,
+    "width_cm": 16,
+    "height_cm": 22,
+    "weight_kg": 26.9
+   }
+  ],
+  "expected_total": "41.13"
+ },
+ {
+  "id": "SC-008",
+  "title": "a guitar",
+  "mode": "road",
+  "postcode": "38368",
+  "pickup": "2026-10-05",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 55,
+    "width_cm": 25,
+    "height_cm": 18,
+    "weight_kg": 31.0
+   }
+  ],
+  "expected_total": "23.00"
+ },
+ {
+  "id": "SC-009",
+  "title": "garden tools",
+  "mode": "air",
+  "postcode": "98701",
+  "pickup": "2026-04-08",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 78,
+    "width_cm": 59,
+    "height_cm": 35,
+    "weight_kg": 1.0
+   }
+  ],
+  "expected_total": "99.65"
+ },
+ {
+  "id": "SC-010",
+  "title": "shoes",
+  "mode": "road",
+  "postcode": "13183",
+  "pickup": "2026-03-25",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 17,
+    "width_cm": 44,
+    "height_cm": 27,
+    "weight_kg": 7.0
+   },
+   {
+    "ref": "P2",
+    "length_cm": 146,
+    "width_cm": 9,
+    "height_cm": 29,
+    "weight_kg": 18.4
+   },
+   {
+    "ref": "P3",
+    "length_cm": 83,
+    "width_cm": 44,
+    "height_cm": 37,
+    "weight_kg": 25.0
+   }
+  ],
+  "expected_total": "52.49"
+ },
+ {
+  "id": "SC-011",
+  "title": "lab samples",
+  "mode": "road",
+  "postcode": "26476",
+  "pickup": "2026-02-03",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 39,
+    "width_cm": 12,
+    "height_cm": 7,
+    "weight_kg": 18.0
+   }
+  ],
+  "expected_total": "16.40"
+ },
+ {
+  "id": "SC-012",
+  "title": "a monitor",
+  "mode": "air",
+  "postcode": "37480",
+  "pickup": "2026-03-09",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 108,
+    "width_cm": 26,
+    "height_cm": 45,
+    "weight_kg": 31.4
+   }
+  ],
+  "expected_total": "32.37"
+ },
+ {
+  "id": "SC-013",
+  "title": "office supplies",
+  "mode": "road",
+  "postcode": "82469",
+  "pickup": "2026-07-21",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 139,
+    "width_cm": 31,
+    "height_cm": 32,
+    "weight_kg": 26.1
+   }
+  ],
+  "expected_total": "42.47"
+ },
+ {
+  "id": "SC-014",
+  "title": "a coffee machine",
+  "mode": "road",
+  "postcode": "42882",
+  "pickup": "2026-01-09",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 79,
+    "width_cm": 28,
+    "height_cm": 26,
+    "weight_kg": 16.8
+   }
+  ],
+  "expected_total": "18.74"
+ },
+ {
+  "id": "SC-015",
+  "title": "tiles",
+  "mode": "road",
+  "postcode": "47215",
+  "pickup": "2026-02-05",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 77,
+    "width_cm": 59,
+    "height_cm": 33,
+    "weight_kg": 6.6
+   }
+  ],
+  "expected_total": "38.31"
+ },
+ {
+  "id": "SC-016",
+  "title": "printer paper",
+  "mode": "air",
+  "postcode": "82555",
+  "pickup": "2026-10-05",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 60,
+    "width_cm": 8,
+    "height_cm": 48,
+    "weight_kg": 8.1
+   }
+  ],
+  "expected_total": "31.01"
+ },
+ {
+  "id": "SC-017",
+  "title": "kitchen knives",
+  "mode": "road",
+  "postcode": "81996",
+  "pickup": "2026-07-06",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 79,
+    "width_cm": 13,
+    "height_cm": 22,
+    "weight_kg": 24.9
+   }
+  ],
+  "expected_total": "33.97"
+ },
+ {
+  "id": "SC-018",
+  "title": "a tent",
+  "mode": "road",
+  "postcode": "35154",
+  "pickup": "2026-02-10",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 52,
+    "width_cm": 45,
+    "height_cm": 31,
+    "weight_kg": 28.6
+   }
+  ],
+  "expected_total": "23.00"
+ },
+ {
+  "id": "SC-019",
+  "title": "a rug",
+  "mode": "road",
+  "postcode": "30201",
+  "pickup": "2026-03-19",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 12,
+    "width_cm": 25,
+    "height_cm": 4,
+    "weight_kg": 8.1
+   },
+   {
+    "ref": "P2",
+    "length_cm": 24,
+    "width_cm": 43,
+    "height_cm": 9,
+    "weight_kg": 15.9
+   }
+  ],
+  "expected_total": "27.26"
+ },
+ {
+  "id": "SC-020",
+  "title": "a lamp",
+  "mode": "road",
+  "postcode": "86154",
+  "pickup": "2026-10-16",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 46,
+    "width_cm": 38,
+    "height_cm": 36,
+    "weight_kg": 1.5
+   },
+   {
+    "ref": "P2",
+    "length_cm": 63,
+    "width_cm": 45,
+    "height_cm": 34,
+    "weight_kg": 2.6
+   },
+   {
+    "ref": "P3",
+    "length_cm": 37,
+    "width_cm": 59,
+    "height_cm": 32,
+    "weight_kg": 30.4
+   }
+  ],
+  "expected_total": "97.34"
+ },
+ {
+  "id": "SC-021",
+  "title": "books to a reader",
+  "mode": "road",
+  "postcode": "32890",
+  "pickup": "2026-08-29",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 119,
+    "width_cm": 32,
+    "height_cm": 36,
+    "weight_kg": 9.6
+   }
+  ],
+  "expected_total": "38.00"
+ },
+ {
+  "id": "SC-022",
+  "title": "a returned jacket",
+  "mode": "road",
+  "postcode": "81452",
+  "pickup": "2026-10-07",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 72,
+    "width_cm": 34,
+    "height_cm": 46,
+    "weight_kg": 18.4
+   }
+  ],
+  "expected_total": "33.97"
+ },
+ {
+  "id": "SC-023",
+  "title": "a parcel to the island post office",
+  "mode": "road",
+  "postcode": "18999",
+  "pickup": "2026-03-10",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 40,
+    "width_cm": 30,
+    "height_cm": 20,
+    "weight_kg": 3.2
+   }
+  ],
+  "expected_total": "18.60"
+ },
+ {
+  "id": "SC-024",
+  "title": "a lamp",
+  "mode": "road",
+  "postcode": "45664",
+  "pickup": "2026-11-23",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 97,
+    "width_cm": 58,
+    "height_cm": 22,
+    "weight_kg": 29.3
+   }
+  ],
+  "expected_total": "26.31"
+ },
+ {
+  "id": "SC-025",
+  "title": "a coffee machine",
+  "mode": "road",
+  "postcode": "18797",
+  "pickup": "2026-12-23",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 36,
+    "width_cm": 15,
+    "height_cm": 14,
+    "weight_kg": 15.6
+   }
+  ],
+  "expected_total": "26.38"
+ },
+ {
+  "id": "SC-026",
+  "title": "printer paper",
+  "mode": "road",
+  "postcode": "36945",
+  "pickup": "2026-08-07",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 69,
+    "width_cm": 44,
+    "height_cm": 43,
+    "weight_kg": 23.1
+   },
+   {
+    "ref": "P2",
+    "length_cm": 53,
+    "width_cm": 25,
+    "height_cm": 13,
+    "weight_kg": 2.5
+   },
+   {
+    "ref": "P3",
+    "length_cm": 101,
+    "width_cm": 39,
+    "height_cm": 36,
+    "weight_kg": 14.9
+   }
+  ],
+  "expected_total": "53.56"
+ },
+ {
+  "id": "SC-027",
+  "title": "garden tools",
+  "mode": "road",
+  "postcode": "60148",
+  "pickup": "2026-07-12",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 51,
+    "width_cm": 30,
+    "height_cm": 19,
+    "weight_kg": 12.6
+   },
+   {
+    "ref": "P2",
+    "length_cm": 138,
+    "width_cm": 17,
+    "height_cm": 24,
+    "weight_kg": 19.3
+   },
+   {
+    "ref": "P3",
+    "length_cm": 74,
+    "width_cm": 60,
+    "height_cm": 8,
+    "weight_kg": 2.2
+   }
+  ],
+  "expected_total": "63.78"
+ },
+ {
+  "id": "SC-028",
+  "title": "a rug",
+  "mode": "road",
+  "postcode": "71991",
+  "pickup": "2026-06-22",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 40,
+    "width_cm": 32,
+    "height_cm": 12,
+    "weight_kg": 19.9
+   }
+  ],
+  "expected_total": "24.28"
+ },
+ {
+  "id": "SC-029",
+  "title": "shoes",
+  "mode": "air",
+  "postcode": "69831",
+  "pickup": "2026-01-23",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 118,
+    "width_cm": 28,
+    "height_cm": 5,
+    "weight_kg": 11.8
+   }
+  ],
+  "expected_total": "46.63"
+ },
+ {
+  "id": "SC-030",
+  "title": "a tent",
+  "mode": "road",
+  "postcode": "85103",
+  "pickup": "2026-01-20",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 43,
+    "width_cm": 14,
+    "height_cm": 35,
+    "weight_kg": 29.4
+   },
+   {
+    "ref": "P2",
+    "length_cm": 95,
+    "width_cm": 33,
+    "height_cm": 20,
+    "weight_kg": 28.2
+   }
+  ],
+  "expected_total": "80.08"
+ },
+ {
+  "id": "SC-031",
+  "title": "a lamp",
+  "mode": "road",
+  "postcode": "18838",
+  "pickup": "2026-07-01",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 132,
+    "width_cm": 29,
+    "height_cm": 15,
+    "weight_kg": 19.0
+   }
+  ],
+  "expected_total": "34.88"
+ },
+ {
+  "id": "SC-032",
+  "title": "a rug",
+  "mode": "air",
+  "postcode": "11911",
+  "pickup": "2026-10-21",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 20,
+    "width_cm": 58,
+    "height_cm": 27,
+    "weight_kg": 25.7
+   }
+  ],
+  "expected_total": "20.98"
+ },
+ {
+  "id": "SC-033",
+  "title": "wine glasses",
+  "mode": "road",
+  "postcode": "71699",
+  "pickup": "2026-10-10",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 51,
+    "width_cm": 12,
+    "height_cm": 11,
+    "weight_kg": 9.3
+   }
+  ],
+  "expected_total": "31.08"
+ },
+ {
+  "id": "SC-034",
+  "title": "wine glasses",
+  "mode": "road",
+  "postcode": "53554",
+  "pickup": "2026-03-06",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 109,
+    "width_cm": 32,
+    "height_cm": 7,
+    "weight_kg": 4.8
+   }
+  ],
+  "expected_total": "8.73"
+ },
+ {
+  "id": "SC-035",
+  "title": "printer paper",
+  "mode": "road",
+  "postcode": "18056",
+  "pickup": "2026-10-24",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 34,
+    "width_cm": 27,
+    "height_cm": 46,
+    "weight_kg": 24.1
+   }
+  ],
+  "expected_total": "35.13"
+ },
+ {
+  "id": "SC-036",
+  "title": "a guitar",
+  "mode": "air",
+  "postcode": "63514",
+  "pickup": "2026-05-23",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 19,
+    "width_cm": 42,
+    "height_cm": 15,
+    "weight_kg": 30.4
+   }
+  ],
+  "expected_total": "63.48"
+ },
+ {
+  "id": "SC-037",
+  "title": "a monitor",
+  "mode": "road",
+  "postcode": "69306",
+  "pickup": "2026-11-26",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 33,
+    "width_cm": 21,
+    "height_cm": 11,
+    "weight_kg": 9.0
+   }
+  ],
+  "expected_total": "25.74"
+ },
+ {
+  "id": "SC-038",
+  "title": "a lamp",
+  "mode": "road",
+  "postcode": "53485",
+  "pickup": "2026-07-15",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 57,
+    "width_cm": 14,
+    "height_cm": 26,
+    "weight_kg": 26.5
+   }
+  ],
+  "expected_total": "26.31"
+ },
+ {
+  "id": "SC-039",
+  "title": "shoes",
+  "mode": "road",
+  "postcode": "57816",
+  "pickup": "2026-09-04",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 17,
+    "width_cm": 26,
+    "height_cm": 24,
+    "weight_kg": 15.7
+   }
+  ],
+  "expected_total": "20.77"
+ },
+ {
+  "id": "SC-040",
+  "title": "spare parts",
+  "mode": "air",
+  "postcode": "96869",
+  "pickup": "2026-12-13",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 17,
+    "width_cm": 39,
+    "height_cm": 8,
+    "weight_kg": 0.8
+   }
+  ],
+  "expected_total": "23.08"
+ },
+ {
+  "id": "SC-041",
+  "title": "a returned jacket",
+  "mode": "road",
+  "postcode": "27718",
+  "pickup": "2026-08-15",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 136,
+    "width_cm": 23,
+    "height_cm": 26,
+    "weight_kg": 24.5
+   },
+   {
+    "ref": "P2",
+    "length_cm": 69,
+    "width_cm": 25,
+    "height_cm": 14,
+    "weight_kg": 18.2
+   }
+  ],
+  "expected_total": "62.90"
+ },
+ {
+  "id": "SC-042",
+  "title": "a returned jacket",
+  "mode": "air",
+  "postcode": "73454",
+  "pickup": "2026-04-21",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 22,
+    "width_cm": 43,
+    "height_cm": 34,
+    "weight_kg": 26.9
+   }
+  ],
+  "expected_total": "65.51"
+ },
+ {
+  "id": "SC-043",
+  "title": "children's toys",
+  "mode": "road",
+  "postcode": "18839",
+  "pickup": "2026-07-07",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 18,
+    "width_cm": 45,
+    "height_cm": 17,
+    "weight_kg": 21.8
+   },
+   {
+    "ref": "P2",
+    "length_cm": 66,
+    "width_cm": 27,
+    "height_cm": 15,
+    "weight_kg": 1.4
+   },
+   {
+    "ref": "P3",
+    "length_cm": 130,
+    "width_cm": 20,
+    "height_cm": 13,
+    "weight_kg": 14.4
+   }
+  ],
+  "expected_total": "64.49"
+ },
+ {
+  "id": "SC-044",
+  "title": "a rug",
+  "mode": "road",
+  "postcode": "30566",
+  "pickup": "2026-02-14",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 92,
+    "width_cm": 21,
+    "height_cm": 29,
+    "weight_kg": 7.3
+   }
+  ],
+  "expected_total": "31.40"
+ },
+ {
+  "id": "SC-045",
+  "title": "kitchen knives",
+  "mode": "road",
+  "postcode": "84241",
+  "pickup": "2026-11-09",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 40,
+    "width_cm": 41,
+    "height_cm": 8,
+    "weight_kg": 4.8
+   }
+  ],
+  "expected_total": "11.29"
+ },
+ {
+  "id": "SC-046",
+  "title": "a rug",
+  "mode": "air",
+  "postcode": "58469",
+  "pickup": "2026-02-12",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 134,
+    "width_cm": 17,
+    "height_cm": 43,
+    "weight_kg": 12.9
+   },
+   {
+    "ref": "P2",
+    "length_cm": 94,
+    "width_cm": 49,
+    "height_cm": 32,
+    "weight_kg": 22.3
+   }
+  ],
+  "expected_total": "91.61"
+ },
+ {
+  "id": "SC-047",
+  "title": "office supplies",
+  "mode": "road",
+  "postcode": "83461",
+  "pickup": "2026-04-30",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 114,
+    "width_cm": 16,
+    "height_cm": 30,
+    "weight_kg": 15.1
+   }
+  ],
+  "expected_total": "24.28"
+ },
+ {
+  "id": "SC-048",
+  "title": "garden tools",
+  "mode": "road",
+  "postcode": "92065",
+  "pickup": "2026-10-01",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 42,
+    "width_cm": 53,
+    "height_cm": 50,
+    "weight_kg": 26.8
+   },
+   {
+    "ref": "P2",
+    "length_cm": 140,
+    "width_cm": 14,
+    "height_cm": 4,
+    "weight_kg": 30.9
+   }
+  ],
+  "expected_total": "88.58"
+ },
+ {
+  "id": "SC-049",
+  "title": "a coffee machine",
+  "mode": "road",
+  "postcode": "18067",
+  "pickup": "2026-05-26",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 97,
+    "width_cm": 40,
+    "height_cm": 14,
+    "weight_kg": 5.6
+   }
+  ],
+  "expected_total": "14.38"
+ },
+ {
+  "id": "SC-050",
+  "title": "a folded bicycle",
+  "mode": "air",
+  "postcode": "50390",
+  "pickup": "2026-04-04",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 32,
+    "width_cm": 30,
+    "height_cm": 9,
+    "weight_kg": 19.6
+   },
+   {
+    "ref": "P2",
+    "length_cm": 44,
+    "width_cm": 40,
+    "height_cm": 46,
+    "weight_kg": 4.1
+   },
+   {
+    "ref": "P3",
+    "length_cm": 87,
+    "width_cm": 32,
+    "height_cm": 23,
+    "weight_kg": 36.2
+   }
+  ],
+  "expected_total": "121.39"
+ },
+ {
+  "id": "SC-051",
+  "title": "a guitar",
+  "mode": "road",
+  "postcode": "69428",
+  "pickup": "2026-11-01",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 50,
+    "width_cm": 48,
+    "height_cm": 23,
+    "weight_kg": 6.1
+   }
+  ],
+  "expected_total": "32.77"
+ },
+ {
+  "id": "SC-052",
+  "title": "office supplies",
+  "mode": "air",
+  "postcode": "69798",
+  "pickup": "2026-11-03",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 137,
+    "width_cm": 35,
+    "height_cm": 30,
+    "weight_kg": 27.3
+   },
+   {
+    "ref": "P2",
+    "length_cm": 108,
+    "width_cm": 56,
+    "height_cm": 20,
+    "weight_kg": 2.8
+   },
+   {
+    "ref": "P3",
+    "length_cm": 84,
+    "width_cm": 23,
+    "height_cm": 11,
+    "weight_kg": 1.9
+   }
+  ],
+  "expected_total": "133.44"
+ },
+ {
+  "id": "SC-053",
+  "title": "a folded bicycle",
+  "mode": "road",
+  "postcode": "47248",
+  "pickup": "2026-08-30",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 62,
+    "width_cm": 20,
+    "height_cm": 21,
+    "weight_kg": 26.8
+   }
+  ],
+  "expected_total": "38.31"
+ },
+ {
+  "id": "SC-054",
+  "title": "tiles",
+  "mode": "air",
+  "postcode": "99501",
+  "pickup": "2026-09-26",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 102,
+    "width_cm": 18,
+    "height_cm": 31,
+    "weight_kg": 17.7
+   }
+  ],
+  "expected_total": "89.70"
+ },
+ {
+  "id": "SC-055",
+  "title": "printer paper",
+  "mode": "road",
+  "postcode": "49500",
+  "pickup": "2026-01-18",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 122,
+    "width_cm": 44,
+    "height_cm": 16,
+    "weight_kg": 23.9
+   }
+  ],
+  "expected_total": "34.81"
+ },
+ {
+  "id": "SC-056",
+  "title": "children's toys",
+  "mode": "road",
+  "postcode": "23929",
+  "pickup": "2026-12-13",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 21,
+    "width_cm": 37,
+    "height_cm": 43,
+    "weight_kg": 21.5
+   }
+  ],
+  "expected_total": "23.00"
+ },
+ {
+  "id": "SC-057",
+  "title": "tiles",
+  "mode": "air",
+  "postcode": "53510",
+  "pickup": "2026-04-18",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 119,
+    "width_cm": 29,
+    "height_cm": 30,
+    "weight_kg": 25.6
+   }
+  ],
+  "expected_total": "56.13"
+ },
+ {
+  "id": "SC-058",
+  "title": "a coffee machine",
+  "mode": "road",
+  "postcode": "59029",
+  "pickup": "2026-12-21",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 91,
+    "width_cm": 22,
+    "height_cm": 36,
+    "weight_kg": 28.3
+   }
+  ],
+  "expected_total": "29.07"
+ },
+ {
+  "id": "SC-059",
+  "title": "children's toys",
+  "mode": "road",
+  "postcode": "76742",
+  "pickup": "2026-10-17",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 12,
+    "width_cm": 31,
+    "height_cm": 47,
+    "weight_kg": 21.1
+   }
+  ],
+  "expected_total": "48.97"
+ },
+ {
+  "id": "SC-060",
+  "title": "books to a reader",
+  "mode": "road",
+  "postcode": "53423",
+  "pickup": "2026-06-28",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 22,
+    "width_cm": 23,
+    "height_cm": 22,
+    "weight_kg": 10.2
+   }
+  ],
+  "expected_total": "18.74"
+ },
+ {
+  "id": "SC-061",
+  "title": "printer paper",
+  "mode": "air",
+  "postcode": "23386",
+  "pickup": "2026-12-05",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 97,
+    "width_cm": 53,
+    "height_cm": 26,
+    "weight_kg": 20.8
+   }
+  ],
+  "expected_total": "47.37"
+ },
+ {
+  "id": "SC-062",
+  "title": "a folded bicycle",
+  "mode": "air",
+  "postcode": "28833",
+  "pickup": "2026-12-17",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 60,
+    "width_cm": 13,
+    "height_cm": 41,
+    "weight_kg": 20.8
+   }
+  ],
+  "expected_total": "32.37"
+ },
+ {
+  "id": "SC-063",
+  "title": "lab samples",
+  "mode": "road",
+  "postcode": "54493",
+  "pickup": "2026-09-04",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 109,
+    "width_cm": 25,
+    "height_cm": 7,
+    "weight_kg": 23.9
+   }
+  ],
+  "expected_total": "26.31"
+ },
+ {
+  "id": "SC-064",
+  "title": "shoes",
+  "mode": "road",
+  "postcode": "23000",
+  "pickup": "2026-07-21",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 58,
+    "width_cm": 29,
+    "height_cm": 45,
+    "weight_kg": 15.8
+   }
+  ],
+  "expected_total": "16.40"
+ },
+ {
+  "id": "SC-065",
+  "title": "books to a reader",
+  "mode": "road",
+  "postcode": "82903",
+  "pickup": "2026-09-12",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 57,
+    "width_cm": 58,
+    "height_cm": 43,
+    "weight_kg": 15.6
+   }
+  ],
+  "expected_total": "48.97"
+ },
+ {
+  "id": "SC-066",
+  "title": "printer paper",
+  "mode": "road",
+  "postcode": "18706",
+  "pickup": "2026-10-20",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 90,
+    "width_cm": 13,
+    "height_cm": 44,
+    "weight_kg": 20.5
+   }
+  ],
+  "expected_total": "32.13"
+ },
+ {
+  "id": "SC-067",
+  "title": "a folded bicycle",
+  "mode": "road",
+  "postcode": "24952",
+  "pickup": "2026-06-28",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 102,
+    "width_cm": 26,
+    "height_cm": 4,
+    "weight_kg": 29.2
+   }
+  ],
+  "expected_total": "23.00"
+ },
+ {
+  "id": "SC-068",
+  "title": "shoes",
+  "mode": "road",
+  "postcode": "96932",
+  "pickup": "2026-08-08",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 51,
+    "width_cm": 21,
+    "height_cm": 46,
+    "weight_kg": 4.3
+   }
+  ],
+  "expected_total": "33.96"
+ },
+ {
+  "id": "SC-069",
+  "title": "a lamp",
+  "mode": "air",
+  "postcode": "43821",
+  "pickup": "2026-07-30",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 109,
+    "width_cm": 39,
+    "height_cm": 18,
+    "weight_kg": 30.1
+   },
+   {
+    "ref": "P2",
+    "length_cm": 80,
+    "width_cm": 11,
+    "height_cm": 41,
+    "weight_kg": 21.8
+   },
+   {
+    "ref": "P3",
+    "length_cm": 47,
+    "width_cm": 19,
+    "height_cm": 43,
+    "weight_kg": 5.1
+   }
+  ],
+  "expected_total": "101.74"
+ },
+ {
+  "id": "SC-070",
+  "title": "garden tools",
+  "mode": "road",
+  "postcode": "49395",
+  "pickup": "2026-06-11",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 88,
+    "width_cm": 43,
+    "height_cm": 8,
+    "weight_kg": 19.6
+   },
+   {
+    "ref": "P2",
+    "length_cm": 77,
+    "width_cm": 31,
+    "height_cm": 22,
+    "weight_kg": 14.3
+   }
+  ],
+  "expected_total": "37.48"
+ },
+ {
+  "id": "SC-071",
+  "title": "printer paper",
+  "mode": "road",
+  "postcode": "88014",
+  "pickup": "2026-09-04",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 136,
+    "width_cm": 59,
+    "height_cm": 16,
+    "weight_kg": 18.0
+   }
+  ],
+  "expected_total": "48.54"
+ },
+ {
+  "id": "SC-072",
+  "title": "a rug",
+  "mode": "air",
+  "postcode": "22639",
+  "pickup": "2026-05-20",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 79,
+    "width_cm": 50,
+    "height_cm": 11,
+    "weight_kg": 5.1
+   },
+   {
+    "ref": "P2",
+    "length_cm": 75,
+    "width_cm": 18,
+    "height_cm": 10,
+    "weight_kg": 5.7
+   },
+   {
+    "ref": "P3",
+    "length_cm": 54,
+    "width_cm": 54,
+    "height_cm": 29,
+    "weight_kg": 2.1
+   }
+  ],
+  "expected_total": "53.64"
+ },
+ {
+  "id": "SC-073",
+  "title": "lab samples",
+  "mode": "road",
+  "postcode": "87071",
+  "pickup": "2026-03-18",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 15,
+    "width_cm": 46,
+    "height_cm": 17,
+    "weight_kg": 31.2
+   }
+  ],
+  "expected_total": "40.04"
+ },
+ {
+  "id": "SC-074",
+  "title": "a monitor",
+  "mode": "air",
+  "postcode": "33689",
+  "pickup": "2026-10-23",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 74,
+    "width_cm": 24,
+    "height_cm": 44,
+    "weight_kg": 21.0
+   }
+  ],
+  "expected_total": "32.37"
+ },
+ {
+  "id": "SC-075",
+  "title": "office supplies",
+  "mode": "air",
+  "postcode": "55855",
+  "pickup": "2026-01-26",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 33,
+    "width_cm": 57,
+    "height_cm": 43,
+    "weight_kg": 5.1
+   }
+  ],
+  "expected_total": "34.63"
+ },
+ {
+  "id": "SC-076",
+  "title": "office supplies",
+  "mode": "road",
+  "postcode": "17805",
+  "pickup": "2026-03-18",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 40,
+    "width_cm": 13,
+    "height_cm": 41,
+    "weight_kg": 0.4
+   }
+  ],
+  "expected_total": "6.60"
+ },
+ {
+  "id": "SC-077",
+  "title": "garden tools",
+  "mode": "road",
+  "postcode": "49138",
+  "pickup": "2026-02-17",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 121,
+    "width_cm": 26,
+    "height_cm": 30,
+    "weight_kg": 24.0
+   },
+   {
+    "ref": "P2",
+    "length_cm": 37,
+    "width_cm": 15,
+    "height_cm": 34,
+    "weight_kg": 17.6
+   },
+   {
+    "ref": "P3",
+    "length_cm": 10,
+    "width_cm": 35,
+    "height_cm": 28,
+    "weight_kg": 25.9
+   }
+  ],
+  "expected_total": "79.86"
+ },
+ {
+  "id": "SC-078",
+  "title": "a lamp",
+  "mode": "air",
+  "postcode": "18792",
+  "pickup": "2026-02-10",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 92,
+    "width_cm": 28,
+    "height_cm": 10,
+    "weight_kg": 19.0
+   }
+  ],
+  "expected_total": "26.99"
+ },
+ {
+  "id": "SC-079",
+  "title": "spare parts",
+  "mode": "road",
+  "postcode": "76538",
+  "pickup": "2026-02-22",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 85,
+    "width_cm": 28,
+    "height_cm": 33,
+    "weight_kg": 27.2
+   },
+   {
+    "ref": "P2",
+    "length_cm": 75,
+    "width_cm": 45,
+    "height_cm": 42,
+    "weight_kg": 24.3
+   },
+   {
+    "ref": "P3",
+    "length_cm": 11,
+    "width_cm": 44,
+    "height_cm": 45,
+    "weight_kg": 2.6
+   }
+  ],
+  "expected_total": "79.23"
+ },
+ {
+  "id": "SC-080",
+  "title": "a monitor",
+  "mode": "air",
+  "postcode": "71977",
+  "pickup": "2026-04-19",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 32,
+    "width_cm": 51,
+    "height_cm": 5,
+    "weight_kg": 0.5
+   }
+  ],
+  "expected_total": "17.05"
+ },
+ {
+  "id": "SC-081",
+  "title": "a tent",
+  "mode": "air",
+  "postcode": "90331",
+  "pickup": "2026-02-28",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 99,
+    "width_cm": 37,
+    "height_cm": 21,
+    "weight_kg": 36.2
+   }
+  ],
+  "expected_total": "116.86"
+ },
+ {
+  "id": "SC-082",
+  "title": "lab samples",
+  "mode": "road",
+  "postcode": "98162",
+  "pickup": "2026-05-18",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 12,
+    "width_cm": 25,
+    "height_cm": 40,
+    "weight_kg": 1.8
+   }
+  ],
+  "expected_total": "25.21"
+ },
+ {
+  "id": "SC-083",
+  "title": "a monitor",
+  "mode": "road",
+  "postcode": "90441",
+  "pickup": "2026-11-04",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 126,
+    "width_cm": 10,
+    "height_cm": 21,
+    "weight_kg": 9.6
+   }
+  ],
+  "expected_total": "27.46"
+ },
+ {
+  "id": "SC-084",
+  "title": "wine glasses",
+  "mode": "road",
+  "postcode": "44141",
+  "pickup": "2026-08-16",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 36,
+    "width_cm": 46,
+    "height_cm": 20,
+    "weight_kg": 8.1
+   }
+  ],
+  "expected_total": "12.46"
+ },
+ {
+  "id": "SC-085",
+  "title": "spare parts",
+  "mode": "road",
+  "postcode": "20049",
+  "pickup": "2026-04-21",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 116,
+    "width_cm": 47,
+    "height_cm": 12,
+    "weight_kg": 6.5
+   }
+  ],
+  "expected_total": "16.40"
+ },
+ {
+  "id": "SC-086",
+  "title": "shoes",
+  "mode": "air",
+  "postcode": "39252",
+  "pickup": "2026-08-17",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 26,
+    "width_cm": 41,
+    "height_cm": 29,
+    "weight_kg": 2.9
+   }
+  ],
+  "expected_total": "15.28"
+ },
+ {
+  "id": "SC-087",
+  "title": "children's toys",
+  "mode": "road",
+  "postcode": "78875",
+  "pickup": "2026-04-28",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 55,
+    "width_cm": 27,
+    "height_cm": 39,
+    "weight_kg": 30.3
+   }
+  ],
+  "expected_total": "33.97"
+ },
+ {
+  "id": "SC-088",
+  "title": "shoes",
+  "mode": "road",
+  "postcode": "18975",
+  "pickup": "2026-10-12",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 68,
+    "width_cm": 20,
+    "height_cm": 48,
+    "weight_kg": 3.3
+   }
+  ],
+  "expected_total": "26.38"
+ },
+ {
+  "id": "SC-089",
+  "title": "a lamp",
+  "mode": "air",
+  "postcode": "86263",
+  "pickup": "2026-10-28",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 36,
+    "width_cm": 36,
+    "height_cm": 34,
+    "weight_kg": 25.5
+   }
+  ],
+  "expected_total": "87.65"
+ },
+ {
+  "id": "SC-090",
+  "title": "children's toys",
+  "mode": "road",
+  "postcode": "79258",
+  "pickup": "2026-11-03",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 113,
+    "width_cm": 42,
+    "height_cm": 9,
+    "weight_kg": 21.7
+   },
+   {
+    "ref": "P2",
+    "length_cm": 12,
+    "width_cm": 57,
+    "height_cm": 29,
+    "weight_kg": 3.6
+   }
+  ],
+  "expected_total": "45.26"
+ },
+ {
+  "id": "SC-091",
+  "title": "office supplies",
+  "mode": "road",
+  "postcode": "81824",
+  "pickup": "2026-05-20",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 27,
+    "width_cm": 41,
+    "height_cm": 23,
+    "weight_kg": 10.8
+   }
+  ],
+  "expected_total": "24.28"
+ },
+ {
+  "id": "SC-092",
+  "title": "office supplies",
+  "mode": "road",
+  "postcode": "47357",
+  "pickup": "2026-04-12",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 113,
+    "width_cm": 54,
+    "height_cm": 7,
+    "weight_kg": 21.1
+   }
+  ],
+  "expected_total": "38.31"
+ },
+ {
+  "id": "SC-093",
+  "title": "a monitor",
+  "mode": "road",
+  "postcode": "17296",
+  "pickup": "2026-11-05",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 121,
+    "width_cm": 47,
+    "height_cm": 4,
+    "weight_kg": 26.6
+   }
+  ],
+  "expected_total": "28.63"
+ },
+ {
+  "id": "SC-094",
+  "title": "books to a reader",
+  "mode": "road",
+  "postcode": "99350",
+  "pickup": "2026-03-20",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 101,
+    "width_cm": 36,
+    "height_cm": 6,
+    "weight_kg": 8.9
+   },
+   {
+    "ref": "P2",
+    "length_cm": 45,
+    "width_cm": 19,
+    "height_cm": 15,
+    "weight_kg": 28.1
+   },
+   {
+    "ref": "P3",
+    "length_cm": 131,
+    "width_cm": 37,
+    "height_cm": 26,
+    "weight_kg": 20.3
+   }
+  ],
+  "expected_total": "119.54"
+ },
+ {
+  "id": "SC-095",
+  "title": "a rug",
+  "mode": "air",
+  "postcode": "27627",
+  "pickup": "2026-06-25",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 21,
+    "width_cm": 52,
+    "height_cm": 45,
+    "weight_kg": 12.1
+   },
+   {
+    "ref": "P2",
+    "length_cm": 104,
+    "width_cm": 36,
+    "height_cm": 4,
+    "weight_kg": 3.4
+   },
+   {
+    "ref": "P3",
+    "length_cm": 89,
+    "width_cm": 14,
+    "height_cm": 39,
+    "weight_kg": 12.0
+   }
+  ],
+  "expected_total": "56.80"
+ },
+ {
+  "id": "SC-096",
+  "title": "pillows by air",
+  "mode": "air",
+  "postcode": "52100",
+  "pickup": "2026-06-16",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 60,
+    "width_cm": 50,
+    "height_cm": 40,
+    "weight_kg": 2.4
+   }
+  ],
+  "expected_total": "29.30"
+ },
+ {
+  "id": "SC-097",
+  "title": "wine glasses",
+  "mode": "road",
+  "postcode": "88796",
+  "pickup": "2026-05-25",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 126,
+    "width_cm": 10,
+    "height_cm": 47,
+    "weight_kg": 28.8
+   }
+  ],
+  "expected_total": "48.54"
+ },
+ {
+  "id": "SC-098",
+  "title": "a coffee machine",
+  "mode": "road",
+  "postcode": "62142",
+  "pickup": "2026-07-04",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 60,
+    "width_cm": 58,
+    "height_cm": 20,
+    "weight_kg": 28.3
+   }
+  ],
+  "expected_total": "44.07"
+ },
+ {
+  "id": "SC-099",
+  "title": "a returned jacket",
+  "mode": "air",
+  "postcode": "39682",
+  "pickup": "2026-10-12",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 47,
+    "width_cm": 17,
+    "height_cm": 35,
+    "weight_kg": 18.2
+   }
+  ],
+  "expected_total": "23.08"
+ },
+ {
+  "id": "SC-100",
+  "title": "a tent",
+  "mode": "road",
+  "postcode": "30324",
+  "pickup": "2026-08-30",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 124,
+    "width_cm": 19,
+    "height_cm": 9,
+    "weight_kg": 28.0
+   },
+   {
+    "ref": "P2",
+    "length_cm": 39,
+    "width_cm": 47,
+    "height_cm": 38,
+    "weight_kg": 0.4
+   },
+   {
+    "ref": "P3",
+    "length_cm": 41,
+    "width_cm": 16,
+    "height_cm": 32,
+    "weight_kg": 22.2
+   }
+  ],
+  "expected_total": "70.90"
+ },
+ {
+  "id": "SC-101",
+  "title": "kitchen knives",
+  "mode": "air",
+  "postcode": "47481",
+  "pickup": "2026-02-15",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 87,
+    "width_cm": 58,
+    "height_cm": 40,
+    "weight_kg": 30.3
+   }
+  ],
+  "expected_total": "59.79"
+ },
+ {
+  "id": "SC-102",
+  "title": "kitchen knives",
+  "mode": "road",
+  "postcode": "56080",
+  "pickup": "2026-06-18",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 149,
+    "width_cm": 31,
+    "height_cm": 17,
+    "weight_kg": 17.5
+   },
+   {
+    "ref": "P2",
+    "length_cm": 52,
+    "width_cm": 28,
+    "height_cm": 40,
+    "weight_kg": 22.4
+   }
+  ],
+  "expected_total": "58.34"
+ },
+ {
+  "id": "SC-103",
+  "title": "tiles",
+  "mode": "road",
+  "postcode": "43491",
+  "pickup": "2026-09-29",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 12,
+    "width_cm": 34,
+    "height_cm": 14,
+    "weight_kg": 22.2
+   }
+  ],
+  "expected_total": "26.31"
+ },
+ {
+  "id": "SC-104",
+  "title": "lab samples",
+  "mode": "air",
+  "postcode": "58558",
+  "pickup": "2026-01-12",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 115,
+    "width_cm": 49,
+    "height_cm": 13,
+    "weight_kg": 1.4
+   },
+   {
+    "ref": "P2",
+    "length_cm": 55,
+    "width_cm": 50,
+    "height_cm": 11,
+    "weight_kg": 1.6
+   }
+  ],
+  "expected_total": "57.54"
+ },
+ {
+  "id": "SC-105",
+  "title": "lab samples",
+  "mode": "air",
+  "postcode": "46573",
+  "pickup": "2026-10-03",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 127,
+    "width_cm": 35,
+    "height_cm": 40,
+    "weight_kg": 14.4
+   }
+  ],
+  "expected_total": "49.63"
+ },
+ {
+  "id": "SC-106",
+  "title": "a lamp",
+  "mode": "road",
+  "postcode": "69890",
+  "pickup": "2026-08-04",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 139,
+    "width_cm": 45,
+    "height_cm": 29,
+    "weight_kg": 27.7
+   }
+  ],
+  "expected_total": "54.26"
+ },
+ {
+  "id": "SC-107",
+  "title": "a rug",
+  "mode": "road",
+  "postcode": "61200",
+  "pickup": "2026-09-24",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 111,
+    "width_cm": 42,
+    "height_cm": 20,
+    "weight_kg": 22.9
+   }
+  ],
+  "expected_total": "29.07"
+ },
+ {
+  "id": "SC-108",
+  "title": "a lamp",
+  "mode": "air",
+  "postcode": "61720",
+  "pickup": "2026-12-24",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 136,
+    "width_cm": 40,
+    "height_cm": 6,
+    "weight_kg": 2.5
+   }
+  ],
+  "expected_total": "31.41"
+ },
+ {
+  "id": "SC-109",
+  "title": "spare parts",
+  "mode": "road",
+  "postcode": "27789",
+  "pickup": "2026-03-09",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 25,
+    "width_cm": 41,
+    "height_cm": 12,
+    "weight_kg": 18.9
+   }
+  ],
+  "expected_total": "16.40"
+ },
+ {
+  "id": "SC-110",
+  "title": "tiles",
+  "mode": "air",
+  "postcode": "48298",
+  "pickup": "2026-07-26",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 79,
+    "width_cm": 49,
+    "height_cm": 21,
+    "weight_kg": 19.1
+   }
+  ],
+  "expected_total": "29.30"
+ },
+ {
+  "id": "SC-111",
+  "title": "garden tools",
+  "mode": "road",
+  "postcode": "85034",
+  "pickup": "2026-02-17",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 55,
+    "width_cm": 59,
+    "height_cm": 19,
+    "weight_kg": 25.3
+   }
+  ],
+  "expected_total": "40.04"
+ },
+ {
+  "id": "SC-112",
+  "title": "kitchen knives",
+  "mode": "road",
+  "postcode": "34885",
+  "pickup": "2026-04-01",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 134,
+    "width_cm": 39,
+    "height_cm": 16,
+    "weight_kg": 21.4
+   }
+  ],
+  "expected_total": "31.50"
+ },
+ {
+  "id": "SC-113",
+  "title": "a rug",
+  "mode": "road",
+  "postcode": "20648",
+  "pickup": "2026-12-02",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 125,
+    "width_cm": 34,
+    "height_cm": 35,
+    "weight_kg": 17.6
+   }
+  ],
+  "expected_total": "31.50"
+ },
+ {
+  "id": "SC-114",
+  "title": "a guitar",
+  "mode": "road",
+  "postcode": "35403",
+  "pickup": "2026-09-27",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 54,
+    "width_cm": 35,
+    "height_cm": 32,
+    "weight_kg": 22.8
+   },
+   {
+    "ref": "P2",
+    "length_cm": 48,
+    "width_cm": 54,
+    "height_cm": 11,
+    "weight_kg": 30.6
+   }
+  ],
+  "expected_total": "46.00"
+ },
+ {
+  "id": "SC-115",
+  "title": "tiles",
+  "mode": "road",
+  "postcode": "63753",
+  "pickup": "2026-04-27",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 134,
+    "width_cm": 20,
+    "height_cm": 9,
+    "weight_kg": 4.9
+   }
+  ],
+  "expected_total": "18.09"
+ },
+ {
+  "id": "SC-116",
+  "title": "a folded bicycle",
+  "mode": "road",
+  "postcode": "97670",
+  "pickup": "2026-01-02",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 18,
+    "width_cm": 31,
+    "height_cm": 6,
+    "weight_kg": 4.0
+   }
+  ],
+  "expected_total": "13.21"
+ },
+ {
+  "id": "SC-117",
+  "title": "printer paper",
+  "mode": "road",
+  "postcode": "92651",
+  "pickup": "2026-11-30",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 125,
+    "width_cm": 19,
+    "height_cm": 17,
+    "weight_kg": 22.8
+   },
+   {
+    "ref": "P2",
+    "length_cm": 110,
+    "width_cm": 31,
+    "height_cm": 14,
+    "weight_kg": 19.5
+   },
+   {
+    "ref": "P3",
+    "length_cm": 63,
+    "width_cm": 43,
+    "height_cm": 15,
+    "weight_kg": 31.4
+   }
+  ],
+  "expected_total": "117.23"
+ },
+ {
+  "id": "SC-118",
+  "title": "spare parts",
+  "mode": "road",
+  "postcode": "84011",
+  "pickup": "2026-10-18",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 138,
+    "width_cm": 34,
+    "height_cm": 10,
+    "weight_kg": 25.0
+   }
+  ],
+  "expected_total": "42.47"
+ },
+ {
+  "id": "SC-119",
+  "title": "a coffee machine",
+  "mode": "road",
+  "postcode": "56573",
+  "pickup": "2026-08-11",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 73,
+    "width_cm": 21,
+    "height_cm": 34,
+    "weight_kg": 18.3
+   }
+  ],
+  "expected_total": "20.77"
+ },
+ {
+  "id": "SC-120",
+  "title": "a guitar",
+  "mode": "road",
+  "postcode": "91299",
+  "pickup": "2026-11-23",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 48,
+    "width_cm": 27,
+    "height_cm": 32,
+    "weight_kg": 4.1
+   }
+  ],
+  "expected_total": "18.96"
+ },
+ {
+  "id": "SC-121",
+  "title": "a folded bicycle",
+  "mode": "road",
+  "postcode": "18974",
+  "pickup": "2026-06-06",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 58,
+    "width_cm": 25,
+    "height_cm": 13,
+    "weight_kg": 6.2
+   }
+  ],
+  "expected_total": "36.48"
+ },
+ {
+  "id": "SC-122",
+  "title": "a returned jacket",
+  "mode": "road",
+  "postcode": "85944",
+  "pickup": "2026-02-10",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 128,
+    "width_cm": 27,
+    "height_cm": 26,
+    "weight_kg": 24.8
+   }
+  ],
+  "expected_total": "48.54"
+ },
+ {
+  "id": "SC-123",
+  "title": "a mattress topper",
+  "mode": "road",
+  "postcode": "47390",
+  "pickup": "2026-08-09",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 82,
+    "width_cm": 32,
+    "height_cm": 45,
+    "weight_kg": 12.9
+   }
+  ],
+  "expected_total": "38.31"
+ },
+ {
+  "id": "SC-124",
+  "title": "shoes",
+  "mode": "road",
+  "postcode": "88930",
+  "pickup": "2026-06-13",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 58,
+    "width_cm": 44,
+    "height_cm": 29,
+    "weight_kg": 19.3
+   },
+   {
+    "ref": "P2",
+    "length_cm": 141,
+    "width_cm": 29,
+    "height_cm": 7,
+    "weight_kg": 1.3
+   }
+  ],
+  "expected_total": "71.11"
+ },
+ {
+  "id": "SC-125",
+  "title": "a guitar",
+  "mode": "road",
+  "postcode": "73386",
+  "pickup": "2026-07-13",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 85,
+    "width_cm": 32,
+    "height_cm": 42,
+    "weight_kg": 23.7
+   }
+  ],
+  "expected_total": "33.97"
+ },
+ {
+  "id": "SC-126",
+  "title": "printer paper",
+  "mode": "air",
+  "postcode": "91529",
+  "pickup": "2026-03-22",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 87,
+    "width_cm": 9,
+    "height_cm": 16,
+    "weight_kg": 27.7
+   }
+  ],
+  "expected_total": "87.65"
+ },
+ {
+  "id": "SC-127",
+  "title": "spare parts",
+  "mode": "road",
+  "postcode": "18917",
+  "pickup": "2026-04-16",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 114,
+    "width_cm": 19,
+    "height_cm": 42,
+    "weight_kg": 18.3
+   }
+  ],
+  "expected_total": "26.38"
+ },
+ {
+  "id": "SC-128",
+  "title": "a rug",
+  "mode": "road",
+  "postcode": "13566",
+  "pickup": "2026-10-19",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 131,
+    "width_cm": 52,
+    "height_cm": 10,
+    "weight_kg": 29.9
+   },
+   {
+    "ref": "P2",
+    "length_cm": 137,
+    "width_cm": 30,
+    "height_cm": 29,
+    "weight_kg": 15.4
+   }
+  ],
+  "expected_total": "57.26"
+ },
+ {
+  "id": "SC-129",
+  "title": "children's toys",
+  "mode": "road",
+  "postcode": "87698",
+  "pickup": "2026-09-05",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 25,
+    "width_cm": 56,
+    "height_cm": 30,
+    "weight_kg": 1.4
+   },
+   {
+    "ref": "P2",
+    "length_cm": 69,
+    "width_cm": 37,
+    "height_cm": 27,
+    "weight_kg": 29.0
+   },
+   {
+    "ref": "P3",
+    "length_cm": 15,
+    "width_cm": 9,
+    "height_cm": 32,
+    "weight_kg": 6.1
+   }
+  ],
+  "expected_total": "92.96"
+ },
+ {
+  "id": "SC-130",
+  "title": "a returned jacket",
+  "mode": "road",
+  "postcode": "14338",
+  "pickup": "2026-01-20",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 62,
+    "width_cm": 54,
+    "height_cm": 37,
+    "weight_kg": 25.1
+   }
+  ],
+  "expected_total": "20.13"
+ },
+ {
+  "id": "SC-131",
+  "title": "lab samples",
+  "mode": "road",
+  "postcode": "20827",
+  "pickup": "2026-07-31",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 19,
+    "width_cm": 16,
+    "height_cm": 33,
+    "weight_kg": 13.1
+   }
+  ],
+  "expected_total": "16.40"
+ },
+ {
+  "id": "SC-132",
+  "title": "books to a reader",
+  "mode": "road",
+  "postcode": "97990",
+  "pickup": "2026-06-22",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 96,
+    "width_cm": 13,
+    "height_cm": 28,
+    "weight_kg": 13.9
+   },
+   {
+    "ref": "P2",
+    "length_cm": 38,
+    "width_cm": 54,
+    "height_cm": 42,
+    "weight_kg": 14.9
+   }
+  ],
+  "expected_total": "57.30"
+ },
+ {
+  "id": "SC-133",
+  "title": "office supplies",
+  "mode": "road",
+  "postcode": "24696",
+  "pickup": "2026-02-22",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 43,
+    "width_cm": 51,
+    "height_cm": 49,
+    "weight_kg": 11.6
+   },
+   {
+    "ref": "P2",
+    "length_cm": 61,
+    "width_cm": 20,
+    "height_cm": 18,
+    "weight_kg": 9.8
+   }
+  ],
+  "expected_total": "33.86"
+ },
+ {
+  "id": "SC-134",
+  "title": "a guitar",
+  "mode": "road",
+  "postcode": "27051",
+  "pickup": "2026-12-20",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 52,
+    "width_cm": 20,
+    "height_cm": 12,
+    "weight_kg": 7.7
+   },
+   {
+    "ref": "P2",
+    "length_cm": 89,
+    "width_cm": 28,
+    "height_cm": 14,
+    "weight_kg": 8.0
+   }
+  ],
+  "expected_total": "21.72"
+ },
+ {
+  "id": "SC-135",
+  "title": "shoes",
+  "mode": "road",
+  "postcode": "69462",
+  "pickup": "2026-09-26",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 25,
+    "width_cm": 46,
+    "height_cm": 41,
+    "weight_kg": 20.5
+   }
+  ],
+  "expected_total": "56.07"
+ },
+ {
+  "id": "SC-136",
+  "title": "office supplies",
+  "mode": "road",
+  "postcode": "83192",
+  "pickup": "2026-01-02",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 66,
+    "width_cm": 37,
+    "height_cm": 29,
+    "weight_kg": 26.8
+   }
+  ],
+  "expected_total": "33.97"
+ },
+ {
+  "id": "SC-137",
+  "title": "a guitar",
+  "mode": "air",
+  "postcode": "47961",
+  "pickup": "2026-11-20",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 101,
+    "width_cm": 24,
+    "height_cm": 50,
+    "weight_kg": 23.0
+   }
+  ],
+  "expected_total": "41.13"
+ },
+ {
+  "id": "SC-138",
+  "title": "garden tools",
+  "mode": "road",
+  "postcode": "35499",
+  "pickup": "2026-03-23",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 39,
+    "width_cm": 29,
+    "height_cm": 44,
+    "weight_kg": 17.6
+   }
+  ],
+  "expected_total": "16.40"
+ },
+ {
+  "id": "SC-139",
+  "title": "a rug",
+  "mode": "road",
+  "postcode": "95892",
+  "pickup": "2026-07-19",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 83,
+    "width_cm": 13,
+    "height_cm": 18,
+    "weight_kg": 22.9
+   },
+   {
+    "ref": "P2",
+    "length_cm": 127,
+    "width_cm": 13,
+    "height_cm": 39,
+    "weight_kg": 19.7
+   }
+  ],
+  "expected_total": "77.19"
+ },
+ {
+  "id": "SC-140",
+  "title": "shoes",
+  "mode": "road",
+  "postcode": "85791",
+  "pickup": "2026-06-12",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 27,
+    "width_cm": 29,
+    "height_cm": 28,
+    "weight_kg": 17.1
+   },
+   {
+    "ref": "P2",
+    "length_cm": 61,
+    "width_cm": 35,
+    "height_cm": 47,
+    "weight_kg": 3.0
+   },
+   {
+    "ref": "P3",
+    "length_cm": 99,
+    "width_cm": 25,
+    "height_cm": 23,
+    "weight_kg": 10.2
+   }
+  ],
+  "expected_total": "97.34"
+ },
+ {
+  "id": "SC-141",
+  "title": "wine glasses",
+  "mode": "air",
+  "postcode": "12506",
+  "pickup": "2026-03-11",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 57,
+    "width_cm": 8,
+    "height_cm": 36,
+    "weight_kg": 8.1
+   }
+  ],
+  "expected_total": "9.88"
+ },
+ {
+  "id": "SC-142",
+  "title": "a rug",
+  "mode": "road",
+  "postcode": "23325",
+  "pickup": "2026-10-19",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 110,
+    "width_cm": 20,
+    "height_cm": 20,
+    "weight_kg": 16.7
+   }
+  ],
+  "expected_total": "16.40"
+ },
+ {
+  "id": "SC-143",
+  "title": "shoes",
+  "mode": "air",
+  "postcode": "31294",
+  "pickup": "2026-01-22",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 142,
+    "width_cm": 21,
+    "height_cm": 8,
+    "weight_kg": 6.9
+   }
+  ],
+  "expected_total": "23.78"
+ },
+ {
+  "id": "SC-144",
+  "title": "a mattress topper",
+  "mode": "air",
+  "postcode": "69186",
+  "pickup": "2026-10-10",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 104,
+    "width_cm": 21,
+    "height_cm": 32,
+    "weight_kg": 18.9
+   },
+   {
+    "ref": "P2",
+    "length_cm": 90,
+    "width_cm": 55,
+    "height_cm": 40,
+    "weight_kg": 15.4
+   }
+  ],
+  "expected_total": "117.93"
+ },
+ {
+  "id": "SC-145",
+  "title": "garden tools",
+  "mode": "road",
+  "postcode": "35059",
+  "pickup": "2026-01-06",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 127,
+    "width_cm": 50,
+    "height_cm": 21,
+    "weight_kg": 10.9
+   }
+  ],
+  "expected_total": "31.50"
+ },
+ {
+  "id": "SC-146",
+  "title": "kitchen knives",
+  "mode": "road",
+  "postcode": "37678",
+  "pickup": "2026-06-13",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 104,
+    "width_cm": 26,
+    "height_cm": 45,
+    "weight_kg": 24.3
+   },
+   {
+    "ref": "P2",
+    "length_cm": 43,
+    "width_cm": 47,
+    "height_cm": 41,
+    "weight_kg": 16.7
+   }
+  ],
+  "expected_total": "54.40"
+ },
+ {
+  "id": "SC-147",
+  "title": "a tent",
+  "mode": "road",
+  "postcode": "24129",
+  "pickup": "2026-06-11",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 110,
+    "width_cm": 9,
+    "height_cm": 42,
+    "weight_kg": 2.9
+   }
+  ],
+  "expected_total": "10.86"
+ },
+ {
+  "id": "SC-148",
+  "title": "kitchen knives",
+  "mode": "air",
+  "postcode": "47371",
+  "pickup": "2026-09-21",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 31,
+    "width_cm": 59,
+    "height_cm": 27,
+    "weight_kg": 22.0
+   }
+  ],
+  "expected_total": "53.13"
+ },
+ {
+  "id": "SC-149",
+  "title": "a coffee machine",
+  "mode": "road",
+  "postcode": "69242",
+  "pickup": "2026-06-14",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 15,
+    "width_cm": 57,
+    "height_cm": 33,
+    "weight_kg": 8.6
+   }
+  ],
+  "expected_total": "25.74"
+ },
+ {
+  "id": "SC-150",
+  "title": "a rug",
+  "mode": "road",
+  "postcode": "71160",
+  "pickup": "2026-06-10",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 149,
+    "width_cm": 24,
+    "height_cm": 20,
+    "weight_kg": 8.6
+   }
+  ],
+  "expected_total": "32.78"
+ },
+ {
+  "id": "SC-151",
+  "title": "a christmas order",
+  "mode": "road",
+  "postcode": "73410",
+  "pickup": "2026-12-25",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 30,
+    "width_cm": 20,
+    "height_cm": 10,
+    "weight_kg": 1.1
+   },
+   {
+    "ref": "P2",
+    "length_cm": 25,
+    "width_cm": 25,
+    "height_cm": 25,
+    "weight_kg": 4.0
+   }
+  ],
+  "expected_total": "20.13"
+ },
+ {
+  "id": "SC-152",
+  "title": "tiles",
+  "mode": "road",
+  "postcode": "84825",
+  "pickup": "2026-05-16",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 92,
+    "width_cm": 17,
+    "height_cm": 40,
+    "weight_kg": 21.6
+   }
+  ],
+  "expected_total": "48.97"
+ },
+ {
+  "id": "SC-153",
+  "title": "wine glasses",
+  "mode": "air",
+  "postcode": "26854",
+  "pickup": "2026-08-10",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 44,
+    "width_cm": 26,
+    "height_cm": 18,
+    "weight_kg": 29.4
+   }
+  ],
+  "expected_total": "32.37"
+ },
+ {
+  "id": "SC-154",
+  "title": "children's toys",
+  "mode": "road",
+  "postcode": "31265",
+  "pickup": "2026-07-11",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 42,
+    "width_cm": 48,
+    "height_cm": 50,
+    "weight_kg": 15.9
+   }
+  ],
+  "expected_total": "38.00"
+ },
+ {
+  "id": "SC-155",
+  "title": "a guitar",
+  "mode": "road",
+  "postcode": "47775",
+  "pickup": "2026-02-28",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 77,
+    "width_cm": 30,
+    "height_cm": 38,
+    "weight_kg": 31.5
+   },
+   {
+    "ref": "P2",
+    "length_cm": 20,
+    "width_cm": 56,
+    "height_cm": 23,
+    "weight_kg": 6.7
+   }
+  ],
+  "expected_total": "53.77"
+ },
+ {
+  "id": "SC-156",
+  "title": "office supplies",
+  "mode": "road",
+  "postcode": "69758",
+  "pickup": "2026-05-14",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 82,
+    "width_cm": 20,
+    "height_cm": 23,
+    "weight_kg": 21.6
+   }
+  ],
+  "expected_total": "41.07"
+ },
+ {
+  "id": "SC-157",
+  "title": "lab samples",
+  "mode": "road",
+  "postcode": "47089",
+  "pickup": "2026-06-02",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 27,
+    "width_cm": 17,
+    "height_cm": 41,
+    "weight_kg": 26.2
+   },
+   {
+    "ref": "P2",
+    "length_cm": 44,
+    "width_cm": 28,
+    "height_cm": 28,
+    "weight_kg": 25.9
+   },
+   {
+    "ref": "P3",
+    "length_cm": 14,
+    "width_cm": 43,
+    "height_cm": 45,
+    "weight_kg": 11.4
+   }
+  ],
+  "expected_total": "83.36"
+ },
+ {
+  "id": "SC-158",
+  "title": "a tent",
+  "mode": "road",
+  "postcode": "47465",
+  "pickup": "2026-10-21",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 56,
+    "width_cm": 52,
+    "height_cm": 17,
+    "weight_kg": 10.3
+   }
+  ],
+  "expected_total": "30.74"
+ },
+ {
+  "id": "SC-159",
+  "title": "a lamp",
+  "mode": "road",
+  "postcode": "39252",
+  "pickup": "2026-03-13",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 108,
+    "width_cm": 30,
+    "height_cm": 22,
+    "weight_kg": 0.9
+   },
+   {
+    "ref": "P2",
+    "length_cm": 77,
+    "width_cm": 23,
+    "height_cm": 34,
+    "weight_kg": 24.1
+   }
+  ],
+  "expected_total": "39.40"
+ },
+ {
+  "id": "SC-160",
+  "title": "a monitor",
+  "mode": "road",
+  "postcode": "70872",
+  "pickup": "2026-04-11",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 38,
+    "width_cm": 27,
+    "height_cm": 18,
+    "weight_kg": 20.5
+   },
+   {
+    "ref": "P2",
+    "length_cm": 86,
+    "width_cm": 24,
+    "height_cm": 46,
+    "weight_kg": 24.1
+   }
+  ],
+  "expected_total": "82.94"
+ },
+ {
+  "id": "SC-161",
+  "title": "a coffee machine",
+  "mode": "road",
+  "postcode": "44969",
+  "pickup": "2026-09-05",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 104,
+    "width_cm": 17,
+    "height_cm": 29,
+    "weight_kg": 21.3
+   },
+   {
+    "ref": "P2",
+    "length_cm": 125,
+    "width_cm": 15,
+    "height_cm": 44,
+    "weight_kg": 15.6
+   },
+   {
+    "ref": "P3",
+    "length_cm": 81,
+    "width_cm": 33,
+    "height_cm": 15,
+    "weight_kg": 15.2
+   }
+  ],
+  "expected_total": "87.29"
+ },
+ {
+  "id": "SC-162",
+  "title": "lab samples",
+  "mode": "air",
+  "postcode": "70933",
+  "pickup": "2026-06-23",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 129,
+    "width_cm": 9,
+    "height_cm": 7,
+    "weight_kg": 30.9
+   },
+   {
+    "ref": "P2",
+    "length_cm": 24,
+    "width_cm": 50,
+    "height_cm": 11,
+    "weight_kg": 27.2
+   }
+  ],
+  "expected_total": "139.52"
+ },
+ {
+  "id": "SC-163",
+  "title": "a coffee machine",
+  "mode": "road",
+  "postcode": "18793",
+  "pickup": "2026-08-08",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 55,
+    "width_cm": 57,
+    "height_cm": 13,
+    "weight_kg": 27.5
+   }
+  ],
+  "expected_total": "47.13"
+ },
+ {
+  "id": "SC-164",
+  "title": "a guitar",
+  "mode": "road",
+  "postcode": "22197",
+  "pickup": "2026-05-31",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 61,
+    "width_cm": 44,
+    "height_cm": 15,
+    "weight_kg": 19.8
+   }
+  ],
+  "expected_total": "16.40"
+ },
+ {
+  "id": "SC-165",
+  "title": "a returned jacket",
+  "mode": "road",
+  "postcode": "73557",
+  "pickup": "2026-08-25",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 136,
+    "width_cm": 9,
+    "height_cm": 15,
+    "weight_kg": 30.8
+   },
+   {
+    "ref": "P2",
+    "length_cm": 138,
+    "width_cm": 19,
+    "height_cm": 8,
+    "weight_kg": 14.1
+   }
+  ],
+  "expected_total": "75.25"
+ },
+ {
+  "id": "SC-166",
+  "title": "a coffee machine",
+  "mode": "road",
+  "postcode": "91049",
+  "pickup": "2026-01-25",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 39,
+    "width_cm": 17,
+    "height_cm": 8,
+    "weight_kg": 16.7
+   }
+  ],
+  "expected_total": "28.65"
+ },
+ {
+  "id": "SC-167",
+  "title": "a guitar",
+  "mode": "road",
+  "postcode": "81838",
+  "pickup": "2026-11-29",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 32,
+    "width_cm": 10,
+    "height_cm": 41,
+    "weight_kg": 8.5
+   }
+  ],
+  "expected_total": "16.08"
+ },
+ {
+  "id": "SC-168",
+  "title": "a rug",
+  "mode": "road",
+  "postcode": "89216",
+  "pickup": "2026-05-19",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 20,
+    "width_cm": 47,
+    "height_cm": 9,
+    "weight_kg": 18.5
+   },
+   {
+    "ref": "P2",
+    "length_cm": 143,
+    "width_cm": 14,
+    "height_cm": 46,
+    "weight_kg": 31.2
+   },
+   {
+    "ref": "P3",
+    "length_cm": 50,
+    "width_cm": 8,
+    "height_cm": 28,
+    "weight_kg": 9.2
+   }
+  ],
+  "expected_total": "96.15"
+ },
+ {
+  "id": "SC-169",
+  "title": "kitchen knives",
+  "mode": "road",
+  "postcode": "52679",
+  "pickup": "2026-09-12",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 41,
+    "width_cm": 36,
+    "height_cm": 38,
+    "weight_kg": 4.9
+   }
+  ],
+  "expected_total": "33.74"
+ },
+ {
+  "id": "SC-170",
+  "title": "children's toys",
+  "mode": "air",
+  "postcode": "89059",
+  "pickup": "2026-05-21",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 89,
+    "width_cm": 42,
+    "height_cm": 37,
+    "weight_kg": 25.2
+   }
+  ],
+  "expected_total": "87.65"
+ },
+ {
+  "id": "SC-171",
+  "title": "a coffee machine",
+  "mode": "road",
+  "postcode": "47445",
+  "pickup": "2026-09-11",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 126,
+    "width_cm": 29,
+    "height_cm": 26,
+    "weight_kg": 19.6
+   }
+  ],
+  "expected_total": "39.24"
+ },
+ {
+  "id": "SC-172",
+  "title": "a tent",
+  "mode": "air",
+  "postcode": "62244",
+  "pickup": "2026-06-04",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 149,
+    "width_cm": 23,
+    "height_cm": 15,
+    "weight_kg": 19.6
+   }
+  ],
+  "expected_total": "43.13"
+ },
+ {
+  "id": "SC-173",
+  "title": "a rug",
+  "mode": "air",
+  "postcode": "96173",
+  "pickup": "2026-03-13",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 104,
+    "width_cm": 53,
+    "height_cm": 16,
+    "weight_kg": 19.6
+   }
+  ],
+  "expected_total": "62.70"
+ },
+ {
+  "id": "SC-174",
+  "title": "wine glasses",
+  "mode": "road",
+  "postcode": "58103",
+  "pickup": "2026-08-27",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 13,
+    "width_cm": 21,
+    "height_cm": 41,
+    "weight_kg": 36.4
+   }
+  ],
+  "expected_total": "33.76"
+ },
+ {
+  "id": "SC-175",
+  "title": "children's toys",
+  "mode": "road",
+  "postcode": "88797",
+  "pickup": "2026-05-28",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 139,
+    "width_cm": 32,
+    "height_cm": 15,
+    "weight_kg": 29.5
+   }
+  ],
+  "expected_total": "48.54"
+ },
+ {
+  "id": "SC-176",
+  "title": "a mattress topper",
+  "mode": "road",
+  "postcode": "48894",
+  "pickup": "2026-03-29",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 88,
+    "width_cm": 27,
+    "height_cm": 13,
+    "weight_kg": 2.8
+   }
+  ],
+  "expected_total": "12.46"
+ },
+ {
+  "id": "SC-177",
+  "title": "tiles",
+  "mode": "air",
+  "postcode": "48913",
+  "pickup": "2026-07-03",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 145,
+    "width_cm": 24,
+    "height_cm": 9,
+    "weight_kg": 16.2
+   },
+   {
+    "ref": "P2",
+    "length_cm": 64,
+    "width_cm": 25,
+    "height_cm": 29,
+    "weight_kg": 31.5
+   }
+  ],
+  "expected_total": "78.93"
+ },
+ {
+  "id": "SC-178",
+  "title": "a tent",
+  "mode": "road",
+  "postcode": "22529",
+  "pickup": "2026-02-09",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 105,
+    "width_cm": 10,
+    "height_cm": 46,
+    "weight_kg": 14.1
+   },
+   {
+    "ref": "P2",
+    "length_cm": 126,
+    "width_cm": 25,
+    "height_cm": 49,
+    "weight_kg": 27.3
+   }
+  ],
+  "expected_total": "47.90"
+ },
+ {
+  "id": "SC-179",
+  "title": "a coffee machine",
+  "mode": "air",
+  "postcode": "22372",
+  "pickup": "2026-06-30",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 109,
+    "width_cm": 15,
+    "height_cm": 24,
+    "weight_kg": 17.8
+   }
+  ],
+  "expected_total": "23.08"
+ },
+ {
+  "id": "SC-180",
+  "title": "office supplies",
+  "mode": "road",
+  "postcode": "65883",
+  "pickup": "2026-09-17",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 147,
+    "width_cm": 30,
+    "height_cm": 7,
+    "weight_kg": 9.9
+   }
+  ],
+  "expected_total": "22.24"
+ },
+ {
+  "id": "SC-181",
+  "title": "shoes",
+  "mode": "road",
+  "postcode": "54575",
+  "pickup": "2026-05-24",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 147,
+    "width_cm": 10,
+    "height_cm": 32,
+    "weight_kg": 5.8
+   }
+  ],
+  "expected_total": "20.96"
+ },
+ {
+  "id": "SC-182",
+  "title": "a tent",
+  "mode": "road",
+  "postcode": "34272",
+  "pickup": "2026-07-06",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 29,
+    "width_cm": 58,
+    "height_cm": 32,
+    "weight_kg": 9.4
+   },
+   {
+    "ref": "P2",
+    "length_cm": 51,
+    "width_cm": 55,
+    "height_cm": 34,
+    "weight_kg": 20.0
+   },
+   {
+    "ref": "P3",
+    "length_cm": 134,
+    "width_cm": 45,
+    "height_cm": 22,
+    "weight_kg": 30.3
+   }
+  ],
+  "expected_total": "64.30"
+ },
+ {
+  "id": "SC-183",
+  "title": "a folded bicycle",
+  "mode": "road",
+  "postcode": "18695",
+  "pickup": "2026-06-04",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 69,
+    "width_cm": 44,
+    "height_cm": 48,
+    "weight_kg": 18.7
+   },
+   {
+    "ref": "P2",
+    "length_cm": 18,
+    "width_cm": 8,
+    "height_cm": 33,
+    "weight_kg": 17.3
+   }
+  ],
+  "expected_total": "46.51"
+ },
+ {
+  "id": "SC-184",
+  "title": "books to a reader",
+  "mode": "road",
+  "postcode": "35853",
+  "pickup": "2026-04-20",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 30,
+    "width_cm": 44,
+    "height_cm": 28,
+    "weight_kg": 29.4
+   },
+   {
+    "ref": "P2",
+    "length_cm": 97,
+    "width_cm": 12,
+    "height_cm": 10,
+    "weight_kg": 36.5
+   },
+   {
+    "ref": "P3",
+    "length_cm": 36,
+    "width_cm": 29,
+    "height_cm": 47,
+    "weight_kg": 20.4
+   }
+  ],
+  "expected_total": "72.73"
+ },
+ {
+  "id": "SC-185",
+  "title": "wine glasses",
+  "mode": "air",
+  "postcode": "11930",
+  "pickup": "2026-11-25",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 138,
+    "width_cm": 36,
+    "height_cm": 45,
+    "weight_kg": 28.6
+   }
+  ],
+  "expected_total": "36.36"
+ },
+ {
+  "id": "SC-186",
+  "title": "a guitar",
+  "mode": "road",
+  "postcode": "16049",
+  "pickup": "2026-03-19",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 147,
+    "width_cm": 27,
+    "height_cm": 19,
+    "weight_kg": 23.9
+   },
+   {
+    "ref": "P2",
+    "length_cm": 52,
+    "width_cm": 48,
+    "height_cm": 46,
+    "weight_kg": 1.6
+   },
+   {
+    "ref": "P3",
+    "length_cm": 147,
+    "width_cm": 22,
+    "height_cm": 30,
+    "weight_kg": 16.9
+   }
+  ],
+  "expected_total": "71.64"
+ },
+ {
+  "id": "SC-187",
+  "title": "a lamp",
+  "mode": "road",
+  "postcode": "98438",
+  "pickup": "2026-07-01",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 143,
+    "width_cm": 16,
+    "height_cm": 47,
+    "weight_kg": 21.0
+   }
+  ],
+  "expected_total": "60.54"
+ },
+ {
+  "id": "SC-188",
+  "title": "barbell plates",
+  "mode": "road",
+  "postcode": "61200",
+  "pickup": "2026-09-08",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 45,
+    "width_cm": 45,
+    "height_cm": 12,
+    "weight_kg": 33.2
+   }
+  ],
+  "expected_total": "33.76"
+ },
+ {
+  "id": "SC-189",
+  "title": "garden tools",
+  "mode": "road",
+  "postcode": "63894",
+  "pickup": "2026-09-27",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 145,
+    "width_cm": 52,
+    "height_cm": 44,
+    "weight_kg": 13.6
+   },
+   {
+    "ref": "P2",
+    "length_cm": 64,
+    "width_cm": 57,
+    "height_cm": 25,
+    "weight_kg": 0.3
+   }
+  ],
+  "expected_total": "91.15"
+ },
+ {
+  "id": "SC-190",
+  "title": "a folded bicycle",
+  "mode": "road",
+  "postcode": "51366",
+  "pickup": "2026-03-12",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 138,
+    "width_cm": 18,
+    "height_cm": 5,
+    "weight_kg": 28.7
+   }
+  ],
+  "expected_total": "34.81"
+ },
+ {
+  "id": "SC-191",
+  "title": "a tent",
+  "mode": "road",
+  "postcode": "27999",
+  "pickup": "2026-06-10",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 53,
+    "width_cm": 54,
+    "height_cm": 38,
+    "weight_kg": 19.7
+   }
+  ],
+  "expected_total": "23.00"
+ },
+ {
+  "id": "SC-192",
+  "title": "kitchen knives",
+  "mode": "road",
+  "postcode": "98257",
+  "pickup": "2026-09-14",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 73,
+    "width_cm": 30,
+    "height_cm": 33,
+    "weight_kg": 28.2
+   }
+  ],
+  "expected_total": "52.04"
+ },
+ {
+  "id": "SC-193",
+  "title": "a monitor",
+  "mode": "road",
+  "postcode": "75812",
+  "pickup": "2026-09-22",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 102,
+    "width_cm": 22,
+    "height_cm": 41,
+    "weight_kg": 4.0
+   },
+   {
+    "ref": "P2",
+    "length_cm": 82,
+    "width_cm": 48,
+    "height_cm": 23,
+    "weight_kg": 6.3
+   },
+   {
+    "ref": "P3",
+    "length_cm": 17,
+    "width_cm": 27,
+    "height_cm": 36,
+    "weight_kg": 11.5
+   }
+  ],
+  "expected_total": "72.84"
+ },
+ {
+  "id": "SC-194",
+  "title": "a lamp",
+  "mode": "road",
+  "postcode": "69264",
+  "pickup": "2026-03-18",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 13,
+    "width_cm": 39,
+    "height_cm": 37,
+    "weight_kg": 25.8
+   }
+  ],
+  "expected_total": "41.07"
+ },
+ {
+  "id": "SC-195",
+  "title": "lab samples",
+  "mode": "road",
+  "postcode": "16935",
+  "pickup": "2026-02-05",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 42,
+    "width_cm": 31,
+    "height_cm": 24,
+    "weight_kg": 14.5
+   }
+  ],
+  "expected_total": "14.38"
+ },
+ {
+  "id": "SC-196",
+  "title": "children's toys",
+  "mode": "road",
+  "postcode": "36815",
+  "pickup": "2026-07-24",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 102,
+    "width_cm": 13,
+    "height_cm": 46,
+    "weight_kg": 5.2
+   }
+  ],
+  "expected_total": "16.40"
+ },
+ {
+  "id": "SC-197",
+  "title": "wine glasses",
+  "mode": "road",
+  "postcode": "49589",
+  "pickup": "2026-09-19",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 30,
+    "width_cm": 32,
+    "height_cm": 24,
+    "weight_kg": 19.1
+   }
+  ],
+  "expected_total": "33.74"
+ },
+ {
+  "id": "SC-198",
+  "title": "office supplies",
+  "mode": "road",
+  "postcode": "46880",
+  "pickup": "2026-01-07",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 75,
+    "width_cm": 19,
+    "height_cm": 7,
+    "weight_kg": 28.3
+   },
+   {
+    "ref": "P2",
+    "length_cm": 69,
+    "width_cm": 41,
+    "height_cm": 27,
+    "weight_kg": 21.4
+   }
+  ],
+  "expected_total": "52.62"
+ },
+ {
+  "id": "SC-199",
+  "title": "lab samples",
+  "mode": "road",
+  "postcode": "19037",
+  "pickup": "2026-12-18",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 90,
+    "width_cm": 46,
+    "height_cm": 11,
+    "weight_kg": 19.6
+   }
+  ],
+  "expected_total": "14.38"
+ },
+ {
+  "id": "SC-200",
+  "title": "garden tools",
+  "mode": "road",
+  "postcode": "73163",
+  "pickup": "2026-09-10",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 27,
+    "width_cm": 60,
+    "height_cm": 33,
+    "weight_kg": 23.5
+   }
+  ],
+  "expected_total": "33.97"
+ },
+ {
+  "id": "SC-201",
+  "title": "a rug",
+  "mode": "road",
+  "postcode": "78409",
+  "pickup": "2026-02-28",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 30,
+    "width_cm": 12,
+    "height_cm": 6,
+    "weight_kg": 29.5
+   },
+   {
+    "ref": "P2",
+    "length_cm": 86,
+    "width_cm": 52,
+    "height_cm": 16,
+    "weight_kg": 16.3
+   }
+  ],
+  "expected_total": "73.25"
+ },
+ {
+  "id": "SC-202",
+  "title": "a monitor",
+  "mode": "road",
+  "postcode": "95115",
+  "pickup": "2026-08-26",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 117,
+    "width_cm": 36,
+    "height_cm": 17,
+    "weight_kg": 12.4
+   },
+   {
+    "ref": "P2",
+    "length_cm": 39,
+    "width_cm": 38,
+    "height_cm": 18,
+    "weight_kg": 8.8
+   },
+   {
+    "ref": "P3",
+    "length_cm": 128,
+    "width_cm": 51,
+    "height_cm": 15,
+    "weight_kg": 10.5
+   }
+  ],
+  "expected_total": "84.76"
+ },
+ {
+  "id": "SC-203",
+  "title": "wine glasses",
+  "mode": "road",
+  "postcode": "34102",
+  "pickup": "2026-06-17",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 58,
+    "width_cm": 13,
+    "height_cm": 28,
+    "weight_kg": 14.8
+   },
+   {
+    "ref": "P2",
+    "length_cm": 106,
+    "width_cm": 35,
+    "height_cm": 17,
+    "weight_kg": 20.5
+   }
+  ],
+  "expected_total": "39.40"
+ },
+ {
+  "id": "SC-204",
+  "title": "wine glasses",
+  "mode": "road",
+  "postcode": "85838",
+  "pickup": "2026-07-15",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 60,
+    "width_cm": 8,
+    "height_cm": 18,
+    "weight_kg": 4.9
+   },
+   {
+    "ref": "P2",
+    "length_cm": 114,
+    "width_cm": 16,
+    "height_cm": 50,
+    "weight_kg": 3.2
+   }
+  ],
+  "expected_total": "41.86"
+ },
+ {
+  "id": "SC-205",
+  "title": "a folded bicycle",
+  "mode": "air",
+  "postcode": "18984",
+  "pickup": "2026-02-04",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 11,
+    "width_cm": 39,
+    "height_cm": 15,
+    "weight_kg": 7.7
+   }
+  ],
+  "expected_total": "21.88"
+ },
+ {
+  "id": "SC-206",
+  "title": "a coffee machine",
+  "mode": "road",
+  "postcode": "35615",
+  "pickup": "2026-01-08",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 39,
+    "width_cm": 51,
+    "height_cm": 47,
+    "weight_kg": 3.1
+   }
+  ],
+  "expected_total": "16.40"
+ },
+ {
+  "id": "SC-207",
+  "title": "shoes",
+  "mode": "air",
+  "postcode": "18917",
+  "pickup": "2026-06-01",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 11,
+    "width_cm": 41,
+    "height_cm": 27,
+    "weight_kg": 10.3
+   }
+  ],
+  "expected_total": "26.99"
+ },
+ {
+  "id": "SC-208",
+  "title": "lab samples",
+  "mode": "road",
+  "postcode": "47064",
+  "pickup": "2026-04-26",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 44,
+    "width_cm": 8,
+    "height_cm": 9,
+    "weight_kg": 2.6
+   }
+  ],
+  "expected_total": "20.73"
+ },
+ {
+  "id": "SC-209",
+  "title": "a guitar",
+  "mode": "road",
+  "postcode": "85983",
+  "pickup": "2026-12-23",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 75,
+    "width_cm": 20,
+    "height_cm": 6,
+    "weight_kg": 16.5
+   },
+   {
+    "ref": "P2",
+    "length_cm": 130,
+    "width_cm": 30,
+    "height_cm": 4,
+    "weight_kg": 4.8
+   }
+  ],
+  "expected_total": "50.36"
+ },
+ {
+  "id": "SC-210",
+  "title": "a monitor",
+  "mode": "road",
+  "postcode": "87941",
+  "pickup": "2026-09-28",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 32,
+    "width_cm": 20,
+    "height_cm": 4,
+    "weight_kg": 4.8
+   }
+  ],
+  "expected_total": "13.21"
+ },
+ {
+  "id": "SC-211",
+  "title": "garden tools",
+  "mode": "road",
+  "postcode": "59913",
+  "pickup": "2026-08-09",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 141,
+    "width_cm": 41,
+    "height_cm": 14,
+    "weight_kg": 6.0
+   },
+   {
+    "ref": "P2",
+    "length_cm": 128,
+    "width_cm": 11,
+    "height_cm": 33,
+    "weight_kg": 26.2
+   },
+   {
+    "ref": "P3",
+    "length_cm": 72,
+    "width_cm": 12,
+    "height_cm": 4,
+    "weight_kg": 6.1
+   }
+  ],
+  "expected_total": "80.58"
+ },
+ {
+  "id": "SC-212",
+  "title": "kitchen knives",
+  "mode": "road",
+  "postcode": "33682",
+  "pickup": "2026-05-05",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 134,
+    "width_cm": 48,
+    "height_cm": 10,
+    "weight_kg": 15.7
+   }
+  ],
+  "expected_total": "24.90"
+ },
+ {
+  "id": "SC-213",
+  "title": "wine glasses",
+  "mode": "air",
+  "postcode": "36332",
+  "pickup": "2026-01-25",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 134,
+    "width_cm": 11,
+    "height_cm": 19,
+    "weight_kg": 29.8
+   },
+   {
+    "ref": "P2",
+    "length_cm": 81,
+    "width_cm": 17,
+    "height_cm": 18,
+    "weight_kg": 21.8
+   }
+  ],
+  "expected_total": "73.24"
+ },
+ {
+  "id": "SC-214",
+  "title": "a guitar",
+  "mode": "road",
+  "postcode": "58377",
+  "pickup": "2026-07-18",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 57,
+    "width_cm": 59,
+    "height_cm": 13,
+    "weight_kg": 29.2
+   },
+   {
+    "ref": "P2",
+    "length_cm": 61,
+    "width_cm": 41,
+    "height_cm": 9,
+    "weight_kg": 1.0
+   }
+  ],
+  "expected_total": "53.66"
+ },
+ {
+  "id": "SC-215",
+  "title": "a rug",
+  "mode": "air",
+  "postcode": "75546",
+  "pickup": "2026-06-16",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 130,
+    "width_cm": 27,
+    "height_cm": 37,
+    "weight_kg": 6.6
+   },
+   {
+    "ref": "P2",
+    "length_cm": 144,
+    "width_cm": 18,
+    "height_cm": 47,
+    "weight_kg": 16.4
+   },
+   {
+    "ref": "P3",
+    "length_cm": 40,
+    "width_cm": 21,
+    "height_cm": 14,
+    "weight_kg": 25.4
+   }
+  ],
+  "expected_total": "213.53"
+ },
+ {
+  "id": "SC-216",
+  "title": "tiles",
+  "mode": "road",
+  "postcode": "70090",
+  "pickup": "2026-07-23",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 150,
+    "width_cm": 26,
+    "height_cm": 16,
+    "weight_kg": 4.8
+   },
+   {
+    "ref": "P2",
+    "length_cm": 39,
+    "width_cm": 47,
+    "height_cm": 35,
+    "weight_kg": 21.0
+   }
+  ],
+  "expected_total": "66.75"
+ },
+ {
+  "id": "SC-217",
+  "title": "a folded bicycle",
+  "mode": "air",
+  "postcode": "82263",
+  "pickup": "2026-07-13",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 102,
+    "width_cm": 52,
+    "height_cm": 20,
+    "weight_kg": 28.3
+   }
+  ],
+  "expected_total": "65.51"
+ },
+ {
+  "id": "SC-218",
+  "title": "books to a reader",
+  "mode": "road",
+  "postcode": "82944",
+  "pickup": "2026-09-13",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 129,
+    "width_cm": 43,
+    "height_cm": 23,
+    "weight_kg": 21.6
+   },
+   {
+    "ref": "P2",
+    "length_cm": 65,
+    "width_cm": 9,
+    "height_cm": 48,
+    "weight_kg": 23.7
+   }
+  ],
+  "expected_total": "76.44"
+ },
+ {
+  "id": "SC-219",
+  "title": "books to a reader",
+  "mode": "air",
+  "postcode": "18680",
+  "pickup": "2026-11-30",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 126,
+    "width_cm": 14,
+    "height_cm": 9,
+    "weight_kg": 29.3
+   },
+   {
+    "ref": "P2",
+    "length_cm": 19,
+    "width_cm": 18,
+    "height_cm": 25,
+    "weight_kg": 12.7
+   },
+   {
+    "ref": "P3",
+    "length_cm": 118,
+    "width_cm": 8,
+    "height_cm": 35,
+    "weight_kg": 21.5
+   }
+  ],
+  "expected_total": "77.45"
+ },
+ {
+  "id": "SC-220",
+  "title": "a lamp",
+  "mode": "road",
+  "postcode": "93107",
+  "pickup": "2026-03-20",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 141,
+    "width_cm": 24,
+    "height_cm": 38,
+    "weight_kg": 20.4
+   }
+  ],
+  "expected_total": "48.54"
+ },
+ {
+  "id": "SC-221",
+  "title": "a lamp",
+  "mode": "road",
+  "postcode": "17750",
+  "pickup": "2026-05-09",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 40,
+    "width_cm": 48,
+    "height_cm": 11,
+    "weight_kg": 4.8
+   }
+  ],
+  "expected_total": "21.60"
+ },
+ {
+  "id": "SC-222",
+  "title": "wine glasses",
+  "mode": "road",
+  "postcode": "12285",
+  "pickup": "2026-08-10",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 78,
+    "width_cm": 39,
+    "height_cm": 17,
+    "weight_kg": 28.7
+   },
+   {
+    "ref": "P2",
+    "length_cm": 13,
+    "width_cm": 18,
+    "height_cm": 8,
+    "weight_kg": 15.3
+   },
+   {
+    "ref": "P3",
+    "length_cm": 24,
+    "width_cm": 37,
+    "height_cm": 34,
+    "weight_kg": 24.3
+   }
+  ],
+  "expected_total": "54.64"
+ },
+ {
+  "id": "SC-223",
+  "title": "a coffee machine",
+  "mode": "road",
+  "postcode": "47855",
+  "pickup": "2026-01-29",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 94,
+    "width_cm": 18,
+    "height_cm": 16,
+    "weight_kg": 30.5
+   }
+  ],
+  "expected_total": "26.31"
+ },
+ {
+  "id": "SC-224",
+  "title": "children's toys",
+  "mode": "air",
+  "postcode": "84985",
+  "pickup": "2026-11-06",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 31,
+    "width_cm": 33,
+    "height_cm": 14,
+    "weight_kg": 2.0
+   }
+  ],
+  "expected_total": "21.77"
+ },
+ {
+  "id": "SC-225",
+  "title": "shoes",
+  "mode": "road",
+  "postcode": "30473",
+  "pickup": "2026-12-21",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 10,
+    "width_cm": 39,
+    "height_cm": 40,
+    "weight_kg": 7.1
+   }
+  ],
+  "expected_total": "10.86"
+ },
+ {
+  "id": "SC-226",
+  "title": "wine glasses",
+  "mode": "road",
+  "postcode": "31496",
+  "pickup": "2026-06-11",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 125,
+    "width_cm": 27,
+    "height_cm": 23,
+    "weight_kg": 29.1
+   }
+  ],
+  "expected_total": "31.50"
+ },
+ {
+  "id": "SC-227",
+  "title": "printer paper",
+  "mode": "road",
+  "postcode": "75780",
+  "pickup": "2026-12-06",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 53,
+    "width_cm": 13,
+    "height_cm": 35,
+    "weight_kg": 20.1
+   }
+  ],
+  "expected_total": "33.97"
+ },
+ {
+  "id": "SC-228",
+  "title": "a rug",
+  "mode": "air",
+  "postcode": "78637",
+  "pickup": "2026-10-28",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 109,
+    "width_cm": 38,
+    "height_cm": 49,
+    "weight_kg": 14.2
+   },
+   {
+    "ref": "P2",
+    "length_cm": 97,
+    "width_cm": 34,
+    "height_cm": 24,
+    "weight_kg": 6.8
+   },
+   {
+    "ref": "P3",
+    "length_cm": 127,
+    "width_cm": 20,
+    "height_cm": 39,
+    "weight_kg": 30.5
+   }
+  ],
+  "expected_total": "197.02"
+ },
+ {
+  "id": "SC-229",
+  "title": "a returned jacket",
+  "mode": "road",
+  "postcode": "49190",
+  "pickup": "2026-10-23",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 91,
+    "width_cm": 30,
+    "height_cm": 4,
+    "weight_kg": 5.1
+   }
+  ],
+  "expected_total": "12.46"
+ },
+ {
+  "id": "SC-230",
+  "title": "shoes",
+  "mode": "road",
+  "postcode": "78374",
+  "pickup": "2026-06-20",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 66,
+    "width_cm": 23,
+    "height_cm": 15,
+    "weight_kg": 15.3
+   },
+   {
+    "ref": "P2",
+    "length_cm": 98,
+    "width_cm": 34,
+    "height_cm": 7,
+    "weight_kg": 14.1
+   }
+  ],
+  "expected_total": "63.56"
+ },
+ {
+  "id": "SC-231",
+  "title": "a lamp",
+  "mode": "road",
+  "postcode": "25566",
+  "pickup": "2026-10-12",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 16,
+    "width_cm": 60,
+    "height_cm": 15,
+    "weight_kg": 23.6
+   }
+  ],
+  "expected_total": "23.00"
+ },
+ {
+  "id": "SC-232",
+  "title": "wine glasses",
+  "mode": "road",
+  "postcode": "49197",
+  "pickup": "2026-12-14",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 90,
+    "width_cm": 35,
+    "height_cm": 33,
+    "weight_kg": 22.5
+   }
+  ],
+  "expected_total": "26.31"
+ },
+ {
+  "id": "SC-233",
+  "title": "kitchen knives",
+  "mode": "road",
+  "postcode": "87491",
+  "pickup": "2026-03-17",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 75,
+    "width_cm": 23,
+    "height_cm": 8,
+    "weight_kg": 25.9
+   },
+   {
+    "ref": "P2",
+    "length_cm": 84,
+    "width_cm": 59,
+    "height_cm": 22,
+    "weight_kg": 14.9
+   }
+  ],
+  "expected_total": "80.08"
+ },
+ {
+  "id": "SC-234",
+  "title": "a coffee machine",
+  "mode": "air",
+  "postcode": "94116",
+  "pickup": "2026-11-06",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 66,
+    "width_cm": 10,
+    "height_cm": 27,
+    "weight_kg": 16.8
+   }
+  ],
+  "expected_total": "62.70"
+ },
+ {
+  "id": "SC-235",
+  "title": "a lamp",
+  "mode": "road",
+  "postcode": "98396",
+  "pickup": "2026-08-26",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 19,
+    "width_cm": 55,
+    "height_cm": 37,
+    "weight_kg": 0.7
+   }
+  ],
+  "expected_total": "30.96"
+ },
+ {
+  "id": "SC-236",
+  "title": "office supplies",
+  "mode": "road",
+  "postcode": "60968",
+  "pickup": "2026-02-07",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 54,
+    "width_cm": 34,
+    "height_cm": 41,
+    "weight_kg": 27.0
+   },
+   {
+    "ref": "P2",
+    "length_cm": 131,
+    "width_cm": 34,
+    "height_cm": 35,
+    "weight_kg": 19.8
+   },
+   {
+    "ref": "P3",
+    "length_cm": 127,
+    "width_cm": 11,
+    "height_cm": 44,
+    "weight_kg": 0.9
+   }
+  ],
+  "expected_total": "110.91"
+ },
+ {
+  "id": "SC-237",
+  "title": "spare parts",
+  "mode": "road",
+  "postcode": "62346",
+  "pickup": "2026-07-25",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 56,
+    "width_cm": 49,
+    "height_cm": 11,
+    "weight_kg": 26.5
+   }
+  ],
+  "expected_total": "44.07"
+ },
+ {
+  "id": "SC-238",
+  "title": "shoes",
+  "mode": "road",
+  "postcode": "61833",
+  "pickup": "2026-06-09",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 25,
+    "width_cm": 37,
+    "height_cm": 9,
+    "weight_kg": 21.8
+   }
+  ],
+  "expected_total": "29.07"
+ },
+ {
+  "id": "SC-239",
+  "title": "wine glasses",
+  "mode": "air",
+  "postcode": "58496",
+  "pickup": "2026-09-11",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 93,
+    "width_cm": 22,
+    "height_cm": 46,
+    "weight_kg": 17.5
+   }
+  ],
+  "expected_total": "34.63"
+ },
+ {
+  "id": "SC-240",
+  "title": "a monitor",
+  "mode": "road",
+  "postcode": "55322",
+  "pickup": "2026-11-13",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 118,
+    "width_cm": 19,
+    "height_cm": 6,
+    "weight_kg": 28.5
+   }
+  ],
+  "expected_total": "29.07"
+ },
+ {
+  "id": "SC-241",
+  "title": "a lamp",
+  "mode": "road",
+  "postcode": "43195",
+  "pickup": "2026-05-26",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 141,
+    "width_cm": 38,
+    "height_cm": 28,
+    "weight_kg": 15.9
+   }
+  ],
+  "expected_total": "34.81"
+ },
+ {
+  "id": "SC-242",
+  "title": "a returned jacket",
+  "mode": "road",
+  "postcode": "47410",
+  "pickup": "2026-01-29",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 130,
+    "width_cm": 23,
+    "height_cm": 26,
+    "weight_kg": 12.3
+   }
+  ],
+  "expected_total": "39.24"
+ },
+ {
+  "id": "SC-243",
+  "title": "books to a reader",
+  "mode": "road",
+  "postcode": "55380",
+  "pickup": "2026-05-14",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 137,
+    "width_cm": 16,
+    "height_cm": 7,
+    "weight_kg": 7.6
+   }
+  ],
+  "expected_total": "22.24"
+ },
+ {
+  "id": "SC-244",
+  "title": "a framed poster",
+  "mode": "road",
+  "postcode": "26480",
+  "pickup": "2026-02-17",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 120,
+    "width_cm": 90,
+    "height_cm": 6,
+    "weight_kg": 3.9
+   },
+   {
+    "ref": "P2",
+    "length_cm": 35,
+    "width_cm": 25,
+    "height_cm": 10,
+    "weight_kg": 1.3
+   }
+  ],
+  "expected_total": "22.36"
+ },
+ {
+  "id": "SC-245",
+  "title": "a folded bicycle",
+  "mode": "road",
+  "postcode": "43555",
+  "pickup": "2026-07-15",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 90,
+    "width_cm": 36,
+    "height_cm": 9,
+    "weight_kg": 4.5
+   }
+  ],
+  "expected_total": "12.46"
+ },
+ {
+  "id": "SC-246",
+  "title": "a tent",
+  "mode": "road",
+  "postcode": "88501",
+  "pickup": "2026-09-26",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 53,
+    "width_cm": 37,
+    "height_cm": 32,
+    "weight_kg": 19.7
+   }
+  ],
+  "expected_total": "43.65"
+ },
+ {
+  "id": "SC-247",
+  "title": "a folded bicycle",
+  "mode": "road",
+  "postcode": "66714",
+  "pickup": "2026-05-28",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 24,
+    "width_cm": 36,
+    "height_cm": 49,
+    "weight_kg": 28.5
+   }
+  ],
+  "expected_total": "29.07"
+ },
+ {
+  "id": "SC-248",
+  "title": "wine glasses",
+  "mode": "road",
+  "postcode": "93226",
+  "pickup": "2026-08-20",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 41,
+    "width_cm": 38,
+    "height_cm": 19,
+    "weight_kg": 16.0
+   },
+   {
+    "ref": "P2",
+    "length_cm": 72,
+    "width_cm": 11,
+    "height_cm": 4,
+    "weight_kg": 3.0
+   },
+   {
+    "ref": "P3",
+    "length_cm": 141,
+    "width_cm": 23,
+    "height_cm": 40,
+    "weight_kg": 9.8
+   }
+  ],
+  "expected_total": "90.40"
+ },
+ {
+  "id": "SC-249",
+  "title": "a guitar",
+  "mode": "air",
+  "postcode": "85720",
+  "pickup": "2026-01-19",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 96,
+    "width_cm": 43,
+    "height_cm": 18,
+    "weight_kg": 9.9
+   }
+  ],
+  "expected_total": "62.70"
+ },
+ {
+  "id": "SC-250",
+  "title": "a mattress topper",
+  "mode": "air",
+  "postcode": "89897",
+  "pickup": "2026-04-13",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 49,
+    "width_cm": 13,
+    "height_cm": 23,
+    "weight_kg": 23.6
+   },
+   {
+    "ref": "P2",
+    "length_cm": 136,
+    "width_cm": 34,
+    "height_cm": 25,
+    "weight_kg": 20.3
+   }
+  ],
+  "expected_total": "183.80"
+ },
+ {
+  "id": "SC-251",
+  "title": "a mattress topper",
+  "mode": "road",
+  "postcode": "45223",
+  "pickup": "2026-10-04",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 77,
+    "width_cm": 26,
+    "height_cm": 10,
+    "weight_kg": 15.4
+   },
+   {
+    "ref": "P2",
+    "length_cm": 85,
+    "width_cm": 19,
+    "height_cm": 12,
+    "weight_kg": 29.4
+   }
+  ],
+  "expected_total": "45.05"
+ },
+ {
+  "id": "SC-252",
+  "title": "a lamp",
+  "mode": "road",
+  "postcode": "98642",
+  "pickup": "2026-11-24",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 36,
+    "width_cm": 59,
+    "height_cm": 6,
+    "weight_kg": 30.4
+   }
+  ],
+  "expected_total": "52.04"
+ },
+ {
+  "id": "SC-253",
+  "title": "a lamp",
+  "mode": "road",
+  "postcode": "32609",
+  "pickup": "2026-12-17",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 143,
+    "width_cm": 18,
+    "height_cm": 12,
+    "weight_kg": 2.1
+   }
+  ],
+  "expected_total": "19.36"
+ },
+ {
+  "id": "SC-254",
+  "title": "a returned jacket",
+  "mode": "road",
+  "postcode": "99511",
+  "pickup": "2026-03-20",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 59,
+    "width_cm": 55,
+    "height_cm": 47,
+    "weight_kg": 16.1
+   }
+  ],
+  "expected_total": "52.04"
+ },
+ {
+  "id": "SC-255",
+  "title": "a guitar",
+  "mode": "road",
+  "postcode": "21950",
+  "pickup": "2026-11-07",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 130,
+    "width_cm": 50,
+    "height_cm": 22,
+    "weight_kg": 20.7
+   }
+  ],
+  "expected_total": "46.50"
+ },
+ {
+  "id": "SC-256",
+  "title": "spare parts",
+  "mode": "road",
+  "postcode": "30229",
+  "pickup": "2026-10-17",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 13,
+    "width_cm": 55,
+    "height_cm": 20,
+    "weight_kg": 2.9
+   }
+  ],
+  "expected_total": "22.56"
+ },
+ {
+  "id": "SC-257",
+  "title": "a rug",
+  "mode": "air",
+  "postcode": "42328",
+  "pickup": "2026-07-22",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 100,
+    "width_cm": 29,
+    "height_cm": 19,
+    "weight_kg": 13.1
+   },
+   {
+    "ref": "P2",
+    "length_cm": 93,
+    "width_cm": 38,
+    "height_cm": 24,
+    "weight_kg": 8.9
+   },
+   {
+    "ref": "P3",
+    "length_cm": 115,
+    "width_cm": 53,
+    "height_cm": 29,
+    "weight_kg": 0.7
+   }
+  ],
+  "expected_total": "99.73"
+ },
+ {
+  "id": "SC-258",
+  "title": "kitchen knives",
+  "mode": "road",
+  "postcode": "52334",
+  "pickup": "2026-06-30",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 50,
+    "width_cm": 44,
+    "height_cm": 11,
+    "weight_kg": 4.0
+   }
+  ],
+  "expected_total": "8.73"
+ },
+ {
+  "id": "SC-259",
+  "title": "a lamp",
+  "mode": "road",
+  "postcode": "49823",
+  "pickup": "2026-10-12",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 40,
+    "width_cm": 56,
+    "height_cm": 48,
+    "weight_kg": 17.6
+   }
+  ],
+  "expected_total": "26.31"
+ },
+ {
+  "id": "SC-260",
+  "title": "a rug",
+  "mode": "air",
+  "postcode": "95330",
+  "pickup": "2026-08-18",
+  "parcels": [
+   {
+    "ref": "P1",
+    "length_cm": 56,
+    "width_cm": 40,
+    "height_cm": 10,
+    "weight_kg": 3.1
+   },
+   {
+    "ref": "P2",
+    "length_cm": 77,
+    "width_cm": 43,
+    "height_cm": 12,
+    "weight_kg": 12.2
+   }
+  ],
+  "expected_total": "91.60"
+ }
+]
