@@ -1,0 +1,36 @@
+# Contributing to ATROX
+
+Thanks for helping. Read `docs/ARCHITECTURE.md` first — it is the contract every change must follow — and `docs/DESIGN.md` for the why.
+
+## Setup
+
+```bash
+uv sync --all-extras          # creates .venv with dev tools
+uv run pytest                 # unit tests (no Docker, no model needed)
+uv run ruff check . && uv run ruff format --check .
+uv run mypy src
+uv run lint-imports           # layer + cycle rules
+```
+
+Optional integration tests: `uv run pytest -m docker` (needs Docker) and `uv run pytest -m llm` (needs an OpenAI-compatible server, `ATROX_TEST_BASE_URL`).
+
+## Workflow
+
+1. Every change starts from an issue on the [ATROX board](https://github.com/users/se4thvin/projects/2).
+2. Branch from `main`: `<type>/<issue>-<slug>`, e.g. `feat/12-tool-call-repair`. Types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `ci`.
+3. Small PRs: one issue, ideally < 600 changed lines. Split larger work.
+4. PR title in Conventional Commits form; body says `Closes #<issue>`, what changed, how it was tested.
+5. CI must be green and the PR reviewed before merge. PRs are squash-merged.
+
+## Code rules (summary — the full list is in ARCHITECTURE.md)
+
+- Layers import downward only; L3 peers never import each other; no cycles.
+- No module-level mutable state, no singletons; dependencies come in through constructors typed as protocols.
+- Lifecycles are explicit `StateMachine`s with a transition table — no state hidden in boolean flags.
+- Fully typed (`mypy --strict`), docstrings on public classes and functions.
+- Keep the local-LLM rules: append-only history, frozen prompt prefix, deterministic serialisation, all tool output through the output pipeline.
+- No print statements in library code; emit events.
+
+## Reviewing
+
+Reviewers check, in order: correctness and tests; architecture rules; local-LLM rules; failure handling (timeouts, cancellation, crash safety); readability. Request changes for any rule break, however small.
