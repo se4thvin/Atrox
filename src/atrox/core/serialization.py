@@ -16,7 +16,9 @@ rule 3). So the same value must always serialise to the same bytes.
 
 Accepted input: ``None``, ``bool``, ``int``, ``float``, ``str``, lists and tuples,
 mappings with string keys, enums (by value) and pydantic models (dumped in JSON
-mode; inside a model, pydantic's own encoders apply).
+mode; inside a model, pydantic's own encoders apply). Dataclasses are not
+accepted: a codec that owns them (the events layer) converts them to mappings
+first, so field naming stays its decision.
 """
 
 import json

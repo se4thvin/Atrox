@@ -10,7 +10,8 @@ Design notes:
   validation and a faithful JSON round trip are needed (the session log on disk and
   the provider adapters), and the unions below are tagged (``role`` for messages,
   ``type`` for content parts), which pydantic turns into discriminated unions for
-  free. Frozen models also give value equality.
+  free. Frozen models also give value equality. Models with dict fields
+  (``ToolSpec``, ``ToolResult``, a message holding a tool call) are not hashable.
 * **History is append-only** (``docs/ARCHITECTURE.md`` section 6): a message is never
   edited, only replaced by a new value (``model_copy(update=...)``). Sequences are
   tuples. Dict-valued fields (``ToolSpec.parameters``, ``ToolCallPart.parsed``,
@@ -95,6 +96,9 @@ class ToolCallPart(_Frozen):
             object as text).
         parsed: ``arguments`` parsed into a dict, or ``None`` if they could not be
             parsed (the engine then feeds the parse error back to the model).
+            ``parsed`` is what the tool runs with and ``arguments`` is what is
+            replayed; after tool-call repair the two differ on purpose, so
+            nothing checks that they agree.
     """
 
     type: Literal["tool_call"] = "tool_call"

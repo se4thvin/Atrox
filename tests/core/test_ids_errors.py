@@ -109,7 +109,11 @@ def test_generator_rejects_out_of_range_time_and_stays_usable() -> None:
 
 
 def test_every_error_derives_from_atrox_error() -> None:
-    classes = [obj for _, obj in inspect.getmembers(errors, inspect.isclass) if obj is not Enum]
+    classes = [
+        obj
+        for _, obj in inspect.getmembers(errors, inspect.isclass)
+        if obj.__module__ == errors.__name__
+    ]
     assert {cls.__name__ for cls in classes} == set(errors.__all__)
     for cls in classes:
         assert issubclass(cls, AtroxError)

@@ -13,6 +13,7 @@ failures the *harness* has to handle.
     ├── SerializationError
     ├── ProtocolError
     ├── IllegalTransition
+    ├── ObserverError
     ├── ProviderError
     │   ├── ContextLengthExceeded
     │   ├── RateLimited
@@ -22,6 +23,7 @@ failures the *harness* has to handle.
     └── PolicyDenied
 """
 
+from collections.abc import Sequence
 from enum import Enum
 
 __all__ = [
@@ -29,6 +31,7 @@ __all__ = [
     "ConfigError",
     "ContextLengthExceeded",
     "IllegalTransition",
+    "ObserverError",
     "PolicyDenied",
     "ProtocolError",
     "ProviderError",
@@ -71,6 +74,26 @@ class IllegalTransition(AtroxError):  # noqa: N818 - name fixed by docs/ARCHITEC
         self.machine = machine
         self.from_state = from_state
         self.to_state = to_state
+
+
+class ObserverError(AtroxError):
+    """One or more state-machine observers raised while being notified.
+
+    The transition itself succeeded and every observer was called. The error is
+    raised from an ``ExceptionGroup`` of the same exceptions, so a traceback shows
+    each of them.
+
+    Attributes:
+        machine: Name of the state machine.
+        exceptions: Everything the observers raised, in the order it happened.
+    """
+
+    def __init__(self, machine: str, exceptions: Sequence[Exception]) -> None:
+        """Build the error for ``machine`` from the observers' ``exceptions``."""
+        summary = "; ".join(f"{type(exc).__name__}: {exc}" for exc in exceptions)
+        super().__init__(f"{machine}: {len(exceptions)} observer error(s): {summary}")
+        self.machine = machine
+        self.exceptions: tuple[Exception, ...] = tuple(exceptions)
 
 
 class ProviderError(AtroxError):

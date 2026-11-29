@@ -6,6 +6,11 @@ directory, is flushed to disk, and the temporary file is then renamed over the
 target. A reader, or the next run after a crash, sees either the old file or the new
 one, never a half-written mix.
 
+On Windows the rename fails with ``PermissionError`` (after a few short retries)
+while another process holds the target open, and always for a read-only target;
+the old content stays intact in both cases. A symlink target is replaced by a
+regular file.
+
 These functions block (they call ``fsync``). From async code, call them through
 ``asyncio.to_thread``.
 """

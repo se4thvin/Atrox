@@ -38,9 +38,12 @@ Observers are how the layers above turn transitions into events. They are plain
 synchronous callables held by the machine instance (no globals), called in
 subscription order after the state has changed. A transition requested from inside
 an observer takes effect immediately and its notification is delivered after the one
-in progress, so every observer sees every change in the order it happened. An
-exception from an observer propagates to the caller of ``transition``; the state
-change that triggered it stands.
+in progress, so every observer sees every change in the order it happened.
+
+A failing observer cannot hide a change from the others: the state is committed
+first, every observer is called for every pending change, and only then, if any of
+them raised, ``transition`` raises one ``ObserverError`` carrying all the exceptions.
+The state change stands.
 """
 
 from collections import deque
@@ -49,7 +52,7 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Final, Generic, TypeAlias, TypeVar
 
-from atrox.core.errors import IllegalTransition
+from atrox.core.errors import IllegalTransition, ObserverError
 
 __all__ = ["StateMachine", "TransitionObserver", "TransitionTable"]
 
@@ -109,7 +112,12 @@ class StateMachine(Generic[S]):
             {state: frozenset(transitions[state]) for state in states}
         )
         self._state: S = initial
-        self._observers: list[Callable[[S, S, str | None], None]] = list(observers)
+        # Keyed by a per-subscription token so that the same callable can be
+        # subscribed twice and each subscription removed on its own.
+        self._observers: dict[int, Callable[[S, S, str | None], None]] = {}
+        self._next_token = 0
+        for observer in observers:
+            self.subscribe(observer)
         self._undelivered: Final[deque[tuple[S, S, str | None]]] = deque()
 
     @property
@@ -146,6 +154,8 @@ class StateMachine(Generic[S]):
         Raises:
             IllegalTransition: If the table does not allow the move. The state is
                 unchanged and no observer is called.
+            ObserverError: If one or more observers raised. The state has changed and
+                every observer has been called.
         """
         old = self._state
         if to not in self._table[old]:
@@ -156,14 +166,23 @@ class StateMachine(Generic[S]):
             # Called from inside an observer: the delivery loop below, further up the
             # stack, sends this change after the one it is working on.
             return
+        errors: list[Exception] = []
         try:
             while self._undelivered:
                 change = self._undelivered[0]
-                for observer in tuple(self._observers):
-                    observer(*change)
+                for observer in tuple(self._observers.values()):
+                    try:
+                        observer(*change)
+                    except Exception as exc:  # collected and re-raised below
+                        errors.append(exc)
                 self._undelivered.popleft()
         finally:
+            # Only non-empty if a BaseException (cancellation, Ctrl-C) cut delivery short.
             self._undelivered.clear()
+        if errors:
+            raise ObserverError(self.name, errors) from ExceptionGroup(
+                f"{self.name}: observer errors", errors
+            )
 
     def subscribe(self, observer: Callable[[S, S, str | None], None]) -> Callable[[], None]:
         """Register ``observer`` to be called as ``observer(old, new, reason)``.
@@ -174,11 +193,12 @@ class StateMachine(Generic[S]):
         Returns:
             A function that removes this subscription (calling it twice is harmless).
         """
-        self._observers.append(observer)
+        token = self._next_token
+        self._next_token += 1
+        self._observers[token] = observer
 
         def unsubscribe() -> None:
-            if observer in self._observers:
-                self._observers.remove(observer)
+            self._observers.pop(token, None)
 
         return unsubscribe
 

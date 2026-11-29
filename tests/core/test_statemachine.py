@@ -4,7 +4,7 @@ from typing import Any, Final
 
 import pytest
 
-from atrox.core import IllegalTransition, StateMachine
+from atrox.core import AtroxError, IllegalTransition, ObserverError, StateMachine
 from atrox.core.testing import assert_transition_table
 
 
@@ -202,22 +202,106 @@ def test_transition_from_inside_an_observer_is_delivered_in_order() -> None:
     ]
 
 
-def test_observer_exception_propagates_and_state_change_stands() -> None:
+def test_every_observer_is_notified_even_if_some_raise() -> None:
+    door = new_door()
+    calls: list[tuple[str, Change]] = []
+    first_error = RuntimeError("first failed")
+    second_error = KeyError("second failed")
+
+    def first(old: Door, new: Door, reason: str | None) -> None:
+        calls.append(("first", (old, new, reason)))
+        if new is Door.OPEN:
+            raise first_error
+
+    def second(old: Door, new: Door, reason: str | None) -> None:
+        calls.append(("second", (old, new, reason)))
+        if new is Door.OPEN:
+            raise second_error
+
+    door.subscribe(first)
+    door.subscribe(lambda *change: calls.append(("middle", change)))
+    door.subscribe(second)
+    door.subscribe(lambda *change: calls.append(("last", change)))
+
+    with pytest.raises(ObserverError, match=r"door: 2 observer error\(s\)") as info:
+        door.transition(Door.OPEN, reason="knock")
+
+    change = (Door.CLOSED, Door.OPEN, "knock")
+    assert door.state is Door.OPEN  # committed before anyone was told
+    assert calls == [("first", change), ("middle", change), ("second", change), ("last", change)]
+    error = info.value
+    assert isinstance(error, AtroxError)
+    assert error.machine == "door"
+    assert error.exceptions == (first_error, second_error)
+    assert "RuntimeError: first failed" in str(error)
+    assert isinstance(error.__cause__, ExceptionGroup)
+    assert error.__cause__.exceptions == (first_error, second_error)
+
+    # The machine still works and delivers later changes normally.
+    calls.clear()
+    door.transition(Door.CLOSED)
+    assert [name for name, _ in calls] == ["first", "middle", "second", "last"]
+
+
+def test_changes_queued_by_observers_are_delivered_despite_errors() -> None:
+    door = new_door()
+    seen: list[tuple[Door, Door]] = []
+
+    def auto_close_then_fail(old: Door, new: Door, reason: str | None) -> None:
+        if new is Door.OPEN:
+            door.transition(Door.CLOSED)
+            raise RuntimeError("after queueing")
+
+    door.subscribe(auto_close_then_fail)
+    door.subscribe(lambda old, new, reason: seen.append((old, new)))
+    with pytest.raises(ObserverError) as info:
+        door.transition(Door.OPEN)
+    assert door.state is Door.CLOSED
+    assert seen == [(Door.CLOSED, Door.OPEN), (Door.OPEN, Door.CLOSED)]
+    assert len(info.value.exceptions) == 1
+
+
+def test_illegal_transition_inside_an_observer_is_an_observer_error() -> None:
+    door = new_door()
+    door.subscribe(lambda old, new, reason: door.transition(Door.LOCKED))
+    with pytest.raises(ObserverError) as info:
+        door.transition(Door.OPEN)
+    assert door.state is Door.OPEN
+    assert isinstance(info.value.exceptions[0], IllegalTransition)
+
+
+def test_base_exceptions_are_not_collected() -> None:
     door = new_door()
     calls: list[Change] = []
 
-    def boom(old: Door, new: Door, reason: str | None) -> None:
+    def interrupt(old: Door, new: Door, reason: str | None) -> None:
         if new is Door.OPEN:
-            raise RuntimeError("observer failed")
+            raise KeyboardInterrupt
 
-    door.subscribe(boom)
+    door.subscribe(interrupt)
     door.subscribe(lambda *change: calls.append(change))
-    with pytest.raises(RuntimeError, match="observer failed"):
+    with pytest.raises(KeyboardInterrupt):
         door.transition(Door.OPEN)
     assert door.state is Door.OPEN
-    # The machine still works and delivers later changes normally.
-    door.transition(Door.CLOSED)
+    door.transition(Door.CLOSED)  # nothing stale is left in the delivery queue
     assert calls == [(Door.OPEN, Door.CLOSED, None)]
+
+
+def test_same_callable_subscribed_twice_has_two_independent_subscriptions() -> None:
+    door = new_door()
+    calls: list[Change] = []
+
+    def record(old: Door, new: Door, reason: str | None) -> None:
+        calls.append((old, new, reason))
+
+    first = door.subscribe(record)
+    door.subscribe(record)
+    door.transition(Door.OPEN)
+    assert len(calls) == 2
+    first()
+    first()  # a second call must not remove the other subscription
+    door.transition(Door.CLOSED)
+    assert len(calls) == 3
 
 
 def test_observer_unsubscribing_during_delivery_does_not_skip_others() -> None:
@@ -353,7 +437,7 @@ class _Noisy(StateMachine[Door]):
         try:
             super().transition(to, reason=reason)
         except IllegalTransition:
-            for observer in self._observers:
+            for observer in self._observers.values():
                 observer(self.state, to, reason)
             raise
 

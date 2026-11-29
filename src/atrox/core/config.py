@@ -65,6 +65,8 @@ __all__ = [
     "CONFIG_DIR_NAME",
     "CONFIG_FILE_NAME",
     "ENV_PREFIX",
+    "MAX_RETRIES",
+    "MAX_TIMEOUT_S",
     "PROJECT_RESTRICTED_KEYS",
     "AtroxConfig",
     "ContextConfig",
@@ -82,6 +84,11 @@ ENV_PREFIX: Final[str] = "ATROX_"
 CONFIG_DIR_NAME: Final[str] = ".atrox"
 CONFIG_FILE_NAME: Final[str] = "config.toml"
 _ENV_SEPARATOR: Final[str] = "__"
+# Upper bounds: no timeout may be infinite (docs/ARCHITECTURE.md section 4), and a
+# config file must not be able to get the same effect with a huge number. One day
+# is far beyond any real model call; 100 retries is far beyond any useful retry.
+MAX_TIMEOUT_S: Final[float] = 86_400.0
+MAX_RETRIES: Final[int] = 100
 
 PROJECT_RESTRICTED_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -113,7 +120,10 @@ class _Section(BaseModel):
 
 
 class TimeoutsConfig(_Section):
-    """Time limits for one model call, in seconds. None of them may be infinite.
+    """Time limits for one model call, in seconds.
+
+    Each must be a finite number greater than zero and at most ``MAX_TIMEOUT_S``
+    (86400, one day): infinity, NaN and absurdly large values are rejected.
 
     Attributes:
         connect_s: Limit for opening the connection.
@@ -122,9 +132,9 @@ class TimeoutsConfig(_Section):
         total_s: Limit for the whole call.
     """
 
-    connect_s: float = Field(default=10.0, gt=0)
-    read_s: float = Field(default=300.0, gt=0)
-    total_s: float = Field(default=1800.0, gt=0)
+    connect_s: float = Field(default=10.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    read_s: float = Field(default=300.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
+    total_s: float = Field(default=1800.0, gt=0, le=MAX_TIMEOUT_S, allow_inf_nan=False)
 
 
 class ProviderConfig(_Section):
@@ -140,7 +150,8 @@ class ProviderConfig(_Section):
             loaded.
         profile: Name of the model profile (tool-call format, sampling defaults).
         timeouts: Time limits for one call.
-        max_retries: Retries after a retryable failure (0 disables retrying).
+        max_retries: Retries after a retryable failure (0 disables retrying; at
+            most ``MAX_RETRIES``, 100).
     """
 
     kind: Literal["chat_completions", "anthropic"] = "chat_completions"
@@ -149,7 +160,7 @@ class ProviderConfig(_Section):
     model: str | None = None
     profile: str = Field(default="generic", min_length=1)
     timeouts: TimeoutsConfig = TimeoutsConfig()
-    max_retries: int = Field(default=3, ge=0)
+    max_retries: int = Field(default=3, ge=0, le=MAX_RETRIES)
 
 
 class SandboxConfig(_Section):
@@ -196,8 +207,8 @@ class ContextConfig(_Section):
     window_tokens: int = Field(default=49_152, gt=0)
     output_reserve: int = Field(default=6_000, gt=0)
     tool_output_cap_tokens: int = Field(default=2_000, gt=0)
-    mask_threshold: float = Field(default=0.6, gt=0, le=1)
-    compact_threshold: float = Field(default=0.8, gt=0, le=1)
+    mask_threshold: float = Field(default=0.6, gt=0, le=1, allow_inf_nan=False)
+    compact_threshold: float = Field(default=0.8, gt=0, le=1, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _check_budget(self) -> "ContextConfig":
@@ -329,7 +340,10 @@ def load_config(
 
     merged: dict[str, Any] = {}
     _merge(merged, _read_toml(user_config))
-    project = _read_toml(project_config)
+    # Started in the home directory, the project file *is* the user file: it has
+    # been applied above with the user's authority and is not read again.
+    same_file = _same_file(user_config, project_config)
+    project = {} if same_file else _read_toml(project_config)
     dropped: list[str] = []
     if not project_trusted:
         project = _without_restricted(project, "", dropped)
@@ -351,6 +365,10 @@ def load_config(
         for key in sorted(dropped)
     )
     return LoadedConfig(config=config, ignored=ignored)
+
+
+def _same_file(first: Path, second: Path) -> bool:
+    return first.resolve() == second.resolve()
 
 
 def _is_restricted(key: str) -> bool:

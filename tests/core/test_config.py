@@ -16,7 +16,7 @@ from atrox.core import (
     SandboxConfig,
     load_config,
 )
-from atrox.core.config import PROJECT_RESTRICTED_KEYS
+from atrox.core.config import MAX_RETRIES, MAX_TIMEOUT_S, PROJECT_RESTRICTED_KEYS
 
 
 def write(path: Path, text: str) -> Path:
@@ -248,6 +248,52 @@ def test_bad_input_becomes_config_error(
 ) -> None:
     with pytest.raises(ConfigError, match=message):
         load(tmp_path, **kwargs)
+
+
+@pytest.mark.parametrize("field", ["connect_s", "read_s", "total_s"])
+@pytest.mark.parametrize("bad", ["inf", "+inf", "-inf", "nan", "0", "-5", "86400.5", "1e9"])
+@pytest.mark.parametrize("source", ["user", "project", "trusted-project", "env", "overrides"])
+def test_timeouts_must_be_finite_positive_and_bounded(
+    tmp_path: Path, field: str, bad: str, source: str
+) -> None:
+    toml = f"[provider.timeouts]\n{field} = {bad}\n"
+    by_source: dict[str, dict[str, Any]] = {
+        "user": {"user": toml},
+        "project": {"project": toml},
+        "trusted-project": {"project": toml, "trusted": True},
+        "env": {"env": {f"ATROX_PROVIDER__TIMEOUTS__{field.upper()}": bad}},
+        "overrides": {"overrides": {"provider": {"timeouts": {field: float(bad)}}}},
+    }
+    with pytest.raises(ConfigError, match=rf"provider\.timeouts\.{field}: "):
+        load_full(tmp_path, **by_source[source])
+
+
+def test_timeout_and_retry_bounds_are_inclusive(tmp_path: Path) -> None:
+    config = load(
+        tmp_path,
+        user="[provider]\nmax_retries = 100\n[provider.timeouts]\nread_s = 86400\n",
+        env={"ATROX_PROVIDER__TIMEOUTS__CONNECT_S": "0.5"},
+    )
+    assert config.provider.max_retries == MAX_RETRIES == 100
+    assert config.provider.timeouts.read_s == MAX_TIMEOUT_S == 86_400.0
+    assert config.provider.timeouts.connect_s == 0.5
+    with pytest.raises(ConfigError, match=r"provider\.max_retries: "):
+        load(tmp_path, env={"ATROX_PROVIDER__MAX_RETRIES": "101"})
+
+
+@pytest.mark.parametrize("bad", ["inf", "nan"])
+def test_thresholds_must_be_finite(tmp_path: Path, bad: str) -> None:
+    with pytest.raises(ConfigError, match=r"context\.mask_threshold: "):
+        load(tmp_path, env={"ATROX_CONTEXT__MASK_THRESHOLD": bad})
+
+
+def test_project_in_home_directory_is_the_user_file(tmp_path: Path) -> None:
+    # Started in the home directory: one file is both user and project config. It is
+    # applied once, as user config, and nothing is reported as ignored.
+    path = write(tmp_path / ".atrox" / "config.toml", '[guardrails]\nmode = "off"\n')
+    result = load_config(project_dir=tmp_path, user_config=path, env={})
+    assert not result.config.guardrails.enabled
+    assert result.ignored == ()
 
 
 def test_all_problems_are_reported_together(tmp_path: Path) -> None:

@@ -1,4 +1,5 @@
 import asyncio
+import math
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
@@ -24,7 +25,7 @@ async def test_system_clock() -> None:
     assert abs(now - datetime.now(UTC)) < timedelta(seconds=5)
     before = clock.monotonic()
     await clock.sleep(0.001)
-    await clock.sleep(-1)  # negative only yields
+    await clock.sleep(0)  # zero only yields
     assert clock.monotonic() >= before
 
 
@@ -43,16 +44,63 @@ def test_fake_clock_default_start_is_fixed() -> None:
     assert FakeClock().now() == FakeClock().now() == datetime(2026, 1, 1, tzinfo=UTC)
 
 
-def test_fake_clock_rejects_naive_start_and_going_backwards() -> None:
+def test_fake_clock_rejects_naive_start() -> None:
     with pytest.raises(ValueError, match="timezone-aware"):
         FakeClock(datetime(2030, 1, 1))
-    with pytest.raises(ValueError, match="backwards"):
-        FakeClock().advance(-1)
 
 
-async def test_run_for_rejects_negative() -> None:
-    with pytest.raises(ValueError, match="backwards"):
-        await FakeClock().run_for(-1)
+BAD_DURATIONS = [-1.0, -0.001, math.nan, math.inf, -math.inf]
+
+
+@pytest.mark.parametrize("bad", BAD_DURATIONS)
+async def test_fake_clock_rejects_negative_and_non_finite_durations(bad: float) -> None:
+    clock = FakeClock()
+    with pytest.raises(ValueError, match="advance must"):
+        clock.advance(bad)
+    with pytest.raises(ValueError, match="advance must"):
+        await clock.run_for(bad)
+    with pytest.raises(ValueError, match="sleep duration must"):
+        await clock.sleep(bad)
+    # Nothing was parked or moved, so the clock still works (no hang, no NaN time).
+    assert clock.pending_sleepers == 0
+    assert clock.monotonic() == 0.0
+    await clock.run_for(1)
+    assert clock.monotonic() == 1.0
+
+
+@pytest.mark.parametrize("bad", BAD_DURATIONS)
+async def test_system_clock_rejects_negative_and_non_finite_durations(bad: float) -> None:
+    with pytest.raises(ValueError, match="sleep duration must"):
+        await SystemClock().sleep(bad)
+
+
+async def test_fractional_sleeps_add_up_exactly() -> None:
+    clock = FakeClock()
+    wake_times: list[float] = []
+
+    async def three_short_sleeps() -> None:
+        for _ in range(3):
+            await clock.sleep(0.1)
+            wake_times.append(clock.monotonic())
+
+    task = asyncio.create_task(three_short_sleeps())
+    await clock.run_for(0.3)
+    assert task.done()
+    assert clock.pending_sleepers == 0
+    assert wake_times == [0.1, 0.2, 0.3]
+    assert clock.monotonic() == 0.3
+    assert clock.now() == datetime(2026, 1, 1, tzinfo=UTC) + timedelta(milliseconds=300)
+
+
+async def test_many_small_advances_do_not_drift() -> None:
+    clock = FakeClock()
+    task = asyncio.create_task(clock.sleep(1))
+    await _yield()
+    for _ in range(10):
+        clock.advance(0.1)
+    await _yield()
+    assert task.done()
+    assert clock.monotonic() == 1.0
 
 
 async def test_sleepers_wake_only_when_time_reaches_their_deadline() -> None:
@@ -90,10 +138,10 @@ async def test_sleepers_wake_only_when_time_reaches_their_deadline() -> None:
     assert clock.next_deadline is None
 
 
-async def test_zero_and_negative_sleep_return_without_advancing() -> None:
+async def test_zero_sleep_returns_without_advancing() -> None:
     clock = FakeClock()
     await clock.sleep(0)
-    await clock.sleep(-3)
+    await clock.sleep(1e-12)  # below one nanosecond
     assert clock.monotonic() == 0.0
     assert clock.pending_sleepers == 0
 

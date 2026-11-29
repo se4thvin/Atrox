@@ -12,6 +12,7 @@ tests get a :class:`FakeClock` and move time by hand::
 
 import asyncio
 import heapq
+import math
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Final, Protocol, runtime_checkable
@@ -19,8 +20,19 @@ from typing import Final, Protocol, runtime_checkable
 __all__ = ["Clock", "FakeClock", "SystemClock"]
 
 _DEFAULT_START: Final[datetime] = datetime(2026, 1, 1, tzinfo=UTC)
+_NS_PER_SECOND: Final[int] = 1_000_000_000
+_NS_PER_MICROSECOND: Final[int] = 1_000
 # Event-loop passes run_for() gives woken tasks to run and go back to sleep.
 _SETTLE_PASSES: Final[int] = 10
+
+
+def _to_ns(seconds: float, what: str) -> int:
+    """Convert a duration to whole nanoseconds, rejecting NaN, infinity and negatives."""
+    if not math.isfinite(seconds):
+        raise ValueError(f"{what} must be finite, got {seconds!r}")
+    if seconds < 0:
+        raise ValueError(f"{what} must not be negative, got {seconds!r}")
+    return round(seconds * _NS_PER_SECOND)
 
 
 @runtime_checkable
@@ -36,7 +48,11 @@ class Clock(Protocol):
         ...
 
     async def sleep(self, seconds: float) -> None:
-        """Suspend the calling task for ``seconds`` (zero or less only yields)."""
+        """Suspend the calling task for ``seconds``; zero only yields to the loop.
+
+        Raises:
+            ValueError: If ``seconds`` is negative, NaN or infinite.
+        """
         ...
 
 
@@ -52,8 +68,13 @@ class SystemClock:
         return time.monotonic()
 
     async def sleep(self, seconds: float) -> None:
-        """Suspend the calling task for ``seconds`` (zero or less only yields)."""
-        await asyncio.sleep(max(seconds, 0.0))
+        """Suspend the calling task for ``seconds``; zero only yields to the loop.
+
+        Raises:
+            ValueError: If ``seconds`` is negative, NaN or infinite.
+        """
+        _to_ns(seconds, "sleep duration")
+        await asyncio.sleep(seconds)
 
 
 class FakeClock:
@@ -62,6 +83,9 @@ class FakeClock:
     ``sleep`` never waits for real time: the sleeping task is parked until
     :meth:`advance` or :meth:`run_for` moves the clock past its deadline. Sleepers wake
     in deadline order, ties in the order they went to sleep.
+
+    Time is kept as a whole number of nanoseconds, so durations add up exactly:
+    three sleeps of 0.1 s end at exactly 0.3 s, not at 0.30000000000000004.
     """
 
     def __init__(self, start: datetime = _DEFAULT_START, *, monotonic_start: float = 0.0) -> None:
@@ -78,17 +102,17 @@ class FakeClock:
             raise ValueError("FakeClock start must be timezone-aware")
         self._start: Final[datetime] = start.astimezone(UTC)
         self._monotonic_start: Final[float] = monotonic_start
-        self._elapsed = 0.0
+        self._elapsed_ns = 0
         self._seq = 0
-        self._sleepers: list[tuple[float, int, asyncio.Future[None]]] = []
+        self._sleepers: list[tuple[int, int, asyncio.Future[None]]] = []
 
     def now(self) -> datetime:
-        """Return the fake wall-clock time (UTC)."""
-        return self._start + timedelta(seconds=self._elapsed)
+        """Return the fake wall-clock time (UTC, microsecond resolution)."""
+        return self._start + timedelta(microseconds=self._elapsed_ns // _NS_PER_MICROSECOND)
 
     def monotonic(self) -> float:
         """Return the fake monotonic time in seconds."""
-        return self._monotonic_start + self._elapsed
+        return self._monotonic_start + self._elapsed_ns / _NS_PER_SECOND
 
     @property
     def pending_sleepers(self) -> int:
@@ -101,19 +125,23 @@ class FakeClock:
         self._drop_cancelled()
         if not self._sleepers:
             return None
-        return self._sleepers[0][0] - self._elapsed
+        return (self._sleepers[0][0] - self._elapsed_ns) / _NS_PER_SECOND
 
     async def sleep(self, seconds: float) -> None:
         """Park the calling task until the clock has advanced by ``seconds``.
 
-        Zero or less yields to the event loop once and returns.
+        Zero yields to the event loop once and returns.
+
+        Raises:
+            ValueError: If ``seconds`` is negative, NaN or infinite.
         """
-        if seconds <= 0:
+        duration_ns = _to_ns(seconds, "sleep duration")
+        if duration_ns == 0:
             await asyncio.sleep(0)
             return
         future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self._seq += 1
-        heapq.heappush(self._sleepers, (self._elapsed + seconds, self._seq, future))
+        heapq.heappush(self._sleepers, (self._elapsed_ns + duration_ns, self._seq, future))
         await future
 
     def advance(self, seconds: float) -> None:
@@ -124,14 +152,12 @@ class FakeClock:
         when woken tasks should run (and sleep again) inside the window.
 
         Args:
-            seconds: How far to move the clock. Must not be negative.
+            seconds: How far to move the clock.
 
         Raises:
-            ValueError: If ``seconds`` is negative.
+            ValueError: If ``seconds`` is negative, NaN or infinite.
         """
-        if seconds < 0:
-            raise ValueError("cannot move a clock backwards")
-        self._advance_to(self._elapsed + seconds)
+        self._advance_to(self._elapsed_ns + _to_ns(seconds, "advance"))
 
     async def run_for(self, seconds: float) -> None:
         """Advance by ``seconds`` one deadline at a time, letting woken tasks run.
@@ -141,28 +167,30 @@ class FakeClock:
         move on. A retry loop sleeping 1, 2 and 4 seconds completes in one
         ``await clock.run_for(7)``.
 
+        After each step the event loop is given a fixed number of passes (10). A
+        woken task that awaits other things for more passes than that before its
+        next ``sleep`` is not driven further by this call; call ``run_for`` again.
+
         Args:
-            seconds: How far to move the clock. Must not be negative.
+            seconds: How far to move the clock.
 
         Raises:
-            ValueError: If ``seconds`` is negative.
+            ValueError: If ``seconds`` is negative, NaN or infinite.
         """
-        if seconds < 0:
-            raise ValueError("cannot move a clock backwards")
-        end = self._elapsed + seconds
+        end_ns = self._elapsed_ns + _to_ns(seconds, "advance")
         await _settle()
         while True:
             self._drop_cancelled()
-            if not self._sleepers or self._sleepers[0][0] > end:
+            if not self._sleepers or self._sleepers[0][0] > end_ns:
                 break
             self._advance_to(self._sleepers[0][0])
             await _settle()
-        self._advance_to(end)
+        self._advance_to(end_ns)
         await _settle()
 
-    def _advance_to(self, elapsed: float) -> None:
-        self._elapsed = elapsed
-        while self._sleepers and self._sleepers[0][0] <= self._elapsed:
+    def _advance_to(self, elapsed_ns: int) -> None:
+        self._elapsed_ns = elapsed_ns
+        while self._sleepers and self._sleepers[0][0] <= self._elapsed_ns:
             _, _, future = heapq.heappop(self._sleepers)
             if not future.done():
                 future.set_result(None)
