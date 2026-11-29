@@ -45,8 +45,9 @@ back: `lms server start`, `systemctl --user restart llama-server`, a script of y
 ### Resume at login
 
 `atrox goal resume --all` starts a supervisor for every goal of the workspace that can
-run (active, working, sleeping, waiting for a job or verifying) and that nobody runs.
-Paused and blocked goals stay as they are: they wait for you. `--all-workspaces` does
+run (active, working, sleeping, waiting for a job or verifying) and that nobody runs,
+one goal at a time per workspace (the next one starts when it ends). Paused and blocked
+goals stay as they are: they wait for you. `--all-workspaces` does
 the same for every workspace that has goals, and `--rescan 5m` keeps it running and
 looking again every five minutes, so a goal whose terminal was closed is picked up. Two
 copies at once are harmless: each goal runs once, whoever takes its lock first.
