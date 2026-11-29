@@ -1,0 +1,15 @@
+# Domains the sandbox may reach when the egress proxy is on. One per line.
+# A leading dot matches the domain and all its subdomains.
+# Edit this file (or point ATROX_ALLOWLIST at your own) and restart the proxy.
+
+# Python packages
+.pypi.org
+.pythonhosted.org
+
+# Node packages
+.npmjs.org
+.nodejs.org
+
+# Source hosting
+.github.com
+.githubusercontent.com
