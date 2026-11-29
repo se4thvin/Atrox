@@ -21,7 +21,7 @@ The goal supervisor: long-horizon objectives that outlive any single session
 log; the CLI (``atrox goal ...``) and the TUI (``/goal``) use that.
 """
 
-from atrox.goals.control import GoalControl, Outcome
+from atrox.goals.control import BUDGET_FAILURE, GoalControl, Outcome
 from atrox.goals.errors import GoalBusyError, GoalError, GoalFileError, GoalNotFoundError
 from atrox.goals.keeper import GoalKeeper
 from atrox.goals.ports import (
@@ -50,6 +50,7 @@ from atrox.goals.spec import (
     render_goal,
 )
 from atrox.goals.states import (
+    ENDED_STATES,
     GOAL_MACHINE_NAME,
     GOAL_TRANSITIONS,
     RUNNABLE_STATES,
@@ -63,7 +64,9 @@ from atrox.goals.verify import run_verifier
 from atrox.goals.wake import ClockWakes, WakeCondition, WakeSource
 
 __all__ = [
+    "BUDGET_FAILURE",
     "DEFAULT_BUDGETS",
+    "ENDED_STATES",
     "GOALS_DIR",
     "GOAL_FILE",
     "GOAL_MACHINE_NAME",

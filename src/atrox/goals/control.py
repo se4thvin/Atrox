@@ -1,4 +1,4 @@
-"""Goal operations a person makes: create, approve, start, pause, resume, cancel, confirm.
+"""Goal operations a person makes: create, approve, start, pause, resume, extend ...
 
 Each works whether or not a supervisor is running the goal:
 
@@ -15,24 +15,29 @@ Every operation here is recorded in the audit log as done by the user.
 
 import contextlib
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import timedelta
 from typing import Final
 
 from atrox.core import Clock, FileLockedError, GoalId, IllegalTransition
 from atrox.events import format_ts
 from atrox.goals.errors import GoalBusyError, GoalError, GoalFileError, GoalNotFoundError
-from atrox.goals.keeper import GoalKeeper
+from atrox.goals.keeper import GoalKeeper, parse_ts
 from atrox.goals.ports import GoalAudit
 from atrox.goals.record import GoalRecord
-from atrox.goals.spec import GoalSpec, definition_digest
-from atrox.goals.states import GoalState
+from atrox.goals.spec import GoalSpec, definition_digest, format_duration
+from atrox.goals.states import ENDED_STATES, GoalState
 from atrox.goals.store import GoalStore
 from atrox.goals.supervisor import CANCEL, PAUSE
 
 __all__ = [
+    "BUDGET_FAILURE",
     "GoalControl",
     "Outcome",
 ]
+
+BUDGET_FAILURE: Final[str] = "budget"
+"""``GoalRecord.failure`` of a goal that ran out of a budget (it may be extended)."""
 
 _PAUSABLE: Final[frozenset[GoalState]] = frozenset(
     {GoalState.ACTIVE, GoalState.WORKING, GoalState.SLEEPING, GoalState.WAITING_ON_JOB}
@@ -121,7 +126,7 @@ class GoalControl:
         except GoalNotFoundError:
             return await self.create(spec.with_status(None), script), True
         async with self._locked(goal_id) as keeper:
-            if keeper.machine.is_terminal:
+            if keeper.state in ENDED_STATES:
                 raise GoalError(f"{goal_id} has ended ({keeper.state.value})")
             digest = definition_digest(spec, script)
             if digest == record.approved_digest:
@@ -222,8 +227,13 @@ class GoalControl:
             state = keeper.state
             if state is GoalState.DRAFT:
                 raise GoalError(f"{goal_id} is a draft: start it with `atrox goal start`")
-            if keeper.machine.is_terminal:
-                raise GoalError(f"{goal_id} has ended ({state.value})")
+            if state in ENDED_STATES:
+                hint = (
+                    " (`atrox goal extend` raises its budget)"
+                    if keeper.record.failure == BUDGET_FAILURE
+                    else ""
+                )
+                raise GoalError(f"{goal_id} has ended ({state.value}){hint}")
             if note:
                 keeper.record.user_note = note
             if state in (GoalState.PAUSED, GoalState.BLOCKED):
@@ -250,6 +260,84 @@ class GoalControl:
                 raise GoalError(f"{goal_id} is not waiting for a confirmation of completion")
             await keeper.move(GoalState.COMPLETED, "completion confirmed by the user", by_user=True)
             return Outcome(goal_id, keeper.state, False, "completed")
+
+    async def extend(
+        self,
+        goal_id: GoalId,
+        *,
+        tokens: int = 0,
+        wall_clock_s: int = 0,
+        sessions: int = 0,
+    ) -> Outcome:
+        """``FAILED -> ACTIVE`` for a goal that ran out of a budget: raise the budgets.
+
+        Each amount is *added* to the goal's budget (the wall-clock time also to its
+        deadline, counted from now if that has passed). The raised budgets become
+        the approved definition. Then a supervisor can run the goal again
+        (``atrox goal resume``).
+
+        Raises:
+            GoalError: If the goal did not fail on a budget, nothing is added, or
+                the budget that ran out is still used up afterwards.
+            GoalBusyError: If a supervisor holds the goal.
+        """
+        if min(tokens, wall_clock_s, sessions) < 0 or not (tokens or wall_clock_s or sessions):
+            raise GoalError("extend needs a positive --tokens, --wall-clock or --sessions")
+        async with self._locked(goal_id) as keeper:
+            record = keeper.record
+            if keeper.state is not GoalState.FAILED or record.failure != BUDGET_FAILURE:
+                raise GoalError(
+                    f"{goal_id} is {keeper.state.value}; only a goal that failed because a "
+                    "budget ran out can be extended"
+                )
+            old = keeper.spec.budgets
+            budgets = replace(
+                old,
+                tokens=old.tokens + tokens,
+                wall_clock_s=old.wall_clock_s + wall_clock_s,
+                max_sessions=old.max_sessions + sessions,
+            )
+            now = self._clock.now()
+            deadline = parse_ts(record.deadline) if record.deadline else now
+            if wall_clock_s:
+                deadline = max(deadline, now) + timedelta(seconds=wall_clock_s)
+            still = []
+            if record.sessions >= budgets.max_sessions:
+                still.append(f"sessions ({record.sessions} of {budgets.max_sessions})")
+            if record.tokens >= budgets.tokens:
+                still.append(f"tokens ({record.tokens} of {budgets.tokens})")
+            if deadline <= now:
+                still.append("wall-clock time")
+            if still:
+                raise GoalError(f"{goal_id}: still used up after the extension: {', '.join(still)}")
+            spec = replace(keeper.spec, budgets=budgets)
+            _, script = self._store.pristine(goal_id)
+            digest = self._store.approve(spec, script)
+            keeper.spec = spec
+            record.approved_digest = digest
+            record.deadline = format_ts(deadline)
+            added = {"tokens": tokens, "wall_clock_s": wall_clock_s, "sessions": sessions}
+            await keeper.audit(
+                "goal.extended",
+                {
+                    "added": added,
+                    "tokens": budgets.tokens,
+                    "wall_clock_s": budgets.wall_clock_s,
+                    "max_sessions": budgets.max_sessions,
+                    "deadline": record.deadline,
+                    "digest": digest,
+                },
+                by_user=True,
+            )
+            parts = [
+                f"+{n} {what}" for n, what in ((tokens, "tokens"), (sessions, "sessions")) if n
+            ]
+            if wall_clock_s:
+                parts.append(f"+{format_duration(wall_clock_s)}")
+            await keeper.move(
+                GoalState.ACTIVE, f"budget extended by the user: {', '.join(parts)}", by_user=True
+            )
+            return Outcome(goal_id, keeper.state, False, f"extended ({', '.join(parts)})")
 
     # --- helpers ------------------------------------------------------------------------
 

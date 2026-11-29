@@ -6,7 +6,8 @@ the same goal, and takes up the goal in whatever state the state file has:
 
 ``ACTIVE``
     The checkpoint between sessions. Budgets are checked (sessions, tokens,
-    wall-clock: any one used up -> ``FAILED``), then the no-progress counter
+    wall-clock: any one used up -> ``FAILED``, which ``atrox goal extend`` can
+    reopen), then the no-progress counter
     (``no_progress_sessions`` sessions in a row that changed nothing -> ``BLOCKED``),
     then the workspace copy of the definition is compared with the approved one
     (a difference is reported and undone; the pristine copy is what counts). Then
@@ -76,7 +77,7 @@ from atrox.goals.ports import (
 from atrox.goals.prompt import BudgetLeft, build_prompt, read_context
 from atrox.goals.record import Claim, SessionEntry, VerifierResult, WakeRecord
 from atrox.goals.spec import definition_digest
-from atrox.goals.states import RUNNABLE_STATES, GoalState
+from atrox.goals.states import ENDED_STATES, RUNNABLE_STATES, GoalState
 from atrox.goals.store import GoalStore
 from atrox.goals.tools import GoalReport
 from atrox.goals.verify import VerifierRun, run_verifier
@@ -269,7 +270,7 @@ class GoalSupervisor:
                             detail="the supervisor stopped; `atrox goal resume` carries on",
                         )
                     )
-                elif not keeper.machine.is_terminal:
+                elif keeper.state not in ENDED_STATES:
                     keeper.publish(
                         GoalEnded(
                             goal_id=self.goal_id,
@@ -303,7 +304,7 @@ class GoalSupervisor:
         """Carry out a waiting request if the goal can take it now; return if it moved."""
         kind, reason = request
         target = GoalState.CANCELLED if kind == CANCEL else GoalState.PAUSED
-        if keeper.machine.is_terminal or keeper.state is target:
+        if keeper.state in ENDED_STATES or keeper.state is target:
             self._request = None
             return False
         if not keeper.machine.can(target):
@@ -323,6 +324,7 @@ class GoalSupervisor:
         record, budgets = keeper.record, keeper.spec.budgets
         exhausted = self._exhausted(keeper)
         if exhausted is not None:
+            record.failure = "budget"
             await keeper.move(GoalState.FAILED, exhausted)
             return
         if record.no_progress >= budgets.no_progress_sessions:
@@ -642,6 +644,7 @@ class GoalSupervisor:
             return
         exhausted = self._exhausted(keeper)
         if exhausted is not None:
+            keeper.record.failure = "budget"
             await keeper.move(GoalState.FAILED, exhausted)
             return
         await self._work(keeper, wake_reason=reason)

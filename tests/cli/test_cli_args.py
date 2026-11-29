@@ -192,6 +192,7 @@ def test_every_command_is_reachable() -> None:
             ["goal", "watch", "g"],
             ["goal", "approve", "g"],
             ["goal", "confirm", "g"],
+            ["goal", "extend", "g", "--tokens", "1M"],
         )
     }
     assert reached == COMMANDS

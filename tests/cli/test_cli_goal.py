@@ -195,7 +195,43 @@ def test_approve_shows_the_change_and_needs_a_confirmation(tmp_path: Path) -> No
     assert "approved definition" in cli.out
 
 
-@pytest.mark.parametrize("action", ["start", "resume", "pause", "cancel", "watch", "confirm"])
+def test_extend_a_goal_that_ran_out_of_sessions(tmp_path: Path) -> None:
+    fakes = fake_wiring(
+        response("Working on it."),
+        response(tool_calls=[call("goal_complete", summary="done")]),
+        response("Done."),
+        shell=passing,
+    )
+    cli = Cli(tmp_path, wiring=fakes.wiring)
+    (cli.workspace / "check.sh").write_text(SCRIPT, encoding="utf-8")
+    cli(
+        "goal",
+        "new",
+        "--objective",
+        "Create done.txt",
+        "--criterion",
+        "it exists",
+        "--verify",
+        "check.sh",
+        "--max-sessions",
+        "1",
+    )
+    goal = created_id(cli)
+    assert cli("goal", "start", goal) == 1  # failed: one session, no claim
+    assert cli("goal", "extend", goal) == 1
+    assert "positive" in cli.err
+    assert cli("goal", "extend", goal, "--sessions", "2") == 0, cli.err
+    assert "extended (+2 sessions)" in cli.out
+    assert cli("goal", "resume", goal) == 0, cli.err
+    assert cli("goal", "status", goal, "--json") == 0
+    status = json.loads(cli.out)
+    assert status["state"] == "completed"
+    assert status["max_sessions"] == 3
+
+
+@pytest.mark.parametrize(
+    "action", ["start", "resume", "pause", "cancel", "watch", "confirm", "extend"]
+)
 def test_an_unknown_goal_is_reported(tmp_path: Path, action: str) -> None:
     cli = claiming_cli(tmp_path)
     assert cli("goal", action, "goal_NOPE") == 1

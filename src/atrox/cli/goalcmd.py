@@ -459,6 +459,23 @@ async def _approve(ctx: "_Context") -> int:
     return _OK
 
 
+async def _extend(ctx: "_Context") -> int:
+    goals, options, console = ctx.goals, ctx.options, ctx.console
+    goal_id = goals.store.find(_need(options))
+    try:
+        tokens = parse_tokens(options.tokens) if options.tokens else 0
+        seconds = parse_duration(options.wall_clock) if options.wall_clock else 0
+    except GoalError as exc:
+        console.error(str(exc))
+        return _USAGE
+    outcome = await goals.control().extend(
+        goal_id, tokens=tokens, wall_clock_s=seconds, sessions=options.sessions or 0
+    )
+    console.line(clean_text(f"{goal_id}: {outcome.message}"))
+    console.line(clean_text(f"carry on with `atrox goal resume {goal_id}`"))
+    return _OK
+
+
 # --- watching -------------------------------------------------------------------------
 
 
@@ -575,4 +592,5 @@ _HANDLERS: Final[dict[str, Handler]] = {
     "confirm": _confirm,
     "approve": _approve,
     "watch": _watch,
+    "extend": _extend,
 }

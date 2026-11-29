@@ -19,6 +19,10 @@ the process died) running; ``VERIFYING`` that the pristine ``verify.sh`` is (or
 was) running. Both are re-entered safely on resume: a cut-off session counts as
 used and the next one starts fresh; an interrupted verification runs again.
 
+``FAILED -> ACTIVE`` is the one way back from a failure, and only for a goal that
+ran out of a budget: the user raises the budget (``atrox goal extend``); the move is
+explicit and audited. Other failures stay final (``GoalControl.extend`` refuses).
+
 ``PAUSED`` is a state rather than a flag (``docs/ARCHITECTURE.md`` section 3), so
 a paused goal survives a restart as paused. ``BLOCKED -> COMPLETED`` is the one way
 a goal without a verifier completes: a person confirms it (``atrox goal confirm``).
@@ -32,6 +36,7 @@ from typing import Final
 from atrox.core.statemachine import StateMachine
 
 __all__ = [
+    "ENDED_STATES",
     "GOAL_MACHINE_NAME",
     "GOAL_TRANSITIONS",
     "RUNNABLE_STATES",
@@ -82,7 +87,8 @@ GOAL_TRANSITIONS: Final[Mapping[GoalState, frozenset[GoalState]]] = MappingProxy
         _S.PAUSED: frozenset({_S.ACTIVE, _S.CANCELLED}),
         _S.BLOCKED: frozenset({_S.ACTIVE, _S.COMPLETED, _S.CANCELLED}),
         _S.COMPLETED: frozenset(),
-        _S.FAILED: frozenset(),
+        # Only `atrox goal extend`, for a goal that failed on a budget (GoalControl).
+        _S.FAILED: frozenset({_S.ACTIVE}),
         _S.CANCELLED: frozenset(),
     }
 )
@@ -92,6 +98,10 @@ RUNNABLE_STATES: Final[frozenset[GoalState]] = frozenset(
     {_S.ACTIVE, _S.WORKING, _S.SLEEPING, _S.WAITING_ON_JOB, _S.VERIFYING}
 )
 """States a supervisor carries on from; the others wait for a person or are final."""
+
+ENDED_STATES: Final[frozenset[GoalState]] = frozenset({_S.COMPLETED, _S.FAILED, _S.CANCELLED})
+"""States in which the goal's work is over (``FAILED`` can only be reopened by
+``atrox goal extend`` after a budget ran out)."""
 
 
 def new_goal_machine(initial: GoalState = GoalState.DRAFT) -> StateMachine[GoalState]:

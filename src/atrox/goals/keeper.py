@@ -45,7 +45,7 @@ from atrox.goals.errors import GoalFileError
 from atrox.goals.ports import GoalAudit
 from atrox.goals.record import GoalRecord
 from atrox.goals.spec import GoalSpec
-from atrox.goals.states import GOAL_MACHINE_NAME, GoalState, new_goal_machine
+from atrox.goals.states import ENDED_STATES, GOAL_MACHINE_NAME, GoalState, new_goal_machine
 from atrox.goals.store import GoalStore
 
 __all__ = ["GoalKeeper", "parse_ts"]
@@ -135,6 +135,8 @@ class GoalKeeper:
             record.held_since = None
         if old is GoalState.BLOCKED:
             record.blocked_reason = None
+        if old is GoalState.FAILED:
+            record.failure = None
         self.save()
         try:
             self.store.write_status(self.spec, to.value)
@@ -151,7 +153,7 @@ class GoalKeeper:
                 tokens=record.tokens,
             )
         )
-        if self.machine.is_terminal:
+        if to in ENDED_STATES:
             self.publish(GoalEnded(goal_id=self.goal_id, outcome=to.value, detail=reason))
         await self.audit(
             "goal.transition",

@@ -389,3 +389,43 @@ async def test_event_numbers_continue_after_a_restart(tmp_path: Path) -> None:
     await drive(rig.clock, rig.supervisor(rig.runner(CLAIM)).run())
     seqs = [int(str(e["seq"])) for e in events(rig)]
     assert seqs == list(range(seqs[0], seqs[0] + len(seqs)))
+
+
+async def test_a_goal_out_of_budget_is_extended_and_carries_on(tmp_path: Path) -> None:
+    rig = await make_rig(tmp_path, max_sessions=1)
+    final = await drive(rig.clock, rig.supervisor(rig.runner(WORK)).run())
+    assert final is GoalState.FAILED
+    record = rig.store.load_record(rig.goal_id)
+    assert record.failure == "budget"
+    with pytest.raises(GoalError, match="extend"):
+        await rig.control.unhold(rig.goal_id)
+    with pytest.raises(GoalError, match="still used up"):
+        await rig.control.extend(rig.goal_id, tokens=1000)
+    outcome = await rig.control.extend(rig.goal_id, sessions=2, wall_clock_s=3600)
+    assert outcome.state is GoalState.ACTIVE
+    record = rig.store.load_record(rig.goal_id)
+    assert record.failure is None
+    spec, _ = rig.store.pristine(rig.goal_id)
+    assert spec.budgets.max_sessions == 3
+    assert spec.budgets.wall_clock_s == rig.spec.budgets.wall_clock_s + 3600
+    extended = [r for r in rig.audit.records if r[0] == "goal.extended"]
+    assert len(extended) == 1
+    assert extended[0][3] is True  # by the user
+    assert extended[0][2]["added"] == {"tokens": 0, "wall_clock_s": 3600, "sessions": 2}
+    # The raised budget is the approved definition now: no tampering is reported.
+    final = await drive(rig.clock, rig.supervisor(rig.runner(CLAIM)).run())
+    assert final is GoalState.COMPLETED
+    assert "goal.tampered" not in rig.audit.actions()
+    ended = [e["outcome"] for e in events(rig) if e["type"] == "goal.ended"]
+    assert ended == ["failed", "completed"]
+
+
+async def test_only_a_budget_failure_can_be_extended(tmp_path: Path) -> None:
+    rig = await make_rig(tmp_path)
+    with pytest.raises(GoalError, match="only a goal that failed because a budget"):
+        await rig.control.extend(rig.goal_id, tokens=1000)
+    await rig.control.cancel(rig.goal_id)
+    with pytest.raises(GoalError, match="only a goal that failed"):
+        await rig.control.extend(rig.goal_id, tokens=1000)
+    with pytest.raises(GoalError, match="positive"):
+        await rig.control.extend(rig.goal_id)

@@ -212,6 +212,8 @@ class GoalRecord:
         claim: The completion claim being verified.
         last_verify: The latest verifier result.
         blocked_reason: Why the goal is blocked.
+        failure: What kind of failure ended the goal: ``budget`` (it may be
+            extended), or ``None``.
         user_note: What the user said when resuming; goes into the next prompt.
         taint: The first taint of any of the goal's sessions (sticky).
         fingerprint: The workspace fingerprint after the last session.
@@ -239,6 +241,7 @@ class GoalRecord:
     claim: Claim | None = None
     last_verify: VerifierResult | None = None
     blocked_reason: str | None = None
+    failure: str | None = None
     user_note: str | None = None
     taint: dict[str, Any] | None = None
     fingerprint: str | None = None
@@ -274,6 +277,7 @@ class GoalRecord:
             "claim": self.claim.to_json() if self.claim is not None else None,
             "last_verify": self.last_verify.to_json() if self.last_verify is not None else None,
             "blocked_reason": self.blocked_reason,
+            "failure": self.failure,
             "user_note": self.user_note,
             "taint": self.taint,
             "fingerprint": self.fingerprint,
@@ -316,6 +320,7 @@ class GoalRecord:
                     else None
                 ),
                 blocked_reason=_opt(data.get("blocked_reason")),
+                failure=_opt(data.get("failure")),
                 user_note=_opt(data.get("user_note")),
                 taint=dict(data["taint"]) if isinstance(data.get("taint"), dict) else None,
                 fingerprint=_opt(data.get("fingerprint")),

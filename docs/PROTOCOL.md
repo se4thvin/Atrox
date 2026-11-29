@@ -606,7 +606,7 @@ A goal supervisor began (or resumed) running a goal.
 
 ### `goal.progress`
 
-A goal changed status: one event per transition of its state machine.
+A goal changed status: one event per transition of its state machine. `failed` is final except after a budget ran out: `atrox goal extend` moves the goal from `failed` back to `active`.
 
 | Field | Type | Required | Description |
 |---|---|---|---|

@@ -17,6 +17,7 @@ nothing from ATROX's lower layers. The grammar::
     atrox goal watch ID [--json]
     atrox goal approve ID [--yes]
     atrox goal confirm ID
+    atrox goal extend ID [--tokens N] [--wall-clock DUR] [--sessions N]
 """
 
 import argparse
@@ -39,6 +40,7 @@ GOAL_COMMANDS: Final[frozenset[str]] = frozenset(
         "goal.watch",
         "goal.approve",
         "goal.confirm",
+        "goal.extend",
     }
 )
 """The :attr:`~atrox.cli.args.Invocation.command` values of ``atrox goal``."""
@@ -65,6 +67,7 @@ class GoalOptions:
         no_progress: ``new --no-progress``.
         verify_timeout: ``new --verify-timeout``.
         start: ``new --start``: start the goal at once.
+        sessions: ``extend --sessions``: work sessions to add.
         message: ``resume --message``: a note for the next session.
         yes: ``approve --yes``: approve without asking.
     """
@@ -83,6 +86,7 @@ class GoalOptions:
     no_progress: int | None = None
     verify_timeout: str | None = None
     start: bool = False
+    sessions: int | None = None
     message: str | None = None
     yes: bool = False
 
@@ -197,6 +201,16 @@ def add_goal_commands(commands: Any, add_config_options: AddOptions) -> None:
     watch.add_argument("--json", dest="as_json", action="store_true", help="the raw JSONL lines")
     add_config_options(watch)
 
+    extend = sub.add_parser(
+        "extend",
+        help="raise the budgets of a goal that failed because one ran out (then resume it)",
+    )
+    _goal_id(extend)
+    extend.add_argument("--tokens", metavar="N", help="tokens to add, e.g. 1M")
+    extend.add_argument("--wall-clock", metavar="DUR", help="time to add, e.g. 4h")
+    extend.add_argument("--sessions", metavar="N", type=_positive, help="sessions to add")
+    add_config_options(extend)
+
     approve = sub.add_parser(
         "approve",
         help="approve the goal files as they are in the workspace now (after editing them)",
@@ -225,6 +239,7 @@ def goal_options(values: Mapping[str, Any]) -> GoalOptions | None:
         no_progress=values.get("no_progress"),
         verify_timeout=values.get("verify_timeout"),
         start=bool(values.get("start")),
+        sessions=values.get("sessions"),
         message=values.get("message"),
         yes=bool(values.get("yes")),
     )
