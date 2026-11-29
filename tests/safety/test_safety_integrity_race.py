@@ -710,6 +710,8 @@ async def test_a_grant_covers_only_the_call_about_to_run(tmp_path: Path) -> None
     other.durable.verify("another session")
     assert owner.text(".vscode/settings.json") == '{"a": 1}\n'
     assert owner.text(".envrc") == HOST_FILES[".envrc"]
+    owner.durable.end_call("call_a")
+    assert "grants" not in document(owner.home)
 
 
 def test_closing_without_a_lease_closes_the_grant(tmp_path: Path) -> None:
