@@ -18,7 +18,7 @@ from atrox.app.testing import fake_wiring
 from atrox.app.trust import fingerprint, read_project_config
 from atrox.core import AtroxError, IllegalTransition, NothingToUndo, SessionId
 from atrox.engine import CompactionRequest, CompactionResult
-from atrox.providers.fake import Delay, response
+from atrox.providers.fake import Delay, RawToolCall, response
 from atrox.safety import SnapshotMeta
 
 MCP_SERVER = Path(__file__).parents[1] / "extensions" / "mcp_test_server.py"
@@ -185,3 +185,44 @@ async def test_trust_actions(tmp_path: Path) -> None:
         assert entry.path
         assert await session.revoke_project_trust()
         assert not await session.revoke_project_trust()
+
+
+async def test_queued_messages_run_as_follow_up_turns_in_order(tmp_path: Path) -> None:
+    fakes = fake_wiring(response("One."), response("Two."), response("Three."))
+    session = build_session(
+        make_config(tmp_path), workspace=make_workspace(tmp_path), wiring=fakes.wiring
+    )
+    async with session:
+        second = session.queue("second")
+        dropped = session.queue("never")
+        third = session.queue("third")
+        assert [m.text for m in session.queued()] == ["second", "never", "third"]
+        assert session.withdraw(dropped.id)
+        assert not session.withdraw(dropped.id)
+        assert second.id != third.id
+        result = await session.run("first")
+        assert session.queued() == ()
+        users = [m.text for m in session.history if m.role == "user"]
+    assert result.completed
+    assert result.text == "Three."
+    assert session.last_result is result
+    assert users == ["first", "second", "third"]
+    assert len(fakes.provider.calls) == 3
+
+
+async def test_queued_messages_wait_after_a_turn_that_did_not_complete(tmp_path: Path) -> None:
+    looping = response(tool_calls=[RawToolCall("read", '{"path": "a.txt"}')])
+    fakes = fake_wiring(looping, *(response("Later.") for _ in range(4)), files={"a.txt": "a\n"})
+    session = build_session(
+        make_config(tmp_path, engine={"max_steps": 1}),
+        workspace=make_workspace(tmp_path),
+        wiring=fakes.wiring,
+    )
+    async with session:
+        session.queue("next")
+        result = await session.run("loop")
+        assert not result.completed
+        assert [m.text for m in session.queued()] == ["next"]
+        again = await session.run("go on")
+        assert again.completed
+        assert session.queued() == ()

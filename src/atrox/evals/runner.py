@@ -310,7 +310,12 @@ class EvalRunner:
         )
         tracing = config.tracing.model_copy(update={"enabled": True})
         sandbox = config.sandbox.model_copy(update={"container_name": None})
-        return config.model_copy(update={"engine": engine, "tracing": tracing, "sandbox": sandbox})
+        # A run is scored on its task: the session-end handoff would be one more
+        # model request after the work, outside the task's budget and replay script.
+        memory = config.memory.model_copy(update={"session_end_handoff": "harness"})
+        return config.model_copy(
+            update={"engine": engine, "tracing": tracing, "sandbox": sandbox, "memory": memory}
+        )
 
     def _prepare(self, task: EvalTask) -> Path:
         """Create the workspace directory and copy the fixture into it."""

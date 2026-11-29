@@ -211,7 +211,7 @@ from atrox.providers import (
 from atrox.safety import DenialTracker
 from atrox.tools import ToolContext, ToolRegistry
 
-__all__ = ["Agent", "AgentDeps", "TurnEndReason", "TurnResult"]
+__all__ = ["Agent", "AgentDeps", "QueuedMessage", "TurnEndReason", "TurnResult"]
 
 T = TypeVar("T")
 
@@ -305,6 +305,19 @@ class AgentDeps:
     verify: VerifyTracker | None = None
     verbatim_tools: frozenset[str] = DEFAULT_VERBATIM_TOOLS
     memory: SessionMemory | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class QueuedMessage:
+    """A message waiting for the current turn to end (``Agent.queue``).
+
+    Attributes:
+        id: Names it for ``Agent.withdraw``; unique within the agent.
+        text: The message.
+    """
+
+    id: str
+    text: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -519,7 +532,8 @@ class Agent:
             deps.verify if deps.verify is not None else VerifyTracker()
         )
         self._injected: Final[deque[str]] = deque()
-        self._queued: Final[deque[str]] = deque()
+        self._queued: Final[deque[QueuedMessage]] = deque()
+        self._queue_count = 0  # numbers the queued messages' ids
         # The model request or tool run in progress; what `interrupt` cancels.
         self._active: asyncio.Task[Any] | None = None
         # The turn in progress, if any.
@@ -566,6 +580,11 @@ class Agent:
     @property
     def pending_queued(self) -> tuple[str, ...]:
         """Queued messages that have not started their turn yet."""
+        return tuple(message.text for message in self._queued)
+
+    @property
+    def queued_messages(self) -> tuple["QueuedMessage", ...]:
+        """Queued messages with their ids, in the order their turns will run."""
         return tuple(self._queued)
 
     def request_messages(self) -> tuple[Message, ...]:
@@ -585,14 +604,34 @@ class Agent:
         self._injected.append(text)
         self._bus.publish(SteeringQueued(mode="inject", text=text, pending=len(self._injected)))
 
-    def queue(self, text: str) -> None:
+    def queue(self, text: str) -> "QueuedMessage":
         """Hold a message until the current turn is over, then start a turn with it.
 
-        Queued messages are run by :meth:`run`, one turn each, in order, as long
-        as each turn completes; :meth:`run_turn` alone leaves them queued.
+        Queued messages are run by :meth:`run` and :meth:`run_queued`, one turn
+        each, in order, as long as each turn completes; :meth:`run_turn` alone
+        leaves them queued.
+
+        Returns:
+            The message with its id (for :meth:`withdraw`).
         """
-        self._queued.append(text)
+        self._queue_count += 1
+        message = QueuedMessage(id=f"q{self._queue_count}", text=text)
+        self._queued.append(message)
         self._bus.publish(SteeringQueued(mode="queue", text=text, pending=len(self._queued)))
+        return message
+
+    def withdraw(self, message_id: str) -> bool:
+        """Take a queued message back before its turn starts.
+
+        Returns:
+            ``True`` if it was still queued, ``False`` otherwise (unknown id, or
+            its turn has started).
+        """
+        for message in self._queued:
+            if message.id == message_id:
+                self._queued.remove(message)
+                return True
+        return False
 
     def interrupt(self, reason: str | None = None) -> bool:
         """Stop the running turn: cancel the model request or tool run in progress.
@@ -657,9 +696,24 @@ class Agent:
             The results, in order. Messages still queued after a turn that did
             not complete stay queued.
         """
-        results = [await self.run_turn(text)]
-        while results[-1].completed and self._queued:
-            follow_up = UserMessage.from_text(self._queued.popleft())
+        first = await self.run_turn(text)
+        if not first.completed:
+            return (first,)
+        return (first, *await self.run_queued())
+
+    async def run_queued(self) -> tuple[TurnResult, ...]:
+        """Run one turn per queued message, in order, while turns complete.
+
+        A message queued during one of these turns runs after it, in the same
+        call. Messages still queued after a turn that did not complete stay
+        queued.
+
+        Returns:
+            The results, in order; empty if nothing was queued.
+        """
+        results: list[TurnResult] = []
+        while self._queued and (not results or results[-1].completed):
+            follow_up = UserMessage.from_text(self._queued.popleft().text)
             results.append(await self._run(follow_up, queued=True))
         return tuple(results)
 

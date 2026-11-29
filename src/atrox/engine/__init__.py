@@ -62,7 +62,7 @@ from atrox.engine.history import (
     missing_tool_results,
     open_tool_calls,
 )
-from atrox.engine.loop import Agent, AgentDeps, TurnEndReason, TurnResult
+from atrox.engine.loop import Agent, AgentDeps, QueuedMessage, TurnEndReason, TurnResult
 from atrox.engine.memory import HandoffReason, ModelAsker, SessionMemory, where_note
 from atrox.engine.policy import PolicyApprovalGate
 from atrox.engine.prompt import (
@@ -133,6 +133,7 @@ __all__ = [
     "PolicyApprovalGate",
     "PromptPrefix",
     "PromptSlot",
+    "QueuedMessage",
     "RepetitionDetector",
     "RoutedCall",
     "SessionHeader",

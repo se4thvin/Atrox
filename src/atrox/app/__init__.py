@@ -68,6 +68,7 @@ from atrox.app.trust import (
     fingerprint,
     read_project_config,
 )
+from atrox.engine import QueuedMessage
 
 __all__ = [
     "SESSION_MACHINE_NAME",
@@ -81,6 +82,7 @@ __all__ = [
     "McpServerState",
     "MemoryOverview",
     "Notice",
+    "QueuedMessage",
     "RewindOutcome",
     "ServerProber",
     "Session",

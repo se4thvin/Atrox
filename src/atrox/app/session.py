@@ -186,6 +186,7 @@ from atrox.engine import (
     Masker,
     PolicyApprovalGate,
     PromptSlot,
+    QueuedMessage,
     SessionHeader,
     SessionLog,
     SessionMemory,
@@ -807,7 +808,14 @@ class Session:
         return self._started().bus.subscribe(name=name, maxsize=maxsize)
 
     async def run(self, text: str) -> TurnResult:
-        """Run one turn for the user message ``text`` and return how it ended.
+        """Run a turn for the user message ``text``, then the queued messages.
+
+        Messages queued with :meth:`queue` (before or during the turn) each get a
+        turn of their own afterwards, in order, as long as each turn completes;
+        after one that does not, the rest stay queued for the next call.
+
+        Returns:
+            How the last turn that ran ended (also :attr:`last_result`).
 
         Raises:
             IllegalTransition: If the session is not started, or a turn is running.
@@ -817,6 +825,7 @@ class Session:
         live = self._ready()
         async with self._turn(live):
             self._last = await live.agent.run_turn(text)
+            await self._run_queued(live)
         return self._last
 
     async def resume_turn(self) -> TurnResult:
@@ -829,7 +838,17 @@ class Session:
         live = self._ready()
         async with self._turn(live):
             self._last = await live.agent.resume_turn()
+            await self._run_queued(live)
         return self._last
+
+    async def _run_queued(self, live: _Live) -> None:
+        """Run the queued messages after a turn that completed (see :meth:`run`)."""
+        last = self._last
+        if last is None or not last.completed:
+            return
+        results = await live.agent.run_queued()
+        if results:
+            self._last = results[-1]
 
     def interrupt(self, reason: str | None = None) -> bool:
         """Stop the running turn cleanly; it ends as ``interrupted``.
@@ -846,9 +865,29 @@ class Session:
         """Hand the agent a message to read at its next safe point."""
         self._ready().agent.inject(text)
 
-    def queue(self, text: str) -> None:
-        """Hold a message until the current turn is over."""
-        self._ready().agent.queue(text)
+    def queue(self, text: str) -> QueuedMessage:
+        """Hold a message for a turn of its own after the current one.
+
+        It runs when the running turn completes (see :meth:`run`); with no turn
+        running, after the next turn that :meth:`run` starts. A
+        ``steering.queued`` event is published.
+
+        Returns:
+            The message with its id, for :meth:`withdraw`.
+        """
+        return self._ready().agent.queue(text)
+
+    def queued(self) -> tuple[QueuedMessage, ...]:
+        """The messages waiting for a turn, in the order they will run."""
+        return self._started().agent.queued_messages
+
+    def withdraw(self, message_id: str) -> bool:
+        """Take a queued message back before its turn starts.
+
+        Returns:
+            ``True`` if it was still waiting, ``False`` otherwise.
+        """
+        return self._started().agent.withdraw(message_id)
 
     # --- wiring -----------------------------------------------------------------------
 
