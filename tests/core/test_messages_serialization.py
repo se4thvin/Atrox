@@ -138,7 +138,11 @@ def test_tool_result_is_a_value() -> None:
 
 def test_usage() -> None:
     assert Usage() == Usage(
-        input_tokens=None, output_tokens=None, cached_input_tokens=None, reasoning_tokens=None
+        input_tokens=None,
+        output_tokens=None,
+        cached_input_tokens=None,
+        reasoning_tokens=None,
+        cache_creation_input_tokens=None,
     )
     usage = Usage(input_tokens=1200, output_tokens=80, cached_input_tokens=1000, reasoning_tokens=5)
     assert usage.cached_input_tokens == 1000
@@ -188,8 +192,8 @@ def test_enums_and_models() -> None:
     assert canonical_json({"c": Colour.RED, "l": Level.HIGH}) == '{"c":"red","l":3}'
     assert canonical_json(TextPart(text="x")) == '{"text":"x","type":"text"}'
     assert canonical_json([Usage(input_tokens=1)]) == (
-        '[{"cached_input_tokens":null,"input_tokens":1,"output_tokens":null,'
-        '"reasoning_tokens":null}]'
+        '[{"cache_creation_input_tokens":null,"cached_input_tokens":null,"input_tokens":1,'
+        '"output_tokens":null,"reasoning_tokens":null}]'
     )
 
 

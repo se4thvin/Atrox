@@ -38,6 +38,7 @@ from atrox.providers import (
     ToolCallComplete,
     UsageReport,
 )
+from atrox.providers.retry import backoff_delay
 
 Handler = Callable[[httpx.Request], httpx.Response]
 MESSAGES: tuple[Message, ...] = (UserMessage.from_text("hi"),)
@@ -422,20 +423,27 @@ async def test_rate_limit_is_raised_when_retries_run_out() -> None:
 
 
 async def test_backoff_is_capped_and_jittered() -> None:
-    clock = FakeClock()
-    config = ProviderConfig(max_retries=3)
-    client = httpx.AsyncClient(transport=httpx.MockTransport(Server(ok())))
-    low = ChatCompletionsProvider(client, config, QWEN3, clock, jitter=lambda: 0.0)
-    high = ChatCompletionsProvider(client, config, QWEN3, clock, jitter=lambda: 1.0)
     down = ProviderUnavailable("down")
-    assert [high._backoff(n, down) for n in range(8)] == [0.5, 1, 2, 4, 8, 16, 30, 30]
-    assert [low._backoff(n, down) for n in range(3)] == [0.25, 0.5, 1]
-    assert high._backoff(0, RateLimited("slow", retry_after=5)) == 5
-    assert high._backoff(0, RateLimited("slow", retry_after=100_000)) == 120
-    assert high._backoff(5, RateLimited("slow", retry_after=1)) == 16
-    default = ChatCompletionsProvider(client, config, QWEN3, clock)
-    assert 0.25 <= default._backoff(0, down) <= 0.5
-    await client.aclose()
+    assert [backoff_delay(n, down, 1.0) for n in range(8)] == [0.5, 1, 2, 4, 8, 16, 30, 30]
+    assert [backoff_delay(n, down, 0.0) for n in range(3)] == [0.25, 0.5, 1]
+    assert backoff_delay(0, RateLimited("slow", retry_after=5), 1.0) == 5
+    assert backoff_delay(0, RateLimited("slow", retry_after=100_000), 1.0) == 120
+    assert backoff_delay(5, RateLimited("slow", retry_after=1), 1.0) == 16
+
+
+async def test_default_jitter_stays_within_the_backoff_range() -> None:
+    clock = FakeClock()
+    server = Server(httpx.Response(503, text="busy"), ok())
+    provider = ChatCompletionsProvider(
+        httpx.AsyncClient(transport=httpx.MockTransport(server)),
+        ProviderConfig(max_retries=1),
+        QWEN3,
+        clock,
+    )
+    start = clock.monotonic()
+    await collect(provider, clock)
+    assert 0.25 <= clock.monotonic() - start <= 0.5
+    await provider.close()
 
 
 class ScriptedBody(httpx.AsyncByteStream):

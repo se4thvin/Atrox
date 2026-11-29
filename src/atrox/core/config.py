@@ -62,6 +62,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from atrox.core.errors import ConfigError
 
 __all__ = [
+    "ANTHROPIC_API_KEY_ENV",
+    "ANTHROPIC_BASE_URL",
     "CONFIG_DIR_NAME",
     "CONFIG_FILE_NAME",
     "ENV_PREFIX",
@@ -81,6 +83,10 @@ __all__ = [
 ]
 
 ENV_PREFIX: Final[str] = "ATROX_"
+ANTHROPIC_BASE_URL: Final[str] = "https://api.anthropic.com"
+"""Default ``provider.base_url`` when ``provider.kind`` is ``anthropic``."""
+ANTHROPIC_API_KEY_ENV: Final[str] = "ANTHROPIC_API_KEY"
+"""Default ``provider.api_key_env`` when ``provider.kind`` is ``anthropic``."""
 CONFIG_DIR_NAME: Final[str] = ".atrox"
 CONFIG_FILE_NAME: Final[str] = "config.toml"
 _ENV_SEPARATOR: Final[str] = "__"
@@ -114,6 +120,7 @@ PROJECT_RESTRICTED_KEYS: Final[frozenset[str]] = frozenset(
         "sandbox.cpus",
         "sandbox.tmp_size",
         "sandbox.cache_size",
+        "provider.kind",
         "provider.base_url",
         "provider.api_key_env",
         "paths",
@@ -157,10 +164,12 @@ class ProviderConfig(_Section):
 
     Attributes:
         kind: Wire protocol: OpenAI Chat Completions or Anthropic Messages.
-        base_url: Root URL of the API. The default is LM Studio's local server.
+        base_url: Root URL of the API. The default is LM Studio's local server, or
+            ``https://api.anthropic.com`` when ``kind`` is ``anthropic``.
         api_key_env: *Name* of the environment variable that holds the API key, or
             ``None`` for servers that need none. The key itself is never stored in
-            configuration.
+            configuration. Defaults to ``ANTHROPIC_API_KEY`` when ``kind`` is
+            ``anthropic``.
         model: Model name to request, or ``None`` to use whatever the server has
             loaded.
         profile: Name of the model profile (tool-call format, sampling defaults).
@@ -168,6 +177,11 @@ class ProviderConfig(_Section):
         timeouts: Time limits for one call.
         max_retries: Retries after a retryable failure (0 disables retrying; at
             most ``MAX_RETRIES``, 100).
+        prompt_caching: Whether to mark the frozen prompt prefix and the end of
+            the history for the provider's prompt cache (Anthropic
+            ``cache_control``). An optimisation only: it changes what a call costs,
+            never what is sent to the model. Ignored by providers without such a
+            cache.
     """
 
     kind: Literal["chat_completions", "anthropic"] = "chat_completions"
@@ -177,6 +191,19 @@ class ProviderConfig(_Section):
     profile: str = Field(default="auto", min_length=1)
     timeouts: TimeoutsConfig = TimeoutsConfig()
     max_retries: int = Field(default=3, ge=0, le=MAX_RETRIES)
+    prompt_caching: bool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def _defaults_by_kind(cls, data: Any) -> Any:
+        """Fill the address and key variable of a hosted kind when not given."""
+        if isinstance(data, Mapping) and data.get("kind") == "anthropic":
+            return {
+                "base_url": ANTHROPIC_BASE_URL,
+                "api_key_env": ANTHROPIC_API_KEY_ENV,
+                **data,
+            }
+        return data
 
 
 class SandboxConfig(_Section):

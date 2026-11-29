@@ -1,8 +1,10 @@
 """Shared pytest configuration.
 
-Integration tests are opt-in. A test marked ``docker`` or ``llm`` is skipped unless its
-flag (``--run-docker`` / ``--run-llm``) is passed or its environment variable
-(``ATROX_RUN_DOCKER`` / ``ATROX_RUN_LLM``) is set to a true value.
+Integration tests are opt-in. A test marked ``docker``, ``llm`` or ``anthropic`` is
+skipped unless its flag (``--run-docker`` / ``--run-llm`` / ``--run-anthropic``) is
+passed or its environment variable (``ATROX_RUN_DOCKER`` / ``ATROX_RUN_LLM`` /
+``ATROX_RUN_ANTHROPIC``) is set to a true value. The ``anthropic`` tests also need
+``ANTHROPIC_API_KEY`` (they skip themselves without it).
 """
 
 import os
@@ -13,7 +15,7 @@ import pytest
 # `pytester` runs pytest inside a test; used to test the opt-in logic below.
 pytest_plugins: Final[tuple[str, ...]] = ("pytester",)
 
-OPT_IN_MARKERS: Final[tuple[str, ...]] = ("docker", "llm")
+OPT_IN_MARKERS: Final[tuple[str, ...]] = ("docker", "llm", "anthropic")
 _TRUE_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
 
 

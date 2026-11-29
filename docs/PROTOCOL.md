@@ -262,7 +262,7 @@ A request that failed or was cancelled still gets this event, with `finish_reaso
 | `timings` | [`ModelTimings`](#modeltimings) | yes | Durations of the request. |
 
 ```json
-{"content":[{"signature":null,"text":"Run the tests first.","type":"reasoning"},{"text":"Running the tests.","type":"text"},{"arguments":"{\"command\":\"pytest -q\"}","id":"call_01JDV5Q8K0000000000000000C","name":"bash","parsed":{"command":"pytest -q"},"type":"tool_call"}],"finish_reason":"tool_calls","protocol_version":1,"seq":11,"session_id":"ses_01JDV5Q8K0000000000000000A","step":1,"timings":{"first_token_ms":950,"server_generation_ms":1200,"server_prompt_ms":900,"total_ms":2150},"ts":"2026-11-28T12:00:02.500000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"model.response_complete","usage":{"cached_input_tokens":4800,"input_tokens":6000,"output_tokens":40,"reasoning_tokens":6}}
+{"content":[{"redacted_data":null,"signature":null,"text":"Run the tests first.","type":"reasoning"},{"text":"Running the tests.","type":"text"},{"arguments":"{\"command\":\"pytest -q\"}","id":"call_01JDV5Q8K0000000000000000C","name":"bash","parsed":{"command":"pytest -q"},"type":"tool_call"}],"finish_reason":"tool_calls","protocol_version":1,"seq":11,"session_id":"ses_01JDV5Q8K0000000000000000A","step":1,"timings":{"first_token_ms":950,"server_generation_ms":1200,"server_prompt_ms":900,"total_ms":2150},"ts":"2026-11-28T12:00:02.500000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"model.response_complete","usage":{"cache_creation_input_tokens":null,"cached_input_tokens":4800,"input_tokens":6000,"output_tokens":40,"reasoning_tokens":6}}
 ```
 
 ## Events: tool call lifecycle
@@ -625,7 +625,7 @@ Written by the tracer as the last line of a trace file. It is never published on
 
 ## Nested objects
 
-`content` in `model.response_complete` is an array of content parts, in the order the model produced them. Each part is an object with a `type`: `{"type":"text","text":…}`, `{"type":"reasoning","text":…,"signature":…}` or a [`ToolCallPart`](#toolcallpart) (`"type":"tool_call"`). A part of any other type is passed through unchanged.
+`content` in `model.response_complete` is an array of content parts, in the order the model produced them. Each part is an object with a `type`: `{"type":"text","text":…}`, `{"type":"reasoning","text":…,"signature":…,"redacted_data":…}` (`signature` and `redacted_data` are opaque provider tokens that go back to the provider unchanged, or `null`) or a [`ToolCallPart`](#toolcallpart) (`"type":"tool_call"`). A part of any other type is passed through unchanged.
 
 ### `ToolCallPart`
 
@@ -649,6 +649,7 @@ Token counts reported for one model call. `null` means "not reported".
 | `output_tokens` | integer \| null | no | Generated tokens, reasoning included. |
 | `cached_input_tokens` | integer \| null | no | Prompt tokens served from the provider's cache. |
 | `reasoning_tokens` | integer \| null | no | Generated tokens spent on reasoning. |
+| `cache_creation_input_tokens` | integer \| null | no | Prompt tokens written to the provider's cache by this call (hosted providers bill these at a different rate). |
 
 ### `ModelTimings`
 
@@ -731,3 +732,4 @@ Further fields of a `"record":"session"` line:
 | Version | Change |
 |---|---|
 | 1 | First version: the envelope and the 33 event types above. |
+| 1 | Added the optional fields `redacted_data` (reasoning content part) and `cache_creation_input_tokens` (`Usage`). |

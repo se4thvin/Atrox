@@ -78,11 +78,16 @@ class ReasoningPart(_Frozen):
         text: The reasoning text.
         signature: Opaque provider token that must be sent back unchanged with the
             reasoning (Anthropic thinking signatures); ``None`` for local models.
+        redacted_data: Set instead of ``signature`` when the provider withheld the
+            reasoning and returned only an opaque, encrypted block (Anthropic
+            ``redacted_thinking``). ``text`` is then empty and the value must be
+            sent back unchanged, in place, like a signature.
     """
 
     type: Literal["reasoning"] = "reasoning"
     text: str
     signature: str | None = None
+    redacted_data: str | None = None
 
 
 class ToolCallPart(_Frozen):
@@ -289,9 +294,12 @@ class Usage(_Frozen):
         output_tokens: Generated tokens, reasoning included.
         cached_input_tokens: Prompt tokens served from the provider's cache.
         reasoning_tokens: Generated tokens spent on reasoning.
+        cache_creation_input_tokens: Prompt tokens written to the provider's cache
+            by this call (hosted providers bill these at a different rate).
     """
 
     input_tokens: int | None = Field(default=None, ge=0)
     output_tokens: int | None = Field(default=None, ge=0)
     cached_input_tokens: int | None = Field(default=None, ge=0)
     reasoning_tokens: int | None = Field(default=None, ge=0)
+    cache_creation_input_tokens: int | None = Field(default=None, ge=0)

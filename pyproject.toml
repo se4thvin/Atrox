@@ -114,8 +114,9 @@ asyncio_default_fixture_loop_scope = "function"
 addopts = ["-ra", "--strict-markers", "--strict-config"]
 xfail_strict = true
 filterwarnings = ["error"]
-# Both markers are skipped unless enabled; see tests/conftest.py.
+# These markers are skipped unless enabled; see tests/conftest.py.
 markers = [
+    "anthropic: calls the Claude API and costs money (enable with --run-anthropic or ATROX_RUN_ANTHROPIC=1; needs ANTHROPIC_API_KEY)",
     "docker: needs a running Docker daemon (enable with --run-docker or ATROX_RUN_DOCKER=1)",
     "llm: needs an OpenAI-compatible model server (enable with --run-llm or ATROX_RUN_LLM=1)",
 ]

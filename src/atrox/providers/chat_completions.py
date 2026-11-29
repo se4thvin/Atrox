@@ -12,7 +12,8 @@ and live in their own modules; this module adds the I/O:
 Retries: connection failures, timeouts, 408, 429 and 5xx are retried with
 exponential backoff and jitter (a 429's ``Retry-After`` is honoured), sleeping on
 the injected ``Clock``. A call is only retried while nothing has been yielded: once
-the model's output has started to reach the caller, a failure is raised.
+the model's output has started to reach the caller, a failure is raised. The rules
+live in ``retry`` and are shared with the Anthropic client.
 
 Timeouts come from configuration: ``connect_s`` for the connection, ``read_s`` for
 the silence between two chunks (this covers prompt processing), ``total_s`` for
@@ -28,13 +29,14 @@ import json
 import random
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import aclosing
+from functools import partial
 from typing import Any, Final
 
 import httpx
 
 from atrox.core.clock import Clock
 from atrox.core.config import ProviderConfig
-from atrox.core.errors import ProviderError, ProviderUnavailable, RateLimited
+from atrox.core.errors import ProviderError, ProviderUnavailable
 from atrox.core.ids import IdGenerator, ToolCallId
 from atrox.core.messages import Message, ToolSpec
 from atrox.core.serialization import canonical_json
@@ -42,25 +44,22 @@ from atrox.providers.assembly import ResponseAssembler
 from atrox.providers.base import StreamItem, StreamSettings, ThinkingEffort
 from atrox.providers.errormap import error_from_status
 from atrox.providers.profiles import ModelProfile
+from atrox.providers.retry import (
+    BACKOFF_BASE_S,
+    BACKOFF_CAP_S,
+    MAX_RETRY_AFTER_S,
+    check_deadline,
+    stream_with_retries,
+)
 from atrox.providers.sse import LineSplitter, SseDecoder, SseEvent
 from atrox.providers.tokens import estimate_request_tokens
 from atrox.providers.wire import build_request
 
 __all__ = ["BACKOFF_BASE_S", "BACKOFF_CAP_S", "MAX_RETRY_AFTER_S", "ChatCompletionsProvider"]
 
-BACKOFF_BASE_S: Final[float] = 0.5
-"""Backoff before the first retry, before jitter; doubles with every retry."""
-BACKOFF_CAP_S: Final[float] = 30.0
-"""Largest backoff, before jitter."""
-MAX_RETRY_AFTER_S: Final[float] = 120.0
-"""Longest wait a server's ``Retry-After`` can impose."""
 _DONE: Final[str] = "[DONE]"
 _HTTP_ERROR: Final[int] = 400
 _EVENT_STREAM: Final[str] = "text/event-stream"
-
-
-class _TotalTimeoutError(ProviderUnavailable):
-    """The whole-call time limit passed; never retried (the budget is spent)."""
 
 
 class ChatCompletionsProvider:
@@ -153,24 +152,17 @@ class ChatCompletionsProvider:
             # lone </think> in the content: nothing to wait for.
             and self._reasoning_channel_responses == 0
         )
-        attempt = 0
-        while True:
-            started = False
-            try:
-                # aclosing: when the caller closes this generator early, the inner
-                # one (which holds the HTTP response) must be closed with it, now.
-                async with aclosing(self._attempt(body, tools, unopened_think)) as items:
-                    async for item in items:
-                        started = True
-                        yield item
-                return
-            except (RateLimited, ProviderUnavailable) as exc:
-                out_of_time = isinstance(exc, _TotalTimeoutError)
-                if started or out_of_time or attempt >= self._config.max_retries:
-                    raise
-                delay = self._backoff(attempt, exc)
-            attempt += 1
-            await self._clock.sleep(delay)
+        attempts = stream_with_retries(
+            partial(self._attempt, body, tools, unopened_think),
+            clock=self._clock,
+            max_retries=self._config.max_retries,
+            jitter=self._jitter,
+        )
+        # aclosing: closing this generator early closes the attempt, and with it
+        # the HTTP response, now.
+        async with aclosing(attempts) as items:
+            async for item in items:
+                yield item
 
     def count_tokens(self, messages: Sequence[Message], tools: Sequence[ToolSpec]) -> int:
         """Estimate the prompt size of a request, in tokens (best effort)."""
@@ -181,20 +173,6 @@ class ChatCompletionsProvider:
     async def close(self) -> None:
         """Close the HTTP client. Safe to call twice."""
         await self._client.aclose()
-
-    def _backoff(self, attempt: int, error: ProviderError) -> float:
-        """Seconds to wait before retry number ``attempt`` (0-based)."""
-        ceiling = min(BACKOFF_CAP_S, BACKOFF_BASE_S * 2.0**attempt)
-        delay = ceiling * (0.5 + 0.5 * self._jitter())
-        if isinstance(error, RateLimited) and error.retry_after is not None:
-            delay = max(delay, min(error.retry_after, MAX_RETRY_AFTER_S))
-        return delay
-
-    def _check_deadline(self, deadline: float) -> None:
-        if self._clock.monotonic() > deadline:
-            raise _TotalTimeoutError(
-                f"model call exceeded the total timeout of {self._config.timeouts.total_s:g} s"
-            )
 
     async def _attempt(
         self, body: bytes, tools: Sequence[ToolSpec], unopened_think: bool
@@ -243,7 +221,7 @@ class ChatCompletionsProvider:
             return
         reader = _EventReader(assembler)
         async for data in response.aiter_bytes():
-            self._check_deadline(deadline)
+            check_deadline(self._clock, deadline, self._config.timeouts.total_s)
             for item in reader.feed(data):
                 yield item
             if reader.done:
