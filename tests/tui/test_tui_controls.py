@@ -273,30 +273,74 @@ async def test_hooks_lists_and_approves_what_was_shown(tmp_path: Path) -> None:
 # --- trust prompt and taint -------------------------------------------------------------
 
 
-async def test_an_untrusted_workspace_shows_its_taint_and_offers_trust(tmp_path: Path) -> None:
-    async with running(
+def untrusted(tmp_path: Path, *scripts: object, **options: object) -> object:
+    """An app over a session in an untrusted workspace, with the trust card offered."""
+    return running(
         tmp_path,
+        *scripts,  # type: ignore[arg-type]
         project_trusted=False,
         offer_trust=True,
-        quiet_s=0.7,
         permissions={"workspace": "auto"},
-    ) as ui:
+        **options,  # type: ignore[arg-type]
+    )
+
+
+async def test_an_untrusted_workspace_shows_its_taint_and_offers_trust(tmp_path: Path) -> None:
+    async with untrusted(tmp_path, quiet_s=0.7) as ui:  # type: ignore[attr-defined]
         last = ui.screen_text().splitlines()[-1]
-        assert "untrusted content (workspace: not trusted)" in last
+        assert "UNTRUSTED" in last
+        assert "untrusted content: workspace project" in ui.app.statusbar.taint_text()
         (card,) = ui.app.query(TrustCard)
         assert card.has_focus
-        assert "this workspace is not trusted" in ui.screen_text()
-        # Typing right away goes to the prompt; it does not decide.
-        await ui.pilot.press("n", "t")
-        await ui.pilot.pause()
-        assert ui.app.prompt.text == "nt"
-        assert list(ui.app.query(TrustCard))
+        text = ui.screen_text()
+        assert "this workspace is not trusted" in text
+        assert "Trusting turns on: no .atrox/config.toml, 0 project skills" in text
         await asyncio.sleep(0.8)
         await ui.pilot.press("n")
         await ui.pilot.pause()
         assert not list(ui.app.query(TrustCard))
         assert any("carrying on untrusted" in text for text in notices(ui))
         assert not ui.app.trusted_now
+
+
+async def test_typing_past_the_trust_card_never_trusts(tmp_path: Path) -> None:
+    async with untrusted(tmp_path, response("ok"), quiet_s=0.7) as ui:  # type: ignore[attr-defined]
+        await asyncio.sleep(0.8)  # the card has been idle: a lone t would count
+        for key in ("t", "e", "l", "l", "space", "m", "e", "left", "right"):
+            await ui.pilot.press(key)
+        await ui.pilot.pause()
+        assert ui.app.prompt.has_focus
+        assert ui.app.prompt.text == "tell me"
+        await ui.pilot.press("enter")
+        await ui.settle()
+        assert not ui.app.trusted_now
+        workspace = ui.app.session.workspace
+        store = TrustStore(AppPaths.from_config(ui.app.session.config).trust_file)
+        state = store.state(workspace.resolve(), fingerprint(read_project_config(workspace)))
+        assert state is not TrustState.TRUSTED
+        assert [block.text for block in ui.app.query(UserBlock)] == ["tell me"]
+
+
+async def test_trusting_needs_t_and_then_y(tmp_path: Path) -> None:
+    async with untrusted(tmp_path, quiet_s=0.7) as ui:  # type: ignore[attr-defined]
+        (card,) = ui.app.query(TrustCard)
+        await asyncio.sleep(0.8)
+        await ui.pilot.press("t")
+        await ui.pilot.pause()
+        assert card.confirming
+        assert "press y to trust it" in str(card.content)
+        await ui.pilot.press("y")  # too soon after the t: typing, not a confirmation
+        await ui.pilot.pause()
+        assert not card.decided
+        assert ui.app.prompt.text == "ty"
+        ui.app.prompt.clear()
+        card.focus()
+        await asyncio.sleep(0.8)
+        await ui.pilot.press("t")
+        await asyncio.sleep(0.8)
+        await ui.pilot.press("y")
+        await ui.pilot.pause()
+        assert ui.app.trusted_now
 
 
 async def test_the_approval_card_names_the_taint_source(tmp_path: Path) -> None:
@@ -314,3 +358,82 @@ async def test_the_approval_card_names_the_taint_source(tmp_path: Path) -> None:
         assert "source: workspace" in text
         await ui.pilot.press("3")
         await ui.settle()
+
+
+async def test_a_resumed_tainted_session_shows_its_taint_at_once(tmp_path: Path) -> None:
+    async with untrusted(tmp_path, response("ok")) as first:  # type: ignore[attr-defined]
+        await first.app.run_command("trust", "")  # trust only from the next session on
+        await first.send("hi")
+        await first.settle()
+        session_id = first.app.session.session_id
+    async with running(tmp_path, response("again"), resume=session_id) as ui:
+        assert ui.app.status.tainted
+        assert "UNTRUSTED" in ui.screen_text().splitlines()[-1]
+
+
+async def test_queue_drop_refers_to_the_listing(tmp_path: Path) -> None:
+    async with running(tmp_path, (TextDelta("first"), Delay(30))) as ui:
+        await ui.send("first task")
+        await ui.wait_for(lambda: ui.app.busy)
+        for text in ("a", "b"):
+            await ui.type(text)
+            await ui.pilot.press("tab")
+        await ui.send("/queue drop 1")
+        await ui.pilot.pause()
+        assert any("run /queue" in text for text in notices(ui))
+        await ui.send("/queue")
+        # Message a leaves the queue (as if its turn had started) after the listing.
+        (a, _) = ui.app.session.queued()
+        assert ui.app.session.withdraw(a.id)
+        await ui.send("/queue drop 2")
+        await ui.pilot.pause()
+        assert ui.app.session.queued() == ()  # b, as listed; not "whatever is 2nd now"
+        await ui.send("/queue")
+        await ui.pilot.press("escape")
+        await ui.settle()
+
+
+async def test_undo_refuses_a_number(tmp_path: Path) -> None:
+    async with running(tmp_path) as ui:
+        await ui.send("/undo 3")
+        await ui.pilot.pause()
+        assert any("/rewind N takes back N" in text for text in notices(ui))
+
+
+async def test_a_server_changed_after_the_listing_is_not_approved(tmp_path: Path) -> None:
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    servers = workspace / ".mcp.json"
+    servers.write_text(json.dumps({"mcpServers": {"proj": {"command": "one"}}}), "utf-8")
+    async with running(tmp_path, session_env=home_env(tmp_path)) as ui:
+        await ui.send("/mcp")
+        await ui.pilot.pause()
+        servers.write_text(json.dumps({"mcpServers": {"proj": {"command": "two"}}}), "utf-8")
+        await ui.send("/mcp approve proj")
+        await ui.pilot.pause()
+        assert any("proj changed since it was shown" in text for text in notices(ui))
+        assert [row.name for row in await ui.app.session.pending_mcp_servers()] == ["proj"]
+
+
+async def test_a_hook_changed_after_the_listing_is_not_approved(tmp_path: Path) -> None:
+    workspace = tmp_path / "project"
+    (workspace / "scripts").mkdir(parents=True)
+    script = workspace / "scripts" / "guard.py"
+    script.write_text("print('ok')\n", encoding="utf-8")
+    (workspace / ".atrox").mkdir()
+    hook = {
+        "hooks": [
+            {"type": "command", "command": sys.executable, "args": ["-I", "scripts/guard.py"]}
+        ]
+    }
+    (workspace / ".atrox" / "hooks.json").write_text(
+        json.dumps({"hooks": {"Stop": [hook]}}), encoding="utf-8"
+    )
+    async with running(tmp_path, session_env=home_env(tmp_path)) as ui:
+        await ui.send("/hooks")
+        await ui.pilot.pause()
+        script.write_text("print('something else')\n", encoding="utf-8")
+        await ui.send("/hooks approve .atrox/hooks.json:Stop[0][0]")
+        await ui.pilot.pause()
+        assert any("changed since it was shown" in text for text in notices(ui))
+        assert len(await ui.app.session.pending_hooks()) == 1

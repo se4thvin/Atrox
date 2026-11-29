@@ -56,6 +56,7 @@ from atrox.app import Session, SessionSummary, find_session, fork_session, list_
 from atrox.core import AtroxError, SessionId, SubscriberOverflowError
 from atrox.events import (
     Envelope,
+    SessionTainted,
     SteeringDelivered,
     SteeringQueued,
     Subscription,
@@ -68,14 +69,14 @@ from atrox.tui.controls import Controls, Reply
 from atrox.tui.conversation import Conversation, EventView
 from atrox.tui.history import InputHistory
 from atrox.tui.mentions import WorkspaceIndex
-from atrox.tui.model import StatusModel
+from atrox.tui.model import StatusModel, taint_label
 from atrox.tui.prompt import Composer, PromptArea
 from atrox.tui.responder import TuiResponder
 from atrox.tui.state import BUSY_STATES, UiState, new_ui_machine
 from atrox.tui.statusbar import StatusBar
 from atrox.tui.text import display_path, format_tokens
 from atrox.tui.theme import DARK, LIGHT, choose_palette, palette_named, textual_theme
-from atrox.tui.trust import TrustCard
+from atrox.tui.trust import TrustCard, TrustFacts
 from atrox.tui.viewer import TextViewer
 
 __all__ = ["FRAME_S", "TICK_S", "TUI_QUEUE_SIZE", "AtroxApp"]
@@ -136,7 +137,6 @@ class AtroxApp(App[int]):
         env: Mapping[str, str],
         frame_s: float = FRAME_S,
         approval_quiet_s: float = QUIET_S,
-        project_trusted: bool = True,
         offer_trust: bool = False,
     ) -> None:
         """Create the application.
@@ -147,9 +147,7 @@ class AtroxApp(App[int]):
             env: The environment (theme choice).
             frame_s: Shortest time between two draws.
             approval_quiet_s: Seconds without input before an approval key counts.
-            project_trusted: Whether the user trusts the project; a session in an
-                untrusted one starts tainted (shown at once in the status line).
-            offer_trust: Show the one-key trust prompt (``atrox.tui.trust``).
+            offer_trust: Show the trust prompt (``atrox.tui.trust``).
         """
         super().__init__()
         self.session: Final[Session] = session
@@ -176,13 +174,13 @@ class AtroxApp(App[int]):
             compact_threshold=session.context.compact_threshold,
             window_tokens=session.context.window_tokens,
         )
-        workspace_setting = session.config.permissions.workspace
-        if workspace_setting == "untrusted" or (
-            workspace_setting == "auto" and not project_trusted
-        ):
-            # The engine announces it with the first turn; the user should see it now.
+        source = session.taint_source
+        if source is not None:
+            # An untrusted workspace or a resumed tainted session: the engine announces
+            # it with the first turn, the user should see it now.
             self.status.tainted = True
-            self.status.taint_source = "workspace: not trusted"
+            self.status.taint_source = taint_label(source.kind.value, source.name)
+            self.status.taint_detail = source.detail
         self.conversation: Final[Conversation] = Conversation()
         self.view: Final[EventView] = EventView(self.conversation)
         self.composer: Final[Composer] = Composer(InputHistory())
@@ -195,6 +193,8 @@ class AtroxApp(App[int]):
         self._turn_started: float = 0.0
         self._approvals: Final[list[ApprovalCard]] = []
         self.render_errors: Final[list[str]] = []
+        # Ids of the messages the latest /queue listing showed, in its order.
+        self._shown_queue: list[str] = []
 
     # --- life -------------------------------------------------------------------------
 
@@ -238,9 +238,29 @@ class AtroxApp(App[int]):
         self.set_interval(TICK_S, self._tick)
         self.prompt.focus()
         if self._offer_trust:
-            card = TrustCard(display_path(self.session.workspace), quiet_s=self._approval_quiet_s)
+            card = TrustCard(self._trust_facts(), quiet_s=self._approval_quiet_s)
             await self.composer.mount(card, before=self.composer.queue_strip)
             card.focus()
+
+    def _trust_facts(self) -> TrustFacts:
+        session = self.session
+        return TrustFacts(
+            workspace=display_path(session.workspace),
+            has_config=(session.workspace / ".atrox" / "config.toml").is_file(),
+            skills=len(session.skills_overview().pending_trust),
+            stays_tainted=self._stays_tainted(),
+        )
+
+    def _stays_tainted(self) -> bool:
+        """Whether trusting now would leave this session tainted (it read untrusted content)."""
+        return self.session.resumed and self.session.taint_source is not None
+
+    def on_trust_card_typed_past(self, message: TrustCard.TypedPast) -> None:
+        """Typing reached the trust card: it belongs in the prompt, which takes the focus."""
+        prompt = self.prompt
+        prompt.focus()
+        for key, character in message.keys:
+            prompt.press(key, character)
 
     async def on_trust_card_decided(self, message: TrustCard.Decided) -> None:
         """Trust the project (and reopen the session with it), or carry on untrusted."""
@@ -254,7 +274,7 @@ class AtroxApp(App[int]):
         if reply.kind is NoticeKind.ERROR:
             await self.reply(reply)
             return
-        if self.busy or self.session.last_result is not None:
+        if self.busy or self.session.last_result is not None or self._stays_tainted():
             # Work has begun under taint, which stays with this session.
             await self.reply(reply)
             return
@@ -328,8 +348,15 @@ class AtroxApp(App[int]):
         status_changed = False
         strip = self.composer.queue_strip
         for envelope in batch:
+            was_tainted = self.status.tainted is True
             status_changed |= self.status.apply(envelope)
             event = envelope.event
+            if isinstance(event, SessionTainted) and not was_tainted:
+                await self.say(
+                    f"this session read untrusted content ({self.status.taint_source}: "
+                    f"{event.detail}). Outward-facing actions ask every time from now on.",
+                    NoticeKind.WARNING,
+                )
             if isinstance(event, SteeringQueued) and event.mode == "inject":
                 strip.steering.append(event.text)
                 strip.paint()
@@ -594,9 +621,13 @@ class AtroxApp(App[int]):
         if name == "compact":
             await self.reply(controls.compact(busy=self.busy))
         elif name == "undo":
-            await self.reply(
-                await controls.rewind(argument if "force" in argument else "", busy=self.busy)
-            )
+            if argument.strip() not in ("", "force"):
+                await self.say(
+                    "/undo takes back one write step (or /undo force); /rewind N takes back N",
+                    NoticeKind.WARNING,
+                )
+                return
+            await self.reply(await controls.rewind(argument, busy=self.busy))
         elif name == "rewind":
             await self.reply(await controls.rewind(argument, busy=self.busy))
         elif name == "snapshots":
@@ -628,6 +659,8 @@ class AtroxApp(App[int]):
             if not waiting:
                 await self.say("nothing is queued (Tab queues a message while the agent works)")
                 return
+            # /queue drop N refers to this listing, whatever runs meanwhile.
+            self._shown_queue = [message.id for message in waiting]
             lines = [f"{n}. {message.text}" for n, message in enumerate(waiting, 1)]
             await self.say("queued:\n" + "\n".join(lines))
             return
@@ -635,14 +668,22 @@ class AtroxApp(App[int]):
             await self.say("/queue drop N, or /queue drop all", NoticeKind.WARNING)
             return
         if words[1] == "all":
-            chosen = list(waiting)
+            chosen = [message.id for message in waiting]
         else:
             try:
-                chosen = [waiting[int(words[1]) - 1]]
+                number = int(words[1])
+                if number < 1:
+                    raise IndexError(number)
+                chosen = [self._shown_queue[number - 1]]
             except (ValueError, IndexError):
-                await self.say(f"no queued message {words[1]}", NoticeKind.WARNING)
+                await self.say(
+                    f"no queued message {words[1]} in the latest /queue listing: run /queue",
+                    NoticeKind.WARNING,
+                )
                 return
-        dropped = [message for message in chosen if self.session.withdraw(message.id)]
+        dropped = [message_id for message_id in chosen if self.session.withdraw(message_id)]
+        if len(dropped) < len(chosen):
+            await self.say("its turn has already started", NoticeKind.WARNING)
         self.show_queue()
         await self.say(f"dropped {len(dropped)} queued message{'' if len(dropped) == 1 else 's'}")
 

@@ -1,17 +1,21 @@
-"""The one-key trust prompt shown when the UI opens in a workspace the user has not trusted.
+"""The trust prompt shown when the UI opens in a workspace the user has not trusted.
 
 Until a project is trusted (``atrox trust``), its sessions start *tainted* (every
 outward-facing or host-executed action needs a person each time, memory writes go
-to the inbox) and its own settings, skills and hooks are not loaded. The card says
-so and offers the choice once:
+to the inbox) and its own settings and skills are not loaded. The card says so,
+says what trusting would turn on, and offers the choice:
 
-* ``t``: trust the project as its ``.atrox/config.toml`` is now (the same as
-  ``atrox trust``); the UI then reopens the session with the trust applied;
-* ``n`` or Esc: carry on untrusted (``/trust`` later does the same as ``t``).
+* ``t`` and then ``y``: trust the project as its ``.atrox/config.toml`` is now (the
+  same as ``atrox trust``). Trusting is a deliberate act of two keys, because ``t``
+  alone is the letter many messages start with;
+* ``n`` or Esc: carry on untrusted (``/trust`` does the same as ``t y`` later).
 
-Like an approval card, the card takes focus but counts a key only after
-:data:`~atrox.tui.approval.QUIET_S` seconds without input, and sends anything else
-that was typed to the prompt, so nobody trusts a project by typing into it.
+The card takes focus, but a key counts only after
+:data:`~atrox.tui.approval.QUIET_S` seconds without input (restarted on every key,
+on focus and on a paste). Anything that is not taken as a card key is typing: the
+card hands focus to the prompt and passes the key on (letters, Enter, arrows,
+Backspace), so typing "tell me…" ends up in the prompt and never trusts anything.
+A ``t`` that was waiting for its ``y`` is passed on too when another key follows.
 """
 
 import time
@@ -23,14 +27,33 @@ from textual import events
 from textual.message import Message
 from textual.widgets import Static
 
-from atrox.tui.approval import QUIET_S, ApprovalCard
+from atrox.tui.approval import QUIET_S
 from atrox.tui.exact import visible
 from atrox.tui.theme import GLYPH, palette_named
 
-__all__ = ["TrustCard"]
+__all__ = ["TrustCard", "TrustFacts"]
 
 _TRUST_KEY: Final[str] = "t"
+_CONFIRM_KEY: Final[str] = "y"
 _DECLINE_KEYS: Final[frozenset[str]] = frozenset({"n", "escape"})
+
+
+@dataclass(frozen=True, slots=True)
+class TrustFacts:
+    """What the card says about the workspace.
+
+    Attributes:
+        workspace: The workspace, as it should be shown.
+        has_config: Whether the project has a ``.atrox/config.toml``.
+        skills: Project skills held back until the project is trusted.
+        stays_tainted: Whether this session stays tainted after trusting (it is
+            a resumed session that already read untrusted content).
+    """
+
+    workspace: str
+    has_config: bool
+    skills: int = 0
+    stays_tainted: bool = False
 
 
 class TrustCard(Static, can_focus=True):
@@ -46,6 +69,16 @@ class TrustCard(Static, can_focus=True):
 
         trust: bool
 
+    @dataclass
+    class TypedPast(Message):
+        """Typing reached the card: give the prompt the focus and these keys.
+
+        Attributes:
+            keys: The keys, in order, as ``(key, character)`` pairs.
+        """
+
+        keys: tuple[tuple[str, str | None], ...]
+
     DEFAULT_CSS: ClassVar[str] = """
     TrustCard {
         height: auto;
@@ -57,58 +90,103 @@ class TrustCard(Static, can_focus=True):
     TrustCard:focus { border: round $accent; }
     """
 
-    def __init__(self, workspace: str, *, quiet_s: float = QUIET_S) -> None:
-        """Create the card for ``workspace`` (as it should be shown)."""
+    def __init__(self, facts: TrustFacts, *, quiet_s: float = QUIET_S) -> None:
+        """Create the card for ``facts``."""
         super().__init__("", markup=False)
-        self.workspace: Final[str] = workspace
+        self.facts: Final[TrustFacts] = facts
         self._quiet_s: Final[float] = quiet_s
         self._last_input: float = time.monotonic()
+        self.confirming: bool = False
         self.decided: bool = False
 
     def on_mount(self) -> None:
         """Draw the card; the quiet period starts now."""
         self._last_input = time.monotonic()
-        palette = palette_named(self.app.theme)
+        self.paint()
+
+    def on_focus(self) -> None:
+        """Getting the focus restarts the quiet period."""
+        self._last_input = time.monotonic()
+
+    def paint(self) -> None:
+        """Draw the card (again after ``t``)."""
+        palette, facts = palette_named(self.app.theme), self.facts
         text = Text()
         text.append(f"{GLYPH.pending} ", style=f"bold {palette.warning}")
         text.append("this workspace is not trusted  ", style=f"bold {palette.warning}")
-        text.append(visible(self.workspace), style=f"bold {palette.foreground}")
+        text.append(visible(facts.workspace), style=f"bold {palette.foreground}")
         text.append(
             "\n  Until you trust it, sessions here start tainted: outward-facing and "
-            "host-run actions ask every time, memory writes go to the inbox, and the "
-            "project's own settings, skills and hooks are not loaded.",
+            "host-run actions ask every time and memory writes go to the inbox.",
             style=palette.foreground,
         )
-        text.append(
-            f"\n  press {_TRUST_KEY} to trust it as its .atrox/config.toml is now (atrox "
-            "trust)  ·  n or Esc to carry on untrusted",
-            style=palette.muted,
-        )
+        turns_on = [
+            ".atrox/config.toml as it is now" if facts.has_config else "no .atrox/config.toml",
+            f"{facts.skills} project skill{'' if facts.skills == 1 else 's'}",
+            "new sessions start untainted",
+        ]
+        text.append(f"\n  Trusting turns on: {', '.join(turns_on)}.", style=palette.foreground)
+        if facts.stays_tainted:
+            text.append(
+                "\n  This session already read untrusted content and stays tainted.",
+                style=palette.warning,
+            )
+        if self.confirming:
+            text.append(
+                f"\n  trust {visible(facts.workspace)}? press {_CONFIRM_KEY} to trust it, "
+                "any other key cancels",
+                style=f"bold {palette.warning}",
+            )
+        else:
+            text.append(
+                f"\n  press {_TRUST_KEY} then {_CONFIRM_KEY} to trust it (atrox trust)  ·  "
+                "n or Esc to carry on untrusted  ·  or just type",
+                style=palette.muted,
+            )
         self.update(text)
 
     def on_key(self, event: events.Key) -> None:
-        """Decide with ``t`` or ``n``/Esc after a pause in typing; pass typing on."""
+        """``t`` then ``y`` trusts, ``n``/Esc declines, after a pause; the rest is typing."""
         event.stop()
         event.prevent_default()
         now = time.monotonic()
         quiet = now - self._last_input >= self._quiet_s
         self._last_input = now
-        key = event.key
-        if not self.decided and quiet and key in (_TRUST_KEY, *_DECLINE_KEYS):
-            self.decided = True
-            self.post_message(self.Decided(trust=key == _TRUST_KEY))
+        key, character = event.key, event.character
+        if self.decided:
+            self._pass_on(((key, character),))
+            return
+        if self.confirming:
+            self.confirming = False
+            self.paint()
+            if quiet and key == _CONFIRM_KEY:
+                self._decide(trust=True)
+                return
+            # Not confirmed: the t was the start of something typed.
+            self._pass_on(((_TRUST_KEY, _TRUST_KEY), (key, character)))
+            return
+        if quiet and key == _TRUST_KEY:
+            self.confirming = True
+            self.paint()
+            return
+        if quiet and key in _DECLINE_KEYS:
+            self._decide(trust=False)
             return
         if key == "escape":
             return
-        character = event.character
-        if character is not None and character.isprintable() and len(character) == 1:
-            self.post_message(ApprovalCard.Typed(character))
-        elif key == "backspace":
-            self.post_message(ApprovalCard.Typed("", key))
+        self._pass_on(((key, character),))
+
+    def _decide(self, *, trust: bool) -> None:
+        self.decided = True
+        self.post_message(self.Decided(trust=trust))
+
+    def _pass_on(self, keys: tuple[tuple[str, str | None], ...]) -> None:
+        self.post_message(self.TypedPast(keys))
 
     def on_paste(self, event: events.Paste) -> None:
         """A paste is typing: it goes to the prompt and restarts the quiet period."""
         event.stop()
         event.prevent_default()
         self._last_input = time.monotonic()
-        self.post_message(ApprovalCard.Typed(event.text))
+        self.confirming = False
+        self.post_message(self.TypedPast((("paste", event.text),)))

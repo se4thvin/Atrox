@@ -34,7 +34,7 @@ from textual.widgets.option_list import Option
 from atrox.tui.commands import Completion, CompletionContext, complete_command, find_context
 from atrox.tui.history import InputHistory
 from atrox.tui.mentions import WorkspaceIndex
-from atrox.tui.text import one_line
+from atrox.tui.text import NOTE_PREFIX, one_line
 from atrox.tui.theme import GLYPH, palette_named
 
 __all__ = ["CompletionMenu", "Composer", "PromptArea", "QueueStrip"]
@@ -132,7 +132,8 @@ class QueueStrip(Static):
         palette = palette_named(self.app.theme)
         text = Text()
         for message in self.steering:
-            text.append(f"{GLYPH.running} steer  ", style=palette.accent)
+            label = "note " if message.startswith(NOTE_PREFIX) else "steer"
+            text.append(f"{GLYPH.running} {label}  ", style=palette.accent)
             text.append(one_line(message, 100) + "\n", style=palette.foreground)
         for index, message in enumerate(self.queued, start=1):
             text.append(f"{GLYPH.pending} queued {index}  ", style=palette.secondary)
@@ -197,6 +198,29 @@ class PromptArea(TextArea):
             event.prevent_default()
             return
         await super()._on_key(event)
+
+    def press(self, key: str, character: str | None) -> None:
+        """Handle ``key`` as if it had been typed here (keys a card passed on)."""
+        if key == "paste":
+            self.insert(character or "")
+            return
+        if self._handle_key(key):
+            return
+        moves = {
+            "left": self.action_cursor_left,
+            "right": self.action_cursor_right,
+            "up": self.action_cursor_up,
+            "down": self.action_cursor_down,
+            "home": self.action_cursor_line_start,
+            "end": self.action_cursor_line_end,
+            "backspace": self.action_delete_left,
+            "delete": self.action_delete_right,
+        }
+        move = moves.get(key)
+        if move is not None:
+            move()
+        elif character is not None and character.isprintable() and len(character) == 1:
+            self.insert(character)
 
     def _menu_key(self, key: str) -> bool:
         menu = self.menu

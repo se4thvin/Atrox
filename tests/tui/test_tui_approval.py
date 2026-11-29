@@ -218,7 +218,7 @@ async def test_a_tainted_session_is_named_on_the_card(tmp_path: Path) -> None:
         await ui.send("write")
         await ui.wait_for(lambda: bool(ui.app.approvals))
         assert "this session has read untrusted content" in ui.screen_text()
-        assert "untrusted content" in ui.screen_text().splitlines()[-1]
+        assert "UNTRUSTED" in ui.screen_text().splitlines()[-1]
         await ui.pilot.press("3")
         await ui.settle()
 

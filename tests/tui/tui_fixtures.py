@@ -139,7 +139,6 @@ async def running(  # noqa: PLR0913 - keyword options of one fixture
         env=env or {},
         frame_s=0.0,
         approval_quiet_s=quiet_s,
-        project_trusted=project_trusted,
         offer_trust=offer_trust,
     )
     try:

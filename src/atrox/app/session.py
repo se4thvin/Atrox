@@ -220,6 +220,7 @@ from atrox.safety import (
     Policy,
     PolicyGate,
     SandboxPathResolver,
+    TaintSource,
     TaintSources,
     TaintTracker,
     UnattendedResponder,
@@ -578,6 +579,15 @@ class Session:
         ``call_tool``.
         """
         return self._started().deps.registry.specs()
+
+    @property
+    def taint_source(self) -> TaintSource | None:
+        """What tainted the session (also a stored or untrusted-workspace taint), or ``None``.
+
+        Available once started, before the first turn announces it.
+        """
+        taint = self._started().deps.taint
+        return taint.source if taint is not None else None
 
     @property
     def memory(self) -> SessionMemory | None:

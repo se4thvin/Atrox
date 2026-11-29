@@ -86,6 +86,8 @@ async def test_trusting_from_the_prompt_reopens_the_session_trusted(tmp_path: Pa
         if cards:
             await asyncio.sleep(QUIET_S + 0.1)
             await driver.press("t")
+            await asyncio.sleep(QUIET_S + 0.1)
+            await driver.press("y")
         else:
             await driver.press("ctrl+d")
 

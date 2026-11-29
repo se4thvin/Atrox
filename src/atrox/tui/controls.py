@@ -26,7 +26,7 @@ from atrox.app import Session
 from atrox.core import AtroxError, NothingToUndo
 from atrox.tui.blocks import NoticeKind
 from atrox.tui.exact import visible
-from atrox.tui.text import one_line, plural
+from atrox.tui.text import NOTE_PREFIX, one_line, plural
 from atrox.tui.theme import Palette
 
 __all__ = ["MAX_INDEX_LINES", "SNAPSHOTS_SHOWN", "Controls", "Reply"]
@@ -112,7 +112,7 @@ class Controls:
             "is told at its next step."
         )
         self.session.inject(
-            f"[note from the user's terminal] The user undid {what} of the workspace: the "
+            f"{NOTE_PREFIX} The user undid {what} of the workspace: the "
             f"files are now as they were {outcome.restored.reason}. Changes made since "
             "then are gone."
         )
