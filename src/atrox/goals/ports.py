@@ -294,6 +294,13 @@ class JobHost(Protocol):
         """
         ...
 
+    async def kill(self, job_id: JobId) -> JobCheck:
+        """Kill ``job_id`` and what it started; ``UNREACHABLE`` if the sandbox did not answer.
+
+        Never raises for a failure of the sandbox.
+        """
+        ...
+
     async def output_tail(self, job_id: JobId, max_bytes: int) -> bytes:
         """The last ``max_bytes`` of the job's output (empty if there is none).
 

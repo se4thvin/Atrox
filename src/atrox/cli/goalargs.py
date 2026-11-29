@@ -13,7 +13,7 @@ nothing from ATROX's lower layers. The grammar::
     atrox goal status [ID] [--json]
     atrox goal start ID
     atrox goal resume ID [--message TEXT]
-    atrox goal pause ID
+    atrox goal pause ID [--keep-jobs]
     atrox goal cancel ID
     atrox goal wake ID
     atrox goal watch ID [--json]
@@ -75,6 +75,7 @@ class GoalOptions:
         sessions: ``extend --sessions``: work sessions to add.
         message: ``resume --message``: a note for the next session.
         yes: ``approve --yes``: approve without asking.
+        keep_jobs: ``pause --keep-jobs``: leave the goal's background jobs running.
     """
 
     goal: str | None = None
@@ -96,6 +97,7 @@ class GoalOptions:
     sessions: int | None = None
     message: str | None = None
     yes: bool = False
+    keep_jobs: bool = False
 
 
 def _positive(text: str) -> int:
@@ -117,7 +119,7 @@ def _goal_id(parser: argparse.ArgumentParser, *, optional: bool = False) -> None
     )
 
 
-def add_goal_commands(commands: Any, add_config_options: AddOptions) -> None:
+def add_goal_commands(commands: Any, add_config_options: AddOptions) -> None:  # noqa: PLR0915 - one parser per action
     """Add ``atrox goal`` and its actions to ``commands`` (``add_subparsers()``)."""
     goal = commands.add_parser(
         "goal",
@@ -197,10 +199,20 @@ def add_goal_commands(commands: Any, add_config_options: AddOptions) -> None:
     status.add_argument("--json", dest="as_json", action="store_true", help="one JSON object")
     add_config_options(status)
 
+    pause = sub.add_parser(
+        "pause",
+        help="pause a goal (a running supervisor stops its session cleanly; the goal's "
+        "background jobs are stopped)",
+    )
+    _goal_id(pause)
+    pause.add_argument(
+        "--keep-jobs", action="store_true", help="leave the goal's background jobs running"
+    )
+    add_config_options(pause)
+
     for name, text in (
         ("start", "start a draft and run its supervisor here until it stops"),
-        ("pause", "pause a goal (a running supervisor stops its session cleanly)"),
-        ("cancel", "cancel a goal for good"),
+        ("cancel", "cancel a goal for good (its background jobs are stopped)"),
         ("confirm", "confirm the completion of a goal that has no verifier"),
         ("wake", "wake a sleeping goal, or one waiting for a job, at once"),
     ):
@@ -266,4 +278,5 @@ def goal_options(values: Mapping[str, Any]) -> GoalOptions | None:
         sessions=values.get("sessions"),
         message=values.get("message"),
         yes=bool(values.get("yes")),
+        keep_jobs=bool(values.get("keep_jobs")),
     )

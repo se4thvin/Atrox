@@ -17,6 +17,7 @@ from atrox.core import FakeClock, ToolResult
 from atrox.events import format_ts
 from atrox.goals import (
     BackendJobHost,
+    GoalControl,
     GoalState,
     GoalSupervisor,
     JobCheck,
@@ -264,7 +265,9 @@ async def test_a_wait_times_out_and_leaves_the_job_running(tmp_path: Path) -> No
     assert final is GoalState.COMPLETED
     job = job_of(runner)
     assert "it is still running" in runner.requests[1].prompt
-    assert not (await backend.job_status(job)).done
+    # It ran on through the second session; the goal's completion stopped it.
+    assert (await backend.job_status(job)).done
+    assert registry_ids(rig) == set()
 
 
 async def test_job_files_that_say_it_ended_do_not_end_the_wait(tmp_path: Path) -> None:
@@ -454,7 +457,8 @@ async def test_a_wake_without_a_supervisor_wakes_at_the_next_resume(tmp_path: Pa
     final = await drive(rig.clock, supervisor(rig, runner, BackendJobHost(backend)).run())
     assert final is GoalState.COMPLETED
     assert "before the wait for" in runner.requests[1].prompt
-    assert not (await backend.job_status(job_of(runner))).done  # the job itself goes on
+    # The job went on after the early wake; the goal's completion stopped it.
+    assert (await backend.job_status(job_of(runner))).done
 
 
 async def test_pause_cuts_a_wait_short(tmp_path: Path) -> None:
@@ -469,3 +473,114 @@ async def test_pause_cuts_a_wait_short(tmp_path: Path) -> None:
     sup.request_pause()
     assert await drive(rig.clock, task) is GoalState.PAUSED
     assert len(runner.requests) == 1
+
+
+# --- a goal that stops ends its jobs -----------------------------------------------------
+
+
+def registry_ids(rig: Rig) -> set[str]:
+    return {job.job_id for job in rig.store.job_registry(rig.goal_id).jobs()}
+
+
+async def test_completion_stops_the_goals_jobs_and_says_so(tmp_path: Path) -> None:
+    rig = await make_rig(tmp_path)
+    backend = FakeBackend(clock=rig.clock)
+    work = ScriptedSession(calls=(BG,), claim="done; the server job is not needed any more")
+    runner = ScriptedWorkRunner([work], clock=rig.clock, backend=backend)
+    final = await drive(rig.clock, supervisor(rig, runner, BackendJobHost(backend)).run())
+    assert final is GoalState.COMPLETED
+    job = job_of(runner)
+    assert (await backend.job_status(job)).done
+    assert registry_ids(rig) == set()
+    record = rig.store.load_record(rig.goal_id)
+    assert record.jobs_note is not None
+    assert f"stopped 1 background job(s) ({job})" in record.jobs_note
+    assert "completed" in record.jobs_note
+    assert "goal.jobs_stopped" in rig.audit.actions()
+    stopped = next(r for r in rig.audit.records if r[0] == "goal.jobs_stopped")
+    assert stopped[2]["stopped"] == [job]
+    assert "goal.jobs_stopped" in warnings(rig)
+
+
+async def test_cancel_during_a_wait_stops_the_job(tmp_path: Path) -> None:
+    rig = await make_rig(tmp_path)
+    backend = FakeBackend(clock=rig.clock)
+    runner = ScriptedWorkRunner(
+        [ScriptedSession(calls=(BG, WAIT))], clock=rig.clock, backend=backend
+    )
+    sup = supervisor(rig, runner, BackendJobHost(backend))
+    task = asyncio.ensure_future(sup.run())
+    await wait_until(rig.clock, lambda: rig.state() is GoalState.WAITING_ON_JOB)
+    sup.request_cancel()
+    assert await drive(rig.clock, task) is GoalState.CANCELLED
+    assert (await backend.job_status(job_of(runner))).done
+    assert registry_ids(rig) == set()
+
+
+async def test_a_pause_stops_the_jobs_unless_they_are_kept(tmp_path: Path) -> None:
+    for keep in (False, True):
+        (tmp_path / str(keep)).mkdir()
+        rig = await make_rig(tmp_path / str(keep))
+        backend = FakeBackend(clock=rig.clock)
+        runner = ScriptedWorkRunner(
+            [ScriptedSession(calls=(BG, WAIT))], clock=rig.clock, backend=backend
+        )
+        sup = supervisor(rig, runner, BackendJobHost(backend))
+        task = asyncio.ensure_future(sup.run())
+
+        def waiting(r: Rig = rig) -> bool:
+            return r.state() is GoalState.WAITING_ON_JOB
+
+        await wait_until(rig.clock, waiting)
+        sup.request_pause(keep_jobs=keep)
+        assert await drive(rig.clock, task) is GoalState.PAUSED
+        job = job_of(runner)
+        assert (await backend.job_status(job)).done is not keep
+        assert registry_ids(rig) == ({job} if keep else set())
+        assert ("goal.jobs_stopped" in rig.audit.actions()) is not keep
+
+
+async def test_a_pause_from_another_process_can_keep_the_jobs(tmp_path: Path) -> None:
+    rig = await make_rig(tmp_path)
+    backend = FakeBackend(clock=rig.clock)
+    runner = ScriptedWorkRunner(
+        [ScriptedSession(calls=(BG, WAIT))], clock=rig.clock, backend=backend
+    )
+    task = asyncio.ensure_future(supervisor(rig, runner, BackendJobHost(backend)).run())
+    await wait_until(rig.clock, lambda: rig.state() is GoalState.WAITING_ON_JOB)
+    outcome = await rig.control.pause(rig.goal_id, keep_jobs=True)
+    assert outcome.requested
+    assert await drive(rig.clock, task, step=1.0) is GoalState.PAUSED
+    assert not (await backend.job_status(job_of(runner))).done
+
+
+async def test_without_a_supervisor_cancel_stops_the_jobs_too(tmp_path: Path) -> None:
+    rig = await make_rig(tmp_path)
+    backend = FakeBackend(clock=rig.clock)
+    runner = ScriptedWorkRunner(
+        [ScriptedSession(calls=(BG, WAIT))], clock=rig.clock, backend=backend
+    )
+    task = asyncio.ensure_future(supervisor(rig, runner, BackendJobHost(backend)).run())
+    await wait_until(rig.clock, lambda: rig.state() is GoalState.WAITING_ON_JOB)
+    await stop(task)
+    control = GoalControl(rig.store, clock=rig.clock, audit=rig.audit, jobs=BackendJobHost(backend))
+    await control.cancel(rig.goal_id)
+    assert (await backend.job_status(job_of(runner))).done
+    assert registry_ids(rig) == set()
+    assert "goal.jobs_stopped" in rig.audit.actions()
+
+
+async def test_jobs_the_sandbox_cannot_be_reached_for_are_given_up(tmp_path: Path) -> None:
+    rig = await make_rig(tmp_path)
+    backend = FakeBackend(clock=rig.clock)
+    runner = ScriptedWorkRunner(
+        [ScriptedSession(calls=(BG, WAIT))], clock=rig.clock, backend=backend
+    )
+    task = asyncio.ensure_future(supervisor(rig, runner, BackendJobHost(backend)).run())
+    await wait_until(rig.clock, lambda: rig.state() is GoalState.WAITING_ON_JOB)
+    await stop(task)
+    await GoalControl(rig.store, clock=rig.clock, audit=rig.audit).cancel(rig.goal_id)
+    # No sandbox to reach: the job is no longer the goal's (not spared any more).
+    assert registry_ids(rig) == set()
+    note = rig.store.load_record(rig.goal_id).jobs_note or ""
+    assert "could not reach the sandbox" in note

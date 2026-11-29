@@ -22,9 +22,10 @@ from typing import Final
 
 from atrox.core import Clock, FileLockedError, GoalId, IllegalTransition
 from atrox.events import format_ts
+from atrox.goals.ending import stop_goal_jobs
 from atrox.goals.errors import GoalBusyError, GoalError, GoalFileError, GoalNotFoundError
 from atrox.goals.keeper import GoalKeeper, parse_ts
-from atrox.goals.ports import GoalAudit
+from atrox.goals.ports import GoalAudit, JobHost
 from atrox.goals.record import GoalRecord, SessionEntry
 from atrox.goals.spec import GoalSpec, definition_digest, format_duration
 from atrox.goals.states import ENDED_STATES, GoalState
@@ -67,11 +68,27 @@ class Outcome:
 class GoalControl:
     """The user's operations on the goals of one workspace."""
 
-    def __init__(self, store: GoalStore, *, clock: Clock, audit: GoalAudit | None = None) -> None:
-        """Create the controls over ``store``."""
+    def __init__(
+        self,
+        store: GoalStore,
+        *,
+        clock: Clock,
+        audit: GoalAudit | None = None,
+        jobs: JobHost | None = None,
+    ) -> None:
+        """Create the controls over ``store``.
+
+        Args:
+            store: The goals' files.
+            clock: Time source.
+            audit: Writes the audit records.
+            jobs: Stops a goal's background jobs when the goal stops here (no
+                supervisor runs it); ``None`` only drops them from its registry.
+        """
         self._store: Final[GoalStore] = store
         self._clock: Final[Clock] = clock
         self._audit: Final[GoalAudit | None] = audit
+        self._jobs: Final[JobHost | None] = jobs
 
     @property
     def store(self) -> GoalStore:
@@ -191,31 +208,40 @@ class GoalControl:
             await keeper.move(GoalState.ACTIVE, "started by the user", by_user=True)
             return Outcome(goal_id, keeper.state, False, "started")
 
-    async def pause(self, goal_id: GoalId, reason: str = "paused by the user") -> Outcome:
-        """Pause the goal (a running supervisor is asked to)."""
-        return await self._stop(goal_id, PAUSE, reason)
+    async def pause(
+        self, goal_id: GoalId, reason: str = "paused by the user", *, keep_jobs: bool = False
+    ) -> Outcome:
+        """Pause the goal (a running supervisor is asked to).
+
+        Its background jobs are stopped, unless ``keep_jobs``.
+        """
+        return await self._stop(goal_id, PAUSE, reason, keep_jobs=keep_jobs)
 
     async def cancel(self, goal_id: GoalId, reason: str = "cancelled by the user") -> Outcome:
         """Cancel the goal for good (a running supervisor is asked to)."""
         return await self._stop(goal_id, CANCEL, reason)
 
-    async def _stop(self, goal_id: GoalId, kind: str, reason: str) -> Outcome:
+    async def _stop(
+        self, goal_id: GoalId, kind: str, reason: str, *, keep_jobs: bool = False
+    ) -> Outcome:
         record = self._store.load_record(goal_id)
         if record.state in ENDED_STATES:
             return Outcome(goal_id, record.state, False, f"already {record.state.value}")
         try:
-            return await self._stop_here(goal_id, kind, reason)
+            return await self._stop_here(goal_id, kind, reason, keep_jobs=keep_jobs)
         except GoalBusyError:
-            self._store.request(goal_id, kind, reason)
+            self._store.request(goal_id, kind, reason, keep_jobs=keep_jobs)
         if self._store.running(goal_id):
             return Outcome(
                 goal_id, record.state, True, f"asked the running supervisor to {kind} the goal"
             )
         # The supervisor stopped just now: nobody will read the request; act here.
         self._store.clear_request(goal_id)
-        return await self._stop_here(goal_id, kind, reason)
+        return await self._stop_here(goal_id, kind, reason, keep_jobs=keep_jobs)
 
-    async def _stop_here(self, goal_id: GoalId, kind: str, reason: str) -> Outcome:
+    async def _stop_here(
+        self, goal_id: GoalId, kind: str, reason: str, *, keep_jobs: bool = False
+    ) -> Outcome:
         async with self._locked(goal_id) as keeper:
             target = GoalState.CANCELLED if kind == CANCEL else GoalState.PAUSED
             if keeper.state is target or keeper.state in ENDED_STATES:
@@ -229,6 +255,8 @@ class GoalControl:
                 record.current_session = None
                 record.no_progress += 1
             await keeper.move(target, reason, by_user=True)
+            if not (target is GoalState.PAUSED and keep_jobs):
+                await self._end_jobs(keeper)
             return Outcome(goal_id, target, False, target.value)
 
     async def wake(self, goal_id: GoalId, reason: str = "woken early by the user") -> Outcome:
@@ -314,6 +342,7 @@ class GoalControl:
             if keeper.state is not GoalState.BLOCKED or keeper.record.claim is None:
                 raise GoalError(f"{goal_id} is not waiting for a confirmation of completion")
             await keeper.move(GoalState.COMPLETED, "completion confirmed by the user", by_user=True)
+            await self._end_jobs(keeper)
             return Outcome(goal_id, keeper.state, False, "completed")
 
     async def extend(
@@ -400,6 +429,9 @@ class GoalControl:
             return Outcome(goal_id, keeper.state, False, f"extended ({', '.join(parts)})")
 
     # --- helpers ------------------------------------------------------------------------
+
+    async def _end_jobs(self, keeper: GoalKeeper) -> None:
+        await stop_goal_jobs(keeper, self._store.job_registry(keeper.goal_id), self._jobs)
 
     @contextlib.asynccontextmanager
     async def _locked(self, goal_id: GoalId) -> AsyncIterator[GoalKeeper]:

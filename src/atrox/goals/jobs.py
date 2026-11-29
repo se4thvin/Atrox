@@ -52,6 +52,7 @@ __all__ = [
     "JobLiveness",
     "JobRegistry",
     "JobSeen",
+    "JobStopper",
     "OwnedJob",
     "observed",
     "tail_lines",
@@ -187,6 +188,21 @@ class JobRegistry:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_bytes(self.path, canonical_json(document).encode("utf-8") + b"\n")
 
+    def remove(self, job_id: str) -> None:
+        """Drop the record of ``job_id`` (blocking); the goal no longer owns it.
+
+        Raises:
+            GoalFileError: If the file is damaged.
+            OSError: If it cannot be written.
+        """
+        with self._lock:
+            jobs = self._read()
+            kept = [known for known in jobs if known.job_id != job_id]
+            if len(kept) == len(jobs):
+                return
+            document = {"format": _FORMAT, "jobs": [known.to_json() for known in kept]}
+            atomic_write_bytes(self.path, canonical_json(document).encode("utf-8") + b"\n")
+
     def _read(self) -> tuple[OwnedJob, ...]:
         try:
             data = json.loads(self.path.read_bytes())
@@ -282,6 +298,18 @@ class JobCheck:
     detail: str = ""
 
 
+class JobStopper(Protocol):
+    """Kills a job in the sandbox (a goal that stops ends its jobs)."""
+
+    async def kill(self, job_id: JobId) -> JobCheck:
+        """Kill ``job_id`` and everything it started; a job that ended is left alone.
+
+        Returns:
+            What became of it; ``UNREACHABLE`` if the sandbox did not answer.
+        """
+        ...
+
+
 class JobLiveness(Protocol):
     """Says from the processes themselves whether a job still runs (Docker: ``/proc``)."""
 
@@ -356,6 +384,21 @@ class BackendJobHost:
                 detail="it stopped without an exit code (the sandbox was restarted, or its "
                 "process was killed from outside)",
             )
+        return JobCheck(
+            JobSeen.DONE,
+            exit_code=status.exit_code,
+            killed=status.state is JobState.KILLED,
+            output_bytes=status.output_bytes,
+        )
+
+    async def kill(self, job_id: JobId) -> JobCheck:
+        """Kill ``job_id`` (see :class:`JobStopper`)."""
+        try:
+            status = await self._backend.kill_job(job_id)
+        except JobNotFound:
+            return JobCheck(JobSeen.LOST, detail=f"there is no job {job_id} to stop")
+        except (AtroxError, OSError) as exc:
+            return JobCheck(JobSeen.UNREACHABLE, detail=f"the sandbox did not answer: {exc}")
         return JobCheck(
             JobSeen.DONE,
             exit_code=status.exit_code,

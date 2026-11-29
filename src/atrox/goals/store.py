@@ -342,10 +342,13 @@ class GoalStore:
         lines = [line.decode("utf-8", errors="replace") for line in chunk.splitlines() if line]
         return lines, offset + len(chunk)
 
-    def request(self, goal_id: GoalId, request: str, reason: str) -> None:
+    def request(
+        self, goal_id: GoalId, request: str, reason: str, *, keep_jobs: bool = False
+    ) -> None:
         """Leave a ``pause``, ``cancel`` or ``wake`` request for the running supervisor.
 
         A ``wake`` does not replace a pause or cancel that is still waiting.
+        ``keep_jobs`` (a pause only) leaves the goal's background jobs running.
 
         Raises:
             ValueError: If ``request`` is none of them.
@@ -359,7 +362,7 @@ class GoalStore:
                 waiting = None
             if isinstance(waiting, dict) and waiting.get("request") in ("pause", "cancel"):
                 return
-        document = {"request": request, "reason": reason}
+        document = {"request": request, "reason": reason, "keep_jobs": keep_jobs}
         atomic_write_bytes(self.home(goal_id) / _CONTROL, canonical_json(document).encode("utf-8"))
 
     def clear_request(self, goal_id: GoalId) -> None:
@@ -367,7 +370,7 @@ class GoalStore:
         with contextlib.suppress(FileNotFoundError):
             (self.home(goal_id) / _CONTROL).unlink()
 
-    def take_request(self, goal_id: GoalId) -> tuple[str, str] | None:
+    def take_request(self, goal_id: GoalId) -> tuple[str, str, bool] | None:
         """Remove and return the waiting request, if there is a valid one.
 
         The file is moved aside before it is read, so a request written meanwhile
@@ -387,7 +390,11 @@ class GoalStore:
             taken.unlink()
         if not isinstance(data, dict) or data.get("request") not in _CONTROL_REQUESTS:
             return None
-        return str(data["request"]), str(data.get("reason") or "")
+        return (
+            str(data["request"]),
+            str(data.get("reason") or ""),
+            data.get("keep_jobs") is True,
+        )
 
     def write_verify_log(self, goal_id: GoalId, number: int, text: str) -> Path:
         """Keep the full output of verifier run ``number``; return its path."""

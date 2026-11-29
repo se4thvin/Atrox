@@ -289,6 +289,7 @@ async def _status(ctx: "_Context") -> int:
     row["claim"] = record.claim.to_json() if record.claim else None
     job = _waited_job(goals, record)
     row["wake"] = record.wake.to_json() if record.wake else None
+    row["jobs_note"] = record.jobs_note
     row["job"] = job.to_json() if job is not None else None
     if invocation.as_json:
         console.line(json.dumps(row, ensure_ascii=False))
@@ -310,6 +311,8 @@ async def _status(ctx: "_Context") -> int:
         if waiting:
             lines.append(f"  idle      {waiting[0]}")
             lines += [f"  {line}" for line in waiting[1:]]
+    if record.jobs_note:
+        lines.append(f"  jobs      {record.jobs_note}")
     result = record.last_verify
     if result is not None:
         verdict = "passed" if result.passed else "failed"
@@ -414,7 +417,7 @@ async def _pause(ctx: "_Context") -> int:
     options = ctx.options
     console = ctx.console
     goal_id = goals.store.find(_need(options))
-    outcome = await goals.control().pause(goal_id)
+    outcome = await goals.control().pause(goal_id, keep_jobs=options.keep_jobs)
     console.line(clean_text(f"{goal_id}: {outcome.message}"))
     return _OK
 

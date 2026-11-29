@@ -89,6 +89,7 @@ from typing import Any, Final, TypeVar
 
 from atrox.core import AtroxError, Clock, FileLockedError, GoalId
 from atrox.events import GoalEnded, GoalStarted, GoalVerified, Subscription, format_ts
+from atrox.goals.ending import JOB_STOPPING_STATES, stop_goal_jobs
 from atrox.goals.errors import GoalBusyError, GoalError, GoalFileError
 from atrox.goals.jobs import GoalJobs, JobRegistry
 from atrox.goals.keeper import GoalKeeper, parse_ts
@@ -247,6 +248,8 @@ class GoalSupervisor:
         )
         self._woken: Final[asyncio.Event] = asyncio.Event()
         self._wake_reason: str | None = None
+        self._jobs: Final[JobHost | None] = jobs
+        self._keep_jobs = False
         self._keeper: GoalKeeper | None = None
         self._request: tuple[str, str] | None = None
         self._signal: Final[asyncio.Event] = asyncio.Event()
@@ -274,8 +277,13 @@ class GoalSupervisor:
             raise GoalError("the supervisor has not started")
         return self._keeper.bus.subscribe(name=name)
 
-    def request_pause(self, reason: str = "paused by the user") -> None:
-        """Pause the goal as soon as possible (a running session is interrupted)."""
+    def request_pause(self, reason: str = "paused by the user", *, keep_jobs: bool = False) -> None:
+        """Pause the goal as soon as possible (a running session is interrupted).
+
+        The goal's background jobs are stopped, unless ``keep_jobs``.
+        """
+        if self._request is None or self._request[0] != CANCEL:
+            self._keep_jobs = keep_jobs
         self._ask(PAUSE, reason)
 
     def request_cancel(self, reason: str = "cancelled by the user") -> None:
@@ -363,8 +371,12 @@ class GoalSupervisor:
             lock.release()
 
     async def _loop(self, keeper: GoalKeeper) -> None:
+        seen = keeper.state
         while True:
             state = keeper.state
+            if state is not seen:
+                seen = state
+                await self._jobs_stop(keeper)
             request = self._request
             if request is not None and await self._apply_request(keeper, request):
                 continue
@@ -378,6 +390,16 @@ class GoalSupervisor:
                 await self._verify(keeper)
             else:
                 await self._sleep(keeper)
+
+    async def _jobs_stop(self, keeper: GoalKeeper) -> None:
+        """The goal just stopped: end its background jobs (a pause may keep them)."""
+        state = keeper.state
+        if state not in JOB_STOPPING_STATES:
+            return
+        keep = state is GoalState.PAUSED and self._keep_jobs
+        self._keep_jobs = False
+        if not keep:
+            await stop_goal_jobs(keeper, self._registry, self._jobs)
 
     async def _apply_request(self, keeper: GoalKeeper, request: tuple[str, str]) -> bool:
         """Carry out a waiting request if the goal can take it now; return if it moved."""
@@ -931,9 +953,11 @@ class GoalSupervisor:
             except OSError:
                 continue
             if found is not None:
-                kind, reason = found
+                kind, reason, keep = found
                 if kind == WAKE:
                     self.request_wake(reason or "woken early by the user")
+                elif kind == PAUSE:
+                    self.request_pause(reason or "pause requested", keep_jobs=keep)
                 else:
                     self._ask(kind, reason or f"{kind} requested")
 

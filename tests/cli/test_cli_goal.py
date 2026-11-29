@@ -279,3 +279,13 @@ def test_status_shows_what_a_waiting_goal_waits_for_and_wake_wakes_it(tmp_path: 
     assert woken.forced
     assert cli("goal", "status", goal) == 0
     assert "woken" in cli.out
+
+
+def test_pause_can_keep_the_goals_jobs() -> None:
+    assert parse(["goal", "pause", "g", "--keep-jobs"]).goal is not None
+    options = parse(["goal", "pause", "g", "--keep-jobs"]).goal
+    assert options is not None
+    assert options.keep_jobs
+    plain = parse(["goal", "pause", "g"]).goal
+    assert plain is not None
+    assert not plain.keep_jobs

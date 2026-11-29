@@ -538,6 +538,16 @@ class SandboxJobs:
             "restarted), so nothing of the job runs any more",
         )
 
+    async def kill(self, job_id: JobId) -> JobCheck:
+        """Kill ``job_id``; with its container stopped or gone, nothing of it runs."""
+        try:
+            stopped = await self._container()
+        except SandboxError as exc:
+            return JobCheck(JobSeen.UNREACHABLE, detail=str(exc))
+        if stopped is not None:
+            return JobCheck(JobSeen.LOST, detail=f"the sandbox container is {stopped}")
+        return await self._backend_host().kill(job_id)
+
     async def output_tail(self, job_id: JobId, max_bytes: int) -> bytes:
         """The end of the job's output (from the host's copy if the container is gone)."""
         if await self._container() is None:
@@ -731,7 +741,12 @@ class Goals:
 
     def control(self) -> GoalControl:
         """The user's operations on the goals."""
-        return GoalControl(self.store, clock=self.clock, audit=self.audit)
+        return GoalControl(
+            self.store,
+            clock=self.clock,
+            audit=self.audit,
+            jobs=SandboxJobs(self.config, self.workspace.resolve(), self.clock, self.wiring),
+        )
 
     def supervisor(self, goal_id: GoalId) -> GoalSupervisor:
         """A supervisor for ``goal_id`` (not started)."""

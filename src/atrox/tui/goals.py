@@ -164,6 +164,8 @@ class GoalCommands:
                     job = None
             for line in wait_lines(record, job):
                 parts.append(Text(visible(line), style=palette.muted))
+        if record.jobs_note:
+            parts.append(Text(f"jobs: {visible(record.jobs_note)}", style=palette.muted))
         result = record.last_verify
         if result is not None:
             verdict = "passed" if result.passed else "failed"
