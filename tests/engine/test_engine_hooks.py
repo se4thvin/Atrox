@@ -675,10 +675,35 @@ class _Source:
         return [ToolEntry(tool=tool, source=self.name) for tool in self.tools]
 
 
+def _exists(path: Path) -> bool:
+    return path.exists()
+
+
+def _size(path: Path) -> int:
+    return path.stat().st_size
+
+
+async def _wait_for_file(path: Path, limit_s: float = 30.0) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + limit_s
+    while not _exists(path):
+        assert loop.time() < deadline, f"{path.name} never appeared"
+        await asyncio.sleep(0.02)
+
+
+async def _assert_stopped(beat: Path) -> None:
+    """The heartbeat of a killed hook does not grow any more."""
+    await asyncio.sleep(0.2)
+    before = _size(beat)
+    await asyncio.sleep(0.6)
+    assert _size(beat) == before, "the hook is still running"
+
+
 async def test_an_interrupt_during_a_hook_kills_it_and_keeps_the_history_valid(
     tmp_path: Path,
 ) -> None:
     marker = tmp_path / "finished.txt"
+    beat = tmp_path / "beat"
     slow = HookCommand(
         id="user:PreToolUse[0][0]",
         event=PRE,
@@ -686,7 +711,10 @@ async def test_an_interrupt_during_a_hook_kills_it_and_keeps_the_history_valid(
         args=(
             "-I",
             "-c",
-            "import sys, time; sys.stdin.read(); time.sleep(3); "
+            # A heartbeat while it runs (30 s at most), so the test sees it start
+            # and stop instead of sleeping through its whole run.
+            "import sys, time; sys.stdin.read(); "
+            f"[(open({str(beat)!r}, 'a').write('x'), time.sleep(0.05)) for _ in range(600)]; "
             f"open({str(marker)!r}, 'w').write('x')",
         ),
     )
@@ -697,11 +725,11 @@ async def test_an_interrupt_during_a_hook_kills_it_and_keeps_the_history_valid(
     while not any(e.type == "hook.started" for e in h.rig.events()):
         assert loop.time() < deadline
         await asyncio.sleep(0.01)
-    await asyncio.sleep(0.5)
+    await _wait_for_file(beat)
     assert h.rig.agent.interrupt("stop")
     result = await turn
     assert result.reason == "interrupted"
-    await asyncio.sleep(3.5)
+    await _assert_stopped(beat)
     assert not marker.exists()
     assert h.probe.runs == []
     assert_valid_history(h.rig.agent.history)

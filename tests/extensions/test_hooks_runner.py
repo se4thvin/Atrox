@@ -124,9 +124,34 @@ async def test_a_hook_over_its_time_limit_is_killed_and_does_not_block(tmp_path:
     assert outcome.permission is None
 
 
+def _exists(path: Path) -> bool:
+    return path.exists()
+
+
+def _size(path: Path) -> int:
+    return path.stat().st_size
+
+
+async def _wait_for_file(path: Path, limit_s: float = 30.0) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + limit_s
+    while not _exists(path):
+        assert loop.time() < deadline, f"{path.name} never appeared"
+        await asyncio.sleep(0.02)
+
+
+async def _assert_stopped(beat: Path) -> None:
+    """The heartbeat of a killed hook does not grow any more."""
+    await asyncio.sleep(0.2)
+    before = _size(beat)
+    await asyncio.sleep(0.6)
+    assert _size(beat) == before, "the hook is still running"
+
+
 async def test_cancelling_kills_the_hook_processes(tmp_path: Path) -> None:
     log = tmp_path / "log.jsonl"
     marker = tmp_path / "done.txt"
+    beat = tmp_path / "beat"
     slow = HookCommand(
         id="user:Stop[0][0]",
         event=HookEvent.STOP,
@@ -134,7 +159,10 @@ async def test_cancelling_kills_the_hook_processes(tmp_path: Path) -> None:
         args=(
             "-I",
             "-c",
-            "import sys, time; sys.stdin.read(); time.sleep(3); "
+            # A heartbeat while it runs (30 s at most), so the test sees it start
+            # and stop instead of sleeping through its whole run.
+            "import sys, time; sys.stdin.read(); "
+            f"[(open({str(beat)!r}, 'a').write('x'), time.sleep(0.05)) for _ in range(600)]; "
             f"open({str(marker)!r}, 'w').write('x')",
         ),
     )
@@ -142,11 +170,11 @@ async def test_cancelling_kills_the_hook_processes(tmp_path: Path) -> None:
     events = bus.subscribe(name="t")
     hooks = runner([slow, hook(HookEvent.STOP, name="1", record=str(log))], bus, tmp_path)
     task = asyncio.ensure_future(hooks.run(HookEvent.STOP, {}))
-    await asyncio.sleep(1.0)
+    await _wait_for_file(beat)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    await asyncio.sleep(3.5)
+    await _assert_stopped(beat)
     assert not marker.exists()
     cancelled = [
         e.event

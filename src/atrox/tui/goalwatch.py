@@ -29,7 +29,9 @@ event loop never waits for the disk.
 
 import asyncio
 import contextlib
+import hashlib
 import json
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -80,6 +82,8 @@ UNKNOWN_GOAL: Final[str] = "?"
 
 _VERIFY_TAIL: Final[int] = 4
 _EVENT_TAIL: Final[int] = 6
+# The first line of the event stream is fingerprinted from at most this many bytes.
+_HEAD_BYTES: Final[int] = 64 * 1024
 _IDLE: Final[frozenset[GoalState]] = frozenset({GoalState.SLEEPING, GoalState.WAITING_ON_JOB})
 
 
@@ -186,9 +190,9 @@ class GoalWatch:
         )
         self._supervisor: GoalSupervisor | None = goals.supervisor(goal_id) if supervise else None
         self._task: asyncio.Task[GoalState] | None = None
-        # Where the event stream was read up to: its file's identity, the byte
-        # offset and the last ``seq`` shown (a stream cut short or replaced is read
-        # again from its start, skipping what was shown).
+        # Where the event stream was read up to: its file's identity and first
+        # line, the byte offset and the last ``seq`` shown (a stream cut short or
+        # replaced is read again from its start, skipping what was shown).
         self._stream: _Stream = _Stream()
         self._error: str | None = None
 
@@ -320,24 +324,31 @@ class GoalWatch:
 
     def _events_end(self) -> "_Stream":
         """The event stream as it is now: new events are those after it (blocking)."""
-        identity, size = _identity(self.goals.store.events_path(self.goal_id))
+        found = _probe(self.goals.store.events_path(self.goal_id))
         try:
             seq = self.goals.store.load_record(self.goal_id).event_seq - 1
         except (GoalError, OSError):
             seq = 0
-        return _Stream(identity, size, seq)
+        return _Stream(found.identity, found.head, found.size, seq)
 
     def _new_events(self) -> list[str]:
         """The complete lines of the event stream not shown yet (blocking).
 
-        A stream that was cut short or replaced (another file now) is read again
-        from its start; lines whose ``seq`` was shown already are skipped, unless
-        the stream started over (its numbers are all below the last one shown).
+        A stream that was cut short (smaller than the offset read) or replaced is
+        read again from its start; lines whose ``seq`` was shown already are
+        skipped, unless the stream started over (its numbers are all below the last
+        one shown). A replacement is told by the file's identity, which alone is not
+        enough (Linux hands a deleted file's inode to the next new file at once),
+        and by its first line, which a stream only ever appends after.
         """
         store = self.goals.store
         stream = self._stream
-        identity, size = _identity(store.events_path(self.goal_id))
-        reset = identity != stream.identity or size < stream.offset
+        found = _probe(store.events_path(self.goal_id))
+        reset = (
+            found.identity != stream.identity
+            or found.size < stream.offset
+            or (stream.offset > 0 and found.head != stream.head)
+        )
         offset = 0 if reset else stream.offset
         lines, offset = store.read_events(self.goal_id, offset)
         numbered = [(_seq_of(line), line) for line in lines]
@@ -346,7 +357,7 @@ class GoalWatch:
             last = 0  # a new stream: everything in it is new
         fresh = [line for seq, line in numbered if seq > last]
         top = max((seq for seq, _ in numbered), default=last)
-        self._stream = _Stream(identity, offset, max(last, top))
+        self._stream = _Stream(found.identity, found.head, offset, max(last, top))
         return fresh
 
     def _read(self) -> GoalView:
@@ -425,20 +436,51 @@ def _view(  # noqa: PLR0913 - one view of the files
 
 @dataclass(frozen=True, slots=True)
 class _Stream:
-    """How far the event stream was read: file identity, byte offset, last ``seq``."""
+    """How far the event stream was read: file identity and head, byte offset, last ``seq``."""
 
-    identity: tuple[int, int] | None = None
+    identity: tuple[int, ...] | None = None
+    head: bytes | None = None
     offset: int = 0
     seq: int = 0
 
 
-def _identity(path: Path) -> tuple[tuple[int, int] | None, int]:
-    """The file's identity (device, inode) and size; ``None`` and 0 if it is not there."""
+@dataclass(frozen=True, slots=True)
+class _Probe:
+    """The event file as it is now: identity, fingerprint of its first line, size."""
+
+    identity: tuple[int, ...] | None
+    head: bytes | None
+    size: int
+
+
+def _probe(path: Path) -> _Probe:
+    """Stat ``path`` and fingerprint its first complete line (all ``None``/0 if absent).
+
+    The identity is (device, inode) plus the creation time where the platform
+    keeps one (``st_birthtime``: Windows, macOS, BSD); the head is a digest of the
+    first complete line (its ``seq`` and session), ``None`` while there is none.
+    """
     try:
-        info = path.stat()
+        with open(path, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            first = handle.read(_HEAD_BYTES)
     except OSError:
-        return None, 0
-    return (info.st_dev, info.st_ino), info.st_size
+        return _Probe(None, None, 0)
+    identity: tuple[int, ...] = (info.st_dev, info.st_ino)
+    birth = getattr(info, "st_birthtime_ns", None)
+    if birth is None:
+        birth_s = getattr(info, "st_birthtime", None)
+        birth = round(birth_s * 1_000_000_000) if isinstance(birth_s, float) else None
+    if isinstance(birth, int):
+        identity = (*identity, birth)
+    end = first.find(b"\n")
+    if end >= 0:
+        head: bytes | None = hashlib.blake2b(first[:end], digest_size=16).digest()
+    elif len(first) == _HEAD_BYTES:
+        head = hashlib.blake2b(first, digest_size=16).digest()
+    else:
+        head = None
+    return _Probe(identity, head, info.st_size)
 
 
 def _seq_of(line: str) -> int:
