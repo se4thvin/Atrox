@@ -1,0 +1,190 @@
+"""The slash commands of the terminal UI, and completion in the prompt.
+
+No Textual here. The application runs the commands
+(``atrox.tui.app``); this module knows their names, what they take, how a line of
+input is recognised as one, and what to offer while the user types:
+
+* ``/he`` at the start of the prompt completes command names;
+* ``/mode `` completes the command's arguments, if it has a fixed set;
+* ``@src/ma`` anywhere completes paths of the workspace
+  (``atrox.tui.mentions``).
+"""
+
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Final, Literal
+
+__all__ = [
+    "COMMANDS",
+    "Completion",
+    "CompletionContext",
+    "SlashCommand",
+    "complete_command",
+    "find_command",
+    "find_context",
+    "parse_command",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class SlashCommand:
+    """One slash command.
+
+    Attributes:
+        name: The name, without the slash.
+        summary: One line for ``/help`` and the completion menu.
+        usage: What follows the name, for ``/help``.
+        choices: The fixed arguments it completes, if it has a fixed set.
+        aliases: Other names it answers to.
+    """
+
+    name: str
+    summary: str
+    usage: str = ""
+    choices: tuple[str, ...] = ()
+    aliases: tuple[str, ...] = ()
+
+
+COMMANDS: Final[tuple[SlashCommand, ...]] = (
+    SlashCommand("help", "show the commands and the keys"),
+    SlashCommand("compact", "summarise the conversation to free context"),
+    SlashCommand("undo", "take back the files changed by the last step"),
+    SlashCommand("rewind", "go back to an earlier snapshot of the workspace", "[SNAPSHOT]"),
+    SlashCommand("model", "show the model, its profile and the context window"),
+    SlashCommand("mcp", "show the MCP servers of this session"),
+    SlashCommand("memory", "show what the agent remembers about this project"),
+    SlashCommand("skills", "show the skills the agent can load"),
+    SlashCommand(
+        "sessions",
+        "list this project's sessions; resume or fork one",
+        "[resume ID | fork [ID]]",
+        ("resume", "fork"),
+    ),
+    SlashCommand(
+        "mode",
+        "show or set what runs without asking",
+        "[default | accept-edits | plan]",
+        ("default", "accept-edits", "plan"),
+    ),
+    SlashCommand(
+        "guardrails", "show or turn the guardrails master switch", "[on | off]", ("on", "off")
+    ),
+    SlashCommand("goal", "long-horizon goals (arrives with milestone M7)"),
+    SlashCommand("continue", "carry on with a turn that was interrupted"),
+    SlashCommand("theme", "switch the colours", "[dark | light]", ("dark", "light")),
+    SlashCommand("clear", "clear the screen (the conversation itself is kept)"),
+    SlashCommand("exit", "leave; the session is saved", aliases=("quit",)),
+)
+"""Every command, in the order ``/help`` lists them."""
+
+# A command is a slash, a name, and then nothing or white space: `/usr/bin/env` and
+# `/etc/hosts is wrong` are ordinary messages.
+_COMMAND: Final[re.Pattern[str]] = re.compile(r"/([a-z][a-z-]*)(?:\s+(.*))?", re.DOTALL)
+_NAME_PREFIX: Final[re.Pattern[str]] = re.compile(r"/([a-z-]*)")
+_ARGUMENT: Final[re.Pattern[str]] = re.compile(r"/([a-z][a-z-]*) +(\S*)")
+_MENTION: Final[re.Pattern[str]] = re.compile(r"(?:^|(?<=\s))@(\S*)$")
+
+
+@dataclass(frozen=True, slots=True)
+class Completion:
+    """One entry of the completion menu.
+
+    Attributes:
+        label: What the menu shows.
+        detail: A dimmer note next to it.
+        replacement: The text that takes the place of what was typed.
+    """
+
+    label: str
+    detail: str
+    replacement: str
+
+
+@dataclass(frozen=True, slots=True)
+class CompletionContext:
+    """What the text before the cursor is in the middle of.
+
+    Attributes:
+        kind: A command name, a command's argument, or an ``@`` mention.
+        start: Column where the text to replace begins.
+        query: What was typed of it so far.
+        command: For an argument: the command it belongs to.
+    """
+
+    kind: Literal["command", "argument", "mention"]
+    start: int
+    query: str
+    command: str | None = None
+
+
+def find_command(name: str) -> SlashCommand | None:
+    """Return the command called ``name`` (or with that alias), if there is one."""
+    for command in COMMANDS:
+        if name == command.name or name in command.aliases:
+            return command
+    return None
+
+
+def parse_command(text: str) -> tuple[str, str] | None:
+    """Return ``(name, argument)`` if ``text`` is written as a slash command.
+
+    The name need not exist: ``/frobnicate`` is recognised, so the caller can say
+    that there is no such command instead of sending it to the model.
+    """
+    match = _COMMAND.fullmatch(text.strip())
+    if match is None:
+        return None
+    return match.group(1), (match.group(2) or "").strip()
+
+
+def find_context(line: str, *, first_line: bool) -> CompletionContext | None:
+    """Return what the cursor is in the middle of, given the line's text before it.
+
+    Args:
+        line: The current line up to the cursor.
+        first_line: Whether it is the first line of the prompt (commands start there).
+    """
+    if first_line:
+        name = _NAME_PREFIX.fullmatch(line)
+        if name is not None:
+            return CompletionContext("command", 0, name.group(1))
+        argument = _ARGUMENT.fullmatch(line)
+        if argument is not None:
+            command = find_command(argument.group(1))
+            if command is not None and command.choices:
+                return CompletionContext(
+                    "argument", argument.start(2), argument.group(2), command.name
+                )
+    mention = _MENTION.search(line)
+    if mention is not None:
+        return CompletionContext("mention", mention.start(), mention.group(1))
+    return None
+
+
+def complete_command(context: CompletionContext) -> Sequence[Completion]:
+    """Return the completions of a command name or of a command's argument."""
+    if context.kind == "command":
+        matches = [
+            command
+            for command in COMMANDS
+            if command.name.startswith(context.query)
+            or any(alias.startswith(context.query) for alias in command.aliases)
+        ]
+        return [
+            Completion(
+                f"/{command.name}",
+                command.summary,
+                f"/{command.name} " if command.usage else f"/{command.name}",
+            )
+            for command in matches
+        ]
+    if context.kind == "argument" and context.command is not None:
+        command = find_command(context.command)
+        if command is not None:
+            return [
+                Completion(choice, "", choice)
+                for choice in command.choices
+                if choice.startswith(context.query)
+            ]
+    return []

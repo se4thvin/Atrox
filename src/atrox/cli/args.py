@@ -8,8 +8,9 @@ run.
 
 The grammar::
 
+    atrox [options]                         open the terminal UI
     atrox [options] -p TASK                 run one task headless
-    atrox [options] --resume ID [-p TASK]   continue a stored session
+    atrox [options] --resume ID [-p TASK]   continue a stored session (no -p: in the UI)
     atrox [options] --continue [-p TASK]    continue this workspace's last session
     atrox sessions list|show|resume|fork
     atrox config show [--sources]
@@ -82,6 +83,7 @@ COMMANDS: Final[frozenset[str]] = frozenset(
 _DESCRIPTION: Final[str] = "ATROX: a local-LLM-first agent harness for the terminal."
 _EPILOG: Final[str] = """\
 examples:
+  atrox                                      open the terminal UI in this directory
   atrox -p "fix the failing test"            run one task; events as JSONL when piped
   atrox -p "explain this repo" --format text human-readable output
   atrox --continue -p "now add a test"       carry on with this directory's last session
@@ -324,8 +326,9 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one block per 
         "--resume",
         metavar="SESSION",
         default=argparse.SUPPRESS,
-        help="continue a stored session (an id, or an unambiguous start or end of one); "
-        "without -p an interrupted turn is carried on",
+        help="continue a stored session (an id, or an unambiguous start or end of one): "
+        "in the terminal UI, or headless with -p. Without -p and without a terminal an "
+        "interrupted turn is carried on",
     )
     resume.add_argument(
         "-c",

@@ -8,6 +8,7 @@ together. The only place that constructs concrete cross-layer dependencies.
   state machine, startup notices and the extension hook for later layers.
 * ``paths``: where ATROX keeps sessions and traces under its home directory.
 * ``sessions``: listing, finding and forking stored sessions.
+* ``frontend``: how the command line finds and starts the interactive front end.
 * ``trust``: the projects the user has trusted (``atrox trust``).
 * ``sandboxctl``: Docker checks and the ``atrox sandbox`` operations.
 * ``doctor`` and ``checks``: the checks of ``atrox doctor``.
@@ -23,6 +24,13 @@ Front ends (``cli``, ``tui``) import from here and from ``atrox.core`` /
 """
 
 from atrox.app.doctor import CheckResult, CheckStatus, run_doctor
+from atrox.app.frontend import (
+    FRONTEND_GROUP,
+    INTERACTIVE_FRONTEND,
+    InteractiveLauncher,
+    InteractiveRequest,
+    find_interactive_launcher,
+)
 from atrox.app.mcpctl import TrustOutcome
 from atrox.app.memoryctl import MemoryOverview
 from atrox.app.parts import McpServerState, SkillsSummary
@@ -71,6 +79,8 @@ from atrox.app.trust import (
 from atrox.engine import QueuedMessage
 
 __all__ = [
+    "FRONTEND_GROUP",
+    "INTERACTIVE_FRONTEND",
     "SESSION_MACHINE_NAME",
     "SESSION_TRANSITIONS",
     "AppPaths",
@@ -79,6 +89,8 @@ __all__ = [
     "Contribution",
     "DockerInfo",
     "Extension",
+    "InteractiveLauncher",
+    "InteractiveRequest",
     "McpServerState",
     "MemoryOverview",
     "Notice",
@@ -100,6 +112,7 @@ __all__ = [
     "build_session",
     "check_docker",
     "config_fingerprint",
+    "find_interactive_launcher",
     "find_session",
     "fingerprint",
     "fork_session",

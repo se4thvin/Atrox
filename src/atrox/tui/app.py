@@ -1,0 +1,708 @@
+"""The terminal UI application: one started session, its events on screen, the prompt.
+
+Layout, top to bottom: the conversation (banner, messages, reasoning, tool cards,
+notices), the composer (an approval card when one is open, queued messages, the
+completion menu, the prompt and a key hint) and the status line.
+
+How it stays responsive
+-----------------------
+
+* **The engine never waits for the UI.** The application subscribes to the bus like
+  any front end; the bus never blocks a publisher and, when the UI falls behind,
+  merges or drops stream deltas for this subscriber only (``atrox.events.bus``).
+* **Bounded frame rate.** The event pump takes everything that is queued at once
+  (``Subscription.drain``), folds it into the blocks, draws once, then sleeps for
+  one frame (:data:`FRAME_S`). A fast stream costs one Markdown update per frame;
+  meanwhile the bus coalesces what arrives.
+* **Bounded blocks.** Tool output, reasoning and the number of blocks on screen are
+  all capped (``atrox.tui.blocks``, ``atrox.tui.conversation``).
+* **Nothing blocking on the UI loop.** The turn runs in its own task; the workspace
+  listing for ``@`` completion runs in a thread.
+
+Keys and what they do depend on the UI's state machine (``atrox.tui.state``):
+
+==========  ==================================  ========================================
+key         idle                                while the agent works
+==========  ==================================  ========================================
+Enter       send                                steer: the agent reads it at its next
+                                                step
+Tab         (completion)                        queue: sent when the turn is over
+Esc         close the menu                      interrupt; again: cancel at once
+Ctrl+C      clear the prompt; on an empty one,  as Esc
+            exit
+Ctrl+D      exit (on an empty prompt)           -
+Ctrl+O      open or close tool output and       same
+            reasoning
+==========  ==================================  ========================================
+
+Ctrl+C matches the headless CLI: the first press interrupts the turn through the
+engine, the second cancels it at once, and a press with nothing running quits.
+"""
+
+import asyncio
+import time
+from collections.abc import Coroutine, Mapping, Sequence
+from datetime import UTC, datetime
+from typing import Any, ClassVar, Final
+
+from rich.console import Group, RenderableType
+from rich.table import Table
+from rich.text import Text
+from textual.app import App, ComposeResult
+from textual.binding import Binding, BindingType
+
+from atrox import __version__
+from atrox.app import Session, SessionSummary, find_session, fork_session, list_sessions
+from atrox.core import AtroxError, SessionId, SubscriberOverflowError
+from atrox.events import (
+    Envelope,
+    SteeringDelivered,
+    SteeringQueued,
+    Subscription,
+)
+from atrox.safety import ApprovalPrompt, ApprovalResponse, PermissionMode
+from atrox.tui.approval import ApprovalCard, describe_answer
+from atrox.tui.blocks import Banner, BannerFacts, Block, Notice, NoticeKind, UserBlock
+from atrox.tui.commands import COMMANDS, find_command, parse_command
+from atrox.tui.conversation import Conversation, EventView
+from atrox.tui.history import InputHistory
+from atrox.tui.mentions import WorkspaceIndex
+from atrox.tui.model import StatusModel
+from atrox.tui.prompt import Composer, PromptArea
+from atrox.tui.responder import TuiResponder
+from atrox.tui.state import BUSY_STATES, UiState, new_ui_machine
+from atrox.tui.statusbar import StatusBar
+from atrox.tui.text import display_path, format_tokens
+from atrox.tui.theme import DARK, LIGHT, choose_palette, palette_named, textual_theme
+
+__all__ = ["FRAME_S", "TICK_S", "TUI_QUEUE_SIZE", "AtroxApp"]
+
+FRAME_S: Final[float] = 1 / 30
+"""Shortest time between two draws of the event pump (at most 30 frames a second)."""
+
+TICK_S: Final[float] = 0.25
+"""Interval of the clock that turns the spinner and counts seconds."""
+
+TUI_QUEUE_SIZE: Final[int] = 2048
+"""Soft bound of the UI's subscription; above it the bus merges stream deltas."""
+
+_KEYS_HELP: Final[tuple[tuple[str, str], ...]] = (
+    ("Enter", "send; while the agent works: steer it"),
+    ("Tab", "while the agent works: queue for after the turn; in a menu: complete"),
+    ("Ctrl+J, Alt+Enter, \\ Enter", "new line"),
+    ("Up / Down", "input history"),
+    ("Esc", "interrupt the turn; twice: cancel at once"),
+    ("Ctrl+C", "as Esc while working; clears the prompt, or exits when it is empty"),
+    ("Ctrl+O", "open or close tool output and reasoning"),
+    ("Ctrl+D", "exit (the session is saved)"),
+    ("@path", "mention a file of the workspace"),
+)
+_SESSIONS_SHOWN: Final[int] = 15
+_SECONDS_PER_DAY: Final[int] = 86_400
+
+
+class AtroxApp(App[int]):
+    """The terminal UI over one started :class:`~atrox.app.Session`.
+
+    Attributes:
+        session: The session (started by the caller, closed by the caller).
+        render_errors: Events that could not be drawn (a bug), as text.
+        switch_to: The session to open next, if the user resumed or forked one
+            (``/sessions``); the launcher opens it after this app exits.
+    """
+
+    TITLE = "ATROX"
+    ENABLE_COMMAND_PALETTE = False
+
+    CSS: ClassVar[str] = """
+    Screen { layout: vertical; background: $background; }
+    """
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("ctrl+c", "ctrl_c", "interrupt / exit", show=False, priority=True),
+        Binding("ctrl+d", "ctrl_d", "exit", show=False, priority=True),
+        Binding("ctrl+o", "toggle_output", "open output", show=False, priority=True),
+        Binding("escape", "escape", "interrupt", show=False),
+    ]
+
+    def __init__(
+        self,
+        session: Session,
+        *,
+        responder: TuiResponder,
+        env: Mapping[str, str],
+        frame_s: float = FRAME_S,
+    ) -> None:
+        """Create the application.
+
+        Args:
+            session: A started session; the app subscribes to it when mounted.
+            responder: The session's approval responder; the app attaches to it.
+            env: The environment (theme choice).
+            frame_s: Shortest time between two draws.
+        """
+        super().__init__()
+        self.session: Final[Session] = session
+        self.switch_to: SessionId | None = None
+        self._responder: Final[TuiResponder] = responder
+        self._frame_s: Final[float] = frame_s
+        self.register_theme(textual_theme(DARK))
+        self.register_theme(textual_theme(LIGHT))
+        self.theme = choose_palette(env).name
+        self.machine: Final = new_ui_machine()
+        policy = session.policy
+        self.status: Final[StatusModel] = StatusModel(
+            model=session.model,
+            mode=policy.status.mode.value if policy is not None else "custom",
+            guardrails=(
+                policy.status.guardrails
+                if policy is not None
+                else session.config.guardrails.enabled
+            ),
+            sandbox=session.config.sandbox.backend,
+            compact_threshold=session.context.compact_threshold,
+            window_tokens=session.context.window_tokens,
+        )
+        self.conversation: Final[Conversation] = Conversation()
+        self.view: Final[EventView] = EventView(self.conversation)
+        self.composer: Final[Composer] = Composer(InputHistory())
+        self.statusbar: Final[StatusBar] = StatusBar(self.status)
+        self.queued: Final[list[str]] = []
+        self.index: Final[WorkspaceIndex] = WorkspaceIndex(session.workspace)
+        self._subscription: Subscription | None = None
+        self._tasks: Final[set[asyncio.Task[None]]] = set()
+        self._turn: asyncio.Task[None] | None = None
+        self._turn_started: float = 0.0
+        self._approvals: Final[list[ApprovalCard]] = []
+        self.render_errors: Final[list[str]] = []
+
+    # --- life -------------------------------------------------------------------------
+
+    @property
+    def prompt(self) -> PromptArea:
+        """The prompt."""
+        return self.composer.prompt
+
+    @property
+    def subscription(self) -> Subscription | None:
+        """The app's subscription to the session's events, once mounted."""
+        return self._subscription
+
+    @property
+    def approvals(self) -> tuple[ApprovalCard, ...]:
+        """The approval cards on screen, oldest first."""
+        return tuple(self._approvals)
+
+    @property
+    def busy(self) -> bool:
+        """Whether a turn is running (or being stopped)."""
+        return self.machine.state in BUSY_STATES
+
+    def compose(self) -> ComposeResult:
+        """Yield the conversation, the composer and the status line."""
+        yield self.conversation
+        yield self.composer
+        yield self.statusbar
+
+    async def on_mount(self) -> None:
+        """Subscribe, draw the banner (and a resumed history), start the clocks."""
+        self._subscription = self.session.subscribe(name="tui", maxsize=TUI_QUEUE_SIZE)
+        self._responder.attach(self._ask)
+        self.prompt.index = self.index
+        await self.conversation.add(Banner(self._banner_facts()))
+        if self.session.resumed:
+            await self.view.replay(self.session.history)
+        self.composer.set_hint(busy=False)
+        self._spawn(self._pump())
+        self._spawn(self._index_workspace())
+        self.set_interval(TICK_S, self._tick)
+        self.prompt.focus()
+
+    async def on_unmount(self) -> None:
+        """Detach from the session and stop the tasks (the caller closes the session)."""
+        self._responder.attach(None)
+        await self._stop_turn()
+        for task in list(self._tasks):
+            task.cancel()
+        if self._subscription is not None:
+            self._subscription.close()
+
+    def _spawn(self, coroutine: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        task = asyncio.create_task(coroutine)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    def _banner_facts(self) -> BannerFacts:
+        session = self.session
+        backend = session.config.sandbox.backend
+        sandbox = "docker (isolated container)" if backend == "docker" else "host (no isolation)"
+        profile = session.profile
+        return BannerFacts(
+            version=__version__,
+            model=session.model,
+            profile=profile.name if profile is not None else None,
+            workspace=display_path(session.workspace),
+            sandbox=sandbox,
+            mode=self.status.mode,
+            guardrails=self.status.guardrails,
+            session_id=str(session.session_id),
+            resumed=session.resumed,
+            context_tokens=session.context.window_tokens,
+        )
+
+    # --- the event pump -----------------------------------------------------------------
+
+    async def _pump(self) -> None:
+        """Fold the session's events into the screen, one draw per frame at most."""
+        subscription = self._subscription
+        if subscription is None:  # pragma: no cover - set in on_mount
+            return
+        try:
+            async for envelope in subscription:
+                batch = [envelope, *subscription.drain()]
+                try:
+                    await self.apply_batch(batch)
+                except Exception as exc:
+                    # A bug in drawing one event must not leave the screen frozen
+                    # while the session goes on.
+                    self.render_errors.append(f"{type(exc).__name__}: {exc}")
+                    await self.say(
+                        f"could not show an event ({type(exc).__name__}: {exc}); the "
+                        "session is not affected and its trace has everything",
+                        NoticeKind.ERROR,
+                    )
+                await asyncio.sleep(self._frame_s)
+        except SubscriberOverflowError:
+            await self.say(
+                "the screen fell too far behind the session and stopped following it; "
+                "the session goes on (its trace has everything)",
+                NoticeKind.ERROR,
+            )
+
+    async def apply_batch(self, batch: list[Envelope]) -> None:
+        """Fold ``batch`` into the blocks and the status line, then draw once."""
+        status_changed = False
+        strip = self.composer.queue_strip
+        for envelope in batch:
+            status_changed |= self.status.apply(envelope)
+            event = envelope.event
+            if isinstance(event, SteeringQueued) and event.mode == "inject":
+                strip.steering.append(event.text)
+                strip.paint()
+            elif isinstance(event, SteeringDelivered) and event.mode == "inject":
+                if event.text in strip.steering:
+                    strip.steering.remove(event.text)
+                strip.paint()
+            await self.view.apply(envelope)
+        await self.view.flush(datetime.now(UTC))
+        if status_changed:
+            self.statusbar.paint()
+
+    def _tick(self) -> None:
+        bar = self.statusbar
+        if not self.busy:
+            return
+        bar.frame += 1
+        bar.elapsed_s = int(time.monotonic() - self._turn_started)
+        bar.paint()
+        self.view.tick(datetime.now(UTC))
+
+    async def _index_workspace(self) -> None:
+        await asyncio.to_thread(self.index.refresh)
+
+    # --- turns --------------------------------------------------------------------------
+
+    async def send(self, text: str, *, tag: str | None = None) -> None:
+        """Show ``text`` as the user's message and start a turn for it."""
+        await self.conversation.add(UserBlock(text, tag=tag))
+        self.conversation.scroll_end(animate=False)
+        self._start_turn(text)
+
+    def _start_turn(self, text: str | None) -> None:
+        self.machine.transition(UiState.RUNNING, reason="send")
+        self._turn_started = time.monotonic()
+        self.statusbar.busy = True
+        self.statusbar.elapsed_s = 0
+        self.statusbar.paint()
+        self.composer.set_hint(busy=True)
+        self._turn = self._spawn(self._run_turn(text))
+
+    async def _run_turn(self, text: str | None) -> None:
+        completed = False
+        try:
+            session = self.session
+            result = await (session.run(text) if text is not None else session.resume_turn())
+            completed = result.completed
+        except asyncio.CancelledError:
+            # The second Esc (or exiting): the turn has ended as interrupted.
+            pass
+        except AtroxError as exc:
+            await self.say(str(exc), NoticeKind.ERROR)
+        finally:
+            self._turn = None
+            if self.machine.state in BUSY_STATES:
+                self.machine.transition(UiState.IDLE, reason="turn ended")
+            self.statusbar.busy = False
+            self.statusbar.paint()
+            self.composer.set_hint(busy=False)
+        if self.machine.state is UiState.IDLE and self.queued:
+            if completed:
+                await self._send_queued()
+            else:
+                await self.say(
+                    "the queued messages are kept; Enter on an empty prompt sends the next",
+                    NoticeKind.INFO,
+                )
+
+    async def _send_queued(self) -> None:
+        text = self.queued.pop(0)
+        self._show_queue()
+        await self.send(text, tag="queued")
+
+    def interrupt(self) -> None:
+        """Esc while working: ask the engine to stop; a second time: cancel at once."""
+        state = self.machine.state
+        if state is UiState.RUNNING:
+            self.machine.transition(UiState.STOPPING, reason="esc")
+            self.session.interrupt("interrupted by the user")
+            self.composer.set_hint(busy=True, stopping=True)
+        elif state is UiState.STOPPING and self._turn is not None:
+            self.machine.transition(UiState.CANCELLING, reason="esc again")
+            self._turn.cancel()
+
+    async def _stop_turn(self) -> None:
+        turn = self._turn
+        if turn is None:
+            return
+        self.session.interrupt("the terminal UI is closing")
+        turn.cancel()
+        await asyncio.gather(turn, return_exceptions=True)
+
+    def _show_queue(self) -> None:
+        strip = self.composer.queue_strip
+        strip.queued = list(self.queued)
+        strip.paint()
+        self.statusbar.queued = len(self.queued)
+        self.statusbar.paint()
+
+    # --- approvals ----------------------------------------------------------------------
+
+    async def _ask(self, prompt: ApprovalPrompt) -> ApprovalResponse:
+        """Show ``prompt`` as a card above the prompt and wait for the answer."""
+        card = ApprovalCard(prompt)
+        had_focus = self.prompt.has_focus
+        await self.composer.mount(card, before=self.composer.queue_strip)
+        self._approvals.append(card)
+        card.focus()
+        try:
+            response = await card.answer
+        finally:
+            self._approvals.remove(card)
+            await card.remove()
+            if had_focus or self.focused is None:
+                self.prompt.focus()
+        await self.say(f"{prompt.action.tool}: {describe_answer(response)}", NoticeKind.INFO)
+        return response
+
+    # --- input --------------------------------------------------------------------------
+
+    async def on_prompt_area_submitted(self, message: PromptArea.Submitted) -> None:
+        """Send, steer, queue or run a command, depending on the state."""
+        text, how = message.text, message.how
+        if not text.strip():
+            # Enter on an empty prompt: send the next queued message, if any.
+            if not self.busy and self.queued:
+                await self._send_queued()
+            return
+        command = parse_command(text) if not text.startswith("//") else None
+        if command is not None:
+            await self.run_command(*command)
+            return
+        if text.startswith("//"):
+            text = text[1:]
+        if self.busy:
+            if how == "send":
+                self.session.inject(text)
+            else:
+                self.queued.append(text)
+                self._show_queue()
+            return
+        await self.send(text)
+
+    async def action_escape(self) -> None:
+        """Esc: interrupt the turn (the menu and the approval card handle theirs first)."""
+        if self.busy:
+            self.interrupt()
+
+    async def action_ctrl_c(self) -> None:
+        """Ctrl+C: as Esc while working; otherwise clear the prompt or exit."""
+        if self.busy:
+            self.interrupt()
+        elif self.prompt.text:
+            self.prompt.clear()
+        else:
+            await self.leave()
+
+    async def action_ctrl_d(self) -> None:
+        """Ctrl+D: exit if the prompt is empty and nothing runs."""
+        if not self.busy and not self.prompt.text:
+            await self.leave()
+
+    def action_toggle_output(self) -> None:
+        """Ctrl+O: open or close every tool card and reasoning block."""
+        self.view.set_expanded(not self.view.expand_tools)
+
+    async def leave(self, switch_to: SessionId | None = None) -> None:
+        """Stop the turn if one runs, then exit (to ``switch_to`` if given)."""
+        self.switch_to = switch_to
+        await self._stop_turn()
+        if self.machine.state is not UiState.CLOSED:
+            self.machine.transition(UiState.CLOSED, reason="exit")
+        self.exit(0)
+
+    async def say(self, text: str | Text, kind: NoticeKind = NoticeKind.INFO) -> None:
+        """Add a notice of the UI's own to the conversation."""
+        await self.conversation.add(Notice(text, kind))
+
+    async def show(self, renderable: RenderableType) -> None:
+        """Add a block of the UI's own output (help, listings) to the conversation."""
+        await self.conversation.add(_Output(renderable))
+
+    # --- slash commands -----------------------------------------------------------------
+
+    async def run_command(self, name: str, argument: str) -> None:
+        """Run the slash command ``name`` with ``argument``."""
+        command = find_command(name)
+        if command is None:
+            await self.say(
+                f"no command /{name}: /help lists them (start with // to send it as text)",
+                NoticeKind.WARNING,
+            )
+            return
+        name = command.name
+        if name == "help":
+            await self.show(_help(self))
+        elif name == "exit":
+            await self.leave()
+        elif name == "clear":
+            await self.conversation.clear()
+        elif name == "mode":
+            await self._mode(argument)
+        elif name == "guardrails":
+            await self._guardrails(argument)
+        elif name == "model":
+            await self.show(_model_facts(self))
+        elif name == "sessions":
+            await self._sessions(argument)
+        elif name == "theme":
+            await self._theme(argument)
+        elif name == "continue":
+            await self._continue()
+        elif name == "goal":
+            await self.say(
+                "/goal arrives with milestone M7: long-horizon goals with a supervisor, "
+                "sleep and wake, and verified completion",
+                NoticeKind.INFO,
+            )
+        else:
+            await self.say(_NOT_WIRED[name], NoticeKind.INFO)
+
+    async def _mode(self, argument: str) -> None:
+        policy = self.session.policy
+        if not argument:
+            await self.say(f"permission mode: {self.status.mode}")
+            return
+        if policy is None:
+            await self.say("this session decides approvals another way", NoticeKind.WARNING)
+            return
+        try:
+            mode = PermissionMode(argument)
+        except ValueError:
+            await self.say(
+                f"no mode {argument!r}: default, accept-edits or plan", NoticeKind.WARNING
+            )
+            return
+        await policy.set_mode(mode, by="user")
+
+    async def _guardrails(self, argument: str) -> None:
+        policy = self.session.policy
+        words = argument.split()
+        if not words:
+            state = "on" if self.status.guardrails else "OFF"
+            await self.say(f"guardrails are {state}")
+            return
+        if policy is None:
+            await self.say("this session decides approvals another way", NoticeKind.WARNING)
+            return
+        if words[0] == "on":
+            await policy.set_guardrails(True, by="user")
+            await self.say("guardrails are on", NoticeKind.DONE)
+        elif words[0] == "off" and words[1:] == ["confirm"]:
+            await policy.set_guardrails(False, by="user")
+        elif words[0] == "off":
+            await self.say(
+                "guardrails off lets every action run without asking, also pushes, "
+                "host-run files and new network domains. Snapshots, the audit log and "
+                "the loop guard stay on. Type /guardrails off confirm to do it.",
+                NoticeKind.WARNING,
+            )
+        else:
+            await self.say("/guardrails takes on or off", NoticeKind.WARNING)
+
+    async def _sessions(self, argument: str) -> None:
+        session = self.session
+        words = argument.split()
+        if words and words[0] in ("resume", "fork"):
+            if self.busy:
+                await self.say("wait for the turn to end (or press Esc) first", NoticeKind.WARNING)
+                return
+            try:
+                if words[0] == "resume":
+                    if len(words) < 2:  # noqa: PLR2004 - the command and its id
+                        await self.say("/sessions resume ID", NoticeKind.WARNING)
+                        return
+                    target = find_session(session.paths, words[1])
+                else:
+                    source = (
+                        find_session(session.paths, words[1])
+                        if len(words) > 1
+                        else session.session_id
+                    )
+                    target = fork_session(session.paths, source).header.session_id
+            except AtroxError as exc:
+                await self.say(str(exc), NoticeKind.ERROR)
+                return
+            await self.leave(switch_to=target)
+            return
+        summaries = list_sessions(session.paths, workspace=session.workspace)
+        await self.show(_sessions_table(self, summaries[:_SESSIONS_SHOWN], len(summaries)))
+
+    async def _theme(self, argument: str) -> None:
+        wanted = argument.strip().lower()
+        if wanted not in ("dark", "light", ""):
+            await self.say("/theme takes dark or light", NoticeKind.WARNING)
+            return
+        current = palette_named(self.theme)
+        if wanted == "":
+            palette = LIGHT if current.dark else DARK
+        else:
+            palette = DARK if wanted == "dark" else LIGHT
+        self.theme = palette.name
+        self.repaint()
+
+    def repaint(self) -> None:
+        """Draw every block again (after a theme change)."""
+        for block in self.query(Block):
+            block.paint()
+        for card in self._approvals:
+            card.paint()
+        self.composer.queue_strip.paint()
+        self.statusbar.paint()
+
+    async def _continue(self) -> None:
+        if self.busy:
+            await self.say("a turn is running", NoticeKind.WARNING)
+            return
+        last = self.session.last_result
+        if last is not None and not last.resumable:
+            await self.say("the last turn finished; send a message instead", NoticeKind.INFO)
+            return
+        if last is None and not self.session.resumed:
+            await self.say("nothing to carry on yet", NoticeKind.INFO)
+            return
+        await self.say("carrying on…")
+        self._start_turn(None)
+
+
+class _Output(Block):
+    """A block of the UI's own output: help, listings, facts."""
+
+    def __init__(self, renderable: RenderableType) -> None:
+        super().__init__(classes="notice")
+        self.renderable: Final[RenderableType] = renderable
+
+    def build(self) -> RenderableType:
+        return self.renderable
+
+
+_NOT_WIRED: Final[Mapping[str, str]] = {
+    "compact": (
+        "compaction runs by itself when the context gauge reaches its mark; compacting "
+        "on demand arrives once compaction is wired into interactive sessions"
+    ),
+    "undo": "/undo arrives once workspace snapshots are wired into interactive sessions",
+    "rewind": "/rewind arrives once workspace snapshots are wired into interactive sessions",
+    "mcp": "/mcp arrives once MCP servers are wired into interactive sessions",
+    "memory": "/memory arrives once project memory is wired into interactive sessions",
+    "skills": "/skills arrives once skills are wired into interactive sessions",
+}
+
+
+def _help(app: AtroxApp) -> RenderableType:
+    palette = palette_named(app.theme)
+    commands = Table.grid(padding=(0, 2))
+    commands.add_column(style=f"bold {palette.accent}", no_wrap=True)
+    commands.add_column(style=palette.foreground)
+    for command in COMMANDS:
+        usage = f" {command.usage}" if command.usage else ""
+        commands.add_row(f"/{command.name}{usage}", command.summary)
+    keys = Table.grid(padding=(0, 2))
+    keys.add_column(style=f"bold {palette.secondary}", no_wrap=True)
+    keys.add_column(style=palette.foreground)
+    for key, meaning in _KEYS_HELP:
+        keys.add_row(key, meaning)
+    return Group(
+        Text("commands", style=f"bold {palette.muted}"),
+        commands,
+        Text(""),
+        Text("keys", style=f"bold {palette.muted}"),
+        keys,
+    )
+
+
+def _model_facts(app: AtroxApp) -> RenderableType:
+    session, palette = app.session, palette_named(app.theme)
+    profile = session.profile
+    rows = (
+        ("model", session.model),
+        ("profile", profile.name if profile is not None else "none"),
+        ("server", session.config.provider.base_url),
+        ("context", f"{format_tokens(session.context.window_tokens)} tokens"),
+        ("compacts at", f"{round(session.context.compact_threshold * 100)}% of the history budget"),
+    )
+    table = Table.grid(padding=(0, 2))
+    table.add_column(style=palette.muted, no_wrap=True)
+    table.add_column(style=palette.foreground)
+    for label, value in rows:
+        table.add_row(label, value)
+    return table
+
+
+def _sessions_table(
+    app: AtroxApp, summaries: Sequence[SessionSummary], total: int
+) -> RenderableType:
+    palette = palette_named(app.theme)
+    if not summaries:
+        return Text("no stored sessions for this workspace", style=palette.muted)
+    now = datetime.now(UTC)
+    table = Table.grid(padding=(0, 2))
+    table.add_column(style=f"bold {palette.accent}", no_wrap=True)
+    table.add_column(style=palette.muted, no_wrap=True)
+    table.add_column(style=palette.foreground)
+    current = str(app.session.session_id)
+    for summary in summaries:
+        age = now - summary.modified
+        when = (
+            summary.modified.astimezone().strftime("%H:%M")
+            if age.total_seconds() < _SECONDS_PER_DAY
+            else summary.modified.astimezone().strftime("%Y-%m-%d")
+        )
+        mark = "  (this one)" if str(summary.session_id) == current else ""
+        table.add_row(str(summary.session_id), when, f"{summary.model}{mark}")
+    footer = Text(
+        f"{total} session{'' if total == 1 else 's'}  ·  /sessions resume ID  ·  "
+        "/sessions fork [ID]",
+        style=palette.muted,
+    )
+    return Group(table, footer)
