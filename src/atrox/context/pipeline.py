@@ -75,6 +75,14 @@ _LINE_FRACTION: Final[int] = 8
 _MIN_LINE_TOKENS: Final[int] = 16
 _MIN_CLIP_CHARS: Final[int] = 16
 
+PINNED_METADATA_KEY: Final[str] = "pinned"
+"""``ToolResult.metadata`` key a tool sets to ``True`` on a result that is lasting
+guidance for the rest of the session (the instructions of a skill). The context
+layer honours it twice: tier 0 caps the result at
+``ContextConfig.pinned_output_cap_tokens`` instead of ``tool_output_cap_tokens``,
+and tier 1 never replaces it by a stub. Compaction (tier 2) may still summarise
+it."""
+
 
 @dataclass(frozen=True, slots=True)
 class OutputLimits:
@@ -237,7 +245,9 @@ class OutputPipeline:
         limits: OutputLimits | None = None,
     ) -> None:
         """Create a pipeline; see the class docstring for the arguments."""
+        self._config: Final[ContextConfig] = config
         self._cap: Final[int] = config.tool_output_cap_tokens
+        self._pinned_cap: Final[int] = max(self._cap, config.pinned_output_cap_tokens)
         self._sink: Final[OutputSink | None] = sink
         self._estimate: Final[TokenEstimator] = estimator
         self._limits: Final[OutputLimits] = limits if limits is not None else OutputLimits()
@@ -249,6 +259,7 @@ class OutputPipeline:
         *,
         exit_code: int | None = None,
         clean: bool = True,
+        pinned: bool = False,
     ) -> ProcessedOutput:
         """Clean, spill and cap one tool output.
 
@@ -264,6 +275,8 @@ class OutputPipeline:
             clean: ``False`` skips terminal cleaning and line collapsing, for
                 output that must stay verbatim (file content). Decoding, the
                 binary check and the cap still apply.
+            pinned: ``True`` for a result marked with ``PINNED_METADATA_KEY``:
+                the cap is ``ContextConfig.pinned_output_cap_tokens``.
 
         Returns:
             The text for the model and the facts about it.
@@ -271,6 +284,15 @@ class OutputPipeline:
         Raises:
             ValueError: If the sink rejects ``output_id``.
         """
+        if pinned and self._pinned_cap != self._cap:
+            # The same pipeline with the larger cap; nothing else differs.
+            roomy = OutputPipeline(
+                self._config.model_copy(update={"tool_output_cap_tokens": self._pinned_cap}),
+                self._sink,
+                estimator=self._estimate,
+                limits=self._limits,
+            )
+            return roomy.process(output_id, raw, exit_code=exit_code, clean=clean)
         data = raw.encode("utf-8", errors="replace") if isinstance(raw, str) else raw
         if not data:
             return ProcessedOutput("", 0, 0, 0, 0)

@@ -34,7 +34,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
 
-from atrox.context import OutputPipeline
+from atrox.context import PINNED_METADATA_KEY, OutputPipeline
 from atrox.core import (
     Clock,
     EngineConfig,
@@ -457,12 +457,14 @@ class ToolDispatcher:
     async def _processed(self, raw: ToolResult, tool_name: str) -> ToolResult:
         """Pass a raw result through the tier-0 pipeline (ARCHITECTURE 6.4)."""
         exit_code = raw.metadata.get("exit_code")
+        pinned = raw.metadata.get(PINNED_METADATA_KEY) is True
         processed = await asyncio.to_thread(
             self._pipeline.process,
             self._ids.tool_call_id(),
             raw.content,
             exit_code=exit_code if isinstance(exit_code, int) else None,
-            clean=tool_name not in self._verbatim,
+            clean=tool_name not in self._verbatim and not pinned,
+            pinned=pinned,
         )
         result = processed.to_tool_result(is_error=raw.is_error, **raw.metadata)
         if result.content:
@@ -496,6 +498,7 @@ class ToolDispatcher:
                 is_error=result.is_error,
                 content=result.content,
                 capped=result.metadata.get("capped") is True,
+                pinned=result.metadata.get(PINNED_METADATA_KEY) is True,
                 raw_output_path=path if isinstance(path, str) else None,
                 exit_code=(
                     exit_code

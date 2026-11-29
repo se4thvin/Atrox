@@ -8,7 +8,11 @@ than the last few is replaced by a stub such as::
 
 What is never touched: tool *calls*, assistant text and reasoning, user messages
 (so the last user message is always intact), the most recent results, the most
-recent *error* results (errors are signal), and results that are already stubs.
+recent *error* results (errors are signal), results that are already stubs, and
+*pinned* results: those a tool marked as lasting guidance (the instructions of a
+skill; ``atrox.context.pipeline.PINNED_METADATA_KEY``). Which results are pinned
+is known from the ledger only, so in a resumed session results pinned before the
+resume can be masked; their stub names the file with the full text.
 
 Why one batch: a local server caches the prompt by token prefix, and a hybrid
 model cannot roll its state back to an arbitrary token (``docs/ARCHITECTURE.md``
@@ -81,11 +85,14 @@ class OutputFacts:
         exit_code: Exit status of the command; ``None`` for tools that run none.
         spill_path: Where the full output was saved, as the model's tools see
             it; ``None`` if it was not saved.
+        pinned: Whether the tool marked the result as lasting guidance
+            (``atrox.context.pipeline.PINNED_METADATA_KEY``); masking leaves it.
     """
 
     lines: int | None = None
     exit_code: int | None = None
     spill_path: str | None = None
+    pinned: bool = False
 
 
 class ToolOutputLedger:
@@ -99,14 +106,22 @@ class ToolOutputLedger:
     def __init__(self, max_entries: int = _LEDGER_SIZE) -> None:
         """Create an empty ledger holding at most ``max_entries`` outputs."""
         self._max: Final[int] = max(1, max_entries)
-        self._entries: Final[OrderedDict[str, tuple[str, int | None, str | None]]] = OrderedDict()
+        self._entries: Final[OrderedDict[str, tuple[str, int | None, str | None, bool]]] = (
+            OrderedDict()
+        )
 
     def __len__(self) -> int:
         """Return the number of outputs remembered."""
         return len(self._entries)
 
     def record(
-        self, tool_call_id: str, content: str, *, exit_code: int | None, spill_path: str | None
+        self,
+        tool_call_id: str,
+        content: str,
+        *,
+        exit_code: int | None,
+        spill_path: str | None,
+        pinned: bool = False,
     ) -> None:
         """Remember the facts of one completed tool call.
 
@@ -115,9 +130,10 @@ class ToolOutputLedger:
             content: The result text as it entered the history.
             exit_code: Exit status, for tools that run a process.
             spill_path: Where the full output was saved, if it was.
+            pinned: Whether the result is pinned (never masked).
         """
         self._entries.pop(tool_call_id, None)
-        self._entries[tool_call_id] = (_digest(content), exit_code, spill_path)
+        self._entries[tool_call_id] = (_digest(content), exit_code, spill_path, pinned)
         while len(self._entries) > self._max:
             self._entries.popitem(last=False)
 
@@ -126,7 +142,7 @@ class ToolOutputLedger:
         entry = self._entries.get(tool_call_id)
         if entry is None or entry[0] != _digest(content):
             return None
-        return OutputFacts(exit_code=entry[1], spill_path=entry[2])
+        return OutputFacts(exit_code=entry[1], spill_path=entry[2], pinned=entry[3])
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,7 +262,8 @@ def output_facts(
     if known is not None:
         exit_code = known.exit_code if known.exit_code is not None else exit_code
         path = known.spill_path if known.spill_path is not None else path
-    return OutputFacts(lines=lines, exit_code=exit_code, spill_path=path)
+    pinned = known is not None and known.pinned
+    return OutputFacts(lines=lines, exit_code=exit_code, spill_path=path, pinned=pinned)
 
 
 def render_stub(label: str, facts: OutputFacts) -> str:
@@ -324,6 +341,8 @@ def mask_tool_results(
             continue
         call = calls.get(index)
         facts = output_facts(message, call, ledger=ledger, shell_tools=policy.shell_tools)
+        if facts.pinned:
+            continue
         stub = render_stub(call_label(call, policy.max_label_chars), facts)
         if len(stub.encode("utf-8")) >= len(text.encode("utf-8")):
             continue

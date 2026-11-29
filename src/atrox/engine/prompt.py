@@ -1,4 +1,4 @@
-"""The frozen prompt prefix: system prompt, AGENTS.md slot, memory-index slot, tools.
+"""The frozen prompt prefix: system prompt, AGENTS.md, skills and memory slots, tools.
 
 A local model server caches the prompt by token prefix (``docs/ARCHITECTURE.md``
 section 6): if anything at the start of the prompt changes between two requests,
@@ -15,12 +15,17 @@ The prefix is one system message plus the tool specs in registry order::
 
     <text>
 
+    # Skills                                <- only if the slot is not empty
+
+    <text>
+
     # Memory index                          <- only if the slot is not empty
 
     <text>
 
-The two slots are filled by :class:`PromptSlot` providers. The engine ships only
-:class:`EmptySlot`; the AGENTS.md loader (extensions, issue #18) and the memory
+The slots are filled by :class:`PromptSlot` providers. The engine ships only
+:class:`EmptySlot`; the AGENTS.md loader and the skills list
+(``atrox.extensions.instructions`` and ``atrox.extensions.skills``) and the memory
 index (memory, issue #14) provide real ones through the composition root.
 """
 
@@ -35,6 +40,7 @@ __all__ = [
     "AGENTS_SLOT_TITLE",
     "DEFAULT_SYSTEM_PROMPT",
     "MEMORY_SLOT_TITLE",
+    "SKILLS_SLOT_TITLE",
     "EmptySlot",
     "PromptPrefix",
     "PromptSlot",
@@ -83,6 +89,7 @@ turn, so do not stop while work remains.
 """The default system prompt: role, workspace, tool-use rules, output hygiene, verify."""
 
 AGENTS_SLOT_TITLE: Final[str] = "# Project instructions (AGENTS.md)"
+SKILLS_SLOT_TITLE: Final[str] = "# Skills"
 MEMORY_SLOT_TITLE: Final[str] = "# Memory index"
 
 
@@ -169,6 +176,7 @@ def build_prefix(
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     agents_md: PromptSlot | None = None,
     memory_index: PromptSlot | None = None,
+    skills: PromptSlot | None = None,
 ) -> PromptPrefix:
     """Assemble the prompt prefix of a new session.
 
@@ -179,12 +187,18 @@ def build_prefix(
         agents_md: Provider of the project instructions; ``None`` leaves the slot
             empty.
         memory_index: Provider of the memory index; ``None`` leaves the slot empty.
+        skills: Provider of the compact skills list (name and one line per skill);
+            ``None`` leaves the slot empty.
 
     Returns:
         The prefix. The same arguments always give the same bytes.
     """
     sections = [system_prompt.strip()]
-    for title, slot in ((AGENTS_SLOT_TITLE, agents_md), (MEMORY_SLOT_TITLE, memory_index)):
+    for title, slot in (
+        (AGENTS_SLOT_TITLE, agents_md),
+        (SKILLS_SLOT_TITLE, skills),
+        (MEMORY_SLOT_TITLE, memory_index),
+    ):
         text = slot.render().strip() if slot is not None else ""
         if text:
             sections.append(f"{title}\n\n{text}")

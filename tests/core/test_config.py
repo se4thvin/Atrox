@@ -80,6 +80,7 @@ def test_defaults() -> None:
     assert config.context.window_tokens == 49_152
     assert config.context.output_reserve == 6_000
     assert config.context.tool_output_cap_tokens == 2_000
+    assert config.context.pinned_output_cap_tokens == 8_000
     assert (config.context.mask_threshold, config.context.compact_threshold) == (0.6, 0.8)
     assert config.context.slack_tokens == 3_000
     assert (config.context.mask_keep_recent, config.context.mask_min_freed_tokens) == (6, 8_000)

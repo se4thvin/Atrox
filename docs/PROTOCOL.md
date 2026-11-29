@@ -382,9 +382,10 @@ A tool call finished and its result is about to be appended to history.
 | `raw_output_path` | string \| null | no | Where the full, uncapped output was saved, if it was. |
 | `exit_code` | integer \| null | no | Exit status, for tools that run a process. |
 | `duration_ms` | integer | yes | How long the tool ran. |
+| `pinned` | boolean | no | Whether the tool marked the result as lasting guidance (the instructions of a skill): it had the larger output cap and is never replaced by a stub. |
 
 ```json
-{"capped":false,"content":"12 passed\n","duration_ms":830,"exit_code":0,"is_error":false,"name":"bash","protocol_version":1,"raw_output_path":".agent/logs/out/call_01JDV5Q8K0000000000000000C.log","seq":20,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:04.750000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"tool.completed"}
+{"capped":false,"content":"12 passed\n","duration_ms":830,"exit_code":0,"is_error":false,"name":"bash","pinned":false,"protocol_version":1,"raw_output_path":".agent/logs/out/call_01JDV5Q8K0000000000000000C.log","seq":20,"session_id":"ses_01JDV5Q8K0000000000000000A","tool_call_id":"call_01JDV5Q8K0000000000000000C","ts":"2026-11-28T12:00:04.750000Z","turn_id":"turn_01JDV5Q8K0000000000000000B","type":"tool.completed"}
 ```
 
 ## Events: state
@@ -818,4 +819,5 @@ Further fields of a `"record":"session"` line:
 | 1 | `session.started`: added the optional fields `parent_relation` and `resumed`; `parent_session_id` now names the parent of a fork or a subagent only (a resumed session has no parent). `turn.ended`: added the optional field `detail` and new values of `reason`. |
 | 1 | Readers are stricter: a declared integer or boolean must have exactly that JSON type. Writers always wrote them that way. |
 | 1 | Added the event type `context.compaction_progress`. |
+| 1 | `tool.completed`: added the optional field `pinned`. |
 | 1 | `model.request_started` and `model.response_complete`: added the optional field `purpose` (`"turn"` by default). Warning codes `memory.failed` and `memory.handoff_fallback`. |
