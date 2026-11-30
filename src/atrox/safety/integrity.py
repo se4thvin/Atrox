@@ -1081,10 +1081,13 @@ class IntegrityManifest:
                     self._session = {**self._session, "state": "ended", "jobs": jobs_running}
                 self._write()
         finally:
+            # The OS lock goes back first, whatever the machine says: an overlapping
+            # close (it got the lock or None) must never leave session.lock held.
             lock, self._lease_lock = self._lease_lock, None
-            self._lease.transition(SessionLeaseState.RELEASED, reason="session closed")
             if lock is not None:
                 lock.release()
+            if self._lease.can(SessionLeaseState.RELEASED):
+                self._lease.transition(SessionLeaseState.RELEASED, reason="session closed")
 
     @property
     def holds_session(self) -> bool:

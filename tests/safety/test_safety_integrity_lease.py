@@ -16,7 +16,11 @@ from test_safety_integrity import Rig
 from atrox.core.testing import assert_transition_table
 from atrox.safety import IntegrityManifest
 from atrox.safety._lock import FileLock
-from atrox.safety.integrity import SESSION_LEASE_TRANSITIONS, new_session_lease
+from atrox.safety.integrity import (
+    SESSION_LEASE_TRANSITIONS,
+    SessionLeaseState,
+    new_session_lease,
+)
 
 OTHER = "another ATROX session is using this workspace"
 UNCLEAN = "the previous session did not end cleanly"
@@ -162,3 +166,51 @@ def test_a_holder_that_dies_leaves_a_running_record(tmp_path: Path) -> None:
     assert holds(later)
     assert UNCLEAN in later.unsettled
     later.close_session(jobs_running=False)
+
+
+class _OverlappingClose:
+    """A proxy for the lease machine: the first move to RELEASED runs a second close first.
+
+    This is the interleaving of two overlapping ``close_session`` calls on one object:
+    the outer one has swapped the lock out of ``_lease_lock``, then the inner one
+    runs to its end (it finds no lock), then the outer one goes on.
+    """
+
+    def __init__(self, manifest: IntegrityManifest, machine: Any) -> None:
+        self._manifest = manifest
+        self._machine = machine
+        self.fired = False
+
+    def _maybe_overlap(self, to: SessionLeaseState) -> None:
+        if not self.fired and to is SessionLeaseState.RELEASED:
+            self.fired = True
+            self._manifest.close_session(jobs_running=False)
+
+    def can(self, to: SessionLeaseState) -> bool:
+        self._maybe_overlap(to)
+        result: bool = self._machine.can(to)
+        return result
+
+    def transition(self, to: SessionLeaseState, *, reason: str | None = None) -> None:
+        self._maybe_overlap(to)
+        self._machine.transition(to, reason=reason)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._machine, name)
+
+
+def test_overlapping_closes_release_the_lock_and_do_not_raise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = Rig(tmp_path)
+    manifest = IntegrityManifest(rig.home, rig.root)
+    manifest.open_session("ses_a")
+    proxy = _OverlappingClose(manifest, manifest._lease)  # private: forcing the interleaving
+    monkeypatch.setattr(manifest, "_lease", proxy)
+    manifest.close_session(jobs_running=False)
+    assert proxy.fired
+    assert not holds(manifest)
+    assert lock_is_free(rig)
+    assert session_record(rig) == {"id": "ses_a", "state": "ended", "jobs": False}
+    manifest.close_session(jobs_running=False)  # a third close is harmless too
+    assert lock_is_free(rig)
