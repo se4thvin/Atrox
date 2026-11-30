@@ -72,7 +72,9 @@ does not trust it by default.
   not: the guardrails master switch, `sandbox.backend`, `sandbox.network`,
   `sandbox.workspace`, `sandbox.container_name`, `snapshots` and `integrity`, and
   every `[permissions]` key except the three rule lists. They decide whether
-  anything stands between the model and your machine. They are marked *user only*.
+  anything stands between the model and your machine. So do `[watchdog]` (its
+  restart command runs on your machine) and `[hygiene]` (what `atrox gc` deletes).
+  They are marked *user only*.
 - A trusted project's `permissions.deny`, `ask` and `allow` lists are **added** to
   yours, never replace them, and a project `allow` never overrides a deny, an ask or
   a built-in always-ask rule.
@@ -108,7 +110,8 @@ makes its sessions start untainted and lets its skills load; see
 | `audit/` | the hash-chained audit log |
 | `integrity/` | manifests of protected files and the quarantine |
 | `trust/` | trusted projects |
-| `goals/` | the approved copies of goal definitions and verifiers |
+| `goals/` | the approved copies of goal definitions and verifiers, goal state and event streams |
+| `watchdog/` | the lock and time stamp of the model-server restart command |
 | `evals/` | default output of `atrox eval` |
 
 Nothing here is mounted into the sandbox.

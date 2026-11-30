@@ -121,6 +121,60 @@ safety layer, the extension ecosystem, the terminal UI, evals and goals.
   approval cards from the goal's sessions, `/goal watch` and `/goal extend`, one
   writer and one active goal per workspace (#88).
 
+**Multi-day operation**
+
+- A model-server watchdog: outages are waited out with back-off and health checks
+  (`GET /models`), at no session or token cost to a goal. An optional
+  `[watchdog] restart_command` (never run by default, settable only from your own
+  config) brings the server back, at most `max_restarts` times per outage and once
+  per `restart_cooldown_s` for the whole ATROX home, with every run audited (#85).
+- `atrox goal resume --all [--all-workspaces] [--rescan DUR]` takes up every goal
+  that can run and nobody runs, one per workspace at a time, for a login service.
+  Example services: a systemd user unit and a Windows Task Scheduler task with a
+  restart loop (`docs/service/`) (#85).
+- `atrox gc [--dry-run] [--json]` and an automatic clean-up by running supervisors
+  keep traces, sessions, spilled output, goal logs, snapshots and quarantined
+  versions within the new `[hygiene]` limits; goal event streams are rotated, and
+  the audit log is archived, never deleted (#85).
+- A soak harness (`evals/soak/soak.py`) that runs goals for hours against a fake
+  model server while it injects faults (#85).
+- The terminal UI waits for a model server that stops answering, at startup and
+  mid-turn: a countdown in the status line, Ctrl+R to check now, Esc to stop, and
+  the turn carries on by itself; capped by `[watchdog] tui_wait_s` (#97).
+- `atrox -p` waits for the model server when `[watchdog] interactive_wait_s` is
+  above 0 (default 0: it ends the turn with exit code 3 as before). A turn's outages
+  share one back-off and one wait cap, and the turn keeps its remaining step, token
+  and time budgets (#85, #101).
+- The sandbox refuses to create a container whose bind mounts are too deep for
+  Docker Desktop on Windows (more than 16 names below the drive: a workspace at most
+  14 folders deep with guardrails on), with an error that names each mount, and
+  `atrox doctor` reports a failing `sandbox mounts` check (#104).
+- User guide pages [Running for days](docs/guide/running-for-days.md) and
+  [Context management](docs/guide/context.md) (#32).
+
+### Changed
+
+- Context tiers retuned from the long-horizon evals (#86): masking starts at 50 % of
+  the history budget (was 60 %) and needs to free max(5K scaled, 18 %) (was max(8K,
+  25 %)); the most recent results it keeps are bounded by the recent-turns budget.
+  Mask stubs keep an outline of a `read` and the key lines of a command, and the
+  handoff after a compaction lists the files already inspected.
+- `context.summary_max_tokens` is now optional: unset, the summary size comes from
+  the model profile (3,000 for Qwen3.x) or from the window (#86).
+- New `context.prompt_margin_fraction` (2 % of the window): every request (the
+  turn's, the summary request and the handoff update) is checked against the window
+  before it is sent, with a calibration that uses the largest recent
+  reported/estimated ratio (#86).
+- Inline programs (`python3 - <<'EOF'`, `python -c`, `node -e`, ...) are ordinary
+  in-container commands; the process APIs, HTTP writes and mail/SSH/git-push
+  libraries they name are classified like commands of their own (#86).
+- The goal verifier receives `verify.sh` on standard input instead of a bind mount
+  of a file in the ATROX home; any exit status of the script is a verdict (#98).
+- A verifier that could not run (Docker, a mount, an unreadable workspace, a hung
+  `docker run`) is an infrastructure error, not a failed verification; each one in a
+  row doubles the wait, and after `[watchdog] max_verifier_errors` (5) the goal is
+  blocked with the error (#98).
+
 **Packaging and docs**
 
 - Project scaffold, tooling and CI: ruff, mypy --strict, import-linter layer
@@ -131,21 +185,32 @@ safety layer, the extension ecosystem, the terminal UI, evals and goals.
 
 ### Fixed
 
-- Flaky CI jobs traced to their root causes (#75, #87).
+- Flaky CI jobs traced to their root causes (#75, #87, #96, #106).
 - `read_page_tokens` is validated against the tier-0 output cap (#80).
+- A model request that never reached the server (connection refused, name not
+  resolved) no longer charges a goal an estimated prompt (#85).
+- Compaction summaries cut at the output limit are repaired instead of rejected
+  (`context.summary_repaired`), and the summary and handoff requests can no longer
+  exceed the window (#86, #82).
+- Heredoc bodies and quoted regular expressions are no longer read as shell globs
+  naming protected paths, which denied them in unattended runs (#86).
+- A witnessed write (memory, index, action log, handoff, goal files) and its
+  integrity record are now one unit relative to every check, across processes, so
+  another session's check can no longer undo it as tampering (#95).
+- On Docker Desktop for Windows, a deep ATROX home path no longer makes the goal
+  verifier fail and start session after session (#98).
+- `-p` stops at its wait cap even when the remaining time rounds to a sliver (#106).
 
 ### Known issues
 
-- Compaction summaries can be cut at the output cap and rejected; fixes from the
-  long-horizon evals are in progress (#81).
-- After masking or a compaction, the agent can re-read every file it had read
-  before and run out of time (`ledger-migration` in the long-horizon suite) (#82).
-- Inline programs in shell commands (`python3 - <<'EOF' ... EOF`) can be denied in
-  unattended runs, because the heredoc body is read as a path argument (#86).
-- Multi-day operation (model-server watchdog and restart, crash resume, log
-  rotation) is in progress (#31).
-- On Docker Desktop for Windows, a very long ATROX home path (around 190
-  characters) makes the goal verifier's single-file bind mount fail with
-  `Input/output error`. The default `~/.atrox` is not affected (#92).
+- After a compaction the agent can still re-read large files it had read before
+  and run out of time (`ledger-migration` in the long-horizon suite) (#109).
+- On Docker Desktop for Windows a workspace more than 14 folders below the drive (16
+  with guardrails off) cannot be used with the Docker sandbox; ATROX refuses it
+  with a hint to move it (#104).
+- With an ATROX home path close to Windows' 260-character limit, the integrity
+  store's temporary files can exceed it and `atrox goal new` fails (#98).
+- While a goal runs inside the TUI, its synchronous file flushes can freeze the UI
+  for about a second per write on a slow disk (#106).
 
 [0.1.0]: https://github.com/se4thvin/Atrox/releases/tag/v0.1.0

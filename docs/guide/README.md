@@ -16,6 +16,10 @@ design and the code contract are in [DESIGN](../DESIGN.md) and
 - [The terminal UI](tui.md): keys, slash commands, approvals.
 - [Headless mode](headless.md): `atrox -p`, text and JSONL output, exit codes, sessions.
 - [Goals](goals.md): long-horizon work that ends only when a verifier passes.
+- [Running for days](running-for-days.md): resume at login, model-server outages and
+  restarts, disk clean-up, verifier errors, deep paths on Docker Desktop.
+- [Context management](context.md): capping, masking and compaction, what you see,
+  what to tune.
 - [Command reference](commands.md): every `atrox` subcommand.
 
 **Configuration and safety**

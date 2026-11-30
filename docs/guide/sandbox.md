@@ -95,7 +95,9 @@ to run it under gVisor or in a VM for a stronger boundary is in
 [SECURITY.md](../SECURITY.md). In short: it shares the host kernel; it reduces what a
 hijacked agent can do, it is not a guarantee.
 
-**Windows: keep the project near the drive.** Docker Desktop cannot share a host path
+### Windows: keep the project near the drive
+
+Docker Desktop cannot share a host path
 with more than 16 names below the drive with the agent's uid 1000 (`Input/output
 error`). The sandbox therefore refuses to start for a workspace more than 14 folders
 below the drive with guardrails on (its read-only `.git/hooks` and `.agent/notes`

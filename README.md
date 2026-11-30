@@ -34,7 +34,7 @@ Docker sandbox:
 | Benchmark | Result | 95% CI (Wilson) |
 |---|---|---|
 | `protocol` + `coding-small` suites (15 tasks × 3 runs) | 45/45 | 92–100% |
-| `long-horizon` suite (5 tasks × 2 runs, each sized past one 49K window) | 8/10 | 49–94% |
+| `long-horizon` suite (5 tasks × 2 runs, each sized past one 49K window) | 6/10 | 31–83% |
 | Terminal-Bench 2.1, first 5 tasks of the weekly subset, default timeouts | 2/5 | 12–77% |
 
 Caveats: the 45/45 combines two context sizes: 39 runs at a 32,768-token context, and
@@ -43,7 +43,10 @@ every time at this size, so they are a regression net, not a score. The
 Terminal-Bench run had n = 5 (interval 12–77%) on a single-slot model server that was
 shared with another agent's eval runs at the time; four of the five trials hit the
 task's time limit at about 36 tokens/s, and one of the two passes got its reward
-although it had run into the agent timeout. Details and how to reproduce:
+although it had run into the agent timeout. The long-horizon row is the run after
+the context fixes of #86. An earlier run passed 8/10, which n = 10 cannot tell apart.
+Since #86 none of the run's compactions failed and no turn ended for lack of
+context. Details and how to reproduce:
 [Evals](docs/guide/evals.md).
 
 ## Quickstart
@@ -115,7 +118,8 @@ atrox trust
 - **Headless**: `atrox -p TASK` with a text transcript or a versioned JSONL event
   stream, documented exit codes, resumable sessions. [Guide](docs/guide/headless.md)
 - **Context management**: tier-0 output capping and spill files, batched masking,
-  handoff-summary compaction, cache metrics. [Design](docs/DESIGN.md#6-context-management-02-06)
+  handoff-summary compaction, a prompt-size check before every request, cache
+  metrics. [Guide](docs/guide/context.md)
 - **Memory** in plain Markdown under `.agent/`: one fact per note, a generated
   index, a handoff file, an append-only action log, an inbox for notes from tainted
   sessions. [Guide](docs/guide/memory.md)
@@ -126,6 +130,9 @@ atrox trust
   and LM Studio.
 - **Goals**: long-horizon objectives with budgets, sleep and background jobs, and
   verified completion. [Guide](docs/guide/goals.md)
+- **Multi-day operation**: a model-server watchdog with an optional restart
+  command, `atrox goal resume --all` at login (systemd and Task Scheduler examples),
+  and `atrox gc` with disk caps. [Guide](docs/guide/running-for-days.md)
 - **Evals**: `atrox eval` suites with Wilson intervals and significance tests, and a
   Terminal-Bench adapter through Harbor. [Guide](docs/guide/evals.md)
 
@@ -151,7 +158,8 @@ time; every write step is snapshotted and every decision audited. Read
 
 - [User guide](docs/guide/README.md): install, first run, TUI, headless, configuration
   ([reference](docs/guide/config-reference.md)), sandbox, permissions, memory, skills,
-  MCP, hooks, plugins, goals, evals, local models, troubleshooting, FAQ.
+  MCP, hooks, plugins, goals, running for days, context management, evals, local
+  models, troubleshooting, FAQ.
 - [Design](docs/DESIGN.md) · [Architecture](docs/ARCHITECTURE.md) ·
   [Event protocol](docs/PROTOCOL.md) · [Permissions](docs/PERMISSIONS.md) ·
   [Running for days](docs/RELIABILITY.md) ·
@@ -162,8 +170,9 @@ time; every write step is snapshotted and every decision audited. Read
 
 Alpha: **v0.1.0** is the first release. All milestones of the
 [design](docs/DESIGN.md#12-milestones) through M6 are merged, and M7 (goals) is
-merged in its core form, including supervising goals inside the TUI. Still in
-progress: fixes from the long-horizon evals (compaction). Configuration keys and the event
+merged in its core form, including supervising goals inside the TUI and multi-day
+operation. Still in progress: fewer re-reads after a compaction. Configuration keys
+and the event
 protocol are versioned but may still change before 1.0; see the
 [changelog](CHANGELOG.md). Developed and tested on Linux and Windows (Python 3.11
 and 3.12). Progress is tracked on the [board](https://github.com/users/se4thvin/projects/2).
