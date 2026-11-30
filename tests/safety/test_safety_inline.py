@@ -272,3 +272,12 @@ def test_quoted_patterns_and_program_text_are_not_globs(source: str) -> None:
 )
 def test_unquoted_globs_still_count(source: str, effect: Effect) -> None:
     assert decide(source) is effect
+
+
+def test_a_regular_expression_in_a_sed_script_is_not_a_command_line() -> None:
+    # After-run of #81: the script was re-read as a command whose `.*` named `.atrox`.
+    script = "sed -i 's/^fingerprint: .*(from step 3)/fingerprint: ad2f (stage 3)/' /tmp/v.md"
+
+    assert rules(script) == set(), classify_command(script)
+    # A literal protected name in such an argument still counts.
+    assert RULE_HOST_EXECUTED_FILE in rules("flock /tmp/l -c 'cp x .git/hooks/pre-commit'")

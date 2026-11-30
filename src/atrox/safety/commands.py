@@ -948,9 +948,23 @@ def _inner_commands(inv: Invocation, trusted_hosts: tuple[str, ...]) -> list[Fin
             found.extend(
                 finding
                 for finding in _classify(invocation, trusted_hosts, depth=1)
-                if finding.rule_id != RULE_UNPARSEABLE_SHELL
+                if finding.rule_id != RULE_UNPARSEABLE_SHELL and not _glob_guess(finding)
             )
     return found
+
+
+def _glob_guess(finding: Finding) -> bool:
+    """Whether a finding only rests on a glob in text that is guessed to be a command.
+
+    An argument read as a command line is mostly not one (a ``sed`` script, a
+    message); a glob in it (``.*`` of a regular expression) names no file there.
+    A literal protected name in it still counts.
+    """
+    return (
+        finding.rule_id == RULE_HOST_EXECUTED_FILE
+        and all(_GLOB_CHARS.intersection(path) for path in finding.paths)
+        and bool(finding.paths)
+    )
 
 
 def _not_understood(detail: str) -> Finding:
