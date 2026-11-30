@@ -205,11 +205,15 @@ def test_override_mounts_the_protected_paths_read_only(tmp_path: Path) -> None:
     service = _override(config, protect=True)["services"]["sandbox"]  # type: ignore[index]
     assert service["labels"] == {
         "atrox.config": project.config_digest,
+        # Everything but the protected mounts: what a kept stale container must match.
+        "atrox.base": project.base_digest,
         "atrox.protected": (
             ".git/hooks .git/config .vscode .envrc .agent/notes .agent/inbox .agent/log "
             ".agent/goals"
         ),
     }
+    assert project.base_digest == compose_project(config, protect_host_paths=True).base_digest
+    assert project.base_digest != compose_project(config, protect_host_paths=False).base_digest
     volumes = service["volumes"]
     # Starting a guarded container creates the memory directories first.
     assert [(volume["target"], volume["read_only"]) for volume in volumes] == [
