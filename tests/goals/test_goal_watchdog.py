@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import pytest
 from goals_fixtures import drive, make_rig
 
 from atrox.core import FakeClock, GoalId
@@ -161,6 +162,24 @@ async def test_gives_up_at_the_deadline_and_when_the_wait_is_cut_short() -> None
         return False
 
     assert await watchdog.recover(DOWN, wait=refuse) == DOWN
+
+
+async def test_a_wait_cut_by_the_deadline_is_shown_in_whole_seconds() -> None:
+    """#131: the second wait of a capped run said ``checking again in 12.9312s``."""
+    clock = FakeClock()
+    notes = Recorder()
+    watchdog = Watchdog(
+        ScriptedHealth([DOWN]), clock, settings=WatchdogSettings(first_wait_s=30), notify=notes
+    )
+    start = clock.monotonic()
+    left = await recover(
+        clock, watchdog, step=1.0, remaining=lambda: 42.9312 - (clock.monotonic() - start)
+    )
+    assert left == DOWN
+    waiting = [n for n in notes.notices if n.kind is NoticeKind.WAITING]
+    assert waiting[0].message.endswith("checking again in 30s")
+    assert waiting[1].wait_s == pytest.approx(12.9312)
+    assert waiting[1].message.endswith("checking again in 13s")
 
 
 async def test_every_answer_is_handed_to_the_caller() -> None:

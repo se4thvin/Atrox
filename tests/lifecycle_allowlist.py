@@ -66,6 +66,11 @@ ALLOWLIST: Final[Mapping[tuple[str, str, str, str], str]] = MappingProxyType(
             "converted: the held provider_unavailable turn end, data carried alongside "
             "the text_outage StateMachine; set exactly while HELD or WAITING"
         ),
+        ("atrox.cli.render", "TextRenderer", "_outage_error", "none-sentinel"): (
+            f"{_NOT} one provider.unavailable error event held back until the next event "
+            "says how to label it (warning if the run waits, else error); data, released "
+            "at the first event other than the outage's turn end"
+        ),
         ("atrox.cli.render", "TextRenderer", "_last_started", "lifecycle-name"): (
             f"{_NOT} id of the last tool call printed, compared to group a result with it"
         ),

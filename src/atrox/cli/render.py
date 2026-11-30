@@ -26,7 +26,10 @@ interactive_wait_s``): its line is held back. When the run starts waiting
 turn is carried on (a ``turn.started`` with ``continues``) the held line is dropped
 and the continuation is counted with it, so the task ends with one ``-- done:``
 line (steps, tokens and time of the whole task, waits included). Only if nothing
-carries it on (the session ends) is it printed as ``-- stopped``.
+carries it on (the session ends) is it printed as ``-- stopped``. The ``error``
+event that came with the outage (``provider.unavailable``, not fatal) is held back
+the same way: printed as a ``warning:`` when the run waits, and as an ``error:``
+only when nothing does, so a run that recovers has no ``error:`` line (#131).
 
 The transcript goes to standard output. What is about the run rather than part of
 it (which session and model, warnings, errors, loop-guard and compaction notes)
@@ -114,6 +117,8 @@ _MS_PER_S: Final[float] = 1000.0
 _UNAVAILABLE: Final[str] = "provider_unavailable"
 # The warning that says a run is waiting for the model server.
 _WAITING: Final[str] = "model.waiting"
+# The error that comes with a `provider_unavailable` end (the engine's, not fatal).
+_UNAVAILABLE_ERROR: Final[str] = "provider.unavailable"
 
 
 def clean_text(text: str) -> str:
@@ -274,12 +279,20 @@ class TextRenderer:
         # the phase, and the end itself while it is held.
         self._outage: Final[StateMachine[OutageLine]] = new_outage_line()
         self._outage_end: tuple[TurnEnded, datetime] | None = None
+        # The `provider.unavailable` error of that outage, until it is known whether the
+        # run waits (a warning then) or not (an error).
+        self._outage_error: ErrorEvent | None = None
 
     # --- events -----------------------------------------------------------------------
 
     def handle(self, envelope: Envelope) -> None:  # noqa: PLR0912 - one branch per event type
         """Render one envelope."""
         event = envelope.event
+        if self._outage_error is not None and not (
+            isinstance(event, TurnEnded) and event.reason == _UNAVAILABLE
+        ):
+            waits = isinstance(event, WarningEvent) and event.code == _WAITING
+            self._release_outage_error(as_warning=waits)
         if isinstance(event, ModelTextDelta):
             self._write_stream(StreamBlock.TEXT, event.text)
         elif isinstance(event, ModelReasoningDelta):
@@ -323,6 +336,7 @@ class TextRenderer:
 
     def finish(self) -> None:
         """Write a turn end still held back, and end a line the stream left open."""
+        self._release_outage_error(as_warning=False)
         self._flush_outage()
         self._end_stream()
 
@@ -334,7 +348,10 @@ class TextRenderer:
                 self._announce_wait()
             self._note(f"{style.yellow('warning:')} {clean_text(event.message)}")
         elif isinstance(event, ErrorEvent):
-            self._note(f"{style.red('error:')} {clean_text(event.message)}")
+            if event.code == _UNAVAILABLE_ERROR and not event.fatal:
+                self._outage_error = event  # the run may still wait and carry on
+            else:
+                self._note(f"{style.red('error:')} {clean_text(event.message)}")
         elif isinstance(event, LoopGuardTriggered):
             self._note(
                 f"{style.yellow('loop guard:')} {event.kind} x{event.count} -> {event.action}"
@@ -425,6 +442,14 @@ class TextRenderer:
         self._turn_started = started
         self._input_tokens = self._output_tokens = 0
         self._earlier_steps = 0
+
+    def _release_outage_error(self, *, as_warning: bool) -> None:
+        """Print a held ``provider.unavailable`` error: a warning if the run waits."""
+        event, self._outage_error = self._outage_error, None
+        if event is None:
+            return
+        label = self._style.yellow("warning:") if as_warning else self._style.red("error:")
+        self._note(f"{label} {clean_text(event.message)}")
 
     def _announce_wait(self) -> None:
         """Say once per outage that the run waits for the server instead of stopping."""

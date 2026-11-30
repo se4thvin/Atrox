@@ -16,7 +16,10 @@ output of                              taints?
 ====================================== ===========================================
 ``read``, ``write``, ``edit``, ``grep``, no: the workspace, which the user trusts
 ``glob``, ``todo``, the memory tools,  (see "workspace" below), and the
-``tool_search``, ``skill``             harness's own bookkeeping
+``tool_search``, ``skill``, the goal   harness's own bookkeeping
+tools (``goal_complete``,
+``goal_blocked``, ``sleep``,
+``wait_for_job``)
 ``bash``                               only when the command fetches network
                                        content (``curl``, ``wget``, ``git clone``,
                                        ``gh``, ``ssh`` ...) or cannot be read with
@@ -104,9 +107,15 @@ DEFAULT_TRUSTED_TOOLS: Final[frozenset[str]] = frozenset(
         # The explore helper's report: the calls the helper ran are observed one by
         # one through `atrox.engine.explore.TaintRelay`, so its own result is not.
         "explore",
-        # The goal tools answer with a fixed harness text (atrox.goals.tools).
+        # The goal tools answer with a fixed harness text (atrox.goals.tools); the
+        # only other words in it are the agent's own (the job's command line). A job's
+        # output reaches a later session through the wake prompt, never through
+        # `wait_for_job`, and a job that fetches network content tainted the session
+        # when bash started it, as any bash command does.
         "goal_complete",
         "goal_blocked",
+        "sleep",
+        "wait_for_job",
     }
 )
 """Built-in tools whose output is the workspace or the harness's own state.
