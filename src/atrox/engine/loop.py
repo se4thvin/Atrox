@@ -42,6 +42,10 @@ There are two ways to stop a running turn, and both leave a valid history:
 Text that had already been streamed when a model request was interrupted is kept
 as a partial assistant message; unfinished tool calls of that response are
 dropped. Tool calls that were interrupted get the result ``Cancelled by user.``
+When the user then sends a new message (not :meth:`Agent.resume_turn`), a
+``[system note]`` before it says that the interrupted request is cancelled.
+Without it, a request interrupted while the model was still thinking (nothing of
+the answer is kept) looks unanswered, and the model does it first (issue #128).
 
 How a turn ends
 ---------------
@@ -180,6 +184,7 @@ from atrox.engine.guard import (
     VerifyTracker,
     constrained_response_note,
     empty_response_note,
+    interrupted_note,
     loop_guard_note,
     reasoning_budget_note,
     repetition_note,
@@ -608,6 +613,7 @@ class Agent:
         log: SessionLog | None = None,
         resumed: bool = False,
         goal: str | None = None,
+        interrupted: bool = False,
     ) -> None:
         """Create the agent in ``IDLE``; nothing is sent or published yet.
 
@@ -622,6 +628,9 @@ class Agent:
             goal: The stored goal of a resumed or forked session
                 (``StoredSession.goal``), handed to the session's memory;
                 ``None`` uses the header's, if any.
+            interrupted: Whether the stored session's last turn ended as
+                ``interrupted`` (``StoredSession.turns``): the next user message
+                is then preceded by the note that the request was cancelled.
         """
         self.session_id: Final[SessionId] = header.session_id
         self.prefix: Final[PromptPrefix] = header.prefix
@@ -688,6 +697,9 @@ class Agent:
         # Id and steps of the last finished turn: what a handoff request at
         # session end is reported under.
         self._last_turn: tuple[TurnId, int] | None = None
+        # Whether the last turn was interrupted (Esc, Ctrl+C): the next user
+        # message is then preceded by `interrupted_note` (issue #128).
+        self._interrupted = interrupted
         stored_goal = goal if goal is not None else header.goal
         if deps.memory is not None and stored_goal:
             deps.memory.restore_goal(stored_goal)
@@ -783,7 +795,7 @@ class Agent:
         In a running turn that is before the next model request (after the
         current tool calls have their results). If the model would otherwise
         finish, the message keeps the turn going. With no turn running, it is
-        delivered at the start of the next one.
+        delivered at the start of the next one, before that turn's user message.
         """
         self._injected.append(text)
         self._bus.publish(SteeringQueued(mode="inject", text=text, pending=len(self._injected)))
@@ -1081,16 +1093,30 @@ class Agent:
         except DeadlineExceeded:
             return self._time_limit()
         if first is not None:
-            self._durable("verify", "when the turn started")
-            message = self._with_where_block(first)
-            parts = tuple(TextPart(text="\n\n" + text) for text in context)
-            self._append(UserMessage(content=(*message.content, *parts)))
+            self._add_user_message(turn, first, context)
         else:
+            self._interrupted = False  # carrying on: the interrupted work is wanted
             if context:
                 self._note("\n\n".join(context))
             if self._history.messages and isinstance(self._history.messages[-1], AssistantMessage):
                 self._note(resume_note())
         return None
+
+    def _add_user_message(self, turn: _Turn, first: UserMessage, context: list[str]) -> None:
+        """Append the user's message, after the notes that were written before it.
+
+        After an interrupted turn the note that the request was cancelled comes
+        first (issue #128), then the notes handed over while no turn ran, then
+        the message with the "where am I" block and the hooks' context.
+        """
+        self._durable("verify", "when the turn started")
+        if self._interrupted:
+            self._interrupted = False
+            self._note(interrupted_note())
+        self._deliver_injected(turn)
+        message = self._with_where_block(first)
+        parts = tuple(TextPart(text="\n\n" + text) for text in context)
+        self._append(UserMessage(content=(*message.content, *parts)))
 
     def _permission_mode(self) -> str:
         """The session's permission mode in Claude Code's words, for hook payloads."""
@@ -1151,6 +1177,8 @@ class Agent:
         """
         self._turn = None
         self._last_turn = (turn.turn_id, max(turn.steps, 1))
+        if end.reason == "interrupted":
+            self._interrupted = True
         self._close_open_calls(turn, end)
         self._machine.transition(end.state, reason=end.reason)
         self._publish(

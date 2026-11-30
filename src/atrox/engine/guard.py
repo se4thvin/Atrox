@@ -41,6 +41,7 @@ __all__ = [
     "call_signature",
     "constrained_response_note",
     "empty_response_note",
+    "interrupted_note",
     "loop_guard_note",
     "reasoning_budget_note",
     "repetition_note",
@@ -360,6 +361,21 @@ def resume_note() -> str:
     return (
         f"{NOTE_PREFIX}Your last response was interrupted before it was finished. "
         "Continue the task from where you stopped; do not repeat what you already said."
+    )
+
+
+def interrupted_note() -> str:
+    """Tell the model that the user stopped its last turn and the next message is what counts.
+
+    Appended before the user's next message after an interrupted turn. Without it
+    an unanswered request (interrupted while the model was still thinking, so no
+    answer was kept) looks like work still to do, and the model does it before,
+    or instead of, what the user asks now (issue #128).
+    """
+    return (
+        f"{NOTE_PREFIX}The user interrupted your previous turn before it was finished. "
+        "That request is cancelled: do not continue or redo it unless the user asks for "
+        "it again. Respond to the user's next message."
     )
 
 
