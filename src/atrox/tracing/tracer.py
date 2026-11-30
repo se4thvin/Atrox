@@ -44,9 +44,10 @@ Whether data survives an *operating-system* crash or power loss depends on
 * ``ALWAYS``: ``fsync`` after every batch. Safest and slowest.
 * ``NEVER``: no ``fsync``; the operating system decides.
 
-``fsync`` blocks, so while the tracer runs it is done in a worker thread
-(``asyncio.to_thread``) and the event loop stays free. The final ``fsync`` on close
-is done inline: it runs when the session is shutting down or the task was cancelled.
+``fsync`` blocks, so in :meth:`Tracer.run` it is done in a worker thread
+(``atrox.core.run_blocking``) and the event loop stays free; so is the close, with
+its final ``fsync``, also when the task was cancelled (the cancellation waits for
+it). :meth:`Tracer.close` called directly blocks.
 
 One writer
 ----------
@@ -63,10 +64,9 @@ that takes a burst of thousands of events without a single await). If it does
 happen, ``SessionMetrics.missed_events`` says how many events were merged away.
 """
 
-import asyncio
 import contextlib
 import os
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from enum import Enum
 from pathlib import Path
 from typing import BinaryIO, Final
@@ -78,6 +78,7 @@ from atrox.core import (
     SessionId,
     StateMachine,
     canonical_json,
+    run_blocking,
     truncate_torn_line,
 )
 from atrox.events import (
@@ -335,13 +336,20 @@ class Tracer:
         """
         try:
             self.open()
+        except BaseException:
+            # Nothing was opened, so nothing to flush: fail at once (the session's
+            # start looks for this right after creating the task).
+            subscription.close()
+            self.close()
+            raise
+        try:
             async for first in subscription:
                 if self.record([first, *subscription.drain()]):
-                    await _in_thread(self.sync)
+                    await run_blocking(self.sync)
         finally:
             # Unsubscribe first, so the bus stops queueing for a tracer that is gone.
             subscription.close()
-            self.close()
+            await run_blocking(self.close)
 
     def _truncated(self) -> bool:
         return self._machine.state is TracerState.TRUNCATED
@@ -408,22 +416,3 @@ def _ends_with_marker(path: Path, size: int) -> bool:
         handle.seek(max(0, size - _MARKER_TAIL))
         lines = handle.read().splitlines()
     return bool(lines) and _MARKER_TAG in lines[-1]
-
-
-async def _in_thread(func: Callable[[], None]) -> None:
-    """Run blocking ``func`` in a worker thread; on cancellation, wait for it first.
-
-    A thread cannot be interrupted. If the caller is cancelled while ``func`` runs,
-    this waits until it has finished and then re-raises the cancellation, so the
-    caller's clean-up never races with the thread.
-    """
-    task = asyncio.ensure_future(asyncio.to_thread(func))
-    try:
-        await asyncio.shield(task)
-    except asyncio.CancelledError:
-        while not task.done():
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.wait({task})
-        if not task.cancelled():
-            task.exception()  # mark as retrieved; the cancellation wins
-        raise

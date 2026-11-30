@@ -1451,9 +1451,14 @@ class IntegrityManifest:
                 if not blob.exists():
                     atomic_write_bytes(blob, entry.data)
         # Above every generation saved so far, also after manifest.json was lost;
-        # the mark is saved first, so a crash in between only skips a number.
+        # the mark is saved first, so a crash in between only skips a number. It is
+        # not flushed on its own: manifest.json, flushed next, carries the same
+        # generation, and the high-water mark is the larger of the two. A power cut
+        # can only roll the mark back to a value the manifest on disk covers.
         self._generation = max(self._generation, self._high_water()) + 1
-        atomic_write_bytes(self._dir / _GENERATION, str(self._generation).encode("ascii"))
+        atomic_write_bytes(
+            self._dir / _GENERATION, str(self._generation).encode("ascii"), sync=False
+        )
         document: dict[str, Any] = {
             "format": _FORMAT,
             "workspace": str(self._root),

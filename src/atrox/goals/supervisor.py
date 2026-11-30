@@ -116,7 +116,7 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Any, Final, TypeVar
 
-from atrox.core import AtroxError, Clock, GoalId, StateMachine
+from atrox.core import AtroxError, Clock, GoalId, StateMachine, run_blocking
 from atrox.events import GoalEnded, GoalStarted, GoalVerified, Subscription, format_ts
 from atrox.goals.ending import JOB_STOPPING_STATES, stop_goal_jobs
 from atrox.goals.errors import GoalBusyError, GoalError, GoalFileError, WorkspaceBusyError
@@ -440,10 +440,7 @@ class GoalSupervisor:
                 f"{other} is running in this workspace: one goal at a time (pause it first)"
             )
         try:
-            self._store.mark_active(self.goal_id)
-            with contextlib.suppress(OSError):
-                self._store.write_owner(self.goal_id, format_ts(self._clock.now()))
-                self._store.remember_workspace()
+            await run_blocking(self._claim)
             record = self._store.load_record(self.goal_id)
             spec, _ = self._store.pristine(self.goal_id)
             keeper = GoalKeeper(self._store, record, spec, clock=self._clock, audit=self._audit)
@@ -451,7 +448,7 @@ class GoalSupervisor:
                 raise GoalError(f"{self.goal_id} is a draft: start it with `atrox goal start`")
             self._keeper = keeper
             # A request left for a supervisor that has gone since is stale.
-            self._store.clear_request(self.goal_id)
+            await run_blocking(self._store.clear_request, self.goal_id)
             keeper.publish(
                 GoalStarted(goal_id=self.goal_id, objective=spec.title, status=keeper.state.value)
             )
@@ -478,12 +475,20 @@ class GoalSupervisor:
                             detail=keeper.record.reason,
                         )
                     )
+                await keeper.flush()
                 keeper.close()
             return keeper.state
         finally:
             self._store.clear_owner(self.goal_id)
             workspace.release()
             lock.release()
+
+    def _claim(self) -> None:
+        """Say that this supervisor runs the goal: ``active``, ``run.owner``, ``workspace.json``."""
+        self._store.mark_active(self.goal_id)
+        with contextlib.suppress(OSError):
+            self._store.write_owner(self.goal_id, format_ts(self._clock.now()))
+            self._store.remember_workspace()
 
     async def _loop(self, keeper: GoalKeeper) -> None:
         seen = keeper.state
@@ -937,7 +942,9 @@ class GoalSupervisor:
         after = await self._fingerprint()
         if after is not None:
             record.fingerprint = after
-        log = self._store.write_verify_log(self.goal_id, record.sessions, run.full_output)
+        log = await run_blocking(
+            self._store.write_verify_log, self.goal_id, record.sessions, run.full_output
+        )
         keeper.publish(
             GoalVerified(
                 goal_id=self.goal_id,
@@ -985,7 +992,7 @@ class GoalSupervisor:
         record.infra_failures += 1
         if record.infra_failures < self._settings.max_verifier_errors:
             record.outage = f"the verifier could not run: {error}"
-            keeper.save()
+            await keeper.persist()
             return  # the loop runs it again once the outage is over
         record.outage = None
         reason = (
@@ -1114,11 +1121,11 @@ class GoalSupervisor:
         if digest == record.approved_digest:
             if record.tamper_reported is not None:
                 record.tamper_reported = None
-                keeper.save()
+                await keeper.persist()
             return
         if digest != record.tamper_reported:
             record.tamper_reported = digest
-            keeper.save()
+            await keeper.persist()
             keeper.warn(
                 "goal.definition_changed",
                 "the goal's files in the workspace (.agent/goals) differ from the approved "
@@ -1131,11 +1138,15 @@ class GoalSupervisor:
             )
         spec, script = self._store.pristine(self.goal_id)
         try:
-            self._store.write_status(spec, keeper.state.value)
-            if script is not None:
-                self._store.restore_script(self.goal_id, script)
+            await run_blocking(self._restore_definition, spec, keeper.state.value, script)
         except (GoalFileError, OSError) as exc:
             keeper.warn("goal.mirror_failed", f"could not restore the goal files: {exc}")
+
+    def _restore_definition(self, spec: GoalSpec, status: str, script: bytes | None) -> None:
+        """Write the approved ``goal.md`` (with ``status``) and ``verify.sh`` back (blocking)."""
+        self._store.write_status(spec, status)
+        if script is not None:
+            self._store.restore_script(self.goal_id, script)
 
     async def _poll_control(self) -> None:
         """Pick up requests other processes leave in ``control.json``."""

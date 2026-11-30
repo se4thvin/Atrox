@@ -84,7 +84,7 @@ async def stop_goal_jobs(
             "longer the goal's, they end with the next session in this workspace"
         )
     keeper.record.jobs_note = note
-    keeper.save()
+    await keeper.persist()
     keeper.warn("goal.jobs_stopped", note, jobs=ids)
     await keeper.audit(
         "goal.jobs_stopped",

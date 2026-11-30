@@ -5,8 +5,11 @@ Every transition of a goal goes through :meth:`GoalKeeper.move`, whoever makes i
 
 1. the state machine checks the move (``IllegalTransition`` otherwise);
 2. the record is updated (bookkeeping of the deadline across pauses) and the
-   **state file is written atomically**, with no ``await`` between the machine
-   change and the write, so cancellation cannot separate them;
+   **state file is written atomically and durably**. The write runs in a worker
+   thread (``atrox.core.run_blocking``), so the event loop (the terminal UI that
+   hosts the supervisor) keeps running while the disk flushes; the move awaits it,
+   and a cancellation waits for it too, so cancellation cannot separate the
+   machine change from the write;
 3. only then are ``state.changed`` (machine ``goal``) and ``goal.progress`` (and
    ``goal.ended`` for a final state) published: no event ever tells of a state the
    state file does not hold;
@@ -21,6 +24,14 @@ Events are published on the keeper's :class:`~atrox.events.EventBus` (the goal's
 stream; its envelopes carry the goal id as ``session_id``) and appended to
 ``events.jsonl`` under the goal's host directory, so ``atrox goal watch`` in another
 process sees them. ``seq`` continues across restarts.
+
+**Durability.** The state file is the record: every :meth:`GoalKeeper.move` and
+:meth:`GoalKeeper.persist` returns only once it is on disk. ``events.jsonl`` is a
+view: each line reaches the operating system when it is published (another process
+sees it at once, a crash of this one loses none), and the file is flushed to disk
+once per transition and when the keeper's owner is done with it
+(:meth:`GoalKeeper.flush`), not once per line. A power cut can cost the events
+published since the last transition; the state file still says where the goal is.
 """
 
 import asyncio
@@ -31,7 +42,7 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any, Final
 
-from atrox.core import AtroxError, Clock, GoalId, SessionId
+from atrox.core import AtroxError, Clock, GoalId, SessionId, run_blocking
 from atrox.events import (
     Event,
     EventBus,
@@ -137,11 +148,11 @@ class GoalKeeper:
             record.blocked_reason = None
         if old is GoalState.FAILED:
             record.failure = None
-        self.save()
+        await self.persist()
         # Only now, with the state file written, does anyone hear of the change.
         self._state_changed(old, to, reason)
         try:
-            self.store.write_status(self.spec, to.value)
+            await run_blocking(self.store.write_status, self.spec, to.value)
         except (GoalFileError, OSError) as exc:
             self.warn("goal.mirror_failed", f"could not update goal.md in the workspace: {exc}")
         self.publish(
@@ -157,6 +168,7 @@ class GoalKeeper:
         )
         if to in ENDED_STATES:
             self.publish(GoalEnded(goal_id=self.goal_id, outcome=to.value, detail=reason))
+        await self.flush()
         await self.audit(
             "goal.transition",
             {"from": old.value, "to": to.value, "reason": reason},
@@ -165,19 +177,42 @@ class GoalKeeper:
         )
 
     def save(self) -> None:
-        """Write the record (atomically), with the stream's next ``seq``."""
+        """Write the record (atomically, durably), with the stream's next ``seq``.
+
+        Blocks on the disk; from async code use :meth:`persist`.
+        """
+        self.store.write_record(self.goal_id, self._encoded())
+
+    async def persist(self) -> None:
+        """As :meth:`save`, with the write in a worker thread; returns once it is on disk.
+
+        The record is taken as it is now: a change made while the write runs is
+        saved by the next one.
+        """
+        await run_blocking(self.store.write_record, self.goal_id, self._encoded())
+
+    def _encoded(self) -> bytes:
         self.record.updated_at = format_ts(self._clock.now())
         self.record.event_seq = self.bus.next_seq
-        self.store.save_record(self.record)
+        return self.store.encode_record(self.record)
+
+    async def flush(self) -> None:
+        """Flush the event lines published so far to disk (in a worker thread).
+
+        A failure is ignored, as for the lines themselves: the stream is a view.
+        """
+        with contextlib.suppress(OSError):
+            await run_blocking(self.store.sync_events, self.goal_id)
 
     # --- events and audit -------------------------------------------------------------
 
     def publish(self, event: Event) -> None:
         """Publish ``event`` on the goal's stream and append it to ``events.jsonl``."""
         envelope = self.bus.publish(event)
-        # The stream is a view; the state file is the record.
+        # The stream is a view; the state file is the record. Flushed to disk by
+        # the next transition or `flush` (see the module docstring).
         with contextlib.suppress(OSError):
-            self.store.append_event(self.goal_id, encode(envelope))
+            self.store.append_event(self.goal_id, encode(envelope), sync=False)
 
     def warn(self, code: str, message: str, **details: Any) -> None:
         """Publish a ``warning`` on the goal's stream."""

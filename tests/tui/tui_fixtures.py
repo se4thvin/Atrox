@@ -3,22 +3,12 @@
 No model, Docker or network: the session is wired over ``ScriptedProvider`` and the
 in-memory sandbox (``atrox.app.testing.fake_wiring``), and the app runs headless
 under Textual's pilot.
-
-While the app runs, ``os.fsync`` is a no-op. The UI, the goal supervisor it hosts
-and their sessions write their files (state, event streams, the integrity manifest
-and its blobs, the action log) on the event loop's thread, each flushed to disk: one
-goal of ``test_tui_goals`` makes about 150 flushes. On a CI runner with a slow disk
-a flush took up to a second, so the same steps took from 2 to more than 38 seconds
-and the waits below ran out (main's CI after #98). These tests check what the UI
-does, not that a file survives a power cut (``tests/core/test_fsutil.py`` checks the
-flush), so they do not wait for the disk.
 """
 
 import asyncio
-import os
 import time
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -112,21 +102,6 @@ class Harness:
         )
 
 
-def _no_flush(fd: object) -> None:
-    del fd
-
-
-@contextmanager
-def _without_disk_flush() -> Iterator[None]:
-    """``os.fsync`` does nothing meanwhile (see the module docstring)."""
-    flush = os.fsync
-    os.fsync = _no_flush
-    try:
-        yield
-    finally:
-        os.fsync = flush
-
-
 @asynccontextmanager
 async def running(  # noqa: PLR0913 - keyword options of one fixture
     tmp_path: Path,
@@ -151,37 +126,36 @@ async def running(  # noqa: PLR0913 - keyword options of one fixture
     ``watchdog`` builds the UI's watchdog; ``watchdog_section`` is the ``[watchdog]``
     configuration (the keyword ``watchdog`` is taken).
     """
-    with _without_disk_flush():
-        if watchdog_section is not None:
-            sections["watchdog"] = dict(watchdog_section)
-        fakes = fake_wiring(*scripts, files=files, shell=shell)
-        workspace = tmp_path / "project"
-        workspace.mkdir(exist_ok=True)
-        responder = TuiResponder()
-        session = build_session(
-            make_config(tmp_path, **sections),
-            workspace=workspace,
-            wiring=fakes.wiring,
-            responder=responder,
-            resume=resume,
-            env=session_env,
-            extensions=extensions,
-            project_trusted=project_trusted,
-        )
-        await session.start()
-        app = AtroxApp(
-            session,
-            responder=responder,
-            env=env or {},
-            frame_s=0.0,
-            approval_quiet_s=quiet_s,
-            offer_trust=offer_trust,
-            goal_poll_s=goal_poll_s,
-            watchdog=watchdog,
-        )
-        try:
-            async with app.run_test(size=size) as pilot:
-                yield Harness(app, pilot, fakes)
-                assert app.render_errors == []
-        finally:
-            await session.close()
+    if watchdog_section is not None:
+        sections["watchdog"] = dict(watchdog_section)
+    fakes = fake_wiring(*scripts, files=files, shell=shell)
+    workspace = tmp_path / "project"
+    workspace.mkdir(exist_ok=True)
+    responder = TuiResponder()
+    session = build_session(
+        make_config(tmp_path, **sections),
+        workspace=workspace,
+        wiring=fakes.wiring,
+        responder=responder,
+        resume=resume,
+        env=session_env,
+        extensions=extensions,
+        project_trusted=project_trusted,
+    )
+    await session.start()
+    app = AtroxApp(
+        session,
+        responder=responder,
+        env=env or {},
+        frame_s=0.0,
+        approval_quiet_s=quiet_s,
+        offer_trust=offer_trust,
+        goal_poll_s=goal_poll_s,
+        watchdog=watchdog,
+    )
+    try:
+        async with app.run_test(size=size) as pilot:
+            yield Harness(app, pilot, fakes)
+            assert app.render_errors == []
+    finally:
+        await session.close()

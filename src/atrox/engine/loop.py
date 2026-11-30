@@ -148,10 +148,12 @@ from atrox.core import (
     ToolCallId,
     ToolCallPart,
     ToolMessage,
+    ToolResult,
     ToolSpec,
     TurnId,
     Usage,
     UserMessage,
+    run_blocking,
 )
 from atrox.engine._async import Alarm, ChildInterrupted, DeadlineExceeded, run_with_deadline
 from atrox.engine.approval import AllowAll, ApprovalGate
@@ -267,6 +269,17 @@ from atrox.tools import ToolContext, ToolRegistry
 __all__ = ["Agent", "AgentDeps", "QueuedMessage", "TurnEndReason", "TurnLimits", "TurnResult"]
 
 T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class _Action:
+    """A finished call waiting for the action log (``Agent._record_actions``)."""
+
+    tool: str
+    args: Mapping[str, Any]
+    result: ToolResult
+    files: Sequence[str]
+
 
 TurnEndReason = Literal[
     "completed",
@@ -656,6 +669,9 @@ class Agent:
         self._active: asyncio.Task[Any] | None = None
         # The turn in progress, if any.
         self._turn: _Turn | None = None
+        # The step's finished calls, for the action log: written together, in a
+        # worker thread, once the step's calls have run (`_record_actions`).
+        self._unlogged: Final[list[_Action]] = []
         # Id and steps of the last finished turn: what a handoff request at
         # session end is reported under.
         self._last_turn: tuple[TurnId, int] | None = None
@@ -849,21 +865,40 @@ class Agent:
     def close(self, reason: str = "completed", detail: str | None = None) -> None:
         """End the session: publish ``session.ended`` and close the session log. Idempotent.
 
+        Blocks on the log's final ``fsync``; :meth:`end_session` does it in a
+        worker thread.
+
+        Raises:
+            IllegalTransition: If a turn is running.
+        """
+        if self._end(reason, detail) and self._log is not None:
+            self._log.close()
+
+    async def _aclose(self, reason: str, detail: str | None) -> None:
+        """As :meth:`close`, with the log's final ``fsync`` in a worker thread (awaited)."""
+        if self._end(reason, detail) and self._log is not None:
+            await self._log.aclose()
+
+    def _end(self, reason: str, detail: str | None) -> bool:
+        """Move to ``CLOSED`` and append the end record; whether the log is to be closed now.
+
         Raises:
             IllegalTransition: If a turn is running.
         """
         previous = self._machine.state
         if previous is LoopState.CLOSED:
-            return
+            return False
         self._machine.transition(LoopState.CLOSED, reason=reason)
         try:
             if previous is not LoopState.IDLE:
                 self._bus.publish(SessionEnded(reason=reason, detail=detail))
             if self._log is not None:
                 self._log.append_end(reason, self._bus.next_seq)
-        finally:
+        except BaseException:
             if self._log is not None:
                 self._log.close()
+            raise
+        return True
 
     async def end_session(
         self, reason: str = "completed", detail: str | None = None, *, ask_model: bool = True
@@ -894,7 +929,7 @@ class Agent:
             if self._hooks is not None and state in _RESTING and state is not LoopState.IDLE:
                 await self._hooks.session_end(reason)
         finally:
-            self.close(reason, detail)
+            await self._aclose(reason, detail)
 
     async def _run(
         self, first: UserMessage | None, *, queued: bool, limits: TurnLimits | None = None
@@ -937,6 +972,7 @@ class Agent:
                 end = await self._loop(turn)
         except asyncio.CancelledError:
             self._finish(turn, _End("interrupted", LoopState.INTERRUPTED, "the task was cancelled"))
+            await self._commit_log()  # waits for the disk through the cancellation
             raise
         except Exception as exc:
             # The boundary of the turn: a bug below must not take the session
@@ -949,7 +985,14 @@ class Agent:
                 )
             )
             end = _End("error", LoopState.FAILED, f"internal error: {type(exc).__name__}: {exc}")
-        return self._finish(turn, end)
+        result = self._finish(turn, end)
+        await self._commit_log()
+        return result
+
+    async def _commit_log(self) -> None:
+        """Force the turn's record to disk, the ``fsync`` in a worker thread (awaited)."""
+        if self._log is not None:
+            await self._log.commit()
 
     async def _begin(
         self, turn: _Turn, first: UserMessage | None, *, starting: bool
@@ -1045,7 +1088,10 @@ class Agent:
             )
 
     def _finish(self, turn: _Turn, end: _End) -> TurnResult:
-        """Move to the turn's resting state, publish ``turn.ended``, persist the record."""
+        """Move to the turn's resting state, publish ``turn.ended``, append the record.
+
+        The caller then awaits :meth:`_commit_log`, which forces it to disk.
+        """
         self._turn = None
         self._last_turn = (turn.turn_id, max(turn.steps, 1))
         self._close_open_calls(turn, end)
@@ -1067,7 +1113,6 @@ class Agent:
                     goal=self._goal(),
                 )
             )
-            self._log.sync()
         return TurnResult(
             turn_id=turn.turn_id,
             reason=end.reason,
@@ -1220,6 +1265,8 @@ class Agent:
                 except DeadlineExceeded:
                     self._durable("restore_pending")
                     return self._time_limit()
+                finally:
+                    await self._record_actions()
                 await self._check_durable_files()
                 stopped = (
                     _hook_stopped(outcomes)
@@ -2004,12 +2051,35 @@ class Agent:
                 outcome.call.id, outcome.result.content, is_error=outcome.result.is_error
             )
         )
+        if self._deps.memory is not None:
+            self._unlogged.append(_Action(call.name, args, outcome.result, files))
+
+    async def _record_actions(self) -> None:
+        """Write the step's calls to the action log, in order, in a worker thread.
+
+        Batched per step: the dispatcher delivers each call's result on the event
+        loop, and the log's witnessed appends (each one a few ``fsync`` of the
+        integrity manifest) are written together, off the loop, once the step's
+        calls have run, also when the step was cut short. The step's next move
+        (the durable-file check, the next model request) waits for them.
+        """
         memory = self._deps.memory
-        if memory is not None:
-            try:
-                memory.record_action(call.name, args, outcome.result, files)
-            except (AtroxError, OSError) as exc:
-                self._memory_failed("the action log could not be written", exc)
+        actions = tuple(self._unlogged)
+        self._unlogged.clear()
+        if memory is None or not actions:
+            return
+
+        def write() -> list[Exception]:
+            failures: list[Exception] = []
+            for action in actions:
+                try:
+                    memory.record_action(action.tool, action.args, action.result, action.files)
+                except (AtroxError, OSError) as exc:
+                    failures.append(exc)
+            return failures
+
+        for exc in await run_blocking(write):
+            self._memory_failed("the action log could not be written", exc)
 
     # --- durable files ----------------------------------------------------------------
 

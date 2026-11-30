@@ -70,6 +70,7 @@ from atrox.core.fsutil import (
     FileWitness,
     atomic_write_bytes,
     atomic_write_text,
+    run_blocking,
     truncate_torn_line,
 )
 from atrox.core.ids import GoalId, IdGenerator, MessageId, SessionId, ToolCallId, TurnId, ulid
@@ -188,6 +189,7 @@ __all__ = [
     "load_config",
     "load_message",
     "load_messages",
+    "run_blocking",
     "truncate_torn_line",
     "ulid",
 ]

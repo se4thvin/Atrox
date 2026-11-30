@@ -52,10 +52,27 @@ src/atrox/
   - every machine has a test that walks every legal transition and asserts every illegal one raises.
   Required machines: agent loop (engine), compaction (context), tool call lifecycle (engine), MCP server connection (extensions), goal (goals), sandbox container (sandbox).
 - **Persistent state lives on disk** in documented formats (session JSONL, `.agent/` files, goal files), written atomically (write temp → fsync → rename) so a crash never leaves a half-written file.
+- **Durable writes never block the event loop.** `fsync` can take a second on a slow disk. Async code calls blocking durable I/O through `core.run_blocking`: the caller still awaits the write before it acts on it (persist before act), the loop keeps serving the UI meanwhile, and a cancellation waits for the write to finish. What each store guarantees:
+
+  | Store | Write | On disk (`fsync`) when the call returns | A power cut can lose |
+  | --- | --- | --- | --- |
+  | Atomic files (`core.atomic_write_bytes`) | temp → fsync → rename (+ directory fsync on POSIX) | yes | nothing; `sync=False` (only for the files below) keeps atomicity, not durability |
+  | Session log (`engine.sessions`) | line appends, flushed to the OS | at turn end and on close (`SessionLog.commit` / `aclose`, in a worker thread); taint records at once | the current turn |
+  | Trace (`tracing`) | batched appends | per `FsyncPolicy` (default: turn end, fatal error, close), in a worker thread | the current turn |
+  | Goal state file (`goals.keeper`) | atomic | every `move` / `persist` (awaited) | nothing |
+  | Goal events (`events.jsonl`) | line appends, flushed to the OS | once per transition and when the keeper's owner is done (group commit) | events since the last transition (a view; the state file is the record) |
+  | `goal.md` mirror, goal definitions, verifier logs, `workspace.json` | atomic (witnessed in the workspace) | yes | nothing |
+  | `run.owner`, active-goal mark | atomic, `sync=False` | no | only a note that means nothing once the lock is gone |
+  | Integrity manifest + blobs, intents (`safety.integrity`) | atomic; intent saved before the write, record after | yes, both saves | nothing |
+  | Integrity high-water mark (`generation`) | atomic, `sync=False` | no | a value `manifest.json` (flushed next) also carries |
+  | Action log (`memory.actionlog`, witnessed) | appends, written once per step after the step's calls ran, in a worker thread | through the manifest's saves | the current step's lines |
+  | Memory notes, `progress.md` (witnessed) | atomic / in place | yes | nothing |
+  | Audit log (`safety.audit`) | line fsync, then head file atomic | yes (from async code in a worker thread) | nothing |
+  | Goal job registry (`goals.jobs`) | atomic, from a worker thread | yes | nothing |
 
 ## 4. Concurrency
 
-- `asyncio` throughout. No threads except where a library forces it (wrap with `asyncio.to_thread`).
+- `asyncio` throughout. No threads except where a library forces it (wrap with `asyncio.to_thread`) and for blocking durable file I/O (`core.run_blocking`, section 3).
 - Cancellation is the interruption mechanism: Esc in the TUI cancels the current task; every await point must be cancellation-safe (clean up in `finally`).
 - Timeouts on every external call (model, sandbox exec, MCP, hooks), from config, never infinite.
 - One `Clock` protocol (in `core`) for time and sleep, so goal/retry logic is testable with a fake clock.

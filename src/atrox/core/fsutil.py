@@ -16,10 +16,24 @@ helpers serve them: :func:`truncate_torn_line` removes the half-written last lin
 crash can leave behind, and :class:`FileLock` keeps a second writer away from a log
 that only one process may append to.
 
-These functions block (they call ``fsync``). From async code, call them through
-``asyncio.to_thread``.
+These functions block (they call ``fsync``, which can take a second on a slow
+Windows disk). From async code, call them through :func:`run_blocking`: the caller
+still awaits the write before it goes on (persist before act), but the event loop
+keeps running meanwhile, and a cancellation waits for the write to finish.
+
+Durability
+----------
+
+``atomic_write_bytes(path, data)`` is durable when it returns: the data is flushed
+(``fsync``) before the rename, and on POSIX the directory is flushed after it, so
+the rename itself survives a power cut. ``sync=False`` keeps the atomicity (a
+reader, or the next run after a *process* crash, sees the old or the new file) but
+leaves flushing to the operating system; use it only for files whose loss on a
+power cut another durable file makes up for (the integrity manifest's high-water
+mark, whose value ``manifest.json`` also carries).
 """
 
+import asyncio
 import contextlib
 import os
 import secrets
@@ -30,7 +44,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from types import TracebackType
-from typing import BinaryIO, Final, Protocol
+from typing import Any, BinaryIO, Final, Protocol, TypeVar
 
 from atrox.core.errors import FileLockedError
 
@@ -40,6 +54,7 @@ __all__ = [
     "atomic_write_bytes",
     "atomic_write_text",
     "remove_tree",
+    "run_blocking",
     "truncate_torn_line",
     "write_in_place_text",
 ]
@@ -57,6 +72,8 @@ _TAIL_CHUNK: Final[int] = 64 * 1024
 _IN_PLACE_FLAGS: Final[int] = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
 _REPARSE_POINT: Final[int] = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT; 0 off Windows
 _NEWLINE: Final[bytes] = b"\n"
+
+T = TypeVar("T")
 
 
 class FileWitness(Protocol):
@@ -83,7 +100,35 @@ class FileWitness(Protocol):
         ...
 
 
-def atomic_write_bytes(path: str | os.PathLike[str], data: bytes) -> None:
+async def run_blocking(func: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+    """Run blocking ``func(*args, **kwargs)`` in a worker thread and return its result.
+
+    For durable writes from async code: the caller awaits the write as if it ran
+    inline (an action that must follow it still does), while the event loop serves
+    other tasks (the terminal UI, a heartbeat, another session) meanwhile.
+
+    A thread cannot be interrupted. If the caller is cancelled while ``func`` runs,
+    this waits until it has finished (through further cancellations) and then
+    re-raises the cancellation, so a write is never left half done behind the
+    caller's back, nor racing the caller's clean-up or its next write.
+
+    Raises:
+        asyncio.CancelledError: If the caller was cancelled (after ``func`` ended).
+        Exception: What ``func`` raised.
+    """
+    task = asyncio.ensure_future(asyncio.to_thread(func, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({task})
+        if not task.cancelled():
+            task.exception()  # mark as retrieved; the cancellation wins
+        raise
+
+
+def atomic_write_bytes(path: str | os.PathLike[str], data: bytes, *, sync: bool = True) -> None:
     """Replace the file at ``path`` with ``data``, atomically.
 
     Missing parent directories are created. A new file gets the default permissions
@@ -92,6 +137,9 @@ def atomic_write_bytes(path: str | os.PathLike[str], data: bytes) -> None:
     Args:
         path: The file to write.
         data: The complete new content.
+        sync: Flush the data and the rename to disk before returning (the
+            default). ``False`` is atomic but not durable across a power cut (see
+            the module docstring).
 
     Raises:
         OSError: If the file cannot be written. The target is left untouched and the
@@ -105,14 +153,16 @@ def atomic_write_bytes(path: str | os.PathLike[str], data: bytes) -> None:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
-            os.fsync(handle.fileno())
+            if sync:
+                os.fsync(handle.fileno())
         _copy_mode(target, temp)
         _replace(temp, target)
     except BaseException:
         with contextlib.suppress(OSError):
             temp.unlink()
         raise
-    _fsync_directory(target.parent)
+    if sync:
+        _fsync_directory(target.parent)
 
 
 def atomic_write_text(path: str | os.PathLike[str], text: str, *, encoding: str = "utf-8") -> None:

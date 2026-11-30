@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from goals_fixtures import drive, make_rig, new_spec, wait_until
 
-from atrox.core import FakeClock
+from atrox.core import FakeClock, GoalId
 from atrox.events import format_ts
 from atrox.goals import (
     BudgetLeft,
@@ -118,20 +118,20 @@ async def test_state_is_persisted_before_any_event_tells_of_it(tmp_path: Path) -
     record = rig.store.load_record(rig.goal_id)
     keeper = GoalKeeper(rig.store, record, rig.spec, clock=rig.clock)
     seen: list[str] = []
-    save, append = rig.store.save_record, rig.store.append_event
+    save, append = rig.store.write_record, rig.store.append_event
 
-    def saving(r: GoalRecord) -> None:
-        save(r)
-        seen.append(f"save:{r.state.value}")
+    def saving(goal_id: GoalId, data: bytes) -> None:
+        save(goal_id, data)
+        seen.append(f"save:{json.loads(data)['state']}")
 
-    def appending(goal_id: str, line: str) -> None:
-        append(goal_id, line)  # type: ignore[arg-type]
+    def appending(goal_id: str, line: str, *, sync: bool = True) -> None:
+        append(goal_id, line, sync=sync)  # type: ignore[arg-type]
         event = json.loads(line)
         if event["type"] in ("state.changed", "goal.progress"):
             seen.append(f"{event['type']}:{event.get('new') or event.get('status')}")
             assert rig.store.load_record(rig.goal_id).state.value == "paused"
 
-    rig.store.save_record = saving  # type: ignore[method-assign,assignment]
+    rig.store.write_record = saving  # type: ignore[method-assign]
     rig.store.append_event = appending  # type: ignore[method-assign]
     await keeper.move(GoalState.PAUSED, "test")
     assert seen[0] == "save:paused"
