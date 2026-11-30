@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Final
 
 from atrox import __version__
-from atrox.app import AppPaths
+from atrox.app import LONG_PATHS_HINT, AppPaths, home_path_problem
 from atrox.cli.args import Invocation
 from atrox.cli.console import Console
 from atrox.cli.headless import headless_config
@@ -141,6 +141,14 @@ async def eval_run(invocation: Invocation, runtime: Runtime, console: Console) -
     # Sessions and traces of the runs stay with the results, not in the user's home,
     # and nothing of the user's home (skills, MCP servers, trust) reaches a run.
     home = invocation.eval_home.resolve() if invocation.eval_home is not None else out / "home"
+    problem = home_path_problem(home)
+    if problem is not None:
+        option = "--eval-home" if invocation.eval_home is not None else "--out"
+        console.error(
+            f"the evaluation home is too deep: {problem}. Choose a shorter {option}, or "
+            + LONG_PATHS_HINT
+        )
+        return _USAGE
     config = config.model_copy(update={"paths": config.paths.model_copy(update={"home": home})})
     if results is None:
         results = EvalResults(

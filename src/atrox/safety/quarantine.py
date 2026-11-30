@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from atrox.core import atomic_write_bytes, canonical_json
+from atrox.core import atomic_write_bytes, canonical_json, extended_path
 from atrox.core.errors import SafetyError
 from atrox.safety._lock import locked
 
@@ -168,7 +168,7 @@ class Quarantine:
                     tool=tool,
                     reason=reason,
                 )
-                blob = self._dir / "blobs" / digest
+                blob = extended_path(self._dir / "blobs" / digest)
                 if not blob.exists():
                     atomic_write_bytes(blob, data)
                 files.append(record)
@@ -213,7 +213,7 @@ class Quarantine:
         """
         record = self.get(file_id)
         try:
-            data = (self._dir / "blobs" / record.sha256).read_bytes()
+            data = extended_path(self._dir / "blobs" / record.sha256).read_bytes()
         except OSError as exc:
             raise SafetyError(f"the bytes of {file_id} cannot be read: {exc}") from exc
         if hashlib.sha256(data).hexdigest() != record.sha256:
@@ -272,7 +272,7 @@ class Quarantine:
         atomic_write_bytes(self._dir / "index.json", canonical_json(document).encode("utf-8"))
 
     def _prune(self, referenced: set[str]) -> None:
-        blobs = self._dir / "blobs"
+        blobs = extended_path(self._dir / "blobs")
         if blobs.is_dir():
             for blob in blobs.iterdir():
                 if blob.name not in referenced:

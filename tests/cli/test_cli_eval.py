@@ -1,12 +1,16 @@
 """``atrox eval run|report|compare`` over fakes."""
 
 import json
+from functools import partial
 from pathlib import Path
 
 import pytest
 from cli_fixtures import Cli
 
+from atrox.app import home_path_problem
+from atrox.app.paths import HOME_DEPTH, WINDOWS_MAX_PATH
 from atrox.app.testing import FakeWiring, fake_wiring
+from atrox.cli import evalcmd
 from atrox.cli.args import parse
 from atrox.evals import EvalResults, is_verify_command, load_results, save_results
 from atrox.providers.fake import response
@@ -288,3 +292,38 @@ def test_an_eval_home_is_used_when_asked_for(tmp_path: Path) -> None:
     assert {run.status for run in results.runs} == {"failed"}  # plan mode applied
     assert list((home / "traces").glob("*.metrics.jsonl"))
     assert not (tmp_path / "out" / "home").exists()
+
+
+def deep_out(base: Path, length: int) -> Path:
+    """An output directory whose ``home`` below it is ``length`` characters long."""
+    pad = length - len(str(base / "home")) - 1
+    assert pad > 0
+    return base / ("o" * pad) if pad < 200 else base / ("o" * 100) / ("o" * (pad - 101))
+
+
+def test_runs_pass_with_an_eval_home_as_deep_as_windows_allows(tmp_path: Path) -> None:
+    # Issue #121: under a deep home every run failed on a 270-character integrity
+    # blob path. The deepest home the up-front check lets through must work.
+    out = deep_out(tmp_path, WINDOWS_MAX_PATH - HOME_DEPTH)
+    cli = Cli(tmp_path)
+    assert run_replay(cli, out) == 0, cli.err
+    results = load_results(out)
+    assert {run.status for run in results.runs} == {"passed"}
+    assert all(run.judged for run in results.runs)
+
+
+def test_an_eval_home_too_deep_for_windows_is_refused_up_front(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        evalcmd,
+        "home_path_problem",
+        partial(home_path_problem, windows=True, long_paths=lambda: False),
+    )
+    out = deep_out(tmp_path, WINDOWS_MAX_PATH - HOME_DEPTH + 1)
+    cli = Cli(tmp_path)
+    assert run_replay(cli, out) == 2
+    assert "the evaluation home is too deep" in cli.err
+    assert "--out" in cli.err
+    assert "LongPathsEnabled" in cli.err
+    assert not out.exists()

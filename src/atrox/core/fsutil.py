@@ -35,6 +35,7 @@ mark, whose value ``manifest.json`` also carries).
 
 import asyncio
 import contextlib
+import ntpath
 import os
 import secrets
 import shutil
@@ -53,11 +54,14 @@ __all__ = [
     "FileWitness",
     "atomic_write_bytes",
     "atomic_write_text",
+    "extended_path",
     "read_replaced_bytes",
     "remove_tree",
     "run_blocking",
     "run_to_completion",
+    "temp_path_for",
     "truncate_torn_line",
+    "windows_extended",
     "write_in_place_text",
 ]
 
@@ -74,6 +78,16 @@ _TAIL_CHUNK: Final[int] = 64 * 1024
 _IN_PLACE_FLAGS: Final[int] = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
 _REPARSE_POINT: Final[int] = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT; 0 off Windows
 _NEWLINE: Final[bytes] = b"\n"
+# Windows' MAX_PATH is 260 characters with the terminating NUL, and a directory must
+# leave room for an 8.3 file name, so it may be at most 247 long. A path from this
+# length on is used in its extended-length form, which has no such limit, whatever
+# the system's LongPathsEnabled setting says.
+_EXTEND_FROM: Final[int] = 240
+_EXTENDED_PREFIX: Final[str] = "\\\\?\\"
+_UNC_PREFIX: Final[str] = "\\\\"
+# Of the target's name, this much goes into the name of its temporary file: enough to
+# tell what it belongs to, short enough not to double the length of a long name.
+_TEMP_NAME_CHARS: Final[int] = 24
 
 T = TypeVar("T")
 P = ParamSpec("P")
@@ -148,11 +162,56 @@ async def run_to_completion(work: Coroutine[Any, Any, T]) -> T:
         raise
 
 
+def extended_path(path: str | os.PathLike[str]) -> Path:
+    """Return ``path`` in a form that Windows' 260-character limit does not apply to.
+
+    On Windows, a path of 240 characters or more is made absolute and given the
+    extended-length prefix (see :func:`windows_extended`), which the file functions
+    accept up to about 32,000 characters even when long paths are not enabled for
+    the system. Shorter paths, and every path elsewhere, are returned unchanged.
+    Use the result only to open, create, rename or remove files; show people the
+    plain path.
+    """
+    if not _IS_WINDOWS:
+        return Path(path)
+    return Path(windows_extended(os.fspath(path), _EXTEND_FROM))
+
+
+def windows_extended(text: str, from_length: int) -> str:
+    r"""Return the extended-length form of the Windows path ``text`` if it is long.
+
+    Pure string work (also on other systems, for tests): ``text`` is made absolute
+    and normalised with :func:`ntpath.abspath`; if that is ``from_length``
+    characters or longer, it is returned with the ``\\?\`` prefix (``\\?\UNC\``
+    for a network path), otherwise ``text`` is returned unchanged. A path that
+    already has the prefix is returned as it is.
+    """
+    if text.startswith(_EXTENDED_PREFIX):
+        return text
+    full = ntpath.abspath(text)
+    if len(full) < from_length:
+        return text
+    if full.startswith(_UNC_PREFIX):
+        return _EXTENDED_PREFIX + "UNC\\" + full[len(_UNC_PREFIX) :]
+    return _EXTENDED_PREFIX + full
+
+
+def temp_path_for(target: Path) -> Path:
+    """Return a new name for a temporary file next to ``target`` (``.<name>.<hex>.tmp``).
+
+    At most the first 24 characters of the target's name are used, so the temporary
+    file of a long name (a 64-character content hash) is not much longer than the
+    target itself. ``atrox gc`` recognises these names (``atrox.app.hygiene``).
+    """
+    return target.with_name(f".{target.name[:_TEMP_NAME_CHARS]}.{secrets.token_hex(8)}.tmp")
+
+
 def atomic_write_bytes(path: str | os.PathLike[str], data: bytes, *, sync: bool = True) -> None:
     """Replace the file at ``path`` with ``data``, atomically.
 
     Missing parent directories are created. A new file gets the default permissions
-    (``0o666`` minus the umask); an existing file keeps its permission bits.
+    (``0o666`` minus the umask); an existing file keeps its permission bits. A long
+    path is written in its extended-length form on Windows (:func:`extended_path`).
 
     Args:
         path: The file to write.
@@ -166,8 +225,11 @@ def atomic_write_bytes(path: str | os.PathLike[str], data: bytes, *, sync: bool 
             temporary file is removed.
     """
     target = Path(path)
+    temp = temp_path_for(target)
+    if extended_path(temp) != temp:
+        target = extended_path(target)
+        temp = extended_path(temp)
     target.parent.mkdir(parents=True, exist_ok=True)
-    temp = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
     try:
         fd = os.open(temp, _OPEN_FLAGS, 0o666)
         with os.fdopen(fd, "wb") as handle:
@@ -195,7 +257,7 @@ def read_replaced_bytes(path: str | os.PathLike[str]) -> bytes:
     Raises:
         OSError: If the file cannot be read (``FileNotFoundError`` if it is missing).
     """
-    target = Path(path)
+    target = extended_path(path)
     delay = _REPLACE_FIRST_DELAY_S
     attempts_left = _REPLACE_ATTEMPTS if _IS_WINDOWS else 1
     while True:
@@ -262,7 +324,10 @@ def write_in_place_text(
     if not _plain_regular(before):
         atomic_write_bytes(target, data)
         return
-    temp = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
+    temp = temp_path_for(target)
+    if extended_path(temp) != temp:
+        target = extended_path(target)
+        temp = extended_path(temp)
     try:
         fd = os.open(temp, _OPEN_FLAGS, 0o600)
         with os.fdopen(fd, "wb") as handle:
@@ -493,7 +558,8 @@ def remove_tree(path: Path) -> bool:
 
     git for Windows writes its pack files read-only, and on Windows a read-only
     file cannot be deleted: each file or directory that refuses is made writable
-    by its owner and tried once more. A missing ``path`` counts as gone.
+    by its owner and tried once more. A missing ``path`` counts as gone. A long tree
+    is removed through its extended-length form on Windows (:func:`extended_path`).
     """
 
     def writable_and_retry(function: Callable[[str], object], target: str, _: object) -> None:
@@ -502,6 +568,10 @@ def remove_tree(path: Path) -> bool:
                 os.chmod(blocked, stat.S_IRWXU)
         function(target)
 
+    if _IS_WINDOWS:
+        # A path below the root may be long even when the root is not: extend the
+        # root whatever its length, and every path below it is extended too.
+        path = Path(windows_extended(os.fspath(path), 0))
     try:
         if sys.version_info >= (3, 12):
             shutil.rmtree(path, onexc=writable_and_retry)

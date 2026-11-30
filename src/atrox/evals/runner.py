@@ -53,11 +53,8 @@ Model servers with one slot want ``parallel=1`` (the default).
 import asyncio
 import io
 import json
-import os
 import secrets
 import shutil
-import stat
-import sys
 import tarfile
 import tempfile
 from collections import Counter
@@ -69,6 +66,7 @@ from typing import Any, Final, Literal, TypeVar
 
 from atrox.app import Session
 from atrox.core import AssistantMessage, AtroxConfig, AtroxError, Clock, SystemClock
+from atrox.core.fsutil import remove_tree
 from atrox.engine import TurnResult
 from atrox.evals.environments import EvalEnvironment, install_command, verify_command
 from atrox.evals.horizon import FactReport, HorizonTally, parse_facts
@@ -124,7 +122,6 @@ _PROBE_TIMEOUT_S: Final[float] = 30.0
 _ARCHIVE_MTIME: Final[int] = 1_700_000_000
 _REMOVE_ATTEMPTS: Final[int] = 4
 _REMOVE_RETRY_S: Final[float] = 0.25
-_OWNER_RWX: Final[int] = stat.S_IRWXU
 
 
 @dataclass(frozen=True, slots=True)
@@ -564,26 +561,13 @@ def _retrieve(job: "asyncio.Future[Any]") -> None:
 
 
 def _remove_tree(path: Path) -> bool:
-    """Remove a directory tree, also read-only parts of it; return whether it is gone."""
+    """Remove a directory tree, also read-only parts of it; return whether it is gone.
 
-    def make_writable_and_retry(function: Callable[[str], object], target: str, _: object) -> None:
-        # A file the agent made read-only (on Windows that alone stops a delete), or
-        # one in a directory it made read-only.
-        for blocked in (os.path.dirname(target), target):
-            try:
-                os.chmod(blocked, _OWNER_RWX)
-            except OSError:
-                continue
-        function(target)
-
-    try:
-        if sys.version_info >= (3, 12):
-            shutil.rmtree(path, onexc=make_writable_and_retry)
-        else:
-            shutil.rmtree(path, onerror=make_writable_and_retry)
-    except OSError:
-        pass
-    return not path.exists()
+    A file the agent made read-only (on Windows that alone stops a delete), or one
+    in a directory it made read-only, is made writable first; paths the agent made
+    deeper than Windows' 260-character limit are removed too (:func:`remove_tree`).
+    """
+    return remove_tree(path)
 
 
 def trace_metrics(session: Session) -> dict[str, Any]:

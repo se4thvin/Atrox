@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Final
 
 from atrox.app.checks import CheckResult, CheckStatus, check_subsystems
-from atrox.app.paths import AppPaths
+from atrox.app.paths import LONG_PATHS_HINT, AppPaths, home_path_problem
 from atrox.app.sandboxctl import DOCKER_CHECK_TIMEOUT_S, check_docker, image_exists
 from atrox.app.session import ServerProber
 from atrox.core import AtroxConfig, ConfigError, LoadedConfig, SandboxError
@@ -78,6 +78,9 @@ async def run_doctor(  # noqa: PLR0913 - independent keyword options
     results.extend(_check_provider(config, probe, env))
     results.append(await _check_gpu(config, runner))
     results.extend(_check_disk(config, workspace, free_bytes or _free_bytes))
+    path_check = _check_home_path(config)
+    if path_check is not None:
+        results.append(path_check)
     trusted = loaded.project_trusted if loaded is not None else False
     results.extend(await check_subsystems(config, workspace, env=env, project_trusted=trusted))
     return tuple(results)
@@ -317,6 +320,19 @@ def _check_disk(config: AtroxConfig, workspace: Path, free_bytes: DiskUsage) -> 
         else:
             results.append(CheckResult(name, CheckStatus.OK, detail))
     return results
+
+
+def _check_home_path(config: AtroxConfig) -> CheckResult | None:
+    """A warning if the home is too deep for Windows' path limit (nothing otherwise)."""
+    problem = home_path_problem(AppPaths.from_config(config).home)
+    if problem is None:
+        return None
+    return CheckResult(
+        "path length (atrox home)",
+        CheckStatus.WARN,
+        problem,
+        "set paths.home (or ATROX_PATHS__HOME) to a shorter directory, or " + LONG_PATHS_HINT,
+    )
 
 
 def _existing(path: Path) -> Path:

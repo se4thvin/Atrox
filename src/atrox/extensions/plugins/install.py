@@ -40,7 +40,6 @@ in time and disk space (:class:`GitFetcher`).
 import asyncio
 import os
 import re
-import shutil
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -97,6 +96,8 @@ _GIT_SETTINGS: Final[tuple[str, ...]] = (
     "protocol.ssh.allow=always",
     "submodule.recurse=false",
     "core.fsmonitor=false",
+    # git for Windows: check out files past the 260-character limit as well.
+    "core.longpaths=true",
     "filter.lfs.smudge=",
     "filter.lfs.process=",
     "filter.lfs.required=false",
@@ -567,8 +568,8 @@ class PluginInstaller:
             chosen = check_user_config(options, values)
             relative = self._store.cache_dir(plan.name, approved_digest)
             target = self._store.root.joinpath(*relative.split("/"))
-            if target.exists():
-                shutil.rmtree(target)
+            if target.exists() and not remove_tree(target):
+                raise OSError(f"cannot remove the old copy {target}")
             target.parent.mkdir(parents=True, exist_ok=True)
             os.replace(plan.staging, target)
         except BaseException:
@@ -595,7 +596,7 @@ class PluginInstaller:
         )
         self._store.save(record)
         if plan.previous is not None and plan.previous.directory != relative:
-            shutil.rmtree(self._store.plugin_dir(plan.previous), ignore_errors=True)
+            remove_tree(self._store.plugin_dir(plan.previous))
         return record
 
     def discard(self, plan: InstallPlan) -> None:
@@ -611,10 +612,10 @@ class PluginInstaller:
         record = self._store.forget(name)
         if record is None:
             return None
-        shutil.rmtree(self._store.plugin_dir(record), ignore_errors=True)
+        remove_tree(self._store.plugin_dir(record))
         self._store.save_secrets(name, {})
         if not keep_data:
-            shutil.rmtree(self._store.data_dir(name), ignore_errors=True)
+            remove_tree(self._store.data_dir(name))
         return record
 
     # --- marketplaces -----------------------------------------------------------------
@@ -643,8 +644,8 @@ class PluginInstaller:
             marketplace = read_marketplace(staging)
             relative = f"marketplaces/{marketplace.name}"
             target = self._store.root / "marketplaces" / marketplace.name
-            if target.exists():
-                shutil.rmtree(target)
+            if target.exists() and not remove_tree(target):
+                raise OSError(f"cannot remove the old copy {target}")
             target.parent.mkdir(parents=True, exist_ok=True)
             os.replace(staging, target)
         finally:
@@ -657,7 +658,7 @@ class PluginInstaller:
         """Forget the marketplace ``name`` (and its clone). Installed plugins stay."""
         record = self._store.forget_marketplace(name)
         if record is not None and record.kind == "git":
-            shutil.rmtree(self._store.marketplace_dir(record), ignore_errors=True)
+            remove_tree(self._store.marketplace_dir(record))
         return record
 
     def marketplaces(self) -> tuple[tuple[MarketplaceRecord, Marketplace | None, str], ...]:

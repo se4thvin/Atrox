@@ -15,7 +15,7 @@ import re
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Final, Protocol
 
-from atrox.core import atomic_write_bytes
+from atrox.core import atomic_write_bytes, extended_path
 
 __all__ = ["DEFAULT_SPILL_DIR", "FileOutputSink", "MemoryOutputSink", "OutputSink"]
 
@@ -138,7 +138,8 @@ class FileOutputSink:
         shown = str(self._shown / name)
         if not self._inside_root():
             raise PermissionError(errno.EACCES, "spill directory leaves the workspace", shown)
-        target = self._directory / name
+        # A deep workspace can put the log past Windows' 260-character limit.
+        target = extended_path(self._directory / name)
         try:
             existing = target.read_bytes() if target.stat().st_size == len(data) else None
         except (FileNotFoundError, NotADirectoryError):
