@@ -10,6 +10,7 @@ A goal file is Markdown with a small, fixed frontmatter::
     verify: verify.sh
     verify_timeout: 10m
     verify_network: off
+    permission_mode: default
     budgets:
       wall_clock: 1d
       tokens: 5000000
@@ -38,6 +39,12 @@ verifier's container a network. Durations are a number of seconds or a sum of
 ``<n>d``/``<n>h``/``<n>m``/``<n>s`` parts (``1h30m``). Every key is optional
 except ``id``, ``title`` and ``created``; a missing budget takes the default.
 
+``permission_mode`` (``default``, ``accept-edits`` or ``plan``; absent by default)
+can only make the goal's work sessions *stricter* than the mode they would run in
+(``accept-edits`` unless the user chose one, ``atrox.app.goalctl``). The goal file
+sits in the workspace, so it is never a way to relax the user's permissions: there
+is no stronger mode to name, and no key for the guardrails or the sandbox.
+
 The parser is strict about structure (unknown keys and sections are errors, so a
 typo never silently means "use the default") and :func:`render_goal` writes the one
 canonical form. :func:`definition_digest` hashes that form *without* the status
@@ -59,6 +66,7 @@ __all__ = [
     "DEFAULT_BUDGETS",
     "GOAL_FILE",
     "GOAL_ID_PATTERN",
+    "GOAL_PERMISSION_MODES",
     "VERIFY_FILE",
     "Budgets",
     "GoalSpec",
@@ -96,8 +104,21 @@ _SECTIONS: Final[Mapping[str, str]] = MappingProxyType(
     }
 )
 _TOP_KEYS: Final[frozenset[str]] = frozenset(
-    {"id", "title", "created", "status", "verify", "verify_timeout", "verify_network", "budgets"}
+    {
+        "id",
+        "title",
+        "created",
+        "status",
+        "verify",
+        "verify_timeout",
+        "verify_network",
+        "permission_mode",
+        "budgets",
+    }
 )
+GOAL_PERMISSION_MODES: Final[tuple[str, ...]] = ("default", "accept-edits", "plan")
+"""The modes a goal file may name (``permissions.mode``'s values; none is above
+``accept-edits``)."""
 _FENCE: Final[str] = "---"
 
 
@@ -160,6 +181,8 @@ class GoalSpec:
         verify_network: Whether the verifier may use the network.
         budgets: What the goal may spend.
         status: The status line as found in the file (a mirror; informative only).
+        permission_mode: The mode the goal asks its work sessions to run in, if
+            any; it can only make them stricter (see the module docstring).
     """
 
     goal_id: GoalId
@@ -172,6 +195,7 @@ class GoalSpec:
     verify_network: bool = False
     budgets: Budgets = field(default_factory=Budgets)
     status: str | None = None
+    permission_mode: str | None = None
 
     def __post_init__(self) -> None:
         """Validate the fields.
@@ -191,6 +215,11 @@ class GoalSpec:
             raise GoalFileError(f"the objective and the notes are limited to {_MAX_TEXT} chars")
         if not self.criteria:
             raise GoalFileError("a goal needs at least one success criterion")
+        if self.permission_mode is not None and self.permission_mode not in GOAL_PERMISSION_MODES:
+            raise GoalFileError(
+                f"permission_mode must be one of {', '.join(GOAL_PERMISSION_MODES)}, "
+                f"got {self.permission_mode!r}"
+            )
         if len(self.criteria) > _MAX_CRITERIA:
             raise GoalFileError(f"at most {_MAX_CRITERIA} success criteria")
         for item in self.criteria:
@@ -287,6 +316,7 @@ def parse_goal(text: str) -> GoalSpec:
         raise GoalFileError(f"verify_network must be on or off, got {network!r}")
     if "verify_timeout" in keys:
         budgets["verify_timeout_s"] = parse_duration(keys["verify_timeout"])
+    mode = keys["permission_mode"].strip().lower() if "permission_mode" in keys else None
     return GoalSpec(
         goal_id=GoalId(keys["id"].strip()),
         title=keys["title"].strip(),
@@ -298,6 +328,7 @@ def parse_goal(text: str) -> GoalSpec:
         verify_network=network == "on",
         budgets=Budgets(**budgets),
         status=keys["status"].strip() if keys.get("status") else None,
+        permission_mode=mode,
     )
 
 
@@ -424,6 +455,11 @@ def render_goal(spec: GoalSpec, *, status: str | None = None) -> str:
         f"verify: {'verify.sh' if spec.has_verifier else 'none'}",
         f"verify_timeout: {format_duration(b.verify_timeout_s)}",
         f"verify_network: {'on' if spec.verify_network else 'off'}",
+    ]
+    if spec.permission_mode is not None:
+        # Only when set: the digest of a goal without one stays what it was.
+        lines.append(f"permission_mode: {spec.permission_mode}")
+    lines += [
         "budgets:",
         f"  wall_clock: {format_duration(b.wall_clock_s)}",
         f"  tokens: {b.tokens}",

@@ -25,12 +25,12 @@ from types import MappingProxyType
 from typing import Any, Final
 
 from atrox.app.fleet import FleetNotice, GoalFleet
-from atrox.app.goalctl import Goals
+from atrox.app.goalctl import Goals, mode_chosen
 from atrox.app.paths import workspace_key
 from atrox.cli.args import Invocation
 from atrox.cli.console import Console
 from atrox.cli.goalargs import GoalOptions
-from atrox.cli.render import clean_text
+from atrox.cli.render import clean_text, visible_text
 from atrox.cli.runtime import Runtime, load_settings
 from atrox.core import AtroxError, ConfigError, GoalId, IdGenerator
 from atrox.goals import (
@@ -88,6 +88,7 @@ async def run_goal(invocation: Invocation, runtime: Runtime, console: Console) -
         project_permissions=loaded.project_permissions,
         project_trusted=settings.workspace_trusted,
         wiring=runtime.wiring,
+        mode_chosen=mode_chosen(loaded),
     )
     action = invocation.command.removeprefix("goal.")
     handler = _HANDLERS[action]
@@ -232,11 +233,12 @@ async def _new(ctx: "_Context") -> int:  # noqa: PLR0911, PLR0912, PLR0915 - ask
 
 
 def _summary(goals: Goals, record: GoalRecord) -> dict[str, Any]:
+    spec: GoalSpec | None
     try:
         spec, _ = goals.store.pristine(record.goal_id)
         title, budgets = spec.title, spec.budgets
     except GoalError:
-        title, budgets = "?", DEFAULT_BUDGETS
+        spec, title, budgets = None, "?", DEFAULT_BUDGETS
     return {
         "id": record.goal_id,
         "title": title,
@@ -251,6 +253,8 @@ def _summary(goals: Goals, record: GoalRecord) -> dict[str, Any]:
         "blocked_reason": record.blocked_reason,
         "last_verify": record.last_verify.to_json() if record.last_verify else None,
         "tainted": record.taint is not None,
+        "permission_mode": goals.permission_mode(spec),
+        "guardrails": goals.config.guardrails.enabled,
         "updated_at": record.updated_at,
     }
 
@@ -306,16 +310,17 @@ async def _status(ctx: "_Context") -> int:
     lines = [
         f"{row['id']}: {row['title']}",
         f"  state     {row['state']}{' (a supervisor is running it)' if row['running'] else ''}",
-        f"  why       {row['reason'] or '-'}",
+        f"  why       {visible_text(row['reason'] or '-')}",
         f"  sessions  {row['sessions']} of {row['max_sessions']}",
         f"  tokens    {row['tokens']} of {row['token_budget']}",
         f"  deadline  {row['deadline'] or '- (starts when the goal starts)'}",
+        f"  mode      {_mode_line(row)}",
     ]
     lines += _run_lines(row.get("owner"), record)
     if record.taint is not None:
         lines.append("  tainted   yes: later sessions start tainted (read untrusted content)")
     if record.blocked_reason:
-        lines.append(f"  blocked   {record.blocked_reason}")
+        lines.append(f"  blocked   {visible_text(record.blocked_reason)}")
     if record.state in (GoalState.SLEEPING, GoalState.WAITING_ON_JOB):
         waiting = wait_lines(record, job)
         if waiting:
@@ -341,6 +346,16 @@ async def _status(ctx: "_Context") -> int:
     for line in lines:
         console.line(clean_text(line))
     return _OK
+
+
+def _mode_line(row: Mapping[str, Any]) -> str:
+    """The work sessions' permission mode, as this configuration would run them."""
+    if not row["guardrails"]:
+        return f"{row['permission_mode']}, GUARDRAILS OFF (nothing asks, nothing is checked)"
+    return (
+        f"{row['permission_mode']} (unattended: what needs approval blocks the goal; "
+        "in the TUI you are asked)"
+    )
 
 
 def _run_lines(owner: object, record: GoalRecord) -> list[str]:
@@ -467,6 +482,7 @@ def _all_workspaces(ctx: "_Context") -> list[Goals]:
                 project_permissions=loaded.project_permissions,
                 project_trusted=settings.workspace_trusted,
                 wiring=ctx.runtime.wiring,
+                mode_chosen=mode_chosen(loaded),
             )
         )
     return found
@@ -676,7 +692,7 @@ def _print_new(
             continue
         text = _describe(line)
         if text is not None:
-            console.line(clean_text(text))
+            console.line(visible_text(text))
     return position
 
 

@@ -244,6 +244,9 @@ class GoalRecord:
             extended), or ``None``.
         outage: What is not there (the model server, the sandbox) while the
             supervisor waits for it to come back; ``None`` otherwise.
+        pending_block: Why the goal must wait for the user once the outage is
+            over (an approval request of the session the outage cut short that
+            nobody could answer); ``None`` otherwise.
         user_note: What the user said when resuming; goes into the next prompt.
         taint: The first taint of any of the goal's sessions (sticky).
         fingerprint: The workspace fingerprint after the last session.
@@ -275,6 +278,7 @@ class GoalRecord:
     blocked_reason: str | None = None
     failure: str | None = None
     outage: str | None = None
+    pending_block: str | None = None
     user_note: str | None = None
     taint: dict[str, Any] | None = None
     fingerprint: str | None = None
@@ -313,6 +317,7 @@ class GoalRecord:
             "blocked_reason": self.blocked_reason,
             "failure": self.failure,
             "outage": self.outage,
+            "pending_block": self.pending_block,
             "user_note": self.user_note,
             "taint": self.taint,
             "fingerprint": self.fingerprint,
@@ -358,6 +363,7 @@ class GoalRecord:
                 blocked_reason=_opt(data.get("blocked_reason")),
                 failure=_opt(data.get("failure")),
                 outage=_opt(data.get("outage")),
+                pending_block=_opt(data.get("pending_block")),
                 user_note=_opt(data.get("user_note")),
                 taint=dict(data["taint"]) if isinstance(data.get("taint"), dict) else None,
                 fingerprint=_opt(data.get("fingerprint")),

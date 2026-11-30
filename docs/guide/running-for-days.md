@@ -17,18 +17,26 @@ Checklist for unattended goals:
 
 ## Permissions for goals nobody watches
 
+A goal's sessions use **`accept-edits`** unless you chose a mode, like `atrox -p`:
+they edit files inside the workspace without asking. A mode you set yourself wins
+(`permissions.mode` in your own config, `ATROX_PERMISSIONS__MODE`, or
+`--permission-mode` on the command the service runs; an explicit `default` is
+respected), and a goal file's `permission_mode` can only make it stricter.
+`atrox goal status ID` shows the mode its sessions run in.
+
 A goal supervised from the command line (`atrox goal start`, `atrox goal resume`,
-the login service) has nobody at the keyboard, so every question is answered as in a
-headless run: **denied**, unless `permissions.unattended = "allow"`. Unlike `atrox -p`,
-goal commands do **not** switch to `accept-edits` on their own: they use
-`permissions.mode` from your configuration, `default` unless you set it. If the
-goals' sessions must edit files, either pass `--permission-mode accept-edits` to the
-command the service runs, or set it in your own config:
+the login service) has nobody at the keyboard, so everything that still asks
+(pushes, host-executed files, outward tools, edits outside the workspace, your
+`ask` rules) is answered as in a headless run: **denied**, unless
+`permissions.unattended = "allow"` (never in a tainted goal). The goal then goes
+**blocked** with the action in its reason once the session ends; `atrox goal
+status ID` shows it. Add an `allow` rule for what should run unattended, or resume
+the goal in the TUI to be asked.
 
 ```toml
-# ~/.atrox/config.toml (this also changes interactive sessions)
+# ~/.atrox/config.toml: keep goals (and -p) asking before every edit
 [permissions]
-mode = "accept-edits"
+mode = "default"
 ```
 
 See [Goals: Safety](goals.md#safety) and [Permissions and guardrails](safety.md).
@@ -97,8 +105,8 @@ Service definitions are in [`docs/service/`](../service/):
   ```bash
   mkdir -p ~/.config/systemd/user
   cp docs/service/atrox-goals.service ~/.config/systemd/user/
-  # edit ExecStart if `command -v atrox` is not ~/.local/bin/atrox,
-  # and add --permission-mode accept-edits if the goals must edit files
+  # edit ExecStart if `command -v atrox` is not ~/.local/bin/atrox
+  # (goals use accept-edits; add --permission-mode default or plan for stricter)
   systemctl --user daemon-reload
   systemctl --user enable --now atrox-goals.service
   loginctl enable-linger "$USER"              # optional: keep running while logged out
@@ -116,8 +124,8 @@ Service definitions are in [`docs/service/`](../service/):
 
   ```powershell
   powershell -ExecutionPolicy Bypass -File docs\service\register-atrox-goals.ps1
-  # goals that must edit files (-Command, so that the list is passed as a list):
-  powershell -ExecutionPolicy Bypass -Command "& .\docs\service\register-atrox-goals.ps1 -Arguments goal,resume,--all,--all-workspaces,--rescan,5m,--permission-mode,accept-edits"
+  # goals use accept-edits; for a stricter mode (-Command passes the list as a list):
+  powershell -ExecutionPolicy Bypass -Command "& .\docs\service\register-atrox-goals.ps1 -Arguments goal,resume,--all,--all-workspaces,--rescan,5m,--permission-mode,default"
   Start-ScheduledTask -TaskName 'ATROX goals'          # start it now
   Unregister-ScheduledTask -TaskName 'ATROX goals'     # remove it
   ```

@@ -73,6 +73,8 @@ class WorkRequest:
         jobs: Records the session's background jobs as the goal's own, and says
             which to spare at its end (``atrox.app.parts.JobKeeper``).
         registry: The goal's job registry (``wait_for_job`` checks it).
+        permission_mode: The goal file's ``permission_mode``, if it names one: the
+            runner may only make the session stricter with it.
     """
 
     goal_id: GoalId
@@ -86,6 +88,7 @@ class WorkRequest:
     limits: WakeLimits | None = None
     jobs: GoalJobs | None = None
     registry: JobRegistry | None = None
+    permission_mode: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +107,9 @@ class WorkOutcome:
         infrastructure: Whether it failed because the model server or the sandbox
             was not there (an outage: no session is used up, nothing counts as a
             lack of progress, the supervisor waits for it to come back).
+        pending_block: With an outage: why the goal must wait for the user once the
+            outage is over (an approval request nobody could answer). The
+            supervisor waits the outage out first, then blocks the goal.
     """
 
     session_id: str
@@ -114,6 +120,7 @@ class WorkOutcome:
     taint: Mapping[str, Any] | None = None
     error: str | None = None
     infrastructure: bool = False
+    pending_block: str | None = None
 
     @property
     def completed(self) -> bool:

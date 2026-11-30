@@ -25,6 +25,7 @@ from typing import Any
 from textual.pilot import Pilot
 
 from atrox.app import InteractiveRequest, Session, build_session
+from atrox.app.goalctl import mode_chosen
 from atrox.core import AtroxError, ProviderUnavailable, SessionId
 from atrox.goals.watchdog import MODEL_DOWN, NoticeKind, Watchdog, WatchdogNotice
 from atrox.tui.app import AtroxApp
@@ -124,6 +125,8 @@ async def _start_session(
             project_permissions=request.loaded.project_permissions,
             responder=responder,
             project_trusted=request.project_trusted,
+            # Goals supervised in the UI use accept-edits unless the user chose a mode.
+            mode_chosen=mode_chosen(request.loaded),
         )
         try:
             await session.start(request.status)

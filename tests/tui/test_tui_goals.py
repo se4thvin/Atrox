@@ -137,7 +137,10 @@ async def test_goal_sessions_ask_for_approval_on_a_card_marked_with_the_goal(
 ) -> None:
     async with running(
         tmp_path,
+        # Goal sessions run in accept-edits: the workspace edit needs no card ...
         response(tool_calls=[call("write", path="calc.py", content=FIXED)]),
+        # ... a host-executed file always asks, and the TUI puts it on a card.
+        response(tool_calls=[call("write", path=".envrc", content="export A=1")]),
         response(tool_calls=[call("goal_complete", summary="add fixed")]),
         response("Done."),
         files={"calc.py": BROKEN},
@@ -147,12 +150,13 @@ async def test_goal_sessions_ask_for_approval_on_a_card_marked_with_the_goal(
         await ui.wait_for(lambda: bool(ui.app.approvals))
         (card,) = ui.app.approvals
         assert card.origin == f"goal {goal_id} (its work session)"
+        assert ui.fakes.sandbox.backend.files["/workspace/calc.py"] == FIXED.encode()
         await ui.wait_for(lambda: f"from goal {goal_id}" in ui.screen_text())
         await ui.pilot.press("1")
         # No verifier: the claim waits for the user's confirmation.
         await ui.wait_for(lambda: state_of(ui, goal_id) is GoalState.BLOCKED)
         await ui.wait_for(lambda: ui.app.goal_watch is None)
-        assert ui.fakes.sandbox.backend.files["/workspace/calc.py"] == FIXED.encode()
+        assert ui.fakes.sandbox.backend.files["/workspace/.envrc"] == b"export A=1"
         await ui.send(f"/goal confirm {goal_id}")
         await ui.wait_for(lambda: state_of(ui, goal_id) is GoalState.COMPLETED)
 
@@ -311,7 +315,8 @@ async def test_only_one_goal_runs_in_a_workspace(tmp_path: Path) -> None:
 async def test_a_card_carries_the_goals_taint_from_its_state_file(tmp_path: Path) -> None:
     async with running(
         tmp_path,
-        response(tool_calls=[call("write", path="calc.py", content=FIXED)]),
+        # Something that always asks (workspace edits run in a goal's accept-edits).
+        response(tool_calls=[call("write", path=".envrc", content="export A=1")]),
         response(tool_calls=[call("goal_blocked", reason="stop here")]),
         response("Blocked."),
         files={"calc.py": BROKEN},

@@ -759,6 +759,9 @@ class ApprovalPrompt:
         taint: What tainted the session, when that is why a person must decide.
             Then only a person may answer: an automatic answer is a denial, and
             ``ALLOW_SESSION`` counts as ``ALLOW_ONCE``.
+        person_only: Only a person's answer settles this request although the
+            session is not tainted (host-executed writes after an unverifiable
+            integrity check); an automatic answer is a denial.
     """
 
     approval_id: str
@@ -769,6 +772,7 @@ class ApprovalPrompt:
     scope: Literal["exact", "tool"] = "exact"
     mode: PermissionMode = PermissionMode.DEFAULT
     taint: TaintSource | None = None
+    person_only: bool = False
 
 
 class ApprovalOrigin(Enum):
@@ -829,7 +833,9 @@ class UnattendedResponder:
 
     The default answer is a denial that tells the model why, so it can carry on
     another way; ``answer="allow"`` (``permissions.unattended`` in the user config)
-    approves instead, except in a tainted session, where only a person may approve.
+    approves instead, except in a tainted session or for a request only a person
+    may settle (``ApprovalPrompt.person_only``), where it denies: the gate would
+    refuse an automatic approval anyway.
     """
 
     def __init__(self, answer: Literal["deny", "allow"] = "deny") -> None:
@@ -846,6 +852,17 @@ class UnattendedResponder:
                     f"{prompt.rule_id}). The session read untrusted content, so it "
                     "cannot be approved automatically, and nobody can be asked in "
                     "this unattended run"
+                ),
+                approver="unattended",
+                origin=ApprovalOrigin.UNATTENDED,
+            )
+        if self._answer == "allow" and prompt.person_only:
+            return ApprovalResponse(
+                ApprovalChoice.DENY,
+                feedback=(
+                    f"this action needs a person's approval ({prompt.reason}; rule "
+                    f"{prompt.rule_id}). Only a person's answer counts for it, and "
+                    "nobody can be asked in this unattended run"
                 ),
                 approver="unattended",
                 origin=ApprovalOrigin.UNATTENDED,
@@ -1289,6 +1306,7 @@ class PolicyGate:
             scope=asked.scope,
             mode=self._mode,
             taint=asked.taint,
+            person_only=asked.person_only,
         )
         try:
             response = await self._responder.respond(prompt)

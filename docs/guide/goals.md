@@ -66,11 +66,11 @@ start it with `atrox goal start goal_01M8MAXS6VMX5PMYJSWCRNFRZK`
 ```
 
 Run it from the command line (or with `/goal start` in the [TUI](#from-the-terminal-ui)).
-From the command line nobody answers questions, so start it in `accept-edits` mode if
-its sessions should edit files:
+Like `atrox -p`, a goal's sessions use `accept-edits` unless you set a mode, so they
+edit files in the workspace without asking (see [Safety](#safety)):
 
 ```bash
-atrox goal start --permission-mode accept-edits goal_01M8MAXS
+atrox goal start goal_01M8MAXS
 ```
 
 ```text
@@ -92,6 +92,8 @@ goal_01M8MAXS6VMX5PMYJSWCRNFRZK: Make tests/test_calc.py pass by fixing calc.py.
   why       verify.sh passed
   sessions  1 of 3
   tokens    26335 of 500000
+  deadline  2026-11-29T20:01:23Z
+  mode      accept-edits (unattended: what needs approval blocks the goal; in the TUI you are asked)
   verifier  passed at 2026-11-29T19:06:55Z (exit 0)
 ```
 
@@ -131,7 +133,9 @@ Make tests/test_calc.py pass by fixing calc.py.
 - python3 tests/test_calc.py prints ok
 ```
 
-`status` mirrors the supervisor's state; editing it changes nothing. The goal files
+`status` mirrors the supervisor's state; editing it changes nothing. An optional
+`permission_mode: default | accept-edits | plan` line makes the goal's sessions
+stricter than your mode (never looser; see [Safety](#safety)). The goal files
 are protected like memory files: read-only in the container, and the supervisor uses
 its own approved copy under `~/.atrox/goals/`, restoring the workspace copy if it
 changes. To change a goal: `atrox goal pause ID`, edit the files, then
@@ -259,10 +263,19 @@ Details: [SECURITY.md](../SECURITY.md#other-limits-worth-knowing) and
 
 ## Safety
 
-A goal's sessions are ordinary sessions with your configuration, rules, mode, trust
-and guardrails. Supervised from the command line, nobody is at the keyboard, so
-questions are answered as in a headless run: denied, unless
-`permissions.unattended = "allow"`. Supervised in the TUI, they are put to you as
-approval cards. Taint is sticky for the goal:
+A goal's sessions are ordinary sessions with your configuration, rules, trust and
+guardrails. Their permission mode is `accept-edits` unless you set one (your config,
+`ATROX_PERMISSIONS__MODE`, `--permission-mode`; an explicit `default` is respected),
+as for `atrox -p`. The goal file's `permission_mode` can only make it stricter, and a
+project config cannot set it. `atrox goal status ID` shows the mode.
+
+What still needs approval (pushes, host-executed files such as `.envrc` or git
+hooks, outward tools, edits outside the workspace, your `ask` rules) needs you.
+Supervised in the TUI, it is put to you as an approval card. Supervised from the
+command line or the login service, nobody is at the keyboard: the request is denied
+(approved instead with `permissions.unattended = "allow"`, except in a tainted
+goal), the model is told, and when the session ends the goal is **blocked** with the
+action in its reason. Allow it with a rule, or resume the goal in the TUI to be
+asked. Taint is sticky for the goal:
 once one of its sessions is tainted, every later session starts tainted. Do not chat
 in another session of the same workspace while a supervisor works.
