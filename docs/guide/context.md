@@ -26,11 +26,15 @@ what you see and what you can tune.
    writes a handoff summary, and the history is rebuilt from:
    - the original task and your later messages (up to `user_messages_max_tokens`);
    - the summary, under fixed headings: Goal, Done, Current state, Decisions,
-     Errors & dead ends, Next steps, Key references;
+     Errors & dead ends, Next steps, Key references, File findings (one line per file
+     read: what it is for and what in it matters, so it need not be read again);
    - facts the harness tracks itself, because summaries lose them: files changed,
-     files already inspected (with what was seen of them, so the model can read only
-     the lines it still needs), packages installed, the todo list, and saved outputs;
-   - the most recent turns, word for word (`compact_keep_recent_tokens`).
+     files already inspected (one entry per file with every range seen and an
+     outline, so the model can read only the lines it still needs), packages
+     installed, the todo list, and saved outputs;
+   - the most recent turns, word for word, until the history reaches
+     `compact_rebuild_target` (42 % of the history budget, about 15K tokens of a 49K
+     window), and at least `compact_keep_recent_tokens`.
 
    Before compacting, the memory handoff `.agent/progress.md` is updated
    ([Memory](memory.md)). A later compaction asks the model to update the summary
@@ -85,7 +89,8 @@ uses the loaded size and says so (`context.window_lowered`).
 | `context.tool_output_cap_tokens` | 2000 | a larger window can afford more per tool result |
 | `context.mask_threshold`, `context.compact_threshold` | 0.5, 0.8 | you want masking or compaction earlier or later |
 | `context.mask_min_interval_requests` | 10 | masking happens too often for your server's prompt reads |
-| `context.compact_keep_recent_tokens` | 6000 | more (or less) of the recent work should survive a compaction word for word |
+| `context.compact_rebuild_target` | 0.42 | a compaction should leave more (fewer re-reads) or less (fewer compactions) of the recent work |
+| `context.compact_keep_recent_tokens` | 6000 | the least of the recent work that must survive a compaction word for word |
 | `context.summary_max_tokens` | unset | summaries are cut short: unset, it comes from the model profile (3,000 for Qwen3.x) or from the window |
 | `context.prompt_margin_fraction` | 0.02 | the server still refuses prompts as too long |
 
