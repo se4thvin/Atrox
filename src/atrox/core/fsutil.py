@@ -41,10 +41,10 @@ import shutil
 import stat
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from types import TracebackType
-from typing import Any, BinaryIO, Final, Protocol, TypeVar
+from typing import Any, BinaryIO, Final, ParamSpec, Protocol, TypeVar
 
 from atrox.core.errors import FileLockedError
 
@@ -56,6 +56,7 @@ __all__ = [
     "read_replaced_bytes",
     "remove_tree",
     "run_blocking",
+    "run_to_completion",
     "truncate_torn_line",
     "write_in_place_text",
 ]
@@ -75,6 +76,7 @@ _REPARSE_POINT: Final[int] = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT; 0 off Window
 _NEWLINE: Final[bytes] = b"\n"
 
 T = TypeVar("T")
+P = ParamSpec("P")
 
 
 class FileWitness(Protocol):
@@ -101,7 +103,7 @@ class FileWitness(Protocol):
         ...
 
 
-async def run_blocking(func: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+async def run_blocking(func: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
     """Run blocking ``func(*args, **kwargs)`` in a worker thread and return its result.
 
     For durable writes from async code: the caller awaits the write as if it ran
@@ -110,14 +112,31 @@ async def run_blocking(func: Callable[..., T], /, *args: Any, **kwargs: Any) -> 
 
     A thread cannot be interrupted. If the caller is cancelled while ``func`` runs,
     this waits until it has finished (through further cancellations) and then
-    re-raises the cancellation, so a write is never left half done behind the
-    caller's back, nor racing the caller's clean-up or its next write.
+    re-raises the cancellation (:func:`run_to_completion`), so a write is never
+    left half done behind the caller's back, nor racing the caller's clean-up or
+    its next write.
 
     Raises:
         asyncio.CancelledError: If the caller was cancelled (after ``func`` ended).
         Exception: What ``func`` raised.
     """
-    task = asyncio.ensure_future(asyncio.to_thread(func, *args, **kwargs))
+    return await run_to_completion(asyncio.to_thread(func, *args, **kwargs))
+
+
+async def run_to_completion(work: Coroutine[Any, Any, T]) -> T:
+    """Await ``work`` as one unit that a cancellation of the caller cannot cut short.
+
+    ``work`` runs as a task of its own, shielded from the caller's cancellation.
+    If the caller is cancelled, this waits (through further cancellations) until
+    ``work`` has finished and then re-raises the cancellation; what ``work``
+    returned or raised is dropped then. For commits that must complete once
+    begun: a goal transition's state file, its audit record and its events.
+
+    Raises:
+        asyncio.CancelledError: If the caller was cancelled (after ``work`` ended).
+        Exception: What ``work`` raised.
+    """
+    task = asyncio.ensure_future(work)
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:

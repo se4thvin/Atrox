@@ -82,13 +82,19 @@ async def test_the_events_of_a_move_are_flushed_once_not_once_per_line(tmp_path:
     assert flushed == [len(lines)]
 
 
-async def test_a_move_cancelled_while_the_disk_is_slow_still_saves_the_state(
+async def test_a_move_cancelled_while_the_disk_is_slow_still_commits_all_of_it(
     tmp_path: Path,
 ) -> None:
     rig = await make_rig(tmp_path)
-    keeper = GoalKeeper(rig.store, rig.store.load_record(rig.goal_id), rig.spec, clock=rig.clock)
+    keeper = GoalKeeper(
+        rig.store,
+        rig.store.load_record(rig.goal_id),
+        rig.spec,
+        clock=rig.clock,
+        audit=rig.audit,
+    )
     events = rig.store.events_path(rig.goal_id)
-    before = _event_types(events)
+    audited = len(rig.audit.records)
     writing = threading.Event()
     write_record = rig.store.write_record
 
@@ -98,13 +104,44 @@ async def test_a_move_cancelled_while_the_disk_is_slow_still_saves_the_state(
         write_record(goal_id, data)  # type: ignore[arg-type]
 
     rig.store.write_record = slow_write  # type: ignore[method-assign]
-    task = asyncio.ensure_future(keeper.move(GoalState.PAUSED, "test"))
+    task = asyncio.ensure_future(keeper.move(GoalState.CANCELLED, "test"))
     await asyncio.to_thread(writing.wait)
     task.cancel()
+    await asyncio.sleep(0)
+    task.cancel()  # a second cancellation does not cut the commit short either
     with pytest.raises(asyncio.CancelledError):
         await task
-    # The cancellation waited for the write: machine and state file agree ...
-    assert keeper.state is GoalState.PAUSED
-    assert rig.store.load_record(rig.goal_id).state is GoalState.PAUSED
-    # ... and nothing told of the move that the cancellation cut short.
-    assert _event_types(events) == before
+    # The cancellation came through only after the whole transition was committed:
+    # the state file ...
+    assert keeper.state is GoalState.CANCELLED
+    assert rig.store.load_record(rig.goal_id).state is GoalState.CANCELLED
+    # ... its events, `goal.ended` included ...
+    assert _event_types(events)[-3:] == ["state.changed", "goal.progress", "goal.ended"]
+    # ... the goal.md mirror ...
+    assert "cancelled" in rig.store.workspace_file(rig.goal_id, "goal.md").read_text()
+    # ... and the audit record.
+    transitions = [r for r in rig.audit.records[audited:] if r[0] == "goal.transition"]
+    assert [r[2]["to"] for r in transitions] == ["cancelled"]
+
+
+async def test_an_older_snapshot_never_lands_after_a_newer_one(tmp_path: Path) -> None:
+    rig = await make_rig(tmp_path)
+    keeper = GoalKeeper(rig.store, rig.store.load_record(rig.goal_id), rig.spec, clock=rig.clock)
+    written: list[int] = []
+    write_record = rig.store.write_record
+
+    def recording(goal_id: str, data: bytes) -> None:
+        written.append(json.loads(data)["revision"])
+        write_record(goal_id, data)  # type: ignore[arg-type]
+
+    rig.store.write_record = recording  # type: ignore[method-assign]
+    with FsyncProbe(delay_s=0.1):
+        keeper.record.tokens = 1
+        first = asyncio.ensure_future(keeper.persist())  # snapshot taken, write pending
+        await asyncio.sleep(0)
+        keeper.record.tokens = 2
+        keeper.save()  # a newer snapshot, written at once on the loop
+        await first
+    # The threaded write of the older snapshot found a newer one saved and was dropped.
+    assert written == sorted(written)
+    assert rig.store.load_record(rig.goal_id).tokens == 2

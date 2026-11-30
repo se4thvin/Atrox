@@ -1090,7 +1090,15 @@ class Agent:
     def _finish(self, turn: _Turn, end: _End) -> TurnResult:
         """Move to the turn's resting state, publish ``turn.ended``, append the record.
 
-        The caller then awaits :meth:`_commit_log`, which forces it to disk.
+        The caller then awaits :meth:`_commit_log`, which forces it to disk, and
+        only then returns the :class:`TurnResult` (and starts no next turn before).
+        ``turn.ended`` is published before that ``fsync``, on purpose: the record
+        carries the session's ``next_seq``, which must count ``turn.ended`` itself,
+        and other publishers may take sequence numbers while the ``fsync`` runs, so
+        the event's number cannot be reserved for later. The record has reached the
+        operating system when the event goes out; only a power cut in the
+        ``fsync``'s window can lose a turn the UI already showed as ended, and the
+        session then resumes from the turn before (as for any power cut mid-turn).
         """
         self._turn = None
         self._last_turn = (turn.turn_id, max(turn.steps, 1))

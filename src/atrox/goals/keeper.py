@@ -7,15 +7,24 @@ Every transition of a goal goes through :meth:`GoalKeeper.move`, whoever makes i
 2. the record is updated (bookkeeping of the deadline across pauses) and the
    **state file is written atomically and durably**. The write runs in a worker
    thread (``atrox.core.run_blocking``), so the event loop (the terminal UI that
-   hosts the supervisor) keeps running while the disk flushes; the move awaits it,
-   and a cancellation waits for it too, so cancellation cannot separate the
-   machine change from the write;
+   hosts the supervisor) keeps running while the disk flushes;
 3. only then are ``state.changed`` (machine ``goal``) and ``goal.progress`` (and
    ``goal.ended`` for a final state) published: no event ever tells of a state the
    state file does not hold;
 4. the workspace ``goal.md`` gets the new status line (a mirror; a failure to write
    it is a warning, never a reason to lose the transition);
 5. a ``goal.transition`` record is appended to the audit log.
+
+Steps 2 to 5 are one commit that a cancellation cannot cut short
+(``atrox.core.run_to_completion``): a move cancelled at any point after the
+machine changed (a hard stop, the terminal UI quitting mid-transition) still
+saves, announces, mirrors and audits it, and only then re-raises the
+cancellation. A persisted transition is always audited and announced.
+
+**One writer of the state file per goal.** Every save of the keeper, the blocking
+:meth:`GoalKeeper.save` on the loop and the threaded :meth:`GoalKeeper.persist`,
+goes through one lock, and a snapshot older than the one last written is dropped,
+so an older record can never land after a newer one.
 
 A crash between 2 and 5 leaves the state file right and the audit trail one record
 short; a crash before 2 leaves the old state, and the supervisor redoes the step.
@@ -34,15 +43,15 @@ once per transition and when the keeper's owner is done with it
 published since the last transition; the state file still says where the goal is.
 """
 
-import asyncio
 import contextlib
 import json
+import threading
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any, Final
 
-from atrox.core import AtroxError, Clock, GoalId, SessionId, run_blocking
+from atrox.core import AtroxError, Clock, GoalId, SessionId, run_blocking, run_to_completion
 from atrox.events import (
     Event,
     EventBus,
@@ -100,6 +109,10 @@ class GoalKeeper:
         self._clock: Final[Clock] = clock
         self._audit: Final[GoalAudit | None] = audit
         self.machine = new_goal_machine(record.state)
+        # The state file's one writer (see the module docstring): the lock, and the
+        # revision of the snapshot last written.
+        self._save_lock: Final[threading.Lock] = threading.Lock()
+        self._saved_revision = record.revision
         first = max(record.event_seq, _last_seq(store, record.goal_id) + 1)
         self.bus: Final[EventBus] = EventBus(SessionId(record.goal_id), clock, first_seq=first)
 
@@ -124,8 +137,12 @@ class GoalKeeper:
     ) -> None:
         """Make the transition to ``to`` durable, mirror it, publish and audit it.
 
+        Once the machine has changed, the rest is one commit that a cancellation
+        waits for (see the module docstring).
+
         Raises:
             IllegalTransition: If the goal's table does not allow it (nothing changed).
+            asyncio.CancelledError: If the caller was cancelled (after the commit).
         """
         old = self.machine.state
         self.machine.transition(to, reason=reason)
@@ -148,7 +165,24 @@ class GoalKeeper:
             record.blocked_reason = None
         if old is GoalState.FAILED:
             record.failure = None
-        await self.persist()
+        snapshot = self._encoded()
+        await run_to_completion(
+            self._commit(old, to, reason, snapshot, by_user=by_user, session_id=session_id)
+        )
+
+    async def _commit(  # noqa: PLR0913 - one transition's parts
+        self,
+        old: GoalState,
+        to: GoalState,
+        reason: str,
+        snapshot: tuple[int, bytes],
+        *,
+        by_user: bool,
+        session_id: str | None,
+    ) -> None:
+        """Steps 2 to 5 of a move: save, announce, mirror, audit (run to completion)."""
+        record = self.record
+        await run_blocking(self._write, *snapshot)
         # Only now, with the state file written, does anyone hear of the change.
         self._state_changed(old, to, reason)
         try:
@@ -181,20 +215,30 @@ class GoalKeeper:
 
         Blocks on the disk; from async code use :meth:`persist`.
         """
-        self.store.write_record(self.goal_id, self._encoded())
+        self._write(*self._encoded())
 
     async def persist(self) -> None:
         """As :meth:`save`, with the write in a worker thread; returns once it is on disk.
 
         The record is taken as it is now: a change made while the write runs is
-        saved by the next one.
+        saved by the next one. A cancellation waits for the write.
         """
-        await run_blocking(self.store.write_record, self.goal_id, self._encoded())
+        await run_blocking(self._write, *self._encoded())
 
-    def _encoded(self) -> bytes:
+    def _encoded(self) -> tuple[int, bytes]:
+        """Snapshot the record now: its new ``revision`` and the state file's bytes."""
         self.record.updated_at = format_ts(self._clock.now())
         self.record.event_seq = self.bus.next_seq
-        return self.store.encode_record(self.record)
+        data = self.store.encode_record(self.record)
+        return self.record.revision, data
+
+    def _write(self, revision: int, data: bytes) -> None:
+        """Write a snapshot under the state file's lock, unless a newer one is written."""
+        with self._save_lock:
+            if revision <= self._saved_revision:
+                return
+            self.store.write_record(self.goal_id, data)
+            self._saved_revision = revision
 
     async def flush(self) -> None:
         """Flush the event lines published so far to disk (in a worker thread).
@@ -226,12 +270,15 @@ class GoalKeeper:
         by_user: bool = False,
         session_id: str | None = None,
     ) -> None:
-        """Append an audit record (in a thread); a failure becomes a warning."""
+        """Append an audit record (in a thread); a failure becomes a warning.
+
+        A cancellation of the caller waits for the record to be written.
+        """
         if self._audit is None:
             return
         audit = self._audit
         try:
-            await asyncio.to_thread(
+            await run_blocking(
                 audit.record,
                 action,
                 self.goal_id,
