@@ -127,8 +127,8 @@ class GoalCommands:
     def _goals(self) -> Goals:
         if self._factory is not None:
             return self._factory()
-        session = self._session
-        return Goals(session.config, session.workspace, witness=session.integrity_witness)
+        # Built like the session (also whether the user chose a permission mode).
+        return Goals.for_session(self._session)
 
     def _watch_of(self, goal_id: GoalId) -> GoalWatch | None:
         """The UI's watch of ``goal_id``, while it follows it."""

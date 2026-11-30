@@ -329,3 +329,31 @@ def test_a_follower_loses_nothing_when_the_stream_rotates(tmp_path: Path) -> Non
     assert seen == list(range(1, 61))
     assert store.events_path(goal).with_name("events.1.jsonl").is_file()
     assert store.follow_events(goal, cursor)[0] == []
+
+
+async def test_a_pending_denial_blocks_the_goal_only_after_the_outage(tmp_path: Path) -> None:
+    # Review of PR #114: a request nobody could answer, then the model server went
+    # away. The outage is waited out first (no BLOCKED before it), then the goal
+    # waits for the user, and no further session runs.
+    rig = await make_rig(tmp_path)
+    denied = "an action needs your approval and nobody could be asked: write (...)"
+    outage = ScriptedSession(error=DOWN, infrastructure=True, pending_block=denied)
+    runner = rig.runner(outage, CLAIM)
+    health = ScriptedHealth([DOWN, DOWN, None])
+    supervisor = GoalSupervisor(
+        rig.goal_id,
+        store=rig.store,
+        runner=runner,
+        verifier=FakeVerifier([0]),
+        clock=rig.clock,
+        health=health,
+    )
+    final = await drive(rig.clock, supervisor.run(), step=5.0)
+    assert final is GoalState.BLOCKED
+    assert health.checks == 3  # waited until the server answered again
+    assert len(runner.requests) == 1
+    record = rig.store.load_record(rig.goal_id)
+    assert record.outage is None
+    assert record.pending_block is None
+    assert record.blocked_reason == denied
+    assert record.sessions == 0  # the outage gave the session back

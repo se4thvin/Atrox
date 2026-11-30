@@ -61,6 +61,8 @@ class ScriptedSession:
         taint: The taint it ends with.
         error: The error of a session that could not run.
         infrastructure: Whether that error is an outage (model server, sandbox).
+        pending_block: With an outage: a request nobody could answer before it
+            (``WorkOutcome.pending_block``).
         charge_failure: Whether the session that failed still spent its ``tokens``
             (a request that timed out after the server read the prompt).
         calls: Tool calls it makes, in order, as ``(tool, arguments)``: ``bash``
@@ -80,6 +82,7 @@ class ScriptedSession:
     taint: Mapping[str, Any] | None = None
     error: str | None = None
     infrastructure: bool = False
+    pending_block: str | None = None
     charge_failure: bool = False
     calls: tuple[tuple[str, Mapping[str, Any]], ...] = ()
 
@@ -126,6 +129,7 @@ class ScriptedWorkRunner:
                 tokens=script.tokens if script.charge_failure else 0,
                 error=script.error,
                 infrastructure=script.infrastructure,
+                pending_block=script.pending_block,
             )
         # The model responses complete (and are charged) as the session goes.
         controls.charge(script.tokens)

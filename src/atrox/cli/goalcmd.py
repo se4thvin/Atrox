@@ -30,7 +30,7 @@ from atrox.app.paths import workspace_key
 from atrox.cli.args import Invocation
 from atrox.cli.console import Console
 from atrox.cli.goalargs import GoalOptions
-from atrox.cli.render import clean_text
+from atrox.cli.render import clean_text, visible_text
 from atrox.cli.runtime import Runtime, load_settings
 from atrox.core import AtroxError, ConfigError, GoalId, IdGenerator
 from atrox.goals import (
@@ -310,7 +310,7 @@ async def _status(ctx: "_Context") -> int:
     lines = [
         f"{row['id']}: {row['title']}",
         f"  state     {row['state']}{' (a supervisor is running it)' if row['running'] else ''}",
-        f"  why       {row['reason'] or '-'}",
+        f"  why       {visible_text(row['reason'] or '-')}",
         f"  sessions  {row['sessions']} of {row['max_sessions']}",
         f"  tokens    {row['tokens']} of {row['token_budget']}",
         f"  deadline  {row['deadline'] or '- (starts when the goal starts)'}",
@@ -320,7 +320,7 @@ async def _status(ctx: "_Context") -> int:
     if record.taint is not None:
         lines.append("  tainted   yes: later sessions start tainted (read untrusted content)")
     if record.blocked_reason:
-        lines.append(f"  blocked   {record.blocked_reason}")
+        lines.append(f"  blocked   {visible_text(record.blocked_reason)}")
     if record.state in (GoalState.SLEEPING, GoalState.WAITING_ON_JOB):
         waiting = wait_lines(record, job)
         if waiting:
@@ -692,7 +692,7 @@ def _print_new(
             continue
         text = _describe(line)
         if text is not None:
-            console.line(clean_text(text))
+            console.line(visible_text(text))
     return position
 
 

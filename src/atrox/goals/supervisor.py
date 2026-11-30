@@ -569,6 +569,14 @@ class GoalSupervisor:
         if record.outage is not None:
             await self._wait_for_infrastructure(keeper, model=True)
             return  # the loop checks the budgets (and requests) again
+        if record.pending_block is not None:
+            # A request nobody could answer, in the session an outage cut short:
+            # the outage is over, now the goal waits for the user.
+            reason = record.pending_block
+            record.pending_block = None
+            record.blocked_reason = reason
+            await keeper.move(GoalState.BLOCKED, f"the agent needs the user: {reason}")
+            return
         if record.no_progress >= budgets.no_progress_sessions:
             reason = (
                 f"{record.no_progress} sessions in a row made no progress; "
@@ -788,6 +796,9 @@ class GoalSupervisor:
         if outcome.taint and record.taint is None:
             record.taint = dict(outcome.taint)
         if outcome.infrastructure and report.claim is None and report.blocked is None:
+            if outcome.pending_block is not None:
+                # Blocked once the outage is over (`_wait_out_outage`), not before.
+                record.pending_block = outcome.pending_block
             await self._outage(keeper, request, outcome)
             return
         progress = await self._progressed(keeper, outcome)

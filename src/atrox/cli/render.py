@@ -82,6 +82,10 @@ Write = Callable[[str], None]
 
 # C0 and C1 control characters except tab and newline, and DEL.
 _CONTROL: Final[re.Pattern[str]] = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_VISIBLE: Final[re.Pattern[str]] = re.compile(
+    r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e"
+    r"\u2060-\u2064\u2066-\u2069\ufeff]"
+)
 # The argument that says most about a call, by preference.
 _KEY_ARGUMENTS: Final[tuple[str, ...]] = (
     "command",
@@ -101,6 +105,24 @@ def clean_text(text: str) -> str:
     Carriage returns go too: a lone one would let later text overwrite a line.
     """
     return _CONTROL.sub("", text)
+
+
+def visible_text(text: str) -> str:
+    r"""Return ``text`` with control and invisible characters written out.
+
+    For text an agent or a file may have shaped (a goal's blocked reason): C0/C1
+    controls (tab and new line stay) become escapes such as ``\x1b``, bidirectional
+    overrides and isolates, zero-width and line-breaking characters ``<U+202E>``,
+    so nothing on the terminal reads differently from what is stored.
+    """
+    return _VISIBLE.sub(_visible_escape, text)
+
+
+def _visible_escape(match: "re.Match[str]") -> str:
+    char = match.group()
+    if _CONTROL.fullmatch(char):
+        return f"\\x{ord(char):02x}"
+    return f"<U+{ord(char):04X}>"
 
 
 def summarize_arguments(arguments: dict[str, Any] | None, width: int = DEFAULT_WIDTH) -> str:

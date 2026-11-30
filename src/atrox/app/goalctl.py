@@ -52,6 +52,7 @@ import asyncio
 import contextlib
 import hashlib
 import os
+import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -151,6 +152,18 @@ GOAL_DEFAULT_MODE: Final[str] = "accept-edits"
 """The permission mode of a goal's work sessions when the user chose none."""
 _STRICTNESS: Final[Mapping[str, int]] = {"accept-edits": 0, "default": 1, "plan": 2}
 _MAX_BLOCKED: Final[int] = 500
+# Control characters (tab and new line too: the reason is one line), bidi
+# embeddings, overrides and isolates, and invisible or line-breaking characters.
+_UNPRINTABLE: Final[re.Pattern[str]] = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e"
+    r"\u2060-\u2064\u2066-\u2069\ufeff]"
+)
+
+
+def _printable(text: str) -> str:
+    """``text`` with every control or invisible character written out (``<U+202E>``)."""
+    return _UNPRINTABLE.sub(lambda match: f"<U+{ord(match.group()):04X}>", text)
+
 
 _SKIPPED_DIRS: Final[frozenset[str]] = frozenset(
     {
@@ -234,7 +247,9 @@ class _UnattendedGoalResponder:
         answer = await self._inner.respond(prompt)
         if answer.choice is not ApprovalChoice.DENY:
             return answer
-        self.denied.append(f"{prompt.action.tool} ({prompt.reason}; rule {prompt.rule_id})")
+        self.denied.append(
+            _printable(f"{prompt.action.tool} ({prompt.reason}; rule {prompt.rule_id})")
+        )
         feedback = (
             f"{answer.feedback}. The goal will wait for the user (blocked, with this "
             "action named) when this session ends: do what you can without it, then "
@@ -341,7 +356,9 @@ class SessionRunner:
         there is reported as ``infrastructure`` (an outage, not the agent's fault).
         Without a responder, an approval request that was denied because nobody
         could be asked becomes the report's ``blocked`` reason (unless the agent
-        claimed completion or blocked the goal itself).
+        blocked the goal itself): a later ``goal_complete`` claim does not hide it.
+        After an outage the reason is kept in ``WorkOutcome.pending_block``
+        instead: the supervisor waits the outage out first, then blocks.
         """
         unattended = (
             _UnattendedGoalResponder(self.config.permissions.unattended)
@@ -371,7 +388,8 @@ class SessionRunner:
             source = session.taint_source
             report = request.report
             blocked = unattended.blocked_reason() if unattended is not None else None
-            if blocked is not None and report.blocked is None and report.claim is None:
+            outage = result.reason == _UNAVAILABLE
+            if blocked is not None and report.blocked is None and not outage:
                 report.blocked = blocked
             return WorkOutcome(
                 session_id=session_id,
@@ -381,7 +399,8 @@ class SessionRunner:
                 tokens=result.input_tokens + result.output_tokens,
                 taint=source.to_json() if source is not None else None,
                 error=result.detail if result.reason in _FAILED_ENDS else None,
-                infrastructure=result.reason == _UNAVAILABLE,
+                infrastructure=outage,
+                pending_block=blocked if outage and report.blocked is None else None,
             )
         except (ProviderError, SandboxError) as exc:
             return WorkOutcome(
@@ -389,6 +408,7 @@ class SessionRunner:
                 ended="error",
                 error=f"{type(exc).__name__}: {exc}",
                 infrastructure=True,
+                pending_block=unattended.blocked_reason() if unattended is not None else None,
             )
         except (AtroxError, OSError) as exc:
             return WorkOutcome(
@@ -817,7 +837,7 @@ class Goals:
         *,
         responder: ApprovalResponder | None = None,
         settings: SupervisorSettings | None = None,
-        mode_chosen: bool = False,
+        mode_chosen: bool | None = None,
     ) -> "Goals":
         """The goals of ``session``'s workspace, with work sessions built like it.
 
@@ -829,7 +849,9 @@ class Goals:
             session: A started session.
             responder: Puts the work sessions' approval requests before a person.
             settings: The supervisor's pacing.
-            mode_chosen: Whether the user set ``permissions.mode`` explicitly.
+            mode_chosen: Whether the user set ``permissions.mode`` explicitly;
+                ``None`` takes what the session was built with
+                (``SessionOptions.mode_chosen``).
         """
         options: SessionOptions = session.options
         return cls(
@@ -844,7 +866,7 @@ class Goals:
             settings=settings,
             witness=session.integrity_witness,
             responder=responder,
-            mode_chosen=mode_chosen,
+            mode_chosen=options.mode_chosen if mode_chosen is None else mode_chosen,
         )
 
     @property

@@ -107,6 +107,9 @@ class WorkOutcome:
         infrastructure: Whether it failed because the model server or the sandbox
             was not there (an outage: no session is used up, nothing counts as a
             lack of progress, the supervisor waits for it to come back).
+        pending_block: With an outage: why the goal must wait for the user once the
+            outage is over (an approval request nobody could answer). The
+            supervisor waits the outage out first, then blocks the goal.
     """
 
     session_id: str
@@ -117,6 +120,7 @@ class WorkOutcome:
     taint: Mapping[str, Any] | None = None
     error: str | None = None
     infrastructure: bool = False
+    pending_block: str | None = None
 
     @property
     def completed(self) -> bool:

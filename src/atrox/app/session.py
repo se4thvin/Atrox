@@ -458,6 +458,8 @@ class SessionOptions:
         project_permissions: The trusted project's permission rules.
         project_trusted: Whether the user trusts the project.
         extensions: The extensions; ``None`` is the standard set.
+        mode_chosen: Whether the user set ``permissions.mode`` explicitly (goals
+            supervised next to the session use ``accept-edits`` otherwise).
     """
 
     ignored: tuple[IgnoredSetting, ...]
@@ -466,6 +468,7 @@ class SessionOptions:
     project_permissions: ProjectPermissions | None
     project_trusted: bool
     extensions: tuple[Extension, ...] | None
+    mode_chosen: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -549,9 +552,11 @@ class Session:
         responder: ApprovalResponder | None = None,
         project_trusted: bool = False,
         taint: TaintSource | None = None,
+        mode_chosen: bool = False,
     ) -> None:
         """Remember what to build. Use :func:`build_session` instead."""
         self._inherited_taint: Final[TaintSource | None] = taint
+        self._mode_chosen: Final[bool] = mode_chosen
         self._project_permissions: Final[ProjectPermissions | None] = project_permissions
         self._project_trusted: Final[bool] = project_trusted
         self._responder: Final[ApprovalResponder | None] = responder
@@ -724,6 +729,7 @@ class Session:
             project_permissions=self._project_permissions,
             project_trusted=self._project_trusted,
             extensions=self._extensions,
+            mode_chosen=self._mode_chosen,
         )
 
     # --- one writer per workspace -----------------------------------------------------
@@ -2159,6 +2165,7 @@ def build_session(  # noqa: PLR0913 - independent keyword options
     responder: ApprovalResponder | None = None,
     project_trusted: bool = False,
     taint: TaintSource | None = None,
+    mode_chosen: bool = False,
 ) -> Session:
     """Describe a session for ``config``; nothing is opened until it is started.
 
@@ -2186,6 +2193,8 @@ def build_session(  # noqa: PLR0913 - independent keyword options
             or ``--trust-project``); project skills load only then.
         taint: A taint the new session starts with, as if inherited (the sticky
             taint of a goal whose earlier session was tainted).
+        mode_chosen: Whether the user set ``permissions.mode`` explicitly
+            (``SessionOptions.mode_chosen``; read by goals supervised alongside).
 
     Returns:
         The session, in state ``NEW``. ``await session.start()`` wires it.
@@ -2202,6 +2211,7 @@ def build_session(  # noqa: PLR0913 - independent keyword options
         responder=responder,
         project_trusted=project_trusted,
         taint=taint,
+        mode_chosen=mode_chosen,
     )
 
 
