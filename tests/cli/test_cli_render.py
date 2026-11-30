@@ -566,3 +566,76 @@ def test_a_new_turn_after_an_outage_is_not_counted_with_it() -> None:
 
 def test_the_outage_line_machine_implements_its_table() -> None:
     assert_transition_table(new_outage_line, OUTAGE_LINE_TRANSITIONS)
+
+
+# --- the error of an outage the run waits out (#131) ------------------------------------
+
+UNREACHABLE = "model server unreachable (ConnectError: All connection attempts failed)"
+
+
+def unreachable() -> list[Event]:
+    """The engine's order: the (non-fatal) error, then the turn's end."""
+    return [
+        TurnStarted(turn_id=TURN),
+        response(1, input_tokens=1_000, output_tokens=100),
+        ErrorEvent(
+            code="provider.unavailable", message=UNREACHABLE, error_type="ProviderUnavailable"
+        ),
+        TurnEnded(turn_id=TURN, reason="provider_unavailable", steps=1, detail=UNREACHABLE),
+    ]
+
+
+def test_a_run_that_recovers_prints_no_error_line() -> None:
+    transcript, notes = render(
+        *unreachable(),
+        waiting(),
+        WarningEvent(code="model.back", message="back after 1 check(s)"),
+        TurnStarted(turn_id=TURN_2, continues=TURN),
+        response(1, input_tokens=2_000, output_tokens=200),
+        TurnEnded(turn_id=TURN_2, reason="completed", steps=1),
+        SessionEnded(reason="completed"),
+    )
+
+    assert transcript.splitlines()[-1].startswith("-- done:")
+    assert not any(note.startswith("error:") for note in notes)
+    assert notes[:3] == [
+        f"warning: {UNREACHABLE}",
+        "warning: the model server is not there; checking again in 30 s",
+        "warning: back after 1 check(s)",
+    ]
+
+
+def test_an_outage_nobody_waits_for_still_prints_its_error() -> None:
+    transcript, notes = render(*unreachable(), SessionEnded(reason="completed"))
+
+    assert transcript.startswith("-- stopped (provider_unavailable)")
+    assert notes == [f"error: {UNREACHABLE}"]
+
+
+def test_an_outage_error_left_at_the_end_is_an_error() -> None:
+    _, notes = render(*unreachable())
+
+    assert notes == [f"error: {UNREACHABLE}"]
+
+
+def test_a_fatal_or_other_error_is_never_held() -> None:
+    _, notes = render(
+        ErrorEvent(code="provider.unavailable", message="gone", fatal=True),
+        ErrorEvent(code="trace.failed", message="disk full"),
+    )
+
+    assert notes == ["error: gone", "error: disk full"]
+
+
+def test_the_jsonl_stream_keeps_the_outage_error_as_a_non_fatal_error() -> None:
+    written: list[str] = []
+    renderer = JsonlRenderer(written.append)
+    for envelope in envelopes(*unreachable(), waiting()):
+        renderer.handle(envelope)
+
+    lines = [json.loads(line) for line in "".join(written).splitlines()]
+    errors = [line for line in lines if line["type"] == "error"]
+    assert len(errors) == 1
+    assert errors[0]["code"] == "provider.unavailable"
+    assert errors[0]["fatal"] is False
+    assert [line["type"] for line in lines][-2:] == ["turn.ended", "warning"]

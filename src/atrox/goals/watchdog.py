@@ -241,7 +241,7 @@ class Watchdog:
             wait_s = min(delay, settings.max_wait_s, budget)
             self._tell(
                 NoticeKind.WAITING,
-                f"{problem}; checking again in {wait_s:g}s",
+                f"{problem}; checking again in {_seconds_text(wait_s)}",
                 attempt + 1,
                 problem,
                 wait_s=wait_s,
@@ -300,6 +300,13 @@ class Watchdog:
         self, kind: NoticeKind, message: str, attempt: int, problem: str, *, wait_s: float = 0.0
     ) -> None:
         self._notify(WatchdogNotice(kind, message, attempt, problem, wait_s))
+
+
+def _seconds_text(seconds: float) -> str:
+    """A wait for a person: whole seconds (``13s``, not ``12.9312s``; #131)."""
+    if seconds >= 1:
+        return f"{round(seconds)}s"
+    return f"{seconds:.1g}s"
 
 
 def _forever() -> float:
