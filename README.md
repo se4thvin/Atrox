@@ -51,15 +51,23 @@ context. Details and how to reproduce:
 
 ## Quickstart
 
-You need Python 3.11+, Docker, and a model server. Install:
+You need Python 3.11+, Docker, git and a model server.
+
+ATROX is not on PyPI yet. Until it is, build the wheel from a checkout and install
+it with [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv tool install atrox        # or: pipx install atrox
+git clone https://github.com/se4thvin/Atrox.git
+cd Atrox
+uv build
+uv tool install dist/atrox-0.1.0-py3-none-any.whl
 ```
 
-(Before the first PyPI release: `uv tool install` a wheel from the
-[releases](https://github.com/se4thvin/Atrox/releases), or run from a checkout with
-`uv sync` and `uv run atrox`. See [Install](docs/guide/install.md).)
+Once v0.1.0 is tagged, the same wheel is attached to its
+[GitHub release](https://github.com/se4thvin/Atrox/releases), and after the PyPI
+release `uv tool install atrox` (or `pipx install atrox`) is enough. To run the
+checkout without installing it: `uv sync`, then `uv run atrox`. See
+[Install](docs/guide/install.md).
 
 ### With LM Studio
 
@@ -67,9 +75,10 @@ uv tool install atrox        # or: pipx install atrox
    context length of **49152** (at least 32768), Flash Attention on, K/V cache
    quantisation `Q8_0`, and one parallel request.
 2. Start the local server (port 1234, the default ATROX uses).
-3. In your project:
+3. In a project of your own:
 
    ```bash
+   atrox trust       # this project is yours (see "Trusted and untrusted projects" below)
    atrox doctor      # checks Docker, the sandbox image, the model server, the GPU, disk space
    atrox -p "create hello.py that prints hello, run it, and tell me the output"
    atrox             # the terminal UI
@@ -100,15 +109,16 @@ Any OpenAI-compatible service works with `provider.base_url`,
 `provider.api_key_env` (the name of the variable holding the key) and
 `provider.model`.
 
-### Your own project
+### Trusted and untrusted projects
 
-ATROX treats every directory as someone else's until you say otherwise: its config,
-skills, hooks and MCP servers are held back, and sessions start *tainted*. For your
-own project:
-
-```bash
-atrox trust
-```
+ATROX treats every directory as someone else's until you run `atrox trust` in it.
+In an untrusted directory the project's config, skills, hooks and MCP servers are
+held back, and every session starts *tainted*: each run prints a warning, the
+outward-facing actions ATROX recognises need a person's approval every time (with
+`-p` they are denied), and memory writes go to `.agent/inbox/`. That is the right
+setting for a repository you cloned from someone else; for your own project, run
+`atrox trust` once before the first session there. See
+[Permissions and guardrails](docs/guide/safety.md#trusting-a-project).
 
 ## Features
 
@@ -131,7 +141,8 @@ atrox trust
 - **Goals**: long-horizon objectives with budgets, sleep and background jobs, and
   verified completion. [Guide](docs/guide/goals.md)
 - **Multi-day operation**: a model-server watchdog with an optional restart
-  command, `atrox goal resume --all` at login (systemd and Task Scheduler examples),
+  command, `atrox goal resume --all --all-workspaces` at login (systemd and Task
+  Scheduler examples),
   and `atrox gc` with disk caps. [Guide](docs/guide/running-for-days.md)
 - **Evals**: `atrox eval` suites with Wilson intervals and significance tests, and a
   Terminal-Bench adapter through Harbor. [Guide](docs/guide/evals.md)
@@ -171,11 +182,9 @@ time; every write step is snapshotted and every decision audited. Read
 Alpha: **v0.1.0** is the first release. All milestones of the
 [design](docs/DESIGN.md#12-milestones) through M6 are merged, and M7 (goals) is
 merged in its core form, including supervising goals inside the TUI and multi-day
-operation. Still in progress: fewer re-reads after a compaction. Configuration keys
-and the event
-protocol are versioned but may still change before 1.0; see the
-[changelog](CHANGELOG.md). Developed and tested on Linux and Windows (Python 3.11
-and 3.12). Progress is tracked on the [board](https://github.com/users/se4thvin/projects/2).
+operation. Configuration keys and the event protocol are versioned but may still
+change before 1.0; see the [changelog](CHANGELOG.md). Developed and tested on Linux
+and Windows (Python 3.11 and 3.12). Progress is tracked on the [board](https://github.com/users/se4thvin/projects/2).
 
 ## License
 

@@ -59,8 +59,13 @@ model = "qwen/qwen3-coder"
 
 ```bash
 cd your-project
+atrox trust       # only for a project of your own (see below)
 atrox doctor
 ```
+
+`atrox trust` tells ATROX that the project is yours. Without it, ATROX treats the
+directory as someone else's and every session there starts *tainted* (section 3
+says what that changes). Leave a repository you cloned from someone else untrusted.
 
 ```text
 [ ok ] config             valid; guardrails on (permission mode default)
@@ -99,18 +104,15 @@ Created `/workspace/hello.py` with `print("hello")` and ran it with `python3`. .
 `hello.py` is now in your directory: the project is mounted into the container at
 `/workspace`, and every command ran inside the container.
 
-You will also see a warning that the workspace **is not trusted**. That is
-deliberate: ATROX treats every repository as someone else's until you say otherwise.
-In an untrusted workspace the session starts *tainted*, so the outward-facing actions
-ATROX recognises (pushes, HTTP writes, MCP tools ...) need a person's approval every
-time, and memory writes wait in an inbox. This is a tripwire, not a wall: the sandbox
-network is open by default ([Sandbox](sandbox.md#network)). If this is your own project:
-
-```bash
-atrox trust
-```
-
-See [Permissions and guardrails](safety.md#trusting-a-project).
+In a directory you have not trusted, you will also see a warning that the workspace
+**is not trusted**. That is deliberate: ATROX treats every repository as someone
+else's until you say otherwise. In an untrusted workspace the session starts
+*tainted*, so the outward-facing actions ATROX recognises (pushes, HTTP writes, MCP
+tools ...) need a person's approval every time (with `-p`, where nobody can answer,
+they are denied), and memory writes wait in an inbox. This is a tripwire, not a
+wall: the sandbox network is open by default ([Sandbox](sandbox.md#network)). If
+this is your own project, run `atrox trust` and start again. See
+[Permissions and guardrails](safety.md#trusting-a-project).
 
 ## 4. Work interactively
 

@@ -108,7 +108,13 @@ from enum import Enum
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, Literal
 
-from atrox.core import IdGenerator, StateMachine, atomic_write_bytes, canonical_json
+from atrox.core import (
+    IdGenerator,
+    StateMachine,
+    atomic_write_bytes,
+    canonical_json,
+    extended_path,
+)
 from atrox.core.errors import LockTimeout, SafetyError
 from atrox.core.fsutil import write_in_place_text
 from atrox.events import ApprovalRequested, ApprovalResolved, ErrorEvent, EventBus, WarningEvent
@@ -1436,7 +1442,9 @@ class IntegrityManifest:
 
     def _write(self) -> None:
         """Write the manifest and its blobs (caller holds the lock and has refreshed)."""
-        blobs = self._dir / "blobs"
+        # Content hashes are long names: under a deep home they pass Windows'
+        # 260-character limit, so the blobs are always reached by their long form.
+        blobs = extended_path(self._dir / "blobs")
         referenced: set[str] = set()
         entries: dict[str, Any] = {}
         for rel, entry in sorted(self._entries.items()):
@@ -1509,7 +1517,7 @@ class IntegrityManifest:
                     data = had.data
                 else:
                     try:
-                        data = (self._dir / "blobs" / digest).read_bytes()
+                        data = extended_path(self._dir / "blobs" / digest).read_bytes()
                     except OSError:
                         data = None
             parsed[str(rel)] = _Entry(item["kind"], digest, data)

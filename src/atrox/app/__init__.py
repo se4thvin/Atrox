@@ -34,7 +34,7 @@ from atrox.app.frontend import (
 from atrox.app.mcpctl import TrustOutcome
 from atrox.app.memoryctl import MemoryOverview
 from atrox.app.parts import McpServerState, SkillsSummary
-from atrox.app.paths import AppPaths, workspace_key
+from atrox.app.paths import LONG_PATHS_HINT, AppPaths, home_path_problem, workspace_key
 from atrox.app.safetyctl import RewindOutcome, SnapshotsOverview
 from atrox.app.sandboxctl import (
     DockerInfo,
@@ -82,6 +82,7 @@ from atrox.engine import QueuedMessage
 __all__ = [
     "FRONTEND_GROUP",
     "INTERACTIVE_FRONTEND",
+    "LONG_PATHS_HINT",
     "SESSION_MACHINE_NAME",
     "SESSION_TRANSITIONS",
     "AppPaths",
@@ -118,6 +119,7 @@ __all__ = [
     "find_session",
     "fingerprint",
     "fork_session",
+    "home_path_problem",
     "image_exists",
     "latest_session",
     "list_sessions",

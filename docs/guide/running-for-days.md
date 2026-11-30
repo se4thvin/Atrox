@@ -12,7 +12,8 @@ Checklist for unattended goals:
    [permissions](#permissions-for-goals-nobody-watches)).
 2. Optionally, give ATROX a command that brings your model server back
    ([restart command](#bring-the-model-server-back-optional)).
-3. Start `atrox goal resume --all` at login ([resume at login](#resume-goals-at-login)).
+3. Start `atrox goal resume --all --all-workspaces` at login
+   ([resume at login](#resume-goals-at-login)).
 4. Leave the clean-up on, or run `atrox gc` yourself ([disk](#disk-and-logs)).
 
 ## Permissions for goals nobody watches
@@ -168,7 +169,9 @@ The keys are in the [configuration reference](config-reference.md#hygiene). Like
 `[watchdog]`, only your own config can set them. `atrox gc` only removes files that
 ATROX itself named. It never touches what a running session or supervisor holds,
 and keeps spilled output that a running session may still point to. It looks at the
-current workspace and every workspace that has goals.
+current workspace and every workspace that has goals. Sandbox containers and their
+package volumes are not files of the home: they stay until `atrox sandbox down`
+([Sandbox](sandbox.md#managing-the-container)).
 
 Running goal supervisors do the same clean-up on their own, at most once per
 `hygiene.auto_interval_s` (6 hours) for the whole ATROX home; `hygiene.auto = false`

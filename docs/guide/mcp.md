@@ -50,9 +50,15 @@ outside the project; any change needs approval again.
 atrox mcp list                 # every server and its state (--probe: connect and count tools)
 atrox mcp trust                # what waits for approval, with the definition each would pin
 atrox mcp trust NAME           # approve one (--all: every waiting server)
+atrox mcp trust NAME --fingerprint FP   # approve without a prompt (scripts)
 atrox mcp trust --revoke NAME
 atrox mcp login NAME           # complete a server's OAuth sign-in
 ```
+
+`atrox mcp trust NAME` asks for confirmation on a terminal. Without one (a script,
+CI), it refuses unless you pass `--fingerprint` with the fingerprint that
+`atrox mcp trust` printed for that server; the approval is refused if the definition
+is no longer that one.
 
 In the TUI: `/mcp` and `/mcp approve NAME`.
 

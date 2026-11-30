@@ -283,3 +283,57 @@ def test_write_in_place_refuses_a_reparse_point(tmp_path: Path) -> None:
         fsutil.write_in_place_text(tmp_path / "notes", "x")
     assert list(outside.iterdir()) == []
     assert leftovers(tmp_path) == []
+
+
+# --- Windows' 260-character limit (issue #121) ---------------------------------------
+
+
+def test_long_windows_paths_get_the_extended_length_prefix() -> None:
+    short = r"C:\Users\me\.atrox\sessions\a.jsonl"
+    assert fsutil.windows_extended(short, 240) == short
+    long = "C:\\" + "d" * 250 + r"\blob"
+    assert fsutil.windows_extended(long, 240) == r"\\?" + "\\" + long
+    # Normalised on the way: forward slashes and ".." are not allowed after the prefix.
+    normalised = fsutil.windows_extended("C:/x/../" + "d" * 250, 240)
+    assert normalised == r"\\?\C:" + "\\" + "d" * 250
+    unc = r"\\server\share" + "\\" + "d" * 250
+    assert fsutil.windows_extended(unc, 240) == r"\\?\UNC\server\share" + "\\" + "d" * 250
+    extended = r"\\?" + "\\" + long
+    assert fsutil.windows_extended(extended, 0) == extended
+
+
+def test_temporary_names_do_not_repeat_a_long_name(tmp_path: Path) -> None:
+    from atrox.app.hygiene import _TEMP  # noqa: PLC0415 - the clean-up's own pattern
+
+    blob = tmp_path / ("e" * 64)
+    temp = fsutil.temp_path_for(blob)
+    assert temp.parent == tmp_path
+    assert len(temp.name) == len(".") + 24 + len(".") + 16 + len(".tmp")
+    assert temp.name.startswith("." + "e" * 24 + ".")
+    assert _TEMP.match(temp.name)
+    assert _TEMP.match(fsutil.temp_path_for(tmp_path / "a.json").name)
+
+
+def test_files_past_260_characters_are_written_read_and_removed(tmp_path: Path) -> None:
+    # A deep home: the directory is short enough to create, its files are not.
+    root = tmp_path / "home"
+    target = root / ("d" * 100) / ("d" * 100) / ("e" * 64)
+    assert len(str(target)) > 260
+    atomic_write_bytes(target, b"blob")
+    atomic_write_bytes(target, b"blob 2")
+    assert fsutil.read_replaced_bytes(target) == b"blob 2"
+    assert fsutil.extended_path(target).read_bytes() == b"blob 2"
+    fsutil.write_in_place_text(target, "text")
+    assert fsutil.extended_path(target).read_bytes() == b"text"
+    assert leftovers(fsutil.extended_path(target.parent)) == []
+    assert fsutil.remove_tree(root)
+    assert not root.exists()
+
+
+def test_extended_paths_only_on_windows(tmp_path: Path) -> None:
+    long = tmp_path / ("d" * 250)
+    if os.name == "nt":
+        assert str(fsutil.extended_path(long)).startswith("\\\\?\\")
+        assert fsutil.extended_path(tmp_path) == tmp_path
+    else:
+        assert fsutil.extended_path(long) == long

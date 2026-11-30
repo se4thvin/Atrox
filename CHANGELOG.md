@@ -205,16 +205,20 @@ safety layer, the extension ecosystem, the terminal UI, evals and goals.
   `permission_mode` can only make it stricter, `atrox goal status` shows the mode,
   and an unattended request that needs a person blocks the goal, naming the
   action (#112).
+- Fewer re-reads after a compaction: the handoff keeps one merged entry per file
+  read, with every range and the file's length (#109, #113).
+- On Windows without long paths enabled, a deep ATROX home no longer makes every
+  eval run fail on a 260-character integrity blob path. The blobs and long atomic
+  writes use extended-length paths, temporary file names no longer repeat a long
+  name, `atrox doctor` warns about a home too deep for the limit, and `atrox eval
+  run` refuses such an evaluation home up front with the fix. This also covers
+  `atrox goal new` under a home close to the limit (#121).
 
 ### Known issues
 
-- After a compaction the agent can still re-read large files it had read before
-  and run out of time (`ledger-migration` in the long-horizon suite) (#109).
 - On Docker Desktop for Windows a workspace more than 14 folders below the drive (16
   with guardrails off) cannot be used with the Docker sandbox; ATROX refuses it
   with a hint to move it (#104).
-- With an ATROX home path close to Windows' 260-character limit, the integrity
-  store's temporary files can exceed it and `atrox goal new` fails (#98).
 - While a goal runs inside the TUI, its synchronous file flushes can freeze the UI
   for about a second per write on a slow disk (#106).
 
