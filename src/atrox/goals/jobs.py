@@ -480,6 +480,11 @@ class BackendJobHost:
                 )
             return JobCheck(JobSeen.LOST, detail=f"its record under .agent/jobs/{job_id} is gone")
         if alive is False and status.state is JobState.RUNNING:
+            # The job may have ended between the two looks: its exit code is
+            # written after the leader's last command, so read its files again.
+            with contextlib.suppress(JobNotFound):
+                status = await self._backend.job_status(job_id)
+        if alive is False and status.state is JobState.RUNNING:
             return JobCheck(
                 JobSeen.LOST,
                 output_bytes=status.output_bytes,

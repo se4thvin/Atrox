@@ -218,14 +218,18 @@ safety layer, the extension ecosystem, the terminal UI, evals and goals.
   `atrox goal new` under a home close to the limit (#121).
 - A goal's background job no longer dies when the session that started it ends.
   The supervisor's job checks only attach to the running sandbox container and
-  never recreate it, and a session start keeps a container whose configuration
-  changed (for example, the first handoff added `.agent/progress.md`) while the
-  agent's processes still run in it, instead of recreating it and killing the job.
-  A job whose processes cannot be identified is no longer promised to survive
-  (#116).
+  never recreate it. A goal's work session may keep a container whose only change
+  is new protected paths (for example, the first handoff added
+  `.agent/progress.md`) while the job the goal waits for runs, for at most
+  `sandbox.stale_keep_max_s` (default 2 hours), with a `goal.sandbox_kept`
+  warning, an audit record and a `sandbox` line in `atrox goal status`. Any other
+  change recreates it, and the goal is told the job was lost. A job whose
+  processes cannot be identified is no longer promised to survive (#116).
 - `atrox goal resume --all`, the command the README and the login services run,
   takes up the goals of every workspace that has goals, not only the current
-  directory's (#117).
+  directory's. It names the workspaces first and, run by hand at a terminal, asks
+  before taking up goals of other workspaces (`--yes` skips the question; services
+  and `--rescan` do not ask) (#117).
 - `atrox goal start` no longer prints its earlier lines a second time when the
   goal ends; a session cut off by a crash shows the tokens it was charged (and
   "steps unknown") in `atrox goal status`; and the first session after

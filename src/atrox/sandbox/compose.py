@@ -42,6 +42,7 @@ from atrox.sandbox.protected import (
 )
 
 __all__ = [
+    "BASE_LABEL",
     "CONFIG_LABEL",
     "CONTAINER_NAME_PREFIX",
     "DESKTOP_MOUNT_DEPTH",
@@ -55,6 +56,7 @@ __all__ = [
     "compose_status",
     "compose_stop",
     "compose_up",
+    "container_labels",
     "container_name_for",
     "host_path_depth",
     "host_workspace",
@@ -84,6 +86,12 @@ CONFIG_LABEL: Final[str] = "atrox.config"
 """Label holding a digest of everything ATROX configured for the container."""
 PROTECTED_LABEL: Final[str] = "atrox.protected"
 """Label listing the host-executed paths mounted read-only (space-separated)."""
+BASE_LABEL: Final[str] = "atrox.base"
+"""Label holding the digest of the configuration without the protected-path mounts.
+
+Two containers with the same base digest differ at most in which protected paths
+are mounted read-only (guardrails mode, network, image, limits and compose files
+are the same); see ``DockerBackend.ensure_running``."""
 _INSPECT_FORMAT: Final[str] = "\t".join(
     (
         "{{.State.Status}}",
@@ -127,6 +135,7 @@ class ComposeProject:
             passed on standard input after ``files``; ``None`` for none.
         config_digest: Digest of the whole configuration, stored on the container
             as the ``atrox.config`` label; empty if there is no override.
+        base_digest: The same without the protected-path mounts (``atrox.base``).
         protected: The host-executed paths the override mounts read-only.
     """
 
@@ -139,6 +148,7 @@ class ComposeProject:
     docker: str = "docker"
     override: str | None = None
     config_digest: str = ""
+    base_digest: str = ""
     protected: tuple[ProtectedPath, ...] = ()
 
     def argv(self, *args: str) -> list[str]:
@@ -319,10 +329,12 @@ def compose_project(
         if problem is not None:
             raise SandboxError(problem)
     digest = _config_digest(project, protect_host_paths=protect_host_paths, protected=protected)
+    base = _config_digest(project, protect_host_paths=protect_host_paths, protected=None)
     return dataclasses.replace(
         project,
-        override=_override(digest, protected),
+        override=_override(digest, protected, base=base),
         config_digest=digest,
+        base_digest=base,
         protected=protected,
     )
 
@@ -398,15 +410,21 @@ def _relative_name(workspace: Path, source: Path) -> str:
 
 
 def _config_digest(
-    project: ComposeProject, *, protect_host_paths: bool, protected: tuple[ProtectedPath, ...]
+    project: ComposeProject,
+    *,
+    protect_host_paths: bool,
+    protected: tuple[ProtectedPath, ...] | None,
 ) -> str:
-    """Return a short digest of everything that decides how the container is made."""
-    document = {
+    """Return a short digest of everything that decides how the container is made.
+
+    With ``protected=None``: of everything but the protected-path mounts (the base
+    digest, :data:`BASE_LABEL`).
+    """
+    document: dict[str, object] = {
         "env": dict(sorted(project.env.items())),
         "files": list(project.files),
         "profiles": list(project.profiles),
         "protect_host_paths": protect_host_paths,
-        "protected": [[path.relative, path.is_dir, path.read_only] for path in protected],
         # The compose files' contents, not just their names: compose recreates the
         # container on its own when they change.
         "file_digests": [
@@ -414,11 +432,13 @@ def _config_digest(
             for name in project.files
         ],
     }
+    if protected is not None:
+        document["protected"] = [[path.relative, path.is_dir, path.read_only] for path in protected]
     encoded = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:_CONFIG_DIGEST_LENGTH]
 
 
-def _override(digest: str, protected: tuple[ProtectedPath, ...]) -> str:
+def _override(digest: str, protected: tuple[ProtectedPath, ...], *, base: str) -> str:
     """Return the generated compose override: labels plus the mounts.
 
     Protected paths are mounted read-only; the directories that contain them are
@@ -438,6 +458,7 @@ def _override(digest: str, protected: tuple[ProtectedPath, ...]) -> str:
     service: dict[str, object] = {
         "labels": {
             CONFIG_LABEL: digest,
+            BASE_LABEL: base,
             PROTECTED_LABEL: " ".join(path.relative for path in protected if path.read_only),
         }
     }
@@ -476,6 +497,30 @@ async def inspect_container(
         id=container_id or None,
         config=config or None,
     )
+
+
+async def container_labels(
+    name: str, *, runner: ProcessRunner | None = None, docker: str = "docker"
+) -> dict[str, str]:
+    """The labels of the container called ``name`` (empty if it has none).
+
+    Raises:
+        SandboxError: If Docker cannot be reached or the container does not exist.
+    """
+    runner = runner if runner is not None else AsyncioProcessRunner()
+    result = await runner.run(
+        [docker, "inspect", "--type", "container", "--format", "{{json .Config.Labels}}", name],
+        timeout_s=CONTROL_TIMEOUT_S,
+    )
+    if result.exit_code != 0 or result.timed_out:
+        raise SandboxError(_failure("docker inspect", result))
+    try:
+        labels = json.loads(result.stdout.decode("utf-8", errors="replace") or "null")
+    except ValueError as exc:
+        raise SandboxError(f"unexpected docker inspect output: {result.stdout!r}") from exc
+    if not isinstance(labels, dict):
+        return {}
+    return {str(key): str(value) for key, value in labels.items()}
 
 
 async def compose_status(

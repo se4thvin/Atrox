@@ -51,6 +51,7 @@ configuration, the way an interactive session is built:
 import asyncio
 import contextlib
 import hashlib
+import json
 import os
 import re
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -78,7 +79,7 @@ from atrox.core import (
     SystemClock,
 )
 from atrox.core.config import SOURCE_DEFAULT
-from atrox.core.fsutil import FileWitness
+from atrox.core.fsutil import FileWitness, atomic_write_bytes
 from atrox.events import ModelResponseComplete, SubagentEnded, Subscription
 from atrox.goals import (
     GOAL_PERMISSION_MODES,
@@ -122,6 +123,7 @@ from atrox.sandbox import (
     HostBackend,
     JobId,
     ProcessRunner,
+    StaleKeep,
     compose_project,
     compose_stop,
     container_name_for,
@@ -345,6 +347,23 @@ class SessionRunner:
             project_trusted=self.project_trusted,
             taint=taint,
             responder=responder if responder is not None else self.responder,
+            stale_keep=self._stale_keep(request),
+        )
+
+    def _stale_keep(self, request: WorkRequest) -> StaleKeep:
+        """When the session may keep a sandbox container whose mounts are stale (#116)."""
+        waited = request.waited
+        marks = _StaleMarks(request.registry.path.parent if request.registry else None)
+
+        def report(kind: str, line: str) -> None:
+            request.report.sandbox.append((kind, line))
+
+        return StaleKeep(
+            waited=waited.identity if waited is not None else None,
+            max_stale_s=self.config.sandbox.stale_keep_max_s,
+            first_kept=marks.first,
+            remember=marks.remember,
+            report=report,
         )
 
     async def run(self, request: WorkRequest, controls: SessionControls) -> WorkOutcome:
@@ -371,9 +390,10 @@ class SessionRunner:
         try:
             await session.start()
             session_id = session.session_id
+            prompt = _with_sandbox_notes(request.prompt, request)
             meter = asyncio.ensure_future(_meter(session.subscribe(name="goal usage"), controls))
             controls.bind(session_id)
-            turn = asyncio.ensure_future(session.run(request.prompt))
+            turn = asyncio.ensure_future(session.run(prompt))
             stopper = asyncio.ensure_future(self._stop_when_asked(session, controls, turn))
             try:
                 result = await turn
@@ -438,6 +458,55 @@ class SessionRunner:
         if self.wiring is not None and self.wiring.clock is not None:
             return self.wiring.clock
         return SystemClock()
+
+
+_STALE_FILE: Final[str] = "sandbox-stale.json"
+
+
+@dataclass(frozen=True, slots=True)
+class _StaleMarks:
+    """When each sandbox container was first kept with stale mounts (a goal's file)."""
+
+    directory: Path | None
+
+    def first(self, container_id: str) -> float | None:
+        if self.directory is None:
+            return None
+        try:
+            data = json.loads((self.directory / _STALE_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        since = data.get("since") if isinstance(data, dict) else None
+        if data.get("container") != container_id or not isinstance(since, int | float):
+            return None
+        return float(since)
+
+    def remember(self, container_id: str, since: float) -> None:
+        if self.directory is None:
+            return
+        with contextlib.suppress(OSError):
+            atomic_write_bytes(
+                self.directory / _STALE_FILE,
+                json.dumps({"container": container_id, "since": since}).encode("utf-8"),
+            )
+
+
+def _with_sandbox_notes(prompt: str, request: WorkRequest) -> str:
+    """``prompt`` with what the sandbox start did to the goal's jobs, if anything."""
+    notes = request.report.sandbox
+    if not notes:
+        return prompt
+    lines = ["", "### The sandbox at this session's start", ""]
+    for kind, line in notes:
+        lines.append(f"- {line}")
+        waited = request.waited
+        if kind == "rebuilt" and waited is not None:
+            lines.append(
+                f"- Background job {waited.job_id}, which the goal waited for, was killed "
+                "with it: it is lost because the sandbox configuration changed. Start it "
+                "again if it is still needed."
+            )
+    return prompt.rstrip("\n") + "\n" + "\n".join(lines) + "\n"
 
 
 async def _meter(subscription: Subscription, controls: SessionControls) -> None:

@@ -396,3 +396,20 @@ def test_an_outage_after_a_tool_step_resumes_with_the_steps_left(tmp_path: Path)
     )
     assert cli("-p", "read it", "--format", "jsonl") == 0, cli.err
     assert len(fakes.provider.calls) == 3
+
+
+def test_resume_all_at_a_terminal_names_the_workspaces_and_asks(tmp_path: Path) -> None:
+    """A person running --all by hand is asked before other workspaces' goals start."""
+    cli = claiming_cli(tmp_path)
+    goal = new_active_goal(cli)
+    (tmp_path / "elsewhere").mkdir()
+    env = {"ATROX_PATHS__HOME": str(cli.home)}
+    refused = Cli(tmp_path / "elsewhere", wiring=cli.wiring, env=env, terminal=True, stdin="n\n")
+    assert refused("goal", "resume", "--all") == 1
+    assert f"taking up 1 goal in {cli.workspace.resolve()}" in refused.out
+    assert "Take up the goals of these workspaces?" in refused.out
+    assert store_of(cli).load_record(goal).state.value == "active"
+    agreed = Cli(tmp_path / "elsewhere", wiring=cli.wiring, env=env, terminal=True)
+    assert agreed("goal", "resume", "--all", "--yes") == 0, agreed.err
+    assert "Take up the goals" not in agreed.out
+    assert f"{goal}: ended (completed)" in agreed.out

@@ -13,7 +13,7 @@ nothing from ATROX's lower layers. The grammar::
     atrox goal status [ID] [--json]
     atrox goal start ID
     atrox goal resume ID [--message TEXT]
-    atrox goal resume --all [--this-workspace] [--rescan DUR]
+    atrox goal resume --all [--this-workspace | --yes] [--rescan DUR]
     atrox goal pause ID [--keep-jobs]
     atrox goal cancel ID
     atrox goal wake ID
@@ -75,7 +75,8 @@ class GoalOptions:
         start: ``new --start``: start the goal at once.
         sessions: ``extend --sessions``: work sessions to add.
         message: ``resume --message``: a note for the next session.
-        yes: ``approve --yes``: approve without asking.
+        yes: ``approve --yes``: approve without asking; ``resume --all --yes``: take
+            up the goals of other workspaces without asking.
         keep_jobs: ``pause --keep-jobs``: leave the goal's background jobs running.
         all_goals: ``resume --all``: every runnable goal of every workspace with goals.
         all_workspaces: ``resume --all --all-workspaces``: what ``--all`` does anyway
@@ -244,6 +245,11 @@ def add_goal_commands(commands: Any, add_config_options: AddOptions) -> None:  #
         action="store_true",
         help="every goal that can run and nobody runs, in every workspace that has goals "
         "(paused and blocked ones stay); for running at login",
+    )
+    resume.add_argument(
+        "--yes",
+        action="store_true",
+        help="with --all: do not ask before taking up goals of other workspaces",
     )
     resume.add_argument(
         "--this-workspace",

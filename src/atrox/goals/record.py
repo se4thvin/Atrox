@@ -257,6 +257,9 @@ class GoalRecord:
         approved_digest: ``definition_digest`` of the approved definition.
         tamper_reported: The workspace digest last reported as changed.
         wake: What a sleeping or waiting goal waits for.
+        sandbox_note: What the latest session start did with a sandbox
+            container whose mounts were stale (kept for a waited job, or
+            recreated), if anything (#116).
         jobs_note: What became of the goal's background jobs when it last
             stopped (``atrox.goals.ending``).
         event_seq: The next ``seq`` of the goal's event stream.
@@ -291,6 +294,7 @@ class GoalRecord:
     tamper_reported: str | None = None
     wake: WakeRecord | None = None
     jobs_note: str | None = None
+    sandbox_note: str | None = None
     event_seq: int = 1
     history: list[SessionEntry] = field(default_factory=list)
 
@@ -331,6 +335,7 @@ class GoalRecord:
             "tamper_reported": self.tamper_reported,
             "wake": self.wake.to_json() if self.wake is not None else None,
             "jobs_note": self.jobs_note,
+            "sandbox_note": self.sandbox_note,
             "event_seq": self.event_seq,
             "history": [entry.to_json() for entry in self.history],
         }
@@ -378,6 +383,7 @@ class GoalRecord:
                 tamper_reported=_opt(data.get("tamper_reported")),
                 wake=WakeRecord.from_json(data["wake"]) if data.get("wake") else None,
                 jobs_note=_opt(data.get("jobs_note")),
+                sandbox_note=_opt(data.get("sandbox_note")),
                 event_seq=max(1, int(data.get("event_seq", 1))),
                 history=[SessionEntry.from_json(item) for item in data.get("history", [])],
             )

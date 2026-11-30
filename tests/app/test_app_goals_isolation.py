@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -279,3 +280,29 @@ async def test_a_script_with_a_nul_byte_is_refused_before_docker_runs(tmp_path: 
     assert result.infrastructure_error
     assert "NUL" in (result.error or "")
     assert not any(a[1:3] == ("run", "--rm") for a in docker.commands)
+
+
+def test_a_rebuilt_sandbox_tells_the_session_its_waited_job_was_lost() -> None:
+    from atrox.app.goalctl import _with_sandbox_notes  # noqa: PLC0415 - private helper
+    from atrox.goals import OwnedJob  # noqa: PLC0415
+    from atrox.sandbox import JobId  # noqa: PLC0415
+
+    report = GoalReport()
+    report.sandbox.append(("rebuilt", "the sandbox container was recreated because x"))
+    job = OwnedJob(JobId("job-01JDV5Q8K0000000000000000A"), "make", "t", group=7, group_started=9)
+    request = WorkRequest(
+        goal_id=GOAL,
+        number=2,
+        prompt="Goal: g\n",
+        step_cap=1,
+        token_cap=1,
+        time_cap_s=1.0,
+        report=report,
+        waited=job,
+    )
+    prompt = _with_sandbox_notes(request.prompt, request)
+    assert prompt.startswith("Goal: g\n")
+    assert "the sandbox container was recreated because x" in prompt
+    assert f"{job.job_id}, which the goal waited for, was killed" in prompt
+    assert "sandbox configuration changed" in prompt
+    assert _with_sandbox_notes("Goal: g\n", replace(request, report=GoalReport())) == "Goal: g\n"

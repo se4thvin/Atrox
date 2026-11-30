@@ -302,6 +302,7 @@ async def _status(ctx: "_Context") -> int:
     job = _waited_job(goals, record)
     row["wake"] = record.wake.to_json() if record.wake else None
     row["jobs_note"] = record.jobs_note
+    row["sandbox_note"] = record.sandbox_note
     owned = goals.store.job_registry(goal_id).running()
     row["sparing"] = [job.to_json() for job in owned]
     row["job"] = job.to_json() if job is not None else None
@@ -331,8 +332,8 @@ async def _status(ctx: "_Context") -> int:
             lines += [f"  {line}" for line in waiting[1:]]
     for index, line in enumerate(sparing_lines(owned)):
         lines.append(f"  {'sparing' if index == 0 else '':<9} {line}")
-    if record.jobs_note:
-        lines.append(f"  jobs      {record.jobs_note}")
+    notes = (("jobs", record.jobs_note), ("sandbox", record.sandbox_note))
+    lines += [f"  {name:<9} {note}" for name, note in notes if note]
     result = record.last_verify
     if result is not None:
         verdict = "passed" if result.passed else "failed"
@@ -442,6 +443,9 @@ async def _resume_all(ctx: "_Context") -> int:
     if rescan is not None and rescan < 1:
         raise GoalError("--rescan must be at least 1s")
     fleet_goals = [ctx.goals] if options.this_workspace else _all_workspaces(ctx)
+    if not _confirm_workspaces(ctx, fleet_goals):
+        console.err("atrox: nothing taken up (run with --yes, or --this-workspace)")
+        return _PROBLEM
     loop = asyncio.get_running_loop()
 
     def tell(notice: FleetNotice) -> None:
@@ -463,6 +467,32 @@ async def _resume_all(ctx: "_Context") -> int:
         return _OK
     failed = [goal for goal, state in results.items() if state is None]
     return _PROBLEM if failed else _OK
+
+
+def _confirm_workspaces(ctx: "_Context", fleet_goals: list[Goals]) -> bool:
+    """Name the workspaces whose goals ``--all`` takes up; ask in a terminal (#117).
+
+    A person at a terminal who runs ``--all`` (without ``--rescan``, ``--yes`` or
+    ``--this-workspace``) is asked before goals of *other* workspaces start. A
+    service, a script or a pipe (no terminal) goes ahead, as do ``--yes`` and
+    ``--rescan`` (the login service's form).
+    """
+    console = ctx.console
+    options = ctx.options
+    runnable = [(goals.workspace, _runnable(goals)) for goals in fleet_goals]
+    busy = [(workspace, count) for workspace, count in runnable if count]
+    for workspace, count in busy:
+        console.line(
+            clean_text(f"taking up {count} goal{'s' if count != 1 else ''} in {workspace}")
+        )
+    here = workspace_key(ctx.goals.workspace)
+    elsewhere = any(workspace_key(workspace) != here for workspace, _ in busy)
+    if not elsewhere or options.this_workspace or options.yes or options.rescan:
+        return True
+    if not ctx.runtime.stdin.isatty():
+        return True
+    answer = _ask(ctx.runtime, console, "Take up the goals of these workspaces? [y/N] ")
+    return answer.lower() in ("y", "yes")
 
 
 def _nothing_to_take_up(ctx: "_Context", looked_at: list[Goals]) -> str:

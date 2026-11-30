@@ -93,9 +93,13 @@ from atrox.sandbox.backend import (
     SandboxFileNotFound,
 )
 from atrox.sandbox.compose import (
+    BASE_LABEL,
+    PROTECTED_LABEL,
+    ComposeProject,
     compose_project,
     compose_stop,
     compose_up,
+    container_labels,
     container_name_for,
     host_workspace,
     inspect_container,
@@ -104,7 +108,7 @@ from atrox.sandbox.lifecycle import ContainerState, new_container_machine
 from atrox.sandbox.process import AsyncioProcessRunner, ProcessResult, ProcessRunner
 from atrox.sandbox.protected import is_protected, write_host_file
 
-__all__ = ["DockerBackend", "DockerOptions"]
+__all__ = ["DockerBackend", "DockerOptions", "StaleKeep"]
 
 
 _EXIT_NOT_FOUND: Final[int] = 3
@@ -451,6 +455,41 @@ class DockerOptions:
     docker: str = "docker"
 
 
+@dataclass(frozen=True, slots=True)
+class StaleKeep:
+    """When a goal's work session may keep a running container whose mounts are stale.
+
+    A container is recreated when its configuration changed. Recreating kills what
+    runs in it, so a goal's work session may keep it instead, only while all of
+    these hold (#116):
+
+    * the only difference is that more protected paths would be mounted read-only
+      now (same guardrails mode, network, image, limits and compose files: the
+      ``atrox.base`` label matches, and every path it mounts is still protected);
+    * the job the goal is waiting for (``wait_for_job``) still runs, by the
+      identity the harness recorded when it started; every other process of the
+      agent is killed first;
+    * the container has not been kept stale for longer than ``max_stale_s``.
+
+    Otherwise it is recreated (whatever runs in it dies, and ``report`` says so).
+
+    Attributes:
+        waited: The job the goal waits for, if one runs.
+        max_stale_s: Longest a container may be kept with stale mounts.
+        first_kept: When (Unix time) the container with this id was first kept
+            stale, if it was.
+        remember: Records that the container with this id was first kept at a time.
+        report: Told ``("kept" | "rebuilt", line)`` whenever a running container
+            with stale mounts is kept, or recreated while agent processes ran.
+    """
+
+    waited: JobIdentity | None
+    max_stale_s: float
+    first_kept: Callable[[str], float | None]
+    remember: Callable[[str, float], None]
+    report: Callable[[str, str], None]
+
+
 class DockerBackend:
     """An :class:`~atrox.sandbox.backend.ExecBackend` backed by a Docker container."""
 
@@ -465,6 +504,7 @@ class DockerBackend:
         assets: Path | None = None,
         protect_host_paths: bool = True,
         attach_only: bool = False,
+        stale_keep: StaleKeep | None = None,
     ) -> None:
         """Create a backend; nothing is started until the first operation.
 
@@ -485,6 +525,9 @@ class DockerBackend:
                 start or recreate one (``ensure_running`` fails instead). For
                 observers such as a goal's job checks, which must not change the
                 sandbox they look at (#116).
+            stale_keep: For a goal's work session: when a running container
+                with stale protected-path mounts may be kept (see
+                :class:`StaleKeep`). Without it such a container is recreated.
         """
         self._config: Final[SandboxConfig] = config
         self._container: Final[str] = container_name_for(config)
@@ -499,6 +542,7 @@ class DockerBackend:
         self._assets: Final[Path | None] = assets
         self._protect: Final[bool] = protect_host_paths
         self._attach_only: Final[bool] = attach_only
+        self._stale_keep: Final[StaleKeep | None] = stale_keep
         self._machine: Final[StateMachine[ContainerState]] = new_container_machine()
         self._lock: Final[asyncio.Lock] = asyncio.Lock()
         self._identities: Final[dict[JobId, JobIdentity]] = {}
@@ -610,13 +654,9 @@ class DockerBackend:
         """Bring the container to running; return the reason for the transition.
 
         A running container whose configuration differs (its ``atrox.config``
-        label: for instance a protected path appeared in the workspace, such as
-        ``.agent/progress.md`` after the first session's handoff) is recreated,
-        unless processes of the agent's user still run in it. With guardrails on,
-        every session kills the agent's processes as it ends except the
-        background jobs a goal owns, which the harness told the model keep
-        running (#116); recreating would kill them. Such a container is kept as
-        it is and recreated by the first start that finds nothing running.
+        label) is recreated, which kills everything in it, unless :class:`StaleKeep`
+        lets a goal's work session keep it: only new protected paths, the job the
+        goal waits for still running, and not stale for too long (#116).
         """
         before = await inspect_container(
             self._container, runner=self._runner, docker=self._options.docker
@@ -628,7 +668,9 @@ class DockerBackend:
                     "started just to look at it"
                 )
             return "adopted running container"
-        busy = await self.agent_processes() if before.running else ()
+        kept: str | None = None
+        if before.running and before.id is not None:
+            kept = await self._keep_stale(before.id, before.config)
         # `compose_up` leaves a running container with the same configuration alone
         # (so its jobs survive), recreates one whose configuration differs (its
         # `atrox.config` label) unless told to keep it, and refuses a container
@@ -638,31 +680,99 @@ class DockerBackend:
             runner=self._runner,
             assets=self._assets,
             protect_host_paths=self._protect,
-            keep_running=bool(busy),
+            keep_running=kept is not None,
         )
         if not before.exists:
             return "created container"
         if before.id != after.id:
             return "recreated container (configuration changed)"
-        if busy and before.config != self._wanted_digest():
-            return (
-                f"adopted running container (configuration changed; kept while "
-                f"{len(busy)} agent process(es) run, recreated by a later start)"
-            )
+        if kept is not None:
+            return f"adopted running container ({kept})"
         return "adopted running container" if before.running else "started existing container"
 
-    def _wanted_digest(self) -> str | None:
-        """The configuration digest a container created now would carry."""
+    async def _keep_stale(self, container_id: str, label: str | None) -> str | None:
+        """Whether to keep the running container although its mounts are stale.
+
+        Returns why it is kept (one line), or ``None`` when it is current (nothing
+        to decide) or must be recreated; the :class:`StaleKeep` is told either way.
+        """
+        policy = self._stale_keep
+        if policy is None:
+            return None
         try:
             project = compose_project(
-                self._config,
-                assets=self._assets,
-                protect_host_paths=self._protect,
-                require_workspace=False,
+                self._config, assets=self._assets, protect_host_paths=self._protect
             )
         except SandboxError:
+            return None  # compose_up raises it again, with the container untouched
+        if label == project.config_digest:
             return None
-        return project.config_digest
+        busy = await self.agent_processes()
+        if not busy:
+            return None  # nothing would be killed: recreate
+        labels = await container_labels(
+            self._container, runner=self._runner, docker=self._options.docker
+        )
+        why = await self._why_not_keep(policy, container_id, project, labels)
+        waited = policy.waited
+        if why is not None or waited is None:
+            policy.report(
+                "rebuilt",
+                f"the sandbox container was recreated because {why}; "
+                f"{len(busy)} agent process(es) in it were killed",
+            )
+            return None
+        # Nothing but the job the goal waits for may outlive the decision.
+        await self._end_processes([waited])
+        now = self._clock.now().timestamp()
+        first = policy.first_kept(container_id)
+        if first is None:
+            policy.remember(container_id, now)
+            first = now
+        mounted = set(labels.get(PROTECTED_LABEL, "").split())
+        missing = sorted(
+            path.relative
+            for path in project.protected
+            if path.read_only and path.relative not in mounted
+        )
+        line = (
+            f"configuration changed: {', '.join(missing) or 'protected paths'} not yet "
+            f"mounted read-only; kept while {waited.job_id}, which the goal waits for, "
+            f"runs (stale for {now - first:.0f}s of at most {policy.max_stale_s:.0f}s)"
+        )
+        policy.report("kept", line)
+        return line
+
+    async def _why_not_keep(
+        self,
+        policy: StaleKeep,
+        container_id: str,
+        project: ComposeProject,
+        labels: Mapping[str, str],
+    ) -> str | None:
+        """Why the stale container cannot be kept, or ``None`` if it can."""
+        if labels.get(BASE_LABEL) != project.base_digest:
+            return (
+                "its configuration changed beyond new protected paths (guardrails mode, "
+                "network, image, limits or compose files)"
+            )
+        protected = {path.relative for path in project.protected if path.read_only}
+        if not set(labels.get(PROTECTED_LABEL, "").split()) <= protected:
+            return "a path it mounts read-only is no longer protected or there"
+        waited = policy.waited
+        if waited is None or not waited.known:
+            return "no background job the goal waits for runs in it"
+        if not await self._leader_alive(waited):
+            return f"{waited.job_id}, which the goal waited for, no longer runs"
+        first = policy.first_kept(container_id)
+        if first is not None and self._clock.now().timestamp() - first > policy.max_stale_s:
+            return f"it had been kept stale for more than {policy.max_stale_s:.0f}s"
+        return None
+
+    async def _leader_alive(self, identity: JobIdentity) -> bool:
+        """``job_alive`` without bringing the container up (it runs; the caller holds the lock)."""
+        result = await self._script(_SH_JOB_ALIVE, str(identity.session), str(identity.started))
+        return result.exit_code == 0 and result.stdout.strip() == b"alive"
 
     # --- commands --------------------------------------------------------------------
 
@@ -798,6 +908,25 @@ class DockerBackend:
     ) -> ProcessResult:
         """Run one of the bookkeeping scripts inside the container."""
         await self.ensure_running()
+        return await self._script(
+            script,
+            *args,
+            stdin=stdin,
+            timeout_s=timeout_s,
+            max_output_bytes=max_output_bytes,
+            prefix=prefix,
+        )
+
+    async def _script(
+        self,
+        script: str,
+        *args: str,
+        stdin: bytes | None = None,
+        timeout_s: float | None = None,
+        max_output_bytes: int | None = None,
+        prefix: list[str] | None = None,
+    ) -> ProcessResult:
+        """:meth:`_control` in a container known to run (no ``ensure_running``)."""
         head = (
             prefix if prefix is not None else self._exec_prefix(None, {}, None, stdin is not None)
         )
@@ -951,10 +1080,16 @@ class DockerBackend:
         """
         if not await self.agent_processes():
             return ()
+        if any(identity.known for identity in spare):
+            await self.ensure_running()  # the sparing script runs in the container
+        return await self._end_processes(spare)
+
+    async def _end_processes(self, spare: Collection[JobIdentity]) -> tuple[str, ...]:
+        """:meth:`end_agent_processes` in a container known to run."""
         pairs = [f"{identity.session}:{identity.started}" for identity in spare if identity.known]
         if pairs:
             with suppress(SandboxError):
-                await self._control(_SH_END_SPARING, *sorted(pairs))
+                await self._script(_SH_END_SPARING, *sorted(pairs))
             return await self.agent_processes()
         argv = [*self._exec_prefix(None, {}, None, False), "kill", "-KILL", "-1"]
         with suppress(SandboxError):

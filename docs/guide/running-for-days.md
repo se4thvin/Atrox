@@ -89,6 +89,11 @@ atrox goal resume --all --rescan 5m             # keep running; look again every
 atrox goal resume --all --this-workspace        # only this directory's workspace
 ```
 
+It first prints each workspace whose goals it takes up. Run by hand at a terminal, it
+asks before taking up goals of workspaces other than the current one (`--yes` skips the
+question). Without a terminal (a service, a script) and with `--rescan` it does not
+ask.
+
 With nothing to do it says, for example,
 `no goal to take up in 2 workspaces (paused, blocked and finished goals stay as they are)`
 and exits 0. With `--this-workspace` it also says how many goals other workspaces could

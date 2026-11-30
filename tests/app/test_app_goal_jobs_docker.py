@@ -27,7 +27,7 @@ from atrox.core.messages import Message, ToolMessage, ToolSpec, UserMessage
 from atrox.goals import GoalSpec, GoalState, JobSeen, OwnedJob, SupervisorSettings
 from atrox.providers.base import StreamItem, StreamSettings
 from atrox.providers.fake import RawToolCall, ScriptedProvider, ScriptStep, response
-from atrox.sandbox import DockerBackend, compose_down
+from atrox.sandbox import DockerBackend, JobIdentity, StaleKeep, compose_down
 
 pytestmark = pytest.mark.docker
 
@@ -168,29 +168,138 @@ async def test_a_job_check_never_recreates_the_container(tmp_path: Path, workspa
 
 
 # Protected paths that appear one after the other, each changing the configuration.
-_NEW_PATHS = (".envrc", ".mcp.json", ".devcontainer.json", ".pre-commit-config.yaml")
+_NEW_PATHS = (".envrc", ".mcp.json", ".devcontainer.json")
 
 
-async def test_a_session_start_keeps_a_container_whose_goal_job_runs(workspace: Path) -> None:
-    """The next session's backend adopts the busy container; once idle, it recreates."""
-    sandbox = SandboxConfig.model_validate(
-        {"container_name": NAME, "image": IMAGE, "workspace": workspace}
+class Keep:
+    """A ``StaleKeep`` whose marks and reports the test can see."""
+
+    def __init__(self, waited: JobIdentity | None, max_stale_s: float = 3600.0) -> None:
+        self.marks: dict[str, float] = {}
+        self.reports: list[tuple[str, str]] = []
+        self.policy = StaleKeep(
+            waited=waited,
+            max_stale_s=max_stale_s,
+            first_kept=self.marks.get,
+            remember=self.marks.__setitem__,
+            report=lambda kind, line: self.reports.append((kind, line)),
+        )
+
+
+def sandbox_of(workspace: Path, **settings: object) -> SandboxConfig:
+    return SandboxConfig.model_validate(
+        {"container_name": NAME, "image": IMAGE, "workspace": workspace, **settings}
     )
+
+
+async def started_job(sandbox: SandboxConfig, *, protect: bool = True) -> JobIdentity:
+    """A job started and spared by a session's end, as a goal's would be."""
+    backend = DockerBackend(sandbox, protect_host_paths=protect)
+    job = await backend.start_job("sleep 600")
+    identity = backend.job_identity(job)
+    assert identity is not None
+    assert identity.known
+    await backend.end_agent_processes(spare=[identity])
+    return identity
+
+
+async def start(sandbox: SandboxConfig, keep: Keep | None, *, protect: bool = True) -> str:
+    """Start a session's backend; return the reason of its transition to running."""
     reasons: list[str] = []
+    backend = DockerBackend(
+        sandbox, protect_host_paths=protect, stale_keep=keep.policy if keep else None
+    )
+    backend.subscribe(lambda old, new, reason: reasons.append(reason or ""))
+    await backend.ensure_running()
+    return reasons[-1]
+
+
+async def alive(sandbox: SandboxConfig, identity: JobIdentity) -> bool:
+    """Look without starting anything: a plain backend would recreate a stale container."""
+    return await DockerBackend(sandbox, attach_only=True).job_alive(identity)
+
+
+async def test_a_waited_job_keeps_the_container_through_new_protected_paths_only(
+    workspace: Path,
+) -> None:
+    sandbox = sandbox_of(workspace)
     for path in _NEW_PATHS:
-        first = DockerBackend(sandbox, protect_host_paths=True)
-        job = await first.start_job("sleep 600")
-        identity = first.job_identity(job)
-        assert identity is not None
-        await first.end_agent_processes(spare=[identity])
+        identity = await started_job(sandbox)
+        # A leftover process that is not the waited job: killed, it keeps nothing.
+        stray = await DockerBackend(sandbox, attach_only=True).run(
+            "setsid sh -c 'exec sleep 777' </dev/null >/dev/null 2>&1 & echo ok"
+        )
+        assert stray.ok, stray.stderr_text
         (workspace / path).write_text("{}\n", encoding="utf-8")
-        second = DockerBackend(sandbox, protect_host_paths=True)
-        second.subscribe(lambda old, new, reason: reasons.append(reason or ""))
-        await second.ensure_running()
-        assert reasons[-1].startswith("adopted running container (configuration changed; kept")
-        assert await second.job_alive(identity), reasons
-        await second.end_agent_processes()  # nothing spared: the container is idle now
-        third = DockerBackend(sandbox, protect_host_paths=True)
-        third.subscribe(lambda old, new, reason: reasons.append(reason or ""))
-        await third.ensure_running()
-        assert reasons[-1] == "recreated container (configuration changed)", reasons
+        keep = Keep(identity)
+        reason = await start(sandbox, keep)
+        assert reason.startswith("adopted running container (configuration changed:"), reason
+        assert path in reason
+        assert [kind for kind, _ in keep.reports] == ["kept"]
+        assert await alive(sandbox, identity)
+        left = await DockerBackend(sandbox, attach_only=True).agent_processes()
+        assert not any("sleep 777" in line for line in left), left
+        await DockerBackend(sandbox, attach_only=True).end_agent_processes()
+        # Idle now: the next start recreates it with the new path mounted.
+        assert await start(sandbox, Keep(None)) == "recreated container (configuration changed)"
+
+
+async def test_a_job_nobody_waits_for_does_not_keep_the_container(workspace: Path) -> None:
+    sandbox = sandbox_of(workspace)
+    await start(sandbox, None)
+    identity = await started_job(sandbox)
+    (workspace / ".envrc").write_text("x\n", encoding="utf-8")
+    keep = Keep(None)
+    assert await start(sandbox, keep) == "recreated container (configuration changed)"
+    assert [kind for kind, _ in keep.reports] == ["rebuilt"]
+    assert "no background job the goal waits for" in keep.reports[0][1]
+    assert not await alive(sandbox, identity)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ({"network": "open"}, {"network": "allowlist"}),
+        ({"pids_limit": 1024}, {"pids_limit": 512}),
+    ],
+)
+async def test_any_other_change_recreates_the_container_even_for_a_waited_job(
+    workspace: Path, before: dict[str, object], after: dict[str, object]
+) -> None:
+    first = sandbox_of(workspace, **before)
+    identity = await started_job(first)
+    keep = Keep(identity)
+    reason = await start(sandbox_of(workspace, **after), keep)
+    assert reason == "recreated container (configuration changed)"
+    assert [kind for kind, _ in keep.reports] == ["rebuilt"]
+    assert "beyond new protected paths" in keep.reports[0][1]
+    assert not await alive(sandbox_of(workspace, **after), identity)
+
+
+async def test_turning_guardrails_on_recreates_the_container_even_for_a_waited_job(
+    workspace: Path,
+) -> None:
+    sandbox = sandbox_of(workspace)
+    identity = await started_job(sandbox, protect=False)
+    keep = Keep(identity)
+    assert await start(sandbox, keep, protect=True) == (
+        "recreated container (configuration changed)"
+    )
+    assert "beyond new protected paths" in keep.reports[0][1]
+    assert not await alive(sandbox, identity)
+
+
+async def test_a_container_stale_for_too_long_is_recreated(workspace: Path) -> None:
+    sandbox = sandbox_of(workspace)
+    identity = await started_job(sandbox)
+    (workspace / ".envrc").write_text("x\n", encoding="utf-8")
+    keep = Keep(identity, max_stale_s=60.0)
+    assert (await start(sandbox, keep)).startswith("adopted running container")
+    # The same container, first kept long ago.
+    (container,) = keep.marks
+    keep.marks[container] -= 3600.0
+    (workspace / ".mcp.json").write_text("{}\n", encoding="utf-8")
+    keep.reports.clear()
+    assert await start(sandbox, keep) == "recreated container (configuration changed)"
+    assert "kept stale for more than 60s" in keep.reports[0][1]
+    assert not await alive(sandbox, identity)

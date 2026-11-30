@@ -83,12 +83,15 @@ class GoalReport:
         wake: What the agent wants to sleep or wait for (the latest ``sleep`` or
             ``wait_for_job`` call).
         calls: Every call, in order, as ``(tool, text)``.
+        sandbox: What the session's sandbox start did with a container whose
+            mounts were stale, as ``("kept" | "rebuilt", line)`` (#116).
     """
 
     claim: str | None = None
     blocked: str | None = None
     wake: WakeRecord | None = None
     calls: list[tuple[str, str]] = field(default_factory=list)
+    sandbox: list[tuple[str, str]] = field(default_factory=list)
 
 
 def _text_spec(name: str, description: str, argument: str, what: str) -> ToolSpec:
