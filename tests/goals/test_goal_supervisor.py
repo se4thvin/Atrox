@@ -182,6 +182,11 @@ async def test_crash_mid_session_resumes_with_a_fresh_session(tmp_path: Path) ->
     assert final is GoalState.COMPLETED
     record = rig.store.load_record(rig.goal_id)
     assert next((e.session_id, e.ended) for e in record.history) == (cut, "crashed")
+    # What the cut-off session was charged is shown on its line, not 0 (#119).
+    crashed = record.history[0]
+    assert crashed.tokens == long.tokens
+    assert record.tokens == sum(entry.tokens for entry in record.history)
+    assert record.current_tokens == 0
     assert record.sessions == 2
     assert "work session 2" in runner.requests[0].prompt
     assert any("recovered after a crash" in str(e.get("detail")) for e in events(rig))

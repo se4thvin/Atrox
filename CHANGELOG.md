@@ -128,8 +128,11 @@ safety layer, the extension ecosystem, the terminal UI, evals and goals.
   `[watchdog] restart_command` (never run by default, settable only from your own
   config) brings the server back, at most `max_restarts` times per outage and once
   per `restart_cooldown_s` for the whole ATROX home, with every run audited (#85).
-- `atrox goal resume --all [--all-workspaces] [--rescan DUR]` takes up every goal
-  that can run and nobody runs, one per workspace at a time, for a login service.
+- `atrox goal resume --all [--this-workspace] [--rescan DUR]` takes up every goal
+  that can run and nobody runs, in every workspace that has goals (from any
+  directory; `--this-workspace` keeps to the current one), one per workspace at a
+  time, for a login service. `--all-workspaces`, needed before #117, is still
+  accepted.
   Example services: a systemd user unit and a Windows Task Scheduler task with a
   restart loop (`docs/service/`) (#85).
 - `atrox gc [--dry-run] [--json]` and an automatic clean-up by running supervisors
@@ -213,6 +216,21 @@ safety layer, the extension ecosystem, the terminal UI, evals and goals.
   name, `atrox doctor` warns about a home too deep for the limit, and `atrox eval
   run` refuses such an evaluation home up front with the fix. This also covers
   `atrox goal new` under a home close to the limit (#121).
+- A goal's background job no longer dies when the session that started it ends.
+  The supervisor's job checks only attach to the running sandbox container and
+  never recreate it, and a session start keeps a container whose configuration
+  changed (for example, the first handoff added `.agent/progress.md`) while the
+  agent's processes still run in it, instead of recreating it and killing the job.
+  A job whose processes cannot be identified is no longer promised to survive
+  (#116).
+- `atrox goal resume --all`, the command the README and the login services run,
+  takes up the goals of every workspace that has goals, not only the current
+  directory's (#117).
+- `atrox goal start` no longer prints its earlier lines a second time when the
+  goal ends; a session cut off by a crash shows the tokens it was charged (and
+  "steps unknown") in `atrox goal status`; and the first session after
+  `atrox goal new` no longer reports `.git/config` and other files as changed
+  since a session that never ran (#119).
 
 ### Known issues
 

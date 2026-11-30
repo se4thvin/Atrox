@@ -25,7 +25,7 @@ StartLimitBurst=10
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/atrox goal resume --all --all-workspaces --rescan 5m
+ExecStart=%h/.local/bin/atrox goal resume --all --rescan 5m
 # A crash, a kill or an error: start again, 10 s after the first failure and longer
 # after each further one, up to 10 min (systemd 254+; older versions ignore the two
 # Restart*Delay settings and wait RestartSec every time). Two copies never run one goal

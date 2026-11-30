@@ -27,7 +27,7 @@ param(
     [string]$Atrox = (Get-Command atrox -ErrorAction Stop).Source,
     [string]$Rescan = '5m',
     [string]$TaskName = 'ATROX goals',
-    [string[]]$Arguments = @('goal', 'resume', '--all', '--all-workspaces', '--rescan', $Rescan),
+    [string[]]$Arguments = @('goal', 'resume', '--all', '--rescan', $Rescan),
     [int]$RepeatMinutes = 5
 )
 

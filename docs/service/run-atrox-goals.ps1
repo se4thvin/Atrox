@@ -22,7 +22,7 @@
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Atrox,
-    [string[]]$Arguments = @('goal', 'resume', '--all', '--all-workspaces', '--rescan', '5m'),
+    [string[]]$Arguments = @('goal', 'resume', '--all', '--rescan', '5m'),
     [int]$MinDelaySeconds = 10,
     [int]$MaxDelaySeconds = 600,
     [int]$HealthyAfterSeconds = 600,

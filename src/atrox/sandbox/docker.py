@@ -464,6 +464,7 @@ class DockerBackend:
         options: DockerOptions | None = None,
         assets: Path | None = None,
         protect_host_paths: bool = True,
+        attach_only: bool = False,
     ) -> None:
         """Create a backend; nothing is started until the first operation.
 
@@ -478,7 +479,12 @@ class DockerBackend:
             protect_host_paths: Mount the workspace's host-executed files read-only
                 in the container (see :mod:`atrox.sandbox.protected`). The
                 application passes whether guardrails are on. A container created
-                with the other setting is recreated.
+                with the other setting is recreated (not while agent processes run
+                in it: see :meth:`ensure_running`).
+            attach_only: Only ever use a container that already runs; never create,
+                start or recreate one (``ensure_running`` fails instead). For
+                observers such as a goal's job checks, which must not change the
+                sandbox they look at (#116).
         """
         self._config: Final[SandboxConfig] = config
         self._container: Final[str] = container_name_for(config)
@@ -492,6 +498,7 @@ class DockerBackend:
         self._options: Final[DockerOptions] = options if options is not None else DockerOptions()
         self._assets: Final[Path | None] = assets
         self._protect: Final[bool] = protect_host_paths
+        self._attach_only: Final[bool] = attach_only
         self._machine: Final[StateMachine[ContainerState]] = new_container_machine()
         self._lock: Final[asyncio.Lock] = asyncio.Lock()
         self._identities: Final[dict[JobId, JobIdentity]] = {}
@@ -600,25 +607,62 @@ class DockerBackend:
         )
 
     async def _adopt_or_create(self) -> str:
-        """Bring the container to running; return the reason for the transition."""
+        """Bring the container to running; return the reason for the transition.
+
+        A running container whose configuration differs (its ``atrox.config``
+        label: for instance a protected path appeared in the workspace, such as
+        ``.agent/progress.md`` after the first session's handoff) is recreated,
+        unless processes of the agent's user still run in it. With guardrails on,
+        every session kills the agent's processes as it ends except the
+        background jobs a goal owns, which the harness told the model keep
+        running (#116); recreating would kill them. Such a container is kept as
+        it is and recreated by the first start that finds nothing running.
+        """
         before = await inspect_container(
             self._container, runner=self._runner, docker=self._options.docker
         )
+        if self._attach_only:
+            if not before.running:
+                raise SandboxError(
+                    f"sandbox container {self._container} is {before.status}; it is not "
+                    "started just to look at it"
+                )
+            return "adopted running container"
+        busy = await self.agent_processes() if before.running else ()
         # `compose_up` leaves a running container with the same configuration alone
         # (so its jobs survive), recreates one whose configuration differs (its
-        # `atrox.config` label), and refuses a container that belongs to something
-        # else or serves another workspace.
+        # `atrox.config` label) unless told to keep it, and refuses a container
+        # that belongs to something else or serves another workspace.
         after = await compose_up(
             self._config,
             runner=self._runner,
             assets=self._assets,
             protect_host_paths=self._protect,
+            keep_running=bool(busy),
         )
         if not before.exists:
             return "created container"
         if before.id != after.id:
             return "recreated container (configuration changed)"
+        if busy and before.config != self._wanted_digest():
+            return (
+                f"adopted running container (configuration changed; kept while "
+                f"{len(busy)} agent process(es) run, recreated by a later start)"
+            )
         return "adopted running container" if before.running else "started existing container"
+
+    def _wanted_digest(self) -> str | None:
+        """The configuration digest a container created now would carry."""
+        try:
+            project = compose_project(
+                self._config,
+                assets=self._assets,
+                protect_host_paths=self._protect,
+                require_workspace=False,
+            )
+        except SandboxError:
+            return None
+        return project.config_digest
 
     # --- commands --------------------------------------------------------------------
 

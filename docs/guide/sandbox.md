@@ -43,8 +43,10 @@ packages, build your own image on top and set `sandbox.image`
 
 Limits (`sandbox.pids_limit`, `memory_limit`, `cpus`, `tmp_size`, `cache_size`,
 `default_timeout_s`) are in the [reference](config-reference.md#sandbox). When the
-configuration of a running container no longer matches, ATROX recreates it; running
-jobs and `/tmp` are lost then.
+configuration of a running container no longer matches, ATROX recreates it, and
+`/tmp` is lost then. A container in which the agent's processes still run (a goal's
+background job, which the end of a session spares) is kept as it is until a session
+starts and finds it idle.
 
 ## Network
 

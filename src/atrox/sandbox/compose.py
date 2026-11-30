@@ -514,6 +514,7 @@ async def compose_up(  # noqa: PLR0913 - independent keyword options
     replace: bool = False,
     timeout_s: float = UP_TIMEOUT_S,
     protect_host_paths: bool = True,
+    keep_running: bool = False,
 ) -> ContainerInfo:
     """Create and start the sandbox container (and the proxy in allowlist mode).
 
@@ -539,6 +540,9 @@ async def compose_up(  # noqa: PLR0913 - independent keyword options
         timeout_s: Limit for ``compose up``.
         protect_host_paths: Mount the workspace's host-executed paths read-only
             (:mod:`atrox.sandbox.protected`). On whenever guardrails are on.
+        keep_running: Leave a running container alone even if its configuration
+            differs (``build`` aside): something in it must not be killed (a goal's
+            background job, #116). It is recreated by a later call without this.
 
     Raises:
         SandboxError: If the workspace is missing, a foreign container already uses
@@ -560,7 +564,8 @@ async def compose_up(  # noqa: PLR0913 - independent keyword options
             f"({current.workspace}); stop it first or set a different sandbox.container_name"
         )
     args = ["up", "--detach", "--no-color"]
-    if current.running and (build or current.config != project.config_digest):
+    stale = current.config != project.config_digest
+    if current.running and (build or (stale and not keep_running)):
         plain = compose_project(config, assets=assets, docker=project.docker)
         await _compose(plain, runner, CONTROL_TIMEOUT_S, "stop")
         # Scanned again now that nothing runs in the container.

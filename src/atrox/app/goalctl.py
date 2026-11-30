@@ -561,8 +561,9 @@ class SandboxJobs:
     With the Docker sandbox, the container is inspected first (from the host):
 
     * running: the job is looked at in it, through a backend built like the work
-      sessions' (same configuration, same read-only mounts, so the running
-      container is adopted, never recreated), and checked against the processes
+      sessions' that only attaches to the running container (``attach_only``):
+      it never creates, starts or recreates one, so a look cannot kill the job
+      (#116), and checked against the processes
       themselves (``DockerBackend.job_alive``), so job files the agent changed
       do not end the wait early;
     * stopped or gone (removed, a reboot): nothing of the job runs any more. If it
@@ -607,6 +608,10 @@ class SandboxJobs:
                     runner=self._runner(),
                     clock=self.clock,
                     protect_host_paths=self.config.guardrails.enabled,
+                    # A look never creates or recreates the container: a recreate
+                    # (its configuration changed since the session started it, for
+                    # instance a new .agent/progress.md) would kill the job (#116).
+                    attach_only=True,
                 )
                 self._docker = docker
                 self._host = BackendJobHost.with_alive(docker, docker.job_alive)

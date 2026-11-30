@@ -131,6 +131,10 @@ ALLOWLIST: Final[Mapping[tuple[str, str, str, str], str]] = MappingProxyType(
             "(a context manager that is not re-entrant)"
         ),
         # --- safety ----------------------------------------------------------------------
+        ("atrox.safety.integrity", "IntegrityManifest", "_scanned", "bool-flag"): (
+            f"{_NOT} a one-way latch persisted with the manifest: set once a session start "
+            "took the whole workspace in, never cleared (#119)"
+        ),
         ("atrox.safety.policy", "PolicyGate", "_guardrails", "literal-state"): (
             f"{_NOT} a user setting toggled on/off at any time (no order); changes are "
             "published as policy events"

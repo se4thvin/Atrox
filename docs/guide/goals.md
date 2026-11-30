@@ -183,6 +183,8 @@ until a timer or a background job; the supervisor wakes it.
 
 To take goals up again by themselves after a crash or a reboot, run
 `atrox goal resume --all` at login (a systemd unit and a scheduled task are provided).
+It takes up the goals of every workspace that has goals, from whatever directory it
+runs; `--this-workspace` keeps it to the current one.
 A model server that goes away is waited out with back-off, and optionally restarted
 with a command of your own (`[watchdog]`); `atrox gc` keeps traces and logs within the
 `[hygiene]` limits. See [Running for days](running-for-days.md).

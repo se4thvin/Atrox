@@ -136,8 +136,9 @@ class SessionEntry:
     Attributes:
         session_id: The session.
         ended: How its turn ended (``completed``, ``step_limit`` ... or ``crashed``).
-        tokens: Tokens it used.
-        steps: Model requests it made.
+        tokens: Tokens it used (for a crashed session: what it was charged
+            before the crash).
+        steps: Model requests it made (not known for a crashed session).
         progress: Whether it changed anything (see the supervisor).
     """
 
@@ -237,6 +238,9 @@ class GoalRecord:
         verify_failures: Verifier runs that did not pass.
         infra_failures: Verifier runs in a row that could not run at all.
         current_session: The session running in ``WORKING`` (also after a crash).
+        current_tokens: Tokens the current session was charged so far (persisted
+            as they are charged), so a session cut off by a crash still shows
+            what it used (#119).
         claim: The completion claim being verified.
         last_verify: The latest verifier result.
         blocked_reason: Why the goal is blocked.
@@ -273,6 +277,7 @@ class GoalRecord:
     verify_failures: int = 0
     infra_failures: int = 0
     current_session: str | None = None
+    current_tokens: int = 0
     claim: Claim | None = None
     last_verify: VerifierResult | None = None
     blocked_reason: str | None = None
@@ -312,6 +317,7 @@ class GoalRecord:
             "verify_failures": self.verify_failures,
             "infra_failures": self.infra_failures,
             "current_session": self.current_session,
+            "current_tokens": self.current_tokens,
             "claim": self.claim.to_json() if self.claim is not None else None,
             "last_verify": self.last_verify.to_json() if self.last_verify is not None else None,
             "blocked_reason": self.blocked_reason,
@@ -354,6 +360,7 @@ class GoalRecord:
                 verify_failures=int(data.get("verify_failures", 0)),
                 infra_failures=int(data.get("infra_failures", 0)),
                 current_session=_opt(data.get("current_session")),
+                current_tokens=int(data.get("current_tokens", 0)),
                 claim=Claim.from_json(data["claim"]) if data.get("claim") else None,
                 last_verify=(
                     VerifierResult.from_json(data["last_verify"])

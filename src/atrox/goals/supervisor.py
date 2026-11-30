@@ -551,8 +551,15 @@ class GoalSupervisor:
         self._request.transition(ControlRequest.NONE, reason="carried out")
         self._signal.clear()
         if keeper.state is GoalState.WORKING and keeper.record.current_session is not None:
-            keeper.record.add_session(SessionEntry(keeper.record.current_session, "interrupted"))
+            keeper.record.add_session(
+                SessionEntry(
+                    keeper.record.current_session,
+                    "interrupted",
+                    tokens=keeper.record.current_tokens,
+                )
+            )
             keeper.record.current_session = None
+            keeper.record.current_tokens = 0
         keeper.record.wake = None if target is GoalState.CANCELLED else keeper.record.wake
         await keeper.move(target, reason, by_user=True)
         return True
@@ -723,6 +730,7 @@ class GoalSupervisor:
         record.claim = None
         record.wake = None
         record.current_session = None
+        record.current_tokens = 0
         await keeper.move(GoalState.WORKING, f"session {number} starting")
         report = GoalReport()
         request = WorkRequest(
@@ -749,8 +757,10 @@ class GoalSupervisor:
             keeper.save()
 
         def used(tokens: int) -> None:
-            # Persisted at once: a crash or a hard stop loses none of the spend.
+            # Persisted at once: a crash or a hard stop loses none of the spend, and
+            # the session's own share is shown even if it is cut off (#119).
             keeper.record.tokens += tokens
+            keeper.record.current_tokens += tokens
             keeper.save()
 
         controls = SessionControls(on_started=started, on_usage=used)
@@ -813,6 +823,7 @@ class GoalSupervisor:
             )
         )
         record.current_session = None
+        record.current_tokens = 0
         session = outcome.session_id or None
         if outcome.error:
             keeper.warn("goal.session_failed", outcome.error, session=outcome.session_id)
@@ -862,6 +873,7 @@ class GoalSupervisor:
         record.sessions = max(0, record.sessions - 1)
         record.outage = problem
         record.current_session = None
+        record.current_tokens = 0
         record.add_session(
             SessionEntry(
                 outcome.session_id or "?", _OUTAGE, tokens=outcome.tokens, steps=outcome.steps
@@ -901,8 +913,9 @@ class GoalSupervisor:
         """The process died while a session ran: count it as used and carry on."""
         record = keeper.record
         cut = record.current_session or "?"
-        record.add_session(SessionEntry(cut, "crashed"))
+        record.add_session(SessionEntry(cut, "crashed", tokens=record.current_tokens))
         record.current_session = None
+        record.current_tokens = 0
         record.no_progress += 1
         await keeper.move(
             GoalState.ACTIVE,

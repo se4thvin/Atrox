@@ -22,7 +22,9 @@ creating empty placeholders in the user's project would change it (an empty
 ``.git/config`` makes a directory look like a broken repository). Something created
 later (a new ``.envrc``, a fresh ``.vscode/``) is writable in the container; the
 policy engine's always-ask rule still covers the tools' writes to it. The container is
-recreated, and the paths scanned again, whenever the set changes.
+recreated, and the paths scanned again, whenever the set changes (not while the
+agent's processes run in it, such as a goal's background job: then at the first
+start that finds it idle; see ``DockerBackend.ensure_running``).
 
 **Parents are anchored.** ``rename(2)`` refuses to move a mount point, but not the
 directory that holds one: ``mv .git .old`` would carry the read-only mounts away and

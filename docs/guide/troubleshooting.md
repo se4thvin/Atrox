@@ -105,7 +105,9 @@ environment variable or the goal file chose `default` or `plan`; see
 [Running for days](running-for-days.md#permissions-for-goals-nobody-watches).
 
 **`atrox goal resume --all` says `no goal to take up`** — paused, blocked, draft and
-finished goals are left for you, and goals another process runs are skipped. Use
+finished goals are left for you, and goals another process runs are skipped. The line
+says how many workspaces it looked at; with `--this-workspace` it looks only at the
+current directory's and names how many goals other workspaces could run. Use
 `atrox goal list`, then `atrox goal resume ID` (or `atrox goal start ID` for a
 draft).
 
