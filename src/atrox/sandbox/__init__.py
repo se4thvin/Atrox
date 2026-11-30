@@ -51,7 +51,7 @@ from atrox.sandbox.compose import (
     inspect_container,
     mount_depth_problem,
 )
-from atrox.sandbox.docker import DockerBackend, DockerOptions
+from atrox.sandbox.docker import DockerBackend, DockerOptions, StaleKeep
 from atrox.sandbox.host import HostBackend, HostOptions
 from atrox.sandbox.lifecycle import CONTAINER_TRANSITIONS, ContainerState, new_container_machine
 from atrox.sandbox.process import AsyncioProcessRunner, ProcessResult, ProcessRunner
@@ -84,6 +84,7 @@ __all__ = [
     "ProcessResult",
     "ProcessRunner",
     "SandboxFileNotFound",
+    "StaleKeep",
     "assets_dir",
     "compose_build",
     "compose_down",

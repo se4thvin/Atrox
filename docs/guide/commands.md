@@ -69,7 +69,7 @@ Options of a run: `--format jsonl|text`, `--show-reasoning`.
 | `atrox goal status [ID] [--json]` | where a goal stands |
 | `atrox goal start ID` | start a draft and supervise it here until it stops |
 | `atrox goal resume ID [--message TEXT]` | carry on after a pause, a block, a crash or a reboot |
-| `atrox goal resume --all [--all-workspaces] [--rescan DUR]` | take up every goal that can run and nobody runs (one per workspace at a time); for a login service ([Running for days](running-for-days.md#resume-goals-at-login)) |
+| `atrox goal resume --all [--this-workspace \| --yes] [--rescan DUR]` | take up every goal that can run and nobody runs, in every workspace that has goals (one per workspace at a time; `--this-workspace`: only the current one); names the workspaces and, at a terminal, asks before other workspaces unless `--yes`; for a login service ([Running for days](running-for-days.md#resume-goals-at-login)) |
 | `atrox goal watch ID [--json]` | follow a goal's events |
 | `atrox goal pause ID`, `cancel ID` | pause, or cancel for good (background jobs are stopped) |
 | `atrox goal wake ID` | wake a sleeping or waiting goal at once |

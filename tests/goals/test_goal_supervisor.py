@@ -15,12 +15,20 @@ from atrox.goals import (
     GoalBusyError,
     GoalError,
     GoalState,
+    SessionControls,
     VerifierRun,
     VerifyRequest,
     WakeRecord,
+    WorkOutcome,
+    WorkRequest,
     claims_completion,
 )
-from atrox.goals.testing import FakeVerifier, ScriptedHealth, ScriptedSession
+from atrox.goals.testing import (
+    FakeVerifier,
+    ScriptedHealth,
+    ScriptedSession,
+    ScriptedWorkRunner,
+)
 from atrox.goals.verify import infrastructure_failure, verdict
 
 WORK = ScriptedSession(tokens=1000, touch=True)
@@ -182,6 +190,11 @@ async def test_crash_mid_session_resumes_with_a_fresh_session(tmp_path: Path) ->
     assert final is GoalState.COMPLETED
     record = rig.store.load_record(rig.goal_id)
     assert next((e.session_id, e.ended) for e in record.history) == (cut, "crashed")
+    # What the cut-off session was charged is shown on its line, not 0 (#119).
+    crashed = record.history[0]
+    assert crashed.tokens == long.tokens
+    assert record.tokens == sum(entry.tokens for entry in record.history)
+    assert record.current_tokens == 0
     assert record.sessions == 2
     assert "work session 2" in runner.requests[0].prompt
     assert any("recovered after a crash" in str(e.get("detail")) for e in events(rig))
@@ -588,3 +601,26 @@ async def test_only_a_budget_failure_can_be_extended(tmp_path: Path) -> None:
         await rig.control.extend(rig.goal_id, tokens=1000)
     with pytest.raises(GoalError, match="positive"):
         await rig.control.extend(rig.goal_id)
+
+
+class _SandboxNoting(ScriptedWorkRunner):
+    """A runner whose session start kept a stale sandbox container (#116)."""
+
+    async def run(self, request: WorkRequest, controls: SessionControls) -> WorkOutcome:
+        if not self.requests:
+            request.report.sandbox.append(("kept", "configuration changed: .envrc kept"))
+        return await super().run(request, controls)
+
+
+async def test_a_kept_stale_sandbox_is_a_warning_an_audit_record_and_a_status_line(
+    tmp_path: Path,
+) -> None:
+    rig = await make_rig(tmp_path)
+    runner = _SandboxNoting([CLAIM], clock=rig.clock)
+    final = await drive(rig.clock, rig.supervisor(runner).run())
+    assert final is GoalState.COMPLETED
+    record = rig.store.load_record(rig.goal_id)
+    assert record.sandbox_note == "configuration changed: .envrc kept"
+    codes = [e.get("code") for e in events(rig) if e["type"] == "warning"]
+    assert "goal.sandbox_kept" in codes
+    assert any(action == "goal.sandbox_kept" for action, *_ in rig.audit.records)

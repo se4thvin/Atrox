@@ -28,11 +28,11 @@ from atrox.goals import (
     WakeLimits,
     goal_tools,
 )
-from atrox.goals.jobs import JobRegistry
+from atrox.goals.jobs import GoalJobs, JobRegistry
 from atrox.goals.keeper import parse_ts
 from atrox.goals.testing import FakeLiveness, FakeVerifier, ScriptedSession, ScriptedWorkRunner
 from atrox.goals.tools import GoalReport
-from atrox.sandbox import JobId
+from atrox.sandbox import JobId, JobIdentity
 from atrox.sandbox.fake import FakeBackend
 from atrox.tools import ToolContext
 
@@ -721,3 +721,31 @@ def test_the_registry_is_read_while_another_process_replaces_it(
 
     monkeypatch.setattr(Path, "read_bytes", flaky)
     assert [job.job_id for job in registry.jobs()] == ["job-1"]
+
+
+async def test_a_job_whose_processes_are_not_known_is_not_promised_to_survive(
+    tmp_path: Path,
+) -> None:
+    """The end of the session could not spare it, so it is neither recorded nor promised (#116)."""
+    registry = JobRegistry(tmp_path / "jobs.json")
+    job = JobId("job-01JDV5Q8K0000000000000000A")
+
+    def unknown(job_id: JobId) -> JobIdentity:
+        return JobIdentity(job_id, None, None)
+
+    jobs = GoalJobs(registry, FakeClock(), session=1, identify=unknown)
+    note = await jobs.started(job, "make")
+    assert note is not None
+    assert "stopped when this session ends" in note
+    assert "keeps running" not in note
+    assert registry.get(job) is None
+    assert jobs.spared() == frozenset()
+
+    def known(job_id: JobId) -> JobIdentity:
+        return JobIdentity(job_id, 42, 1234)
+
+    kept = GoalJobs(registry, FakeClock(), session=1, identify=known)
+    note = await kept.started(job, "make")
+    assert note is not None
+    assert "keeps running after this session ends" in note
+    assert kept.spared() == frozenset({JobIdentity(job, 42, 1234)})

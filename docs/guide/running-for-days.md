@@ -12,7 +12,7 @@ Checklist for unattended goals:
    [permissions](#permissions-for-goals-nobody-watches)).
 2. Optionally, give ATROX a command that brings your model server back
    ([restart command](#bring-the-model-server-back-optional)).
-3. Start `atrox goal resume --all --all-workspaces` at login
+3. Start `atrox goal resume --all` at login (it covers every workspace)
    ([resume at login](#resume-goals-at-login)).
 4. Leave the clean-up on, or run `atrox gc` yourself ([disk](#disk-and-logs)).
 
@@ -76,21 +76,29 @@ The same command is used by the terminal UI and by `atrox -p` when they wait
 
 ## Resume goals at login
 
-`atrox goal resume --all` starts a supervisor for every goal of the workspace that
-can run (active, working, sleeping, waiting for a job, or verifying) and that no
-other process is running. It runs one goal at a time per workspace and starts the next
+`atrox goal resume --all` starts a supervisor for every goal, in every workspace that
+has goals, that can run (active, working, sleeping, waiting for a job, or verifying)
+and that no other process is running. It works from any directory: the ATROX home
+remembers each workspace that has goals. It runs one goal at a time per workspace and starts the next
 one when that one ends. **Paused and blocked goals stay as they are**: they are
 waiting for you.
 
 ```bash
-atrox goal resume --all                                 # this workspace, then exit
-atrox goal resume --all --all-workspaces                # every workspace that has goals
-atrox goal resume --all --all-workspaces --rescan 5m    # keep running; look again every 5 minutes
+atrox goal resume --all                         # every workspace that has goals, then exit
+atrox goal resume --all --rescan 5m             # keep running; look again every 5 minutes
+atrox goal resume --all --this-workspace        # only this directory's workspace
 ```
 
-With nothing to do it says
-`no goal to take up (paused, blocked and finished goals stay as they are)` and exits
-0. `--rescan` picks up goals that become runnable later, for example one whose
+It first prints each workspace whose goals it takes up. Run by hand at a terminal, it
+asks before taking up goals of workspaces other than the current one (`--yes` skips the
+question). Without a terminal (a service, a script) and with `--rescan` it does not
+ask.
+
+With nothing to do it says, for example,
+`no goal to take up in 2 workspaces (paused, blocked and finished goals stay as they are)`
+and exits 0. With `--this-workspace` it also says how many goals other workspaces could
+run. `--all-workspaces`, which earlier versions needed for every workspace, is still
+accepted and changes nothing. `--rescan` picks up goals that become runnable later, for example one whose
 terminal was closed. Running two copies at once does no harm: every goal has an
 operating-system run lock, so each goal runs once, in whichever copy takes the lock
 first. Ctrl+C (SIGINT) stops every supervisor at once. The goals keep their states and
@@ -100,7 +108,7 @@ Service definitions are in [`docs/service/`](../service/):
 
 - **Linux (systemd):**
   [`atrox-goals.service`](../service/atrox-goals.service) is a user unit that runs
-  `atrox goal resume --all --all-workspaces --rescan 5m` and restarts it after a
+  `atrox goal resume --all --rescan 5m` and restarts it after a
   failure, with a growing delay. It gives up after 10 starts in 30 minutes.
 
   ```bash
@@ -126,7 +134,7 @@ Service definitions are in [`docs/service/`](../service/):
   ```powershell
   powershell -ExecutionPolicy Bypass -File docs\service\register-atrox-goals.ps1
   # goals use accept-edits; for a stricter mode (-Command passes the list as a list):
-  powershell -ExecutionPolicy Bypass -Command "& .\docs\service\register-atrox-goals.ps1 -Arguments goal,resume,--all,--all-workspaces,--rescan,5m,--permission-mode,default"
+  powershell -ExecutionPolicy Bypass -Command "& .\docs\service\register-atrox-goals.ps1 -Arguments goal,resume,--all,--rescan,5m,--permission-mode,default"
   Start-ScheduledTask -TaskName 'ATROX goals'          # start it now
   Unregister-ScheduledTask -TaskName 'ATROX goals'     # remove it
   ```

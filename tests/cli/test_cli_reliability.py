@@ -98,7 +98,8 @@ def test_resume_all_skips_a_goal_another_process_runs(tmp_path: Path) -> None:
     assert store.load_record(goal).state.value == "active"
 
 
-def test_resume_all_finds_the_goals_of_every_workspace(tmp_path: Path) -> None:
+def test_resume_all_takes_up_the_goals_of_every_workspace(tmp_path: Path) -> None:
+    """The README's login command, run from anywhere, finds every goal (#117)."""
     cli = claiming_cli(tmp_path)
     goal = new_active_goal(cli)
     assert (store_of(cli).root / "workspace.json").is_file()
@@ -106,8 +107,26 @@ def test_resume_all_finds_the_goals_of_every_workspace(tmp_path: Path) -> None:
     elsewhere = Cli(
         tmp_path / "elsewhere", wiring=cli.wiring, env={"ATROX_PATHS__HOME": str(cli.home)}
     )
+    assert elsewhere("goal", "resume", "--all") == 0, elsewhere.err
+    assert f"{goal}: ended (completed)" in elsewhere.out
     assert elsewhere("goal", "resume", "--all") == 0
-    assert "no goal to take up" in elsewhere.out
+    assert "no goal to take up in 2 workspaces" in elsewhere.out
+
+
+def test_resume_all_with_this_workspace_keeps_to_it_and_names_the_others(
+    tmp_path: Path,
+) -> None:
+    cli = claiming_cli(tmp_path)
+    goal = new_active_goal(cli)
+    (tmp_path / "elsewhere").mkdir()
+    elsewhere = Cli(
+        tmp_path / "elsewhere", wiring=cli.wiring, env={"ATROX_PATHS__HOME": str(cli.home)}
+    )
+    assert elsewhere("goal", "resume", "--all", "--this-workspace") == 0, elsewhere.err
+    assert "no goal to take up in" in elsewhere.out
+    assert "1 runnable goal in other workspaces" in elsewhere.out
+    assert store_of(cli).load_record(goal).state.value == "active"  # not taken up
+    # --all-workspaces, which older service files pass, is what --all does anyway.
     assert elsewhere("goal", "resume", "--all", "--all-workspaces") == 0, elsewhere.err
     assert f"{goal}: ended (completed)" in elsewhere.out
 
@@ -119,6 +138,9 @@ def test_resume_all_refuses_mixed_options(tmp_path: Path) -> None:
     assert cli("goal", "resume", "goal_01", "--rescan", "5m") == 1
     assert cli("goal", "resume", "--all", "--rescan", "0") == 1
     assert "at least 1s" in cli.err
+    assert cli("goal", "resume", "goal_01", "--this-workspace") == 1
+    assert cli("goal", "resume", "--all", "--this-workspace", "--all-workspaces") == 1
+    assert "exclude each other" in cli.err
 
 
 def test_status_names_the_running_supervisor(tmp_path: Path) -> None:
@@ -374,3 +396,20 @@ def test_an_outage_after_a_tool_step_resumes_with_the_steps_left(tmp_path: Path)
     )
     assert cli("-p", "read it", "--format", "jsonl") == 0, cli.err
     assert len(fakes.provider.calls) == 3
+
+
+def test_resume_all_at_a_terminal_names_the_workspaces_and_asks(tmp_path: Path) -> None:
+    """A person running --all by hand is asked before other workspaces' goals start."""
+    cli = claiming_cli(tmp_path)
+    goal = new_active_goal(cli)
+    (tmp_path / "elsewhere").mkdir()
+    env = {"ATROX_PATHS__HOME": str(cli.home)}
+    refused = Cli(tmp_path / "elsewhere", wiring=cli.wiring, env=env, terminal=True, stdin="n\n")
+    assert refused("goal", "resume", "--all") == 1
+    assert f"taking up 1 goal in {cli.workspace.resolve()}" in refused.out
+    assert "Take up the goals of these workspaces?" in refused.out
+    assert store_of(cli).load_record(goal).state.value == "active"
+    agreed = Cli(tmp_path / "elsewhere", wiring=cli.wiring, env=env, terminal=True)
+    assert agreed("goal", "resume", "--all", "--yes") == 0, agreed.err
+    assert "Take up the goals" not in agreed.out
+    assert f"{goal}: ended (completed)" in agreed.out

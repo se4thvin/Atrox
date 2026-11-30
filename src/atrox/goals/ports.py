@@ -75,6 +75,9 @@ class WorkRequest:
         registry: The goal's job registry (``wait_for_job`` checks it).
         permission_mode: The goal file's ``permission_mode``, if it names one: the
             runner may only make the session stricter with it.
+        waited: The job the goal was waiting for (``wait_for_job``) when this
+            session was started, if it still runs: the only thing that may keep a
+            sandbox container whose mounts are stale (``atrox.sandbox.StaleKeep``).
     """
 
     goal_id: GoalId
@@ -89,6 +92,7 @@ class WorkRequest:
     jobs: GoalJobs | None = None
     registry: JobRegistry | None = None
     permission_mode: str | None = None
+    waited: OwnedJob | None = None
 
 
 @dataclass(frozen=True, slots=True)

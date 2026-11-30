@@ -327,6 +327,13 @@ class GoalJobs:
     async def started(self, job_id: JobId, command: str) -> str | None:
         """Record ``job_id`` as the goal's own; return a line for the model."""
         identity = self._identify(job_id)
+        if identity is not None and not identity.known:
+            # The sandbox could not tell which processes are the job's: the end of
+            # the session cannot spare it, so it is not promised (#116).
+            return (
+                "[The goal could not record which processes are this job's; it is "
+                "stopped when this session ends. Let it finish within this session.]"
+            )
         job = OwnedJob(
             job_id=job_id,
             command=command.strip()[:_MAX_COMMAND],
@@ -472,6 +479,11 @@ class BackendJobHost:
                     "job still runs",
                 )
             return JobCheck(JobSeen.LOST, detail=f"its record under .agent/jobs/{job_id} is gone")
+        if alive is False and status.state is JobState.RUNNING:
+            # The job may have ended between the two looks: its exit code is
+            # written after the leader's last command, so read its files again.
+            with contextlib.suppress(JobNotFound):
+                status = await self._backend.job_status(job_id)
         if alive is False and status.state is JobState.RUNNING:
             return JobCheck(
                 JobSeen.LOST,

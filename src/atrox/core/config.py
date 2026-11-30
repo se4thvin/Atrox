@@ -182,6 +182,7 @@ PROJECT_RESTRICTED_KEYS: Final[frozenset[str]] = frozenset(
         "sandbox.cpus",
         "sandbox.tmp_size",
         "sandbox.cache_size",
+        "sandbox.stale_keep_max_s",
         "provider.kind",
         "provider.base_url",
         "provider.api_key_env",
@@ -340,6 +341,10 @@ class SandboxConfig(_Section):
         tmp_size: Size of the container's ``/tmp`` tmpfs: a whole number followed by
             ``k``, ``m`` or ``g`` (for example ``2g``).
         cache_size: Size of the tmpfs at ``~/.cache`` in the container, same format.
+        stale_keep_max_s: Longest a goal's work session may keep a running
+            container whose read-only mounts are stale (new protected paths), while
+            the job the goal waits for runs in it; after that the container is
+            recreated at the next session start even if that kills the job.
     """
 
     backend: Literal["docker", "host"] = "docker"
@@ -355,6 +360,7 @@ class SandboxConfig(_Section):
     cpus: float | None = Field(default=None, gt=0, le=MAX_CPUS, allow_inf_nan=False)
     tmp_size: str = Field(default="2g", pattern=_SIZE_PATTERN)
     cache_size: str = Field(default="2g", pattern=_SIZE_PATTERN)
+    stale_keep_max_s: float = Field(default=7200.0, ge=0, le=7 * 86400, allow_inf_nan=False)
 
     @field_validator("workspace")
     @classmethod

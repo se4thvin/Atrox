@@ -73,6 +73,7 @@ Where tool commands run.
 | `sandbox.cpus` | float, optional (> 0, ≤ 1024) | unset | trusted project | Most CPU cores the container may use (fractions allowed). `None` means half of the host's cores, at least one. Environment: `ATROX_SANDBOX__CPUS`. |
 | `sandbox.tmp_size` | string (size such as `512m`, `2g`) | `"2g"` | trusted project | Size of the container's `/tmp` tmpfs: a whole number followed by `k`, `m` or `g` (for example `2g`). Environment: `ATROX_SANDBOX__TMP_SIZE`. |
 | `sandbox.cache_size` | string (size such as `512m`, `2g`) | `"2g"` | trusted project | Size of the tmpfs at `~/.cache` in the container, same format. Environment: `ATROX_SANDBOX__CACHE_SIZE`. |
+| `sandbox.stale_keep_max_s` | float (≥ 0, ≤ 604800) | `7200.0` | trusted project | Longest a goal's work session may keep a running container whose read-only mounts are stale (new protected paths), while the job the goal waits for runs in it; after that the container is recreated at the next session start even if that kills the job. Environment: `ATROX_SANDBOX__STALE_KEEP_MAX_S`. |
 
 ## `[context]`
 

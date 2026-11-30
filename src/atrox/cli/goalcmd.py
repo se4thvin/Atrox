@@ -37,8 +37,10 @@ from atrox.goals import (
     DEFAULT_BUDGETS,
     GOAL_FILE,
     GOALS_DIR,
+    RUNNABLE_STATES,
     Budgets,
     GoalError,
+    GoalFileError,
     GoalRecord,
     GoalSpec,
     GoalState,
@@ -62,6 +64,7 @@ _WAITING: Final[int] = 3
 _TITLE_CHARS: Final[int] = 80
 _WATCH_POLL_S: Final[float] = 0.5
 _OUTPUT_LINES: Final[int] = 12
+_CUT_OFF: Final[frozenset[str]] = frozenset({"crashed"})
 _EXIT_FOR: Final[Mapping[GoalState, int]] = MappingProxyType(
     {
         GoalState.COMPLETED: _OK,
@@ -299,6 +302,7 @@ async def _status(ctx: "_Context") -> int:
     job = _waited_job(goals, record)
     row["wake"] = record.wake.to_json() if record.wake else None
     row["jobs_note"] = record.jobs_note
+    row["sandbox_note"] = record.sandbox_note
     owned = goals.store.job_registry(goal_id).running()
     row["sparing"] = [job.to_json() for job in owned]
     row["job"] = job.to_json() if job is not None else None
@@ -328,8 +332,8 @@ async def _status(ctx: "_Context") -> int:
             lines += [f"  {line}" for line in waiting[1:]]
     for index, line in enumerate(sparing_lines(owned)):
         lines.append(f"  {'sparing' if index == 0 else '':<9} {line}")
-    if record.jobs_note:
-        lines.append(f"  jobs      {record.jobs_note}")
+    notes = (("jobs", record.jobs_note), ("sandbox", record.sandbox_note))
+    lines += [f"  {name:<9} {note}" for name, note in notes if note]
     result = record.last_verify
     if result is not None:
         verdict = "passed" if result.passed else "failed"
@@ -339,9 +343,11 @@ async def _status(ctx: "_Context") -> int:
             lines += [f"            | {line}" for line in tail]
     for entry in record.history[-5:]:
         mark = "+" if entry.progress else " "
+        # A session a crash cut off charged its tokens as it went, but
+        # its step count was never reported.
+        steps = "steps unknown" if entry.ended in _CUT_OFF else f"{entry.steps} steps"
         lines.append(
-            f"  {mark} {entry.session_id}  {entry.ended:<12} {entry.tokens} tokens, "
-            f"{entry.steps} steps"
+            f"  {mark} {entry.session_id}  {entry.ended:<12} {entry.tokens} tokens, {steps}"
         )
     for line in lines:
         console.line(clean_text(line))
@@ -407,8 +413,8 @@ async def _resume(ctx: "_Context") -> int:
     console = ctx.console
     if options.all_goals:
         return await _resume_all(ctx)
-    if options.all_workspaces or options.rescan:
-        raise GoalError("--all-workspaces and --rescan go with --all")
+    if options.all_workspaces or options.this_workspace or options.rescan:
+        raise GoalError("--all-workspaces, --this-workspace and --rescan go with --all")
     goal_id = goals.store.find(_need(options))
     if goals.store.running(goal_id):
         console.error(f"{goal_id} is already running (`atrox goal watch {goal_id}`)")
@@ -419,8 +425,11 @@ async def _resume(ctx: "_Context") -> int:
 
 
 async def _resume_all(ctx: "_Context") -> int:
-    """Run every runnable goal (of this workspace, or of all) until all have stopped.
+    """Run every runnable goal (of every workspace, or of this one) until all have stopped.
 
+    ``--all`` covers every workspace that has goals (the ATROX home lists them), so
+    the command the README and the login service run takes up every goal, wherever
+    it was started from (#117); ``--this-workspace`` keeps to the current one.
     Ctrl+C stops every supervisor at once: the goals keep their states and the next
     ``resume --all`` takes them up again (the login service relies on that).
     """
@@ -428,12 +437,15 @@ async def _resume_all(ctx: "_Context") -> int:
     console = ctx.console
     if options.goal is not None or options.message is not None:
         raise GoalError("--all takes no goal id and no --message")
+    if options.this_workspace and options.all_workspaces:
+        raise GoalError("--this-workspace and --all-workspaces exclude each other")
     rescan = float(parse_duration(options.rescan)) if options.rescan else None
     if rescan is not None and rescan < 1:
         raise GoalError("--rescan must be at least 1s")
-    fleet_goals = [ctx.goals]
-    if options.all_workspaces:
-        fleet_goals = _all_workspaces(ctx)
+    fleet_goals = [ctx.goals] if options.this_workspace else _all_workspaces(ctx)
+    if not _confirm_workspaces(ctx, fleet_goals):
+        console.err("atrox: nothing taken up (run with --yes, or --this-workspace)")
+        return _PROBLEM
     loop = asyncio.get_running_loop()
 
     def tell(notice: FleetNotice) -> None:
@@ -451,10 +463,67 @@ async def _resume_all(ctx: "_Context") -> int:
     finally:
         restore()
     if not results:
-        console.line("no goal to take up (paused, blocked and finished goals stay as they are)")
+        console.line(clean_text(_nothing_to_take_up(ctx, fleet_goals)))
         return _OK
     failed = [goal for goal, state in results.items() if state is None]
     return _PROBLEM if failed else _OK
+
+
+def _confirm_workspaces(ctx: "_Context", fleet_goals: list[Goals]) -> bool:
+    """Name the workspaces whose goals ``--all`` takes up; ask in a terminal (#117).
+
+    A person at a terminal who runs ``--all`` (without ``--rescan``, ``--yes`` or
+    ``--this-workspace``) is asked before goals of *other* workspaces start. A
+    service, a script or a pipe (no terminal) goes ahead, as do ``--yes`` and
+    ``--rescan`` (the login service's form).
+    """
+    console = ctx.console
+    options = ctx.options
+    runnable = [(goals.workspace, _runnable(goals)) for goals in fleet_goals]
+    busy = [(workspace, count) for workspace, count in runnable if count]
+    for workspace, count in busy:
+        console.line(
+            clean_text(f"taking up {count} goal{'s' if count != 1 else ''} in {workspace}")
+        )
+    here = workspace_key(ctx.goals.workspace)
+    elsewhere = any(workspace_key(workspace) != here for workspace, _ in busy)
+    if not elsewhere or options.this_workspace or options.yes or options.rescan:
+        return True
+    if not ctx.runtime.stdin.isatty():
+        return True
+    answer = _ask(ctx.runtime, console, "Take up the goals of these workspaces? [y/N] ")
+    return answer.lower() in ("y", "yes")
+
+
+def _nothing_to_take_up(ctx: "_Context", looked_at: list[Goals]) -> str:
+    """What ``resume --all`` says when it took up nothing (and where else to look)."""
+    stay = "paused, blocked and finished goals stay as they are"
+    if not ctx.options.this_workspace:
+        count = len(looked_at)
+        return f"no goal to take up in {count} workspace{'s' if count != 1 else ''} ({stay})"
+    here = ctx.goals.workspace
+    elsewhere = sum(_runnable(goals) for goals in _all_workspaces(ctx)[1:])
+    line = f"no goal to take up in {here} ({stay})"
+    if elsewhere:
+        line += (
+            f"; {elsewhere} runnable goal{'s' if elsewhere != 1 else ''} in other "
+            "workspaces: run `atrox goal resume --all` without --this-workspace"
+        )
+    return line
+
+
+def _runnable(goals: Goals) -> int:
+    """How many goals of ``goals`` could be taken up now (runnable, nobody runs them)."""
+    store = goals.store
+    count = 0
+    for goal_id in store.ids():
+        try:
+            state = store.load_record(goal_id).state
+        except GoalFileError:
+            continue
+        if state in RUNNABLE_STATES and not store.running(goal_id):
+            count += 1
+    return count
 
 
 def _all_workspaces(ctx: "_Context") -> list[Goals]:
@@ -491,7 +560,7 @@ def _all_workspaces(ctx: "_Context") -> list[Goals]:
 async def _supervise(goals: Goals, goal_id: GoalId, runtime: Runtime, console: Console) -> int:
     """Run the supervisor in the foreground, printing the goal's events."""
     supervisor = goals.supervisor(goal_id)
-    offset = _events_end(goals, goal_id)
+    followed = _Followed(_events_end(goals, goal_id))
     loop = asyncio.get_running_loop()
     task = asyncio.ensure_future(supervisor.run())
     presses = 0
@@ -506,7 +575,7 @@ async def _supervise(goals: Goals, goal_id: GoalId, runtime: Runtime, console: C
             task.cancel()
 
     restore = runtime.on_interrupt(lambda: _soon(loop, press))
-    printer = asyncio.ensure_future(_follow(goals, goal_id, offset, console, as_json=False))
+    printer = asyncio.ensure_future(_follow(goals, goal_id, followed, console, as_json=False))
     try:
         try:
             final = await task
@@ -519,7 +588,9 @@ async def _supervise(goals: Goals, goal_id: GoalId, runtime: Runtime, console: C
         printer.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await printer
-        _print_new(goals, goal_id, offset, console, as_json=False)
+        # What the printer had not printed yet: from where it stopped, not from the
+        # start (which printed every line a second time, #119).
+        _print_new(goals, goal_id, followed.position, console, as_json=False)
     return _EXIT_FOR.get(final, _WAITING)
 
 
@@ -645,7 +716,7 @@ async def _watch(ctx: "_Context") -> int:
     goal_id = goals.store.find(_need(options))
     loop = asyncio.get_running_loop()
     task = asyncio.ensure_future(
-        _follow(goals, goal_id, EventCursor(), console, as_json=invocation.as_json)
+        _follow(goals, goal_id, _Followed(EventCursor()), console, as_json=invocation.as_json)
     )
     restore = runtime.on_interrupt(lambda: _soon(loop, task.cancel))
     try:
@@ -661,18 +732,30 @@ def _events_end(goals: Goals, goal_id: GoalId) -> EventCursor:
     return goals.store.events_cursor(goal_id)
 
 
+@dataclass(slots=True)
+class _Followed:
+    """How far a follower has printed a goal's event stream."""
+
+    position: EventCursor
+
+
 async def _follow(
-    goals: Goals, goal_id: GoalId, offset: EventCursor, console: Console, *, as_json: bool
+    goals: Goals, goal_id: GoalId, followed: _Followed, console: Console, *, as_json: bool
 ) -> None:
-    """Print the goal's events from ``offset`` on, until it is final and nothing runs it."""
+    """Print the goal's events after ``followed``, until it is final and nothing runs it.
+
+    ``followed.position`` moves past every line printed, so whoever stops the
+    follower can print the rest without repeating anything.
+    """
     clock = goals.clock
-    position = offset
     while True:
-        position = _print_new(goals, goal_id, position, console, as_json=as_json)
+        followed.position = _print_new(goals, goal_id, followed.position, console, as_json=as_json)
         record = goals.store.load_record(goal_id)
         final = record.state in (GoalState.COMPLETED, GoalState.FAILED, GoalState.CANCELLED)
         if final and not goals.store.running(goal_id):
-            _print_new(goals, goal_id, position, console, as_json=as_json)
+            followed.position = _print_new(
+                goals, goal_id, followed.position, console, as_json=as_json
+            )
             return
         await clock.sleep(_WATCH_POLL_S)
 

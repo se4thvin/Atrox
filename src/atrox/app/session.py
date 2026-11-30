@@ -262,6 +262,7 @@ from atrox.sandbox import (
     JobIdentity,
     JobNotFound,
     ProcessRunner,
+    StaleKeep,
 )
 from atrox.tools import (
     BashTool,
@@ -522,9 +523,11 @@ class Session:
         project_trusted: bool = False,
         taint: TaintSource | None = None,
         mode_chosen: bool = False,
+        stale_keep: StaleKeep | None = None,
     ) -> None:
         """Remember what to build. Use :func:`build_session` instead."""
         self._inherited_taint: Final[TaintSource | None] = taint
+        self._stale_keep: Final[StaleKeep | None] = stale_keep
         self._mode_chosen: Final[bool] = mode_chosen
         self._project_permissions: Final[ProjectPermissions | None] = project_permissions
         self._project_trusted: Final[bool] = project_trusted
@@ -1930,6 +1933,7 @@ class Session:
             clock=self._clock,
             new_id=self._ids.ulid,
             protect_host_paths=guardrails,
+            stale_keep=self._stale_keep,
         )
 
     async def _start_container(
@@ -2143,6 +2147,7 @@ def build_session(  # noqa: PLR0913 - independent keyword options
     project_trusted: bool = False,
     taint: TaintSource | None = None,
     mode_chosen: bool = False,
+    stale_keep: StaleKeep | None = None,
 ) -> Session:
     """Describe a session for ``config``; nothing is opened until it is started.
 
@@ -2172,6 +2177,9 @@ def build_session(  # noqa: PLR0913 - independent keyword options
             taint of a goal whose earlier session was tainted).
         mode_chosen: Whether the user set ``permissions.mode`` explicitly
             (``SessionOptions.mode_chosen``; read by goals supervised alongside).
+        stale_keep: For a goal's work session: when the Docker sandbox may keep a
+            running container whose read-only mounts are stale (#116); ``None``
+            recreates such a container.
 
     Returns:
         The session, in state ``NEW``. ``await session.start()`` wires it.
@@ -2189,6 +2197,7 @@ def build_session(  # noqa: PLR0913 - independent keyword options
         project_trusted=project_trusted,
         taint=taint,
         mode_chosen=mode_chosen,
+        stale_keep=stale_keep,
     )
 
 

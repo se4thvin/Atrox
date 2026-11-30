@@ -136,8 +136,9 @@ class SessionEntry:
     Attributes:
         session_id: The session.
         ended: How its turn ended (``completed``, ``step_limit`` ... or ``crashed``).
-        tokens: Tokens it used.
-        steps: Model requests it made.
+        tokens: Tokens it used (for a crashed session: what it was charged
+            before the crash).
+        steps: Model requests it made (not known for a crashed session).
         progress: Whether it changed anything (see the supervisor).
     """
 
@@ -237,6 +238,9 @@ class GoalRecord:
         verify_failures: Verifier runs that did not pass.
         infra_failures: Verifier runs in a row that could not run at all.
         current_session: The session running in ``WORKING`` (also after a crash).
+        current_tokens: Tokens the current session was charged so far (persisted
+            as they are charged), so a session cut off by a crash still shows
+            what it used (#119).
         claim: The completion claim being verified.
         last_verify: The latest verifier result.
         blocked_reason: Why the goal is blocked.
@@ -253,6 +257,9 @@ class GoalRecord:
         approved_digest: ``definition_digest`` of the approved definition.
         tamper_reported: The workspace digest last reported as changed.
         wake: What a sleeping or waiting goal waits for.
+        sandbox_note: What the latest session start did with a sandbox
+            container whose mounts were stale (kept for a waited job, or
+            recreated), if anything (#116).
         jobs_note: What became of the goal's background jobs when it last
             stopped (``atrox.goals.ending``).
         event_seq: The next ``seq`` of the goal's event stream.
@@ -273,6 +280,7 @@ class GoalRecord:
     verify_failures: int = 0
     infra_failures: int = 0
     current_session: str | None = None
+    current_tokens: int = 0
     claim: Claim | None = None
     last_verify: VerifierResult | None = None
     blocked_reason: str | None = None
@@ -286,6 +294,7 @@ class GoalRecord:
     tamper_reported: str | None = None
     wake: WakeRecord | None = None
     jobs_note: str | None = None
+    sandbox_note: str | None = None
     event_seq: int = 1
     history: list[SessionEntry] = field(default_factory=list)
 
@@ -312,6 +321,7 @@ class GoalRecord:
             "verify_failures": self.verify_failures,
             "infra_failures": self.infra_failures,
             "current_session": self.current_session,
+            "current_tokens": self.current_tokens,
             "claim": self.claim.to_json() if self.claim is not None else None,
             "last_verify": self.last_verify.to_json() if self.last_verify is not None else None,
             "blocked_reason": self.blocked_reason,
@@ -325,6 +335,7 @@ class GoalRecord:
             "tamper_reported": self.tamper_reported,
             "wake": self.wake.to_json() if self.wake is not None else None,
             "jobs_note": self.jobs_note,
+            "sandbox_note": self.sandbox_note,
             "event_seq": self.event_seq,
             "history": [entry.to_json() for entry in self.history],
         }
@@ -354,6 +365,7 @@ class GoalRecord:
                 verify_failures=int(data.get("verify_failures", 0)),
                 infra_failures=int(data.get("infra_failures", 0)),
                 current_session=_opt(data.get("current_session")),
+                current_tokens=int(data.get("current_tokens", 0)),
                 claim=Claim.from_json(data["claim"]) if data.get("claim") else None,
                 last_verify=(
                     VerifierResult.from_json(data["last_verify"])
@@ -371,6 +383,7 @@ class GoalRecord:
                 tamper_reported=_opt(data.get("tamper_reported")),
                 wake=WakeRecord.from_json(data["wake"]) if data.get("wake") else None,
                 jobs_note=_opt(data.get("jobs_note")),
+                sandbox_note=_opt(data.get("sandbox_note")),
                 event_seq=max(1, int(data.get("event_seq", 1))),
                 history=[SessionEntry.from_json(item) for item in data.get("history", [])],
             )

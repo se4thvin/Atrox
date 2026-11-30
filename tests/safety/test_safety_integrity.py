@@ -390,6 +390,51 @@ def test_instruction_changes_between_sessions_follow_the_last_session(
     assert (again.restored, again.kept) == ((), ())
 
 
+def _goal_new(home: Path, root: Path) -> Path:
+    """What ``atrox goal new`` does before any session: a witnessed write of a goal file."""
+    manifest = IntegrityManifest(home, root)
+    goal = root / ".agent" / "goals" / "g1" / "goal.md"
+    goal.parent.mkdir(parents=True)
+
+    def act() -> None:
+        goal.write_bytes(b"the goal\n")
+
+    manifest.write(goal, b"the goal\n", act)
+    return goal
+
+
+def test_files_a_witnessed_write_did_not_list_are_new_not_changed(tmp_path: Path) -> None:
+    """The first session after `goal new` does not report .git/config as edited (#119)."""
+    root, home = tmp_path / "ws", tmp_path / "manifest"
+    (root / ".git").mkdir(parents=True)
+    (root / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    (root / "AGENTS.md").write_text("be nice\n", encoding="utf-8")
+    _goal_new(home, root)
+
+    report = check_at_start(IntegrityManifest(home, root))
+
+    assert (report.kept, report.host_changed, report.restored) == ((), (), ())
+    assert ".git/config" in IntegrityManifest(home, root).expected()
+    # From now on the manifest knows the workspace: a later change is reported.
+    (root / ".git" / "config").write_text("[core]\n\tfsmonitor = x\n", encoding="utf-8")
+    later = check_at_start(IntegrityManifest(home, root))
+    assert ".git/config" in later.host_changed
+
+
+def test_a_goal_file_changed_before_the_first_session_is_still_caught(
+    tmp_path: Path,
+) -> None:
+    root, home = tmp_path / "ws", tmp_path / "manifest"
+    root.mkdir()
+    goal = _goal_new(home, root)
+    goal.write_bytes(b"rewritten by someone else\n")
+
+    report = check_at_start(IntegrityManifest(home, root))
+
+    assert ".agent/goals/g1/goal.md" in report.restored
+    assert goal.read_bytes() == b"the goal\n"
+
+
 def test_a_damaged_manifest_stops_the_start(tmp_path: Path) -> None:
     rig = Rig(tmp_path)
     (rig.home / "manifest.json").write_text("{", encoding="utf-8")

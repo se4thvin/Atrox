@@ -900,6 +900,10 @@ class IntegrityManifest:
         self._sleep: Final[Callable[[float], None]] = sleep
         self._entries: Snapshot = {}
         self._tainted = False
+        # Whether a session start ever took the workspace as a whole (a full scan).
+        # A manifest that only witnessed writes created (``atrox goal new`` before
+        # any session) knows those files and nothing else (#119).
+        self._scanned = False
         self._tracked: list[str] = []
         self._git_dirs: list[str] = []
         # The session record on disk: {"id", "state": "running" | "ended", "jobs"}.
@@ -1149,7 +1153,35 @@ class IntegrityManifest:
         with self._locked():
             self._sync()
             self._entries = dict(snapshot)
+            self._scanned = True
             self._write()
+
+    @property
+    def scanned(self) -> bool:
+        """Whether a session start has taken the whole workspace into the manifest.
+
+        ``False`` for a manifest that only witnessed writes made (the goal files of
+        ``atrox goal new`` before the workspace's first session): the files it
+        does not list are unknown to it, not changed.
+        """
+        self.refresh()
+        return self._scanned
+
+    def take_unknown(self, snapshot: Snapshot) -> tuple[str, ...]:
+        """Take the paths of ``snapshot`` the manifest does not list; mark it scanned.
+
+        For the first session start after witnessed writes alone made the manifest:
+        what the manifest lists is checked as usual, the rest is taken as it is,
+        as on a workspace's first use. Returns the paths taken.
+        """
+        with self._locked():
+            self._sync()
+            taken = tuple(rel for rel in sorted(snapshot) if rel not in self._entries)
+            for rel in taken:
+                self._entries[rel] = snapshot[rel]
+            self._scanned = True
+            self._write()
+        return taken
 
     def mark_tainted(self, tainted: bool) -> None:
         """Record whether the session using the workspace is tainted, and save."""
@@ -1472,6 +1504,7 @@ class IntegrityManifest:
             "workspace": str(self._root),
             "generation": self._generation,
             "tainted": self._tainted,
+            "scanned": self._scanned,
             "entries": entries,
             "tracked": list(self._tracked),
             "git_dirs": list(self._git_dirs),
@@ -1523,6 +1556,8 @@ class IntegrityManifest:
             parsed[str(rel)] = _Entry(item["kind"], digest, data)
         self._entries = parsed
         self._tainted = document.get("tainted") is True
+        # Manifests written before the flag existed were made by a session start.
+        self._scanned = document.get("scanned") is not False
         tracked = document.get("tracked", [])
         self._tracked = (
             [str(rel) for rel in tracked if isinstance(rel, str)]
@@ -1813,6 +1848,11 @@ def _check_at_start(  # noqa: PLR0913 - one start check's view of the files
             host_changed=tuple(p for p in changed if _group(p) == "host"),
             problems=scan.problems,
         )
+    if not manifest.scanned:
+        # Only witnessed writes made the manifest (no session has run here): the
+        # files it does not list are seen for the first time, not changed.
+        manifest.take_unknown(current)
+        stored = manifest.expected()
     expected = stored
     changed = [
         p

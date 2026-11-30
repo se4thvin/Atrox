@@ -13,7 +13,7 @@ nothing from ATROX's lower layers. The grammar::
     atrox goal status [ID] [--json]
     atrox goal start ID
     atrox goal resume ID [--message TEXT]
-    atrox goal resume --all [--all-workspaces] [--rescan DUR]
+    atrox goal resume --all [--this-workspace | --yes] [--rescan DUR]
     atrox goal pause ID [--keep-jobs]
     atrox goal cancel ID
     atrox goal wake ID
@@ -75,10 +75,13 @@ class GoalOptions:
         start: ``new --start``: start the goal at once.
         sessions: ``extend --sessions``: work sessions to add.
         message: ``resume --message``: a note for the next session.
-        yes: ``approve --yes``: approve without asking.
+        yes: ``approve --yes``: approve without asking; ``resume --all --yes``: take
+            up the goals of other workspaces without asking.
         keep_jobs: ``pause --keep-jobs``: leave the goal's background jobs running.
-        all_goals: ``resume --all``: every runnable goal of the workspace.
-        all_workspaces: ``resume --all --all-workspaces``: of every workspace with goals.
+        all_goals: ``resume --all``: every runnable goal of every workspace with goals.
+        all_workspaces: ``resume --all --all-workspaces``: what ``--all`` does anyway
+            (kept for service files written before #117).
+        this_workspace: ``resume --all --this-workspace``: only this workspace's goals.
         rescan: ``resume --all --rescan``: keep running, looking again this often.
     """
 
@@ -104,6 +107,7 @@ class GoalOptions:
     keep_jobs: bool = False
     all_goals: bool = False
     all_workspaces: bool = False
+    this_workspace: bool = False
     rescan: str | None = None
 
 
@@ -239,13 +243,24 @@ def add_goal_commands(commands: Any, add_config_options: AddOptions) -> None:  #
         "--all",
         dest="all_goals",
         action="store_true",
-        help="every goal that can run and nobody runs (paused and blocked ones stay); "
-        "for running at login",
+        help="every goal that can run and nobody runs, in every workspace that has goals "
+        "(paused and blocked ones stay); for running at login",
+    )
+    resume.add_argument(
+        "--yes",
+        action="store_true",
+        help="with --all: do not ask before taking up goals of other workspaces",
+    )
+    resume.add_argument(
+        "--this-workspace",
+        action="store_true",
+        help="with --all: only the goals of this directory's workspace",
     )
     resume.add_argument(
         "--all-workspaces",
         action="store_true",
-        help="with --all: the goals of every workspace that has goals, not only this one",
+        help="with --all: every workspace that has goals (what --all does anyway; kept "
+        "for older service files)",
     )
     resume.add_argument(
         "--rescan",
@@ -305,5 +320,6 @@ def goal_options(values: Mapping[str, Any]) -> GoalOptions | None:
         keep_jobs=bool(values.get("keep_jobs")),
         all_goals=bool(values.get("all_goals")),
         all_workspaces=bool(values.get("all_workspaces")),
+        this_workspace=bool(values.get("this_workspace")),
         rescan=values.get("rescan"),
     )

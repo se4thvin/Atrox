@@ -120,7 +120,7 @@ from atrox.core import AtroxError, Clock, GoalId, StateMachine, run_blocking
 from atrox.events import GoalEnded, GoalStarted, GoalVerified, Subscription, format_ts
 from atrox.goals.ending import JOB_STOPPING_STATES, stop_goal_jobs
 from atrox.goals.errors import GoalBusyError, GoalError, GoalFileError, WorkspaceBusyError
-from atrox.goals.jobs import GoalJobs, JobRegistry, JobSeen
+from atrox.goals.jobs import GoalJobs, JobRegistry, JobSeen, OwnedJob
 from atrox.goals.keeper import GoalKeeper, parse_ts
 from atrox.goals.ports import (
     GoalAudit,
@@ -551,8 +551,15 @@ class GoalSupervisor:
         self._request.transition(ControlRequest.NONE, reason="carried out")
         self._signal.clear()
         if keeper.state is GoalState.WORKING and keeper.record.current_session is not None:
-            keeper.record.add_session(SessionEntry(keeper.record.current_session, "interrupted"))
+            keeper.record.add_session(
+                SessionEntry(
+                    keeper.record.current_session,
+                    "interrupted",
+                    tokens=keeper.record.current_tokens,
+                )
+            )
             keeper.record.current_session = None
+            keeper.record.current_tokens = 0
         keeper.record.wake = None if target is GoalState.CANCELLED else keeper.record.wake
         await keeper.move(target, reason, by_user=True)
         return True
@@ -698,8 +705,11 @@ class GoalSupervisor:
             default_wait_s=settings.job_wait_s,
         )
 
-    async def _work(self, keeper: GoalKeeper, *, wake: Wake | None) -> None:
+    async def _work(
+        self, keeper: GoalKeeper, *, wake: Wake | None, waited: str | None = None
+    ) -> None:
         record, spec = keeper.record, keeper.spec
+        waited_job = await self._still_running(waited)
         await self._check_definition(keeper)
         number = record.sessions + 1
         left = BudgetLeft(
@@ -723,6 +733,7 @@ class GoalSupervisor:
         record.claim = None
         record.wake = None
         record.current_session = None
+        record.current_tokens = 0
         await keeper.move(GoalState.WORKING, f"session {number} starting")
         report = GoalReport()
         request = WorkRequest(
@@ -738,10 +749,33 @@ class GoalSupervisor:
             jobs=GoalJobs(self._registry, self._clock, session=number),
             registry=self._registry,
             permission_mode=spec.permission_mode,
+            waited=waited_job,
         )
         outcome = await self._run_session(keeper, request)
         record.user_note = None
         await self._after_session(keeper, request, outcome)
+
+    async def _still_running(self, job_id: str | None) -> OwnedJob | None:
+        """The goal's record of ``job_id`` if the job still runs (by its leader)."""
+        host = self._jobs
+        if job_id is None or host is None:
+            return None
+        try:
+            owned = await asyncio.to_thread(self._registry.get, job_id)
+        except GoalFileError:
+            return None
+        if owned is None or not owned.running:
+            return None
+        check = await host.check(owned)
+        return owned if check.seen is JobSeen.RUNNING else None
+
+    async def _sandbox_notes(self, keeper: GoalKeeper, report: GoalReport) -> None:
+        """Record what the session's start did with a stale sandbox container (#116)."""
+        for kind, line in report.sandbox:
+            code = f"goal.sandbox_{kind}"
+            keeper.record.sandbox_note = line
+            keeper.warn(code, line)
+            await keeper.audit(code, {"line": line})
 
     async def _run_session(self, keeper: GoalKeeper, request: WorkRequest) -> WorkOutcome:
         def started(session_id: str) -> None:
@@ -749,8 +783,10 @@ class GoalSupervisor:
             keeper.save()
 
         def used(tokens: int) -> None:
-            # Persisted at once: a crash or a hard stop loses none of the spend.
+            # Persisted at once: a crash or a hard stop loses none of the spend, and
+            # the session's own share is shown even if it is cut off (#119).
             keeper.record.tokens += tokens
+            keeper.record.current_tokens += tokens
             keeper.save()
 
         controls = SessionControls(on_started=started, on_usage=used)
@@ -793,6 +829,7 @@ class GoalSupervisor:
         self, keeper: GoalKeeper, request: WorkRequest, outcome: WorkOutcome
     ) -> None:
         record, report = keeper.record, request.report
+        await self._sandbox_notes(keeper, report)
         if outcome.taint and record.taint is None:
             record.taint = dict(outcome.taint)
         if outcome.infrastructure and report.claim is None and report.blocked is None:
@@ -813,6 +850,7 @@ class GoalSupervisor:
             )
         )
         record.current_session = None
+        record.current_tokens = 0
         session = outcome.session_id or None
         if outcome.error:
             keeper.warn("goal.session_failed", outcome.error, session=outcome.session_id)
@@ -862,6 +900,7 @@ class GoalSupervisor:
         record.sessions = max(0, record.sessions - 1)
         record.outage = problem
         record.current_session = None
+        record.current_tokens = 0
         record.add_session(
             SessionEntry(
                 outcome.session_id or "?", _OUTAGE, tokens=outcome.tokens, steps=outcome.steps
@@ -901,8 +940,9 @@ class GoalSupervisor:
         """The process died while a session ran: count it as used and carry on."""
         record = keeper.record
         cut = record.current_session or "?"
-        record.add_session(SessionEntry(cut, "crashed"))
+        record.add_session(SessionEntry(cut, "crashed", tokens=record.current_tokens))
         record.current_session = None
+        record.current_tokens = 0
         record.no_progress += 1
         await keeper.move(
             GoalState.ACTIVE,
@@ -1062,7 +1102,9 @@ class GoalSupervisor:
             keeper.record.failure = "budget"
             await keeper.move(GoalState.FAILED, exhausted)
             return
-        await self._work(keeper, wake=woke)
+        # The job the goal waited for, if a person or a timer woke it early.
+        waited = wake.job_id if wake.kind == JOB_WAKE and woke.ended != "running" else None
+        await self._work(keeper, wake=woke, waited=waited)
 
     async def _await_wake(self, keeper: GoalKeeper, wake: WakeRecord) -> Wake:
         """The wake condition, unless a person wakes the goal first."""

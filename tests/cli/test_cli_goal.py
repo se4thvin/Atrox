@@ -94,6 +94,10 @@ def test_new_start_status_and_watch(tmp_path: Path) -> None:
     assert cli("goal", "start", goal[:12]) == 0, cli.err
     assert "verify.sh passed" in cli.out
     assert "completed" in cli.out
+    # Every event once: the end of the run prints what the follower had not (#119).
+    lines = [line for line in cli.out.splitlines() if line.strip()]
+    assert len(lines) == len(set(lines)), cli.out
+    assert sum("supervising" in line for line in lines) == 1, cli.out
 
     assert cli("goal", "status", goal, "--json") == 0
     status = json.loads(cli.out)
