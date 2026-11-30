@@ -57,7 +57,11 @@ passes the same output cap as a tool result.
 atrox hooks list            # every hook and its status (--json)
 atrox hooks trust           # project hooks waiting for approval
 atrox hooks trust ID        # approve one (--all: every waiting hook)
+atrox hooks trust ID --fingerprint FP   # approve without a prompt (scripts)
 ```
+
+Without a terminal, `atrox hooks trust ID` refuses unless you pass the fingerprint
+that `atrox hooks trust` printed for that hook with `--fingerprint`.
 
 In the TUI: `/hooks` and `/hooks approve ID`.
 

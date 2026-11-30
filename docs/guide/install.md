@@ -13,6 +13,10 @@ ATROX needs:
 
 ## As a tool (recommended)
 
+> ATROX is not on PyPI yet, so the two commands below do not work until it is.
+> Until then, install a wheel you build from a checkout ([below](#from-a-wheel)), or
+> run from source.
+
 With [uv](https://docs.astral.sh/uv/):
 
 ```bash
@@ -29,15 +33,22 @@ pipx install atrox
 Either puts the `atrox` command on your `PATH` in an environment of its own. Upgrade
 with `uv tool upgrade atrox` or `pipx upgrade atrox`.
 
-> Until the first release is on PyPI, install from a wheel or from source (below).
-
 ### From a wheel
 
-Release wheels are attached to each [GitHub release](https://github.com/se4thvin/Atrox/releases):
+Build the wheel from a checkout and install it as a tool:
 
 ```bash
-uv tool install ./atrox-0.1.0-py3-none-any.whl
+git clone https://github.com/se4thvin/Atrox.git
+cd Atrox
+uv build                                          # dist/atrox-0.1.0-py3-none-any.whl
+uv tool install dist/atrox-0.1.0-py3-none-any.whl
+atrox --version
 ```
+
+The release workflow attaches the same wheel (and the sdist) to each
+[GitHub release](https://github.com/se4thvin/Atrox/releases); there is none until
+v0.1.0 is tagged. A downloaded wheel installs the same way:
+`uv tool install ./atrox-0.1.0-py3-none-any.whl`.
 
 ## From source
 

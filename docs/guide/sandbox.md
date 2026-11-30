@@ -25,6 +25,16 @@ atrox sandbox down        # remove the container (installed packages are kept in
 Each workspace gets its own container, `atrox-sandbox-<hash of the path>`, with its
 own package volume and network: `docker ps --filter name=atrox-sandbox` lists them.
 
+The container keeps running after a session or an `atrox -p` run ends, so the next
+one in that project starts without waiting for it; an idle container uses little
+memory. It stays until `atrox sandbox down`, and its package volume stays after that
+until `atrox sandbox down --volumes`. `atrox gc` does not remove containers, volumes
+or networks. For a project you are done with, run `atrox sandbox down --volumes`
+there. A run that crashed can leave a volume or network without a container;
+`docker volume ls --filter name=atrox-sandbox` and
+`docker network ls --filter name=atrox-sandbox` show them, and `docker volume rm` and
+`docker network rm` remove them.
+
 Inside, the project is `/workspace`. The agent can `pip install`, `npm install -g`
 and create virtual environments (they go to `~/.local`, a volume that survives
 restarts); it cannot `apt-get install`, because nothing runs as root. To add system

@@ -75,6 +75,16 @@ not matter. A verifier that cannot read the workspace is an infrastructure error
 after five in a row (`[watchdog] max_verifier_errors`) the goal is blocked with the
 error. Details: [SECURITY.md](../SECURITY.md), "Docker Desktop's depth limit".
 
+**`path length (atrox home)` warning, or `the evaluation home is too deep` (Windows)**
+— Windows opens paths of at most 260 characters unless long paths are enabled for
+the system, and ATROX writes files up to about 100 characters below its home. The
+deepest ones (integrity blobs named by a 64-character hash) are written through
+extended-length paths and work anyway, but the rest need the home to be at most 159
+characters long. An evaluation's home is `<--out>/home`, by default
+`~/.atrox/evals/<time>/home`. Set `paths.home` (or `ATROX_PATHS__HOME`) or `--out` to
+a shorter directory, or enable long paths (`LongPathsEnabled` = 1 under
+`HKLM\SYSTEM\CurrentControlSet\Control\FileSystem`).
+
 **A goal stays `verifying`, or is blocked with `the verifier could not start N times
 in a row`** — the verifier never got to run its script: Docker is not running, the
 sandbox image is missing, or the workspace cannot be read (its permissions, or its
