@@ -92,6 +92,9 @@ class Compactor:
         self.due_calls += 1
         return self.due_from_call is not None and self.due_calls == self.due_from_call
 
+    def precheck(self, history: tuple[Message, ...], history_budget_tokens: int) -> str | None:
+        return None
+
     async def compact(self, request: CompactionRequest) -> CompactionResult | None:
         self.requests.append(request)
         progress = self.workspace / ".agent" / "progress.md"

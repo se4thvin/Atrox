@@ -72,7 +72,9 @@ count-down of the requests still to wait, not a phase: masking may happen at zer
 **Events.** The manager reads the session's bus instead of being called for
 every event: ``tool.completed`` (exit codes and spill paths for the mask
 stubs), ``context.budget_updated`` and ``model.response_complete`` (estimated
-against reported prompt size, and cached tokens). It reads them when the
+against reported prompt size, and cached tokens; only of the turn's own
+requests, purpose ``"turn"``: a handoff request is a prompt of another shape).
+It reads them when the
 engine calls it, at the safe point before a model request, and in
 :meth:`ContextManager.poll`; it never runs a task of its own.
 """
@@ -171,8 +173,14 @@ _ESTIMATED_USAGE: Final[frozenset[str]] = frozenset({"reasoning_budget", "repeti
 # A reduced summary input aims at half the history budget: when the server has
 # just refused the prompt, the estimates that said it would fit were wrong.
 _REDUCED_DIVISOR: Final[int] = 2
+# The `purpose` of the turn's own model requests (`model.response_complete`).
+_TURN_PURPOSE: Final[str] = "turn"
 # A progress event while the summary is written, every time it has grown by this.
 _PROGRESS_STEP_TOKENS: Final[int] = 100
+# The share of its cap a summary is expected to use, for "would compacting make the
+# history smaller at all?" asked before the model is (a full cap would refuse
+# histories a shorter summary still shrinks; the rebuild checks the real size).
+_EXPECTED_SUMMARY_SHARE: Final[tuple[int, int]] = (1, 2)
 # Room for the last words of a summary that is exactly at the cap.
 _OUTPUT_MARGIN: Final[tuple[int, int]] = (5, 4)
 
@@ -501,6 +509,12 @@ class ContextManager:
             self._mask_cooldown = self._config.mask_min_interval_requests
 
     def _response(self, event: ModelResponseComplete) -> None:
+        if event.purpose != _TURN_PURPOSE:
+            # A side request (the memory handoff) is a prompt of another shape: some
+            # servers leave the tools out when it asks for no tool call. Measured
+            # against the turn's requests it would look like a truncation (a false
+            # ``prompt_shrank``, issue #118) and skew the calibration.
+            return
         estimated, self._estimated_prompt = self._estimated_prompt, None
         self._mask_cooldown = max(0, self._mask_cooldown - 1)
         usage = event.usage
@@ -614,16 +628,11 @@ class ContextManager:
     async def _run(self, job: CompactionJob) -> CompactionOutcome:
         budget = self.budget(job.history_budget_tokens)
         before = self._count(job.history)
-        _, previous, body = opening(job.history)
-        # Both checked before the model is asked: a summary would be wasted.
-        newest = tail_start(body, 0, self._count)
-        if newest is None:
-            raise CompactionError("there is nothing to compact: no model turn in the history yet")
-        if newest == 0:
-            raise CompactionError(
-                "there is nothing to compact: the history holds only the latest model turn"
-            )
-        self._check_floor(job, budget, facts=HarnessFacts())
+        _, previous, _ = opening(job.history)
+        # Checked before the model is asked: a summary would be wasted.
+        refusal = self._refusal(job.history, budget)
+        if refusal is not None:
+            raise CompactionError(refusal)
         number = (previous.number if previous is not None else 0) + 1
         if self._hook is not None:
             self._progress("preparing")
@@ -892,16 +901,47 @@ class ContextManager:
         room = budget.rebuild_target * estimated // reported - self._count(bare.messages[:1])
         return max(budget.keep_recent_tokens, room)
 
-    def _check_floor(self, job: CompactionJob, budget: ContextBudget, facts: HarnessFacts) -> None:
-        """Fail now if even the smallest possible rebuild is over the target.
+    def precheck(self, history: Sequence[Message], history_budget_tokens: int) -> str | None:
+        """Say why compacting ``history`` cannot help, without asking the model anything.
+
+        The checks :meth:`compact` makes before it asks for a summary, for a caller
+        that would spend something else first (the engine asks the model for the
+        memory handoff before a compaction, and a ``/compact`` should answer at
+        once): no model turn to summarise, only the latest one, a smallest
+        possible rebuild over the target, or one that would not be smaller than
+        the history is now (a short history: the summary alone would be about as
+        long).
+
+        Returns:
+            Why not, or ``None`` if a compaction may go ahead.
+        """
+        self.poll()
+        return self._refusal(tuple(history), self.budget(history_budget_tokens))
+
+    def _refusal(self, history: tuple[Message, ...], budget: ContextBudget) -> str | None:
+        _, _, body = opening(history)
+        newest = tail_start(body, 0, self._count)
+        if newest is None:
+            return "there is nothing to compact: no model turn in the history yet"
+        if newest == 0:
+            return "there is nothing to compact: the history holds only the latest model turn"
+        return self._floor_refusal(history, budget, facts=HarnessFacts())
+
+    def _floor_refusal(
+        self, history: tuple[Message, ...], budget: ContextBudget, facts: HarnessFacts
+    ) -> str | None:
+        """Refuse if even the smallest possible rebuild is over the target or not smaller.
 
         The smallest rebuild is the task, the later user messages cut to half
         their budget, the latest turn, and a summary, for which its size cap is
         reserved. If that is too big (a very long task, a huge last turn), no
-        summary can help, so the model is not asked for one.
+        summary can help, so the model is not asked for one. If the same
+        rebuild with a summary of the expected size (half its cap) is not
+        smaller than the history (a short conversation: issue #118), compacting
+        would only make the history longer.
         """
         smallest = rebuild_history(
-            job.history,
+            history,
             summary="",
             facts=facts,
             keep_recent_tokens=0,
@@ -911,9 +951,20 @@ class ContextManager:
             note_prefix=self._settings.note_prefix,
             drop_reasoning=self._settings.drop_reasoning,
         )
-        floor = self.used_tokens(self._count(smallest.messages) + budget.summary_tokens)
+        kept = self._count(smallest.messages)
+        floor = self.used_tokens(kept + budget.summary_tokens)
         if floor > budget.compact_target:
-            raise CompactionError(_too_big(floor, budget.compact_target))
+            return _too_big(floor, budget.compact_target)
+        numerator, denominator = _EXPECTED_SUMMARY_SHARE
+        expected = budget.summary_tokens * numerator // denominator
+        before = self._count(history)
+        if kept + expected >= before:
+            return (
+                f"there is nothing to compact yet: the history is about {before} tokens, and "
+                f"a compacted one would be about {kept + expected} (the task, the latest turn "
+                f"and a summary of about {expected} tokens)"
+            )
+        return None
 
 
 def _too_big(tokens: int, limit: int) -> str:

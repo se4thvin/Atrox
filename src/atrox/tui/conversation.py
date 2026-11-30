@@ -158,6 +158,10 @@ class EventView:
         self._reasoning: ReasoningBlock | None = None
         self._reasoning_started: datetime | None = None
         self._compaction: Notice | None = None
+        # The running compaction's notice text (without the seconds) and its start.
+        self._compaction_head = ""
+        self._compaction_text = ""
+        self._compaction_started: datetime | None = None
         self._turn_started: datetime | None = None
         self._running: dict[str, datetime] = {}
         # The answers of the running turn, frozen when it ends.
@@ -218,19 +222,23 @@ class EventView:
                 NoticeKind.INFO,
             )
         elif isinstance(event, CompactionStarted):
-            self._compaction = Notice(
+            self._compaction_head = (
                 f"compacting the conversation ({event.trigger}, "
-                f"{format_tokens(event.tokens_before)} tokens)…",
-                NoticeKind.INFO,
+                f"{format_tokens(event.tokens_before)} tokens)"
             )
+            self._compaction_text = self._compaction_head + "…"
+            self._compaction_started = envelope.ts
+            self._compaction = Notice(self._compaction_text, NoticeKind.INFO)
             await self.conversation.add(self._compaction)
         elif isinstance(event, CompactionProgress):
             if self._compaction is not None:
-                detail = f", {format_tokens(event.summary_tokens)} summary tokens"
-                self._compaction.set(
-                    f"compacting the conversation: {event.phase}"
-                    f"{detail if event.summary_tokens else ''}…"
-                )
+                facts: list[str] = [event.phase]
+                if event.detail:
+                    facts.append(event.detail)
+                if event.summary_tokens:
+                    facts.append(f"{format_tokens(event.summary_tokens)} summary tokens")
+                self._compaction_text = f"{self._compaction_head}: {', '.join(facts)}…"
+                self._paint_compaction(envelope.ts)
         elif isinstance(event, CompactionCompleted):
             text = (
                 f"compacted: {format_tokens(event.tokens_before)} → "
@@ -364,11 +372,26 @@ class EventView:
         await self.conversation.add(Notice(text, kind))
 
     async def _set_compaction(self, text: str, kind: NoticeKind) -> None:
+        self._compaction_started = None
         if self._compaction is None:
             await self._notice(text, kind)
             return
         self._compaction.set(text, kind)
         self._compaction = None
+
+    def _paint_compaction(self, now: datetime | None) -> None:
+        """Draw the running compaction's notice with the seconds it has taken so far.
+
+        A compaction makes one or two model requests (the handoff, the summary)
+        whose text is not shown; the seconds keep the notice moving meanwhile.
+        """
+        notice, started = self._compaction, self._compaction_started
+        if notice is None:
+            return
+        seconds = int((now - started).total_seconds()) if now and started else 0
+        text = self._compaction_text + (f" {seconds} s" if seconds > 0 else "")
+        if text != notice.text:
+            notice.set(text)
 
     # --- drawing ------------------------------------------------------------------------
 
@@ -381,7 +404,9 @@ class EventView:
         self.tick(now)
 
     def tick(self, now: datetime | None) -> None:
-        """Count the seconds of running tool calls and draw the cards that changed."""
+        """Count the seconds of running tool calls and of a compaction; draw what changed."""
+        if now is not None and self._compaction_started is not None:
+            self._paint_compaction(now)
         for tool_call_id, card in self.cards.items():
             started = self._running.get(tool_call_id)
             if now is not None and started is not None:
@@ -395,6 +420,7 @@ class EventView:
         self._assistant = None
         self._reasoning = None
         self._compaction = None
+        self._compaction_started = None
         self._answers = []
         self.cards.clear()
         self._running.clear()

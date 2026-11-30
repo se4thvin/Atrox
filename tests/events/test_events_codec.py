@@ -142,7 +142,8 @@ def test_encoding_does_not_depend_on_construction_order() -> None:
 
 def test_exact_wire_format() -> None:
     assert encode(envelope(TurnStarted(turn_id=TURN), seq=7)) == (
-        '{"protocol_version":1,"seq":7,"session_id":"ses_01JDV5Q8K0000000000000000A",'
+        '{"continues":null,"protocol_version":1,"seq":7,'
+        '"session_id":"ses_01JDV5Q8K0000000000000000A",'
         '"ts":"2026-01-02T03:04:05.678900Z","turn_id":"turn_1","type":"turn.started"}'
     )
 

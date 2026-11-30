@@ -13,11 +13,11 @@ from app_fixtures import make_config, make_workspace
 from atrox.app import AppPaths, Contribution, SessionParts, TrustState, TrustStore, build_session
 from atrox.app.parts import SkillsSummary
 from atrox.app.safetyctl import open_snapshot_store
-from atrox.app.session import _CompactOnRequest
 from atrox.app.testing import fake_wiring
 from atrox.app.trust import fingerprint, read_project_config
-from atrox.core import AtroxError, IllegalTransition, NothingToUndo, SessionId
+from atrox.core import AtroxError, IllegalTransition, Message, NothingToUndo, SessionId
 from atrox.engine import CompactionRequest, CompactionResult
+from atrox.events import CompactionStarted, ModelRequestStarted, WarningEvent
 from atrox.providers.fake import Delay, RawToolCall, response
 from atrox.safety import SnapshotMeta
 
@@ -39,19 +39,12 @@ class _Compactor:
     def due(self, history_tokens: int, history_budget_tokens: int) -> bool:
         return False
 
+    def precheck(self, history: tuple[Message, ...], history_budget_tokens: int) -> str | None:
+        return None
+
     async def compact(self, request: CompactionRequest) -> CompactionResult | None:
         self.requests.append(request)
         return None
-
-
-def test_a_compaction_request_is_due_once() -> None:
-    inner = _Compactor()
-    wrapper = _CompactOnRequest(inner)
-    assert not wrapper.due(10, 100)
-    wrapper.request()
-    wrapper.request()
-    assert wrapper.due(10, 100)
-    assert not wrapper.due(10, 100)
 
 
 async def test_compact_now_compacts_at_the_next_safe_point(tmp_path: Path) -> None:
@@ -73,9 +66,46 @@ async def test_compact_now_compacts_at_the_next_safe_point(tmp_path: Path) -> No
         await session.run("first")
         assert compactor.requests == []
         assert session.compact_now()
+        assert session.compact_now()  # asking twice asks once
         await session.run("second")
     assert len(compactor.requests) == 1
-    assert compactor.requests[0].trigger == "threshold"
+    # Issue #118: a compaction someone asked for says so.
+    assert compactor.requests[0].trigger == "manual"
+
+
+async def test_a_short_history_is_not_compacted_and_the_model_is_not_asked(
+    tmp_path: Path,
+) -> None:
+    # Issue #118: three short turns (about 1.3K tokens in the acceptance run), then
+    # /compact. A summary would be about as long as the history, so compacting would
+    # only make it longer: no handoff request, no summary request, a clear answer.
+    fakes = fake_wiring(
+        response("Created notes.txt."),
+        response("Wrote count.py."),
+        response("Ran it: 1, 2, 3, done."),
+        response("Carrying on."),
+    )
+    session = build_session(
+        make_config(tmp_path), workspace=make_workspace(tmp_path), wiring=fakes.wiring
+    )
+    async with session:
+        events = session.subscribe(name="test", maxsize=10_000)
+        for text in ("make notes.txt", "write count.py", "run it"):
+            await session.run(text)
+        why = session.nothing_to_compact()
+        assert why is not None
+        assert why.startswith("there is nothing to compact yet: the history is about ")
+        assert session.compact_now()
+        await session.run("go on")
+        seen = [envelope.event for envelope in events.drain()]
+    # One request per turn and nothing else: the model was not asked for a summary.
+    assert len(fakes.provider.calls) == 4
+    assert not [e for e in seen if isinstance(e, CompactionStarted)]
+    (warning,) = [
+        e for e in seen if isinstance(e, WarningEvent) and e.code == "context.nothing_to_compact"
+    ]
+    assert "nothing to compact yet" in warning.message
+    assert not [e for e in seen if isinstance(e, ModelRequestStarted) and e.purpose != "turn"]
 
 
 async def test_undo_rewind_and_snapshots(tmp_path: Path) -> None:

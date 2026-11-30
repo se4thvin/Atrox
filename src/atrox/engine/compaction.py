@@ -13,6 +13,13 @@ what happens to its answer:
   (``ContextLengthExceeded``, trigger ``"context_exceeded"``). If compaction
   works the request is made again; if not, the turn ends with reason
   ``"context_overflow"``.
+* **When someone asked for it** (``Agent.request_compaction``, the TUI's
+  ``/compact``; trigger ``"manual"``), at the next safe point. First
+  :meth:`Compactor.precheck` is asked whether compacting can help at all: a
+  short history is not compacted (a summary would be about as long as what it
+  replaces, issue #118), and a ``context.nothing_to_compact`` warning says so
+  without a model request. A manual compaction is not held back by earlier
+  failures of the turn.
 
 While the compactor runs, the loop is in ``COMPACTING``; an interrupt or the
 turn's time cap cancels it and leaves the history as it was. On success the loop
@@ -72,7 +79,7 @@ __all__ = [
     "Masker",
 ]
 
-CompactionTrigger = Literal["threshold", "context_exceeded"]
+CompactionTrigger = Literal["threshold", "context_exceeded", "manual"]
 """Why the loop asks for a compaction (the ``trigger`` of ``context.compaction_started``)."""
 
 
@@ -117,6 +124,17 @@ class Compactor(Protocol):
 
     def due(self, history_tokens: int, history_budget_tokens: int) -> bool:
         """Say whether the history should be compacted before the next request."""
+        ...
+
+    def precheck(self, history: tuple[Message, ...], history_budget_tokens: int) -> str | None:
+        """Say why compacting ``history`` cannot help, before anything is spent on it.
+
+        Asked before a manual compaction, ahead of the memory handoff's model
+        request. It must not call the model.
+
+        Returns:
+            Why not (shown to the user), or ``None`` to go ahead.
+        """
         ...
 
     async def compact(self, request: CompactionRequest) -> CompactionResult | None:

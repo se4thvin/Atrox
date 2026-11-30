@@ -62,6 +62,10 @@ ALLOWLIST: Final[Mapping[tuple[str, str, str, str], str]] = MappingProxyType(
             "converted: the output cursor (did the block's text end a line) carried "
             "alongside the text_stream StateMachine; always True while IDLE"
         ),
+        ("atrox.cli.render", "TextRenderer", "_outage_end", "none-sentinel"): (
+            "converted: the held provider_unavailable turn end, data carried alongside "
+            "the text_outage StateMachine; set exactly while HELD or WAITING"
+        ),
         ("atrox.cli.render", "TextRenderer", "_last_started", "lifecycle-name"): (
             f"{_NOT} id of the last tool call printed, compared to group a result with it"
         ),
@@ -76,6 +80,11 @@ ALLOWLIST: Final[Mapping[tuple[str, str, str, str], str]] = MappingProxyType(
         ("atrox.engine.loop", "Agent", "_active", "none-sentinel"): (
             f"{_NOT} handle of the running turn task; the loop's phase is the "
             "agent_loop StateMachine"
+        ),
+        ("atrox.engine.loop", "Agent", "_compaction_asked", "bool-flag"): (
+            f"{_NOT} a pending request (like the injected messages), set by "
+            "request_compaction and taken at the next safe point; asking twice asks once, "
+            "and the compaction itself is the agent_loop COMPACTING state"
         ),
         ("atrox.engine.loop", "Agent", "_constrained_retry", "literal-state"): (
             f"{_NOT} constrained-decoding retry mode, downgraded once to off when the "
@@ -240,6 +249,14 @@ ALLOWLIST: Final[Mapping[tuple[str, str, str, str], str]] = MappingProxyType(
         ("atrox.tui.conversation", "EventView", "_compaction", "none-sentinel"): (
             f"{_NOT} cursor to the notice of a running compaction, between its events; "
             "the phase is the context compaction machine that emits them"
+        ),
+        ("atrox.tui.conversation", "EventView", "_compaction_started", "lifecycle-name"): (
+            f"{_NOT} timestamp of the running compaction's start, for the seconds its "
+            "notice shows; the phase is the context compaction machine"
+        ),
+        ("atrox.tui.conversation", "EventView", "_compaction_started", "none-sentinel"): (
+            f"{_NOT} timestamp of the running compaction's start (see lifecycle-name); "
+            "None between compactions, like the _compaction cursor it goes with"
         ),
         ("atrox.tui.conversation", "EventView", "_reasoning_started", "lifecycle-name"): (
             f"{_NOT} timestamp of the first reasoning delta, used for the duration"

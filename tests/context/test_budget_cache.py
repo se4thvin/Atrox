@@ -354,6 +354,27 @@ def test_the_manager_expects_a_break_after_mask_and_compaction_events() -> None:
     assert bench.manager.cache.stats.expected_breaks == 2
 
 
+def test_a_handoff_request_is_not_compared_with_the_turn_requests() -> None:
+    # Issue #118: the handoff request before a compaction asks for no tool call, and
+    # LM Studio then leaves the tool definitions out of the prompt: 1921 prompt
+    # tokens after 4255 for the turn's request, read as a truncation.
+    bench = make_bench()
+    bench.report(estimated=1_000, reported=4_255)
+    bench.report(estimated=1_000, reported=1_921, purpose="handoff")
+    bench.report(estimated=1_100, reported=4_647)
+
+    bench.manager.poll()
+
+    assert bench.of(WarningEvent) == []
+    assert bench.manager.cache.stats.requests == 2
+    # Nor does it skew the calibration of the turn's estimates.
+    turns_only = make_bench()
+    turns_only.report(estimated=1_000, reported=4_255)
+    turns_only.report(estimated=1_100, reported=4_647)
+    turns_only.manager.poll()
+    assert bench.manager.used_tokens(1_000) == turns_only.manager.used_tokens(1_000)
+
+
 def test_failed_and_cancelled_requests_are_not_counted() -> None:
     bench = make_bench()
     bench.report(estimated=10_000, reported=None, finish="error")

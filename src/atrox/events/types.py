@@ -220,10 +220,16 @@ class TurnStarted(Event):
     Attributes:
         type: ``"turn.started"``.
         turn_id: Id of the turn.
+        continues: For a turn that carries on an earlier one without a new user
+            message (after an outage of the model server, or ``atrox --resume``
+            in the same run): the id of that turn. ``None`` for a turn that
+            answers a new user message, and when the earlier turn is not known
+            (a session resumed in a new process).
     """
 
     type: Literal["turn.started"] = "turn.started"
     turn_id: TurnId
+    continues: TurnId | None = None
 
 
 class TurnEnded(Event):

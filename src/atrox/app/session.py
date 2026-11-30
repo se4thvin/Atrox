@@ -207,8 +207,6 @@ from atrox.engine import (
     AllowAll,
     ApprovalGate,
     AuditHookRecorder,
-    CompactionRequest,
-    CompactionResult,
     Compactor,
     ContextHooks,
     ExploreDeps,
@@ -402,34 +400,6 @@ class Wiring:
     system_prompt: str | None = None
 
 
-class _CompactOnRequest:
-    """A compactor that is also due at the next safe point after :meth:`request`.
-
-    Wraps the session's compactor so that ``Session.compact_now`` needs nothing
-    from the engine: the loop asks ``due`` at every safe point and compacts
-    through the same path as at the threshold.
-    """
-
-    def __init__(self, inner: Compactor) -> None:
-        self._inner: Final[Compactor] = inner
-        self._requests = 0
-
-    def request(self) -> None:
-        """Make the next ``due`` say yes (requests do not add up)."""
-        self._requests = 1
-
-    def due(self, history_tokens: int, history_budget_tokens: int) -> bool:
-        """Yes once after a request; otherwise whatever the wrapped compactor says."""
-        if self._requests:
-            self._requests = 0
-            return True
-        return self._inner.due(history_tokens, history_budget_tokens)
-
-    async def compact(self, request: CompactionRequest) -> CompactionResult | None:
-        """Compact through the wrapped compactor."""
-        return await self._inner.compact(request)
-
-
 class WorkspaceHold(Enum):
     """Whether a session writes its workspace or has handed it to a goal."""
 
@@ -489,7 +459,6 @@ class _Live:
     memory: SessionMemory | None
     after_turn: tuple[Callable[[], None], ...]
     deps: AgentDeps
-    compaction: _CompactOnRequest | None
     mcp_status: Callable[[], tuple[McpServerState, ...]] | None
     skills_summary: SkillsSummary | None
     tool_approvals: ToolApprovals | None
@@ -802,12 +771,14 @@ class Session:
     # `atrox` subcommands (atrox.app.safetyctl, mcpctl, memoryctl, skillsctl).
 
     def compact_now(self) -> bool:
-        """Ask for a compaction at the next safe point.
+        """Ask for a compaction at the next safe point (trigger ``"manual"``).
 
         The engine compacts only at a safe point of a turn (before a model
-        request), through the same path as at the threshold: if no turn is
-        running, the compaction happens when the next one starts. Asking twice
-        before it happens asks once.
+        request): if no turn is running, the compaction happens when the next one
+        starts. Asking twice before it happens asks once. A history too short for
+        a compaction to help is left alone, with a ``context.nothing_to_compact``
+        warning instead of a model request (see :meth:`nothing_to_compact` to
+        know at once).
 
         Returns:
             ``False`` if the session has no compactor, ``True`` otherwise.
@@ -815,11 +786,18 @@ class Session:
         Raises:
             IllegalTransition: If the session is not started.
         """
-        compaction = self._ready().compaction
-        if compaction is None:
-            return False
-        compaction.request()
-        return True
+        return self._ready().agent.request_compaction()
+
+    def nothing_to_compact(self) -> str | None:
+        """Say why compacting the history as it is now cannot help; no model request.
+
+        Returns:
+            Why not, or ``None`` if a compaction may help (or there is no compactor).
+
+        Raises:
+            IllegalTransition: If the session is not started.
+        """
+        return self._ready().agent.compaction_refusal()
 
     async def undo(self, *, force: bool = False) -> RewindOutcome:
         """Take back the last write step of the agent (``atrox undo``); see :meth:`rewind`."""
@@ -1538,7 +1516,6 @@ class Session:
             memory=slots.memory,
             after_turn=tuple(slots.after_turn),
             deps=deps,
-            compaction=compaction,
             mcp_status=slots.mcp_status,
             skills_summary=slots.skills_summary,
             tool_approvals=slots.tool_approvals,
@@ -2301,11 +2278,11 @@ def _session_registry(
 
 def _compaction(
     stack: AsyncExitStack, slots: _Slots, manager: Callable[[], ContextManager]
-) -> _CompactOnRequest | None:
+) -> Compactor | None:
     """Give the session the context manager unless an extension brought a compactor."""
     if slots.compactor is None:
         _add_context_manager(stack, slots, manager())
-    return _CompactOnRequest(slots.compactor) if slots.compactor is not None else None
+    return slots.compactor
 
 
 def _add_context_manager(stack: AsyncExitStack, slots: _Slots, manager: ContextManager) -> None:

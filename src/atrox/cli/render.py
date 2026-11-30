@@ -19,6 +19,15 @@ callables, so they are tested without a terminal and can replay a stored trace.
     The script prints "hello".
     -- done: 3 steps, 6,594 in / 212 out tokens, 14.2 s
 
+A turn that ends because the model server went away (``provider_unavailable``)
+is not reported as stopped while the run may still carry it on (``[watchdog]
+interactive_wait_s``): its line is held back. When the run starts waiting
+(``model.waiting``) a ``-- waiting for the model server`` line says so; when the
+turn is carried on (a ``turn.started`` with ``continues``) the held line is dropped
+and the continuation is counted with it, so the task ends with one ``-- done:``
+line (steps, tokens and time of the whole task, waits included). Only if nothing
+carries it on (the session ends) is it printed as ``-- stopped``.
+
 The transcript goes to standard output. What is about the run rather than part of
 it (which session and model, warnings, errors, loop-guard and compaction notes)
 goes to the second callable, standard error.
@@ -49,6 +58,7 @@ from atrox.events import (
     ModelResponseComplete,
     ModelTextDelta,
     ModelToolCallComplete,
+    SessionEnded,
     SessionStarted,
     SubagentEvent,
     ToolCallCompleted,
@@ -65,11 +75,14 @@ from atrox.events import (
 __all__ = [
     "DEFAULT_PREVIEW_LINES",
     "DEFAULT_WIDTH",
+    "OUTAGE_LINE_TRANSITIONS",
     "STREAM_BLOCK_TRANSITIONS",
     "JsonlRenderer",
+    "OutageLine",
     "StreamBlock",
     "TextRenderer",
     "clean_text",
+    "new_outage_line",
     "new_stream_block",
     "summarize_arguments",
 ]
@@ -97,6 +110,10 @@ _KEY_ARGUMENTS: Final[tuple[str, ...]] = (
     "task",
 )
 _MS_PER_S: Final[float] = 1000.0
+# The turn-end reason after which a run may wait for the server and carry the turn on.
+_UNAVAILABLE: Final[str] = "provider_unavailable"
+# The warning that says a run is waiting for the model server.
+_WAITING: Final[str] = "model.waiting"
 
 
 def clean_text(text: str) -> str:
@@ -188,6 +205,31 @@ def new_stream_block() -> StateMachine[StreamBlock]:
     return StateMachine(StreamBlock.IDLE, STREAM_BLOCK_TRANSITIONS, name="text_stream")
 
 
+class OutageLine(Enum):
+    """The end line of a turn the model server's outage ended (``provider_unavailable``)."""
+
+    NONE = "none"
+    """No such line is pending."""
+    HELD = "held"
+    """Not printed yet: the run may wait for the server and carry the turn on."""
+    WAITING = "waiting"
+    """Still held; the run said it waits for the server (``-- waiting ...``)."""
+
+
+OUTAGE_LINE_TRANSITIONS: Final[Mapping[OutageLine, frozenset[OutageLine]]] = {
+    OutageLine.NONE: frozenset({OutageLine.HELD}),
+    OutageLine.HELD: frozenset({OutageLine.WAITING, OutageLine.NONE}),
+    OutageLine.WAITING: frozenset({OutageLine.NONE}),
+}
+"""Legal moves of :class:`OutageLine`: held, perhaps announced as a wait, then either
+dropped (the turn is carried on) or printed as a stop (back to ``NONE`` both ways)."""
+
+
+def new_outage_line() -> StateMachine[OutageLine]:
+    """A fresh machine for a transcript's held outage line, in ``NONE``."""
+    return StateMachine(OutageLine.NONE, OUTAGE_LINE_TRANSITIONS, name="text_outage")
+
+
 class TextRenderer:
     """Writes a human-readable transcript of a session; see the module docstring."""
 
@@ -226,6 +268,12 @@ class TextRenderer:
         self._turn_started: datetime | None = None
         self._input_tokens = 0
         self._output_tokens = 0
+        # Steps of the turns a continuation carries on (counted into its end line).
+        self._earlier_steps = 0
+        # A `provider_unavailable` end not printed yet (the run may carry the turn on):
+        # the phase, and the end itself while it is held.
+        self._outage: Final[StateMachine[OutageLine]] = new_outage_line()
+        self._outage_end: tuple[TurnEnded, datetime] | None = None
 
     # --- events -----------------------------------------------------------------------
 
@@ -256,10 +304,16 @@ class TextRenderer:
             self._input_tokens += event.usage.input_tokens or 0
             self._output_tokens += event.usage.output_tokens or 0
         elif isinstance(event, TurnStarted):
-            self._turn_started = envelope.ts
-            self._input_tokens = self._output_tokens = 0
+            self._turn_begun(event, envelope.ts)
         elif isinstance(event, TurnEnded):
-            self._turn_ended(event, envelope.ts)
+            if event.reason == _UNAVAILABLE:
+                self._flush_outage()
+                self._outage.transition(OutageLine.HELD, reason="provider_unavailable")
+                self._outage_end = (event, envelope.ts)
+            else:
+                self._turn_ended(event, envelope.ts)
+        elif isinstance(event, SessionEnded):
+            self._flush_outage()
         elif isinstance(event, SessionStarted):
             self._session_started(envelope, event)
         elif isinstance(event, SubagentEvent):
@@ -268,13 +322,16 @@ class TextRenderer:
             self._handle_note(event)
 
     def finish(self) -> None:
-        """End a line the stream left open."""
+        """Write a turn end still held back, and end a line the stream left open."""
+        self._flush_outage()
         self._end_stream()
 
     def _handle_note(self, event: object) -> None:
         """Render the events that are about the run: one line on standard error."""
         style = self._style
         if isinstance(event, WarningEvent):
+            if event.code == _WAITING:
+                self._announce_wait()
             self._note(f"{style.yellow('warning:')} {clean_text(event.message)}")
         elif isinstance(event, ErrorEvent):
             self._note(f"{style.red('error:')} {clean_text(event.message)}")
@@ -356,11 +413,49 @@ class TextRenderer:
         if notes and (hidden > 0 or event.capped):
             self._line(self._style.dim(f"  | ... {'; '.join(notes)}"))
 
-    def _turn_ended(self, event: TurnEnded, ended: datetime) -> None:
-        facts = [f"{event.steps} step{'s' if event.steps != 1 else ''}"]
+    def _turn_begun(self, event: TurnStarted, started: datetime) -> None:
+        outage = self._outage_end
+        if event.continues is not None and outage is not None:
+            # The turn the outage ended is carried on: one task, one end line.
+            self._earlier_steps += outage[0].steps
+            self._outage.transition(OutageLine.NONE, reason="carried on")
+            self._outage_end = None
+            return
+        self._flush_outage()
+        self._turn_started = started
+        self._input_tokens = self._output_tokens = 0
+        self._earlier_steps = 0
+
+    def _announce_wait(self) -> None:
+        """Say once per outage that the run waits for the server instead of stopping."""
+        if self._outage.state is not OutageLine.HELD or self._outage_end is None:
+            return
+        self._outage.transition(OutageLine.WAITING, reason="model.waiting")
+        event, ended = self._outage_end
+        head = self._style.yellow("waiting for the model server")
+        if event.detail:
+            head += f" ({clean_text(event.detail)})"
+        facts = ", ".join(self._facts(event, ended))
+        self._line(self._style.dim("-- ") + head + self._style.dim(f": {facts} so far"))
+
+    def _flush_outage(self) -> None:
+        """Print a held ``provider_unavailable`` end: nothing carried the turn on."""
+        outage, self._outage_end = self._outage_end, None
+        if self._outage.state is not OutageLine.NONE:
+            self._outage.transition(OutageLine.NONE, reason="not carried on")
+        if outage is not None:
+            self._turn_ended(*outage)
+
+    def _facts(self, event: TurnEnded, ended: datetime) -> list[str]:
+        steps = self._earlier_steps + event.steps
+        facts = [f"{steps} step{'s' if steps != 1 else ''}"]
         facts.append(f"{self._input_tokens:,} in / {self._output_tokens:,} out tokens")
         if self._turn_started is not None:
             facts.append(f"{(ended - self._turn_started).total_seconds():.1f} s")
+        return facts
+
+    def _turn_ended(self, event: TurnEnded, ended: datetime) -> None:
+        facts = self._facts(event, ended)
         if event.reason == "completed":
             head = self._style.green("done")
         else:

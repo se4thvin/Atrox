@@ -7,10 +7,12 @@ from cli_fixtures import Stream
 
 from atrox.cli.console import Console, Style
 from atrox.cli.render import (
+    OUTAGE_LINE_TRANSITIONS,
     STREAM_BLOCK_TRANSITIONS,
     JsonlRenderer,
     TextRenderer,
     clean_text,
+    new_outage_line,
     new_stream_block,
     summarize_arguments,
 )
@@ -483,3 +485,84 @@ def test_a_subagents_tool_calls_are_shown_under_its_call() -> None:
         "      denied: read-only only",
         "  ok (21.0 s)",
     ]
+
+
+# --- a turn carried on after an outage (#120) ------------------------------------------
+
+LOST = "model server unreachable or connection lost (ReadError: )"
+TURN_2 = TurnId("turn_2")
+
+
+def outage(*after: Event) -> list[Event]:
+    """A turn that made one request, then lost the model server; then ``after``."""
+    return [
+        TurnStarted(turn_id=TURN),
+        response(1, input_tokens=1_000, output_tokens=100),
+        TurnEnded(turn_id=TURN, reason="provider_unavailable", steps=1, detail=LOST),
+        *after,
+    ]
+
+
+def waiting(code: str = "model.waiting") -> WarningEvent:
+    return WarningEvent(code=code, message="the model server is not there; checking again in 30 s")
+
+
+def test_a_turn_carried_on_after_an_outage_ends_with_one_done_line() -> None:
+    transcript, notes = render(
+        *outage(
+            waiting(),
+            WarningEvent(code="model.back", message="the model server answers again"),
+            TurnStarted(turn_id=TURN_2, continues=TURN),
+            response(1, input_tokens=2_000, output_tokens=200),
+            response(2, input_tokens=3_000, output_tokens=300),
+            TurnEnded(turn_id=TURN_2, reason="completed", steps=2),
+            SessionEnded(reason="completed"),
+        )
+    )
+
+    assert "stopped" not in transcript
+    lines = transcript.splitlines()
+    assert lines[0] == (
+        f"-- waiting for the model server ({LOST}): 1 step, 1,000 in / 100 out tokens, 2.0 s so far"
+    )
+    # One end line for the whole task: its steps, tokens and time (waits included).
+    assert lines[-1] == "-- done: 3 steps, 6,000 in / 600 out tokens, 8.0 s"
+    assert sum(line.startswith("-- done") for line in lines) == 1
+    assert any("checking again in 30 s" in note for note in notes)
+
+
+def test_an_outage_nobody_waits_for_is_a_stop() -> None:
+    transcript, _ = render(*outage(SessionEnded(reason="limit")))
+
+    assert transcript == (
+        f"-- stopped (provider_unavailable): {LOST}: 1 step, 1,000 in / 100 out tokens, 2.0 s\n"
+    )
+
+
+def test_a_wait_that_gives_up_ends_as_a_stop_after_saying_it_waited() -> None:
+    transcript, _ = render(*outage(waiting(), waiting(), waiting("model.gave_up")))
+
+    lines = transcript.splitlines()
+    assert len(lines) == 2  # the wait is announced once per outage
+    assert lines[0].startswith("-- waiting for the model server")
+    assert lines[1].startswith("-- stopped (provider_unavailable)")
+
+
+def test_a_new_turn_after_an_outage_is_not_counted_with_it() -> None:
+    # A turn for a new message (no `continues`) is not a continuation: the outage is
+    # reported as a stop and the new turn counts on its own.
+    transcript, _ = render(
+        *outage(
+            TurnStarted(turn_id=TURN_2),
+            response(1, input_tokens=2_000, output_tokens=200),
+            TurnEnded(turn_id=TURN_2, reason="completed", steps=1),
+        )
+    )
+
+    lines = transcript.splitlines()
+    assert lines[0].startswith("-- stopped (provider_unavailable)")
+    assert lines[1] == "-- done: 1 step, 2,000 in / 200 out tokens, 2.0 s"
+
+
+def test_the_outage_line_machine_implements_its_table() -> None:
+    assert_transition_table(new_outage_line, OUTAGE_LINE_TRANSITIONS)
