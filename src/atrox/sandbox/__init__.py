@@ -49,6 +49,7 @@ from atrox.sandbox.compose import (
     compose_up,
     container_name_for,
     inspect_container,
+    mount_depth_problem,
 )
 from atrox.sandbox.docker import DockerBackend, DockerOptions
 from atrox.sandbox.host import HostBackend, HostOptions
@@ -92,5 +93,6 @@ __all__ = [
     "compose_up",
     "container_name_for",
     "inspect_container",
+    "mount_depth_problem",
     "new_container_machine",
 ]

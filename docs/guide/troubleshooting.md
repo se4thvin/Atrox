@@ -54,13 +54,18 @@ with other clients, raise it.
 when you set `sandbox.container_name` yourself. Stop the other one, or take it over
 with `atrox sandbox up --replace`.
 
-**`Input/output error` in the sandbox or the verifier (Windows, Docker Desktop)**
-— Docker Desktop cannot share a folder more than about 16 folders below the drive
-with a process that is not root. The goal verifier no longer mounts anything from
-the ATROX home, but the workspace (and its protected sub-mounts, and the egress
-proxy's configuration) still are mounts: keep them a few folders below the drive. A
-verifier that cannot read the workspace is an infrastructure error; after five in a
-row (`[watchdog] max_verifier_errors`) the goal is blocked with the error.
+**`... is too deep for Docker Desktop` / `Input/output error` (Windows, Docker Desktop)**
+— Docker Desktop cannot share a host path with more than 16 names below the drive
+with a process that is not root, and the agent runs as uid 1000. ATROX refuses to
+create the sandbox container for such a workspace and `atrox doctor` shows a failing
+`sandbox mounts` check. With guardrails on, the read-only mounts inside the workspace
+(`.git/hooks`, `.agent/notes`) lie 2 folders deeper, so the workspace may be at most
+14 folders below the drive (16 without guardrails). Move the project, or clone it or
+`git worktree add` it, to a shorter path such as `C:/src/<project>`; a junction or a
+`subst` drive does not help. Where ATROX itself is installed, and the ATROX home, do
+not matter. A verifier that cannot read the workspace is an infrastructure error;
+after five in a row (`[watchdog] max_verifier_errors`) the goal is blocked with the
+error. Details: [SECURITY.md](../SECURITY.md), "Docker Desktop's depth limit".
 
 **`integrity.restored` warnings** — something changed a memory file, `AGENTS.md` or a
 file the host runs without going through an approved path (a `git checkout`, a script,

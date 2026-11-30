@@ -9,25 +9,42 @@ These are the functions behind ``atrox sandbox up|down|status`` and behind
 Nothing here touches a container that does not carry this project's compose label,
 so a different container that happens to have the configured name is never stopped,
 removed or adopted.
+
+**Docker Desktop's depth limit** (issue #99). On Docker Desktop for Windows, a
+process that is not root gets ``Input/output error`` from a bind mount whose host
+path has more than :data:`DESKTOP_MOUNT_DEPTH` names below the drive (folders, plus
+the file's name for a single-file mount). What lies *inside* the mount can be as deep
+as it likes, and root is not affected (whatever its capabilities). The agent runs as
+uid 1000, so a too-deep workspace, or a protected sub-mount below it, would only fail
+later, on the agent's first read. Creating the container checks every bind-mount
+source first and refuses with an error that says what to do. The egress proxy's
+configuration mounts are not checked: squid reads them as root, at start-up.
 """
 
 import dataclasses
 import hashlib
 import json
 import os
-from collections.abc import Mapping
+import sys
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Final
 
 from atrox.core.config import SandboxConfig
 from atrox.core.errors import SandboxError
 from atrox.sandbox.process import AsyncioProcessRunner, ProcessResult, ProcessRunner
-from atrox.sandbox.protected import ProtectedPath, find_protected_paths, prepare_memory_dirs
+from atrox.sandbox.protected import (
+    MEMORY_DIRS,
+    ProtectedPath,
+    find_protected_paths,
+    prepare_memory_dirs,
+)
 
 __all__ = [
     "CONFIG_LABEL",
     "CONTAINER_NAME_PREFIX",
+    "DESKTOP_MOUNT_DEPTH",
     "PROTECTED_LABEL",
     "ComposeProject",
     "ContainerInfo",
@@ -39,8 +56,11 @@ __all__ = [
     "compose_stop",
     "compose_up",
     "container_name_for",
+    "host_path_depth",
     "host_workspace",
     "inspect_container",
+    "mount_depth_limit",
+    "mount_depth_problem",
 ]
 
 CONTAINER_NAME_PREFIX: Final[str] = "atrox-sandbox"
@@ -78,6 +98,17 @@ _INSPECT_FIELDS: Final[int] = 6
 _CONFIG_DIGEST_LENGTH: Final[int] = 16
 _PACKAGED_ASSETS: Final[str] = "_assets"
 _STDERR_TAIL: Final[int] = 2000
+
+DESKTOP_MOUNT_DEPTH: Final[int] = 16
+"""Most names below the drive a bind-mount source may have on Docker Desktop for Windows.
+
+Measured (Docker Desktop, WSL 2 backend, engine 29.9; issue #99): a directory 16
+folders below the drive, or a file in a directory 15 folders below it, can be used by
+uid 1000; one name more and every access (``stat``, read, write, ``ls``) by any
+non-root uid fails with ``EIO``, even with all capabilities. The share is a 9P mount
+of the whole drive, and 16 is the 9P limit on the names one walk message carries,
+the likely cause. Junctions and ``subst`` drives do not help: Docker resolves them
+to the real path first."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,7 +270,9 @@ def compose_project(
             status) adds no override.
 
     Raises:
-        SandboxError: If the workspace is required and is not an existing directory.
+        SandboxError: If the workspace is required and is not an existing directory,
+            or (for a command that creates the container) one of its bind mounts is
+            too deep for Docker Desktop (:data:`DESKTOP_MOUNT_DEPTH`).
     """
     workspace = host_workspace(config)
     if require_workspace and not workspace.is_dir():
@@ -280,6 +313,11 @@ def compose_project(
     if protect_host_paths and require_workspace:
         prepare_memory_dirs(workspace)
     protected = find_protected_paths(workspace) if protect_host_paths else ()
+    if require_workspace:
+        # Before the container exists: the agent would only see EIO later.
+        problem = _depth_problem(workspace, [path.source for path in protected])
+        if problem is not None:
+            raise SandboxError(problem)
     digest = _config_digest(project, protect_host_paths=protect_host_paths, protected=protected)
     return dataclasses.replace(
         project,
@@ -287,6 +325,76 @@ def compose_project(
         config_digest=digest,
         protected=protected,
     )
+
+
+def host_path_depth(path: PurePath) -> int:
+    """Return how many names ``path`` has below its drive (or root)."""
+    return len(path.parts) - (1 if path.anchor else 0)
+
+
+def mount_depth_limit(workspace: Path) -> int | None:
+    """Return the most names a bind-mount source may have, or ``None`` for no limit.
+
+    The limit is Docker Desktop's on Windows (:data:`DESKTOP_MOUNT_DEPTH`), for a
+    path on a drive letter (which it shares over 9P); elsewhere the daemon shares host
+    paths directly.
+    """
+    drive = workspace.drive
+    on_drive = len(drive) == len("C:") and drive.endswith(":")
+    return DESKTOP_MOUNT_DEPTH if sys.platform == "win32" and on_drive else None
+
+
+def mount_depth_problem(config: SandboxConfig, *, protect_host_paths: bool) -> str | None:
+    """Return why the sandbox's mounts would fail on this host, or ``None`` if they work.
+
+    Read-only, for ``atrox doctor``: nothing is created. With guardrails on, the
+    memory directories that starting the container creates count as if they existed.
+    """
+    workspace = host_workspace(config)
+    if not workspace.is_dir():
+        return None
+    sources: list[Path] = []
+    if protect_host_paths:
+        sources += [path.source for path in find_protected_paths(workspace)]
+        sources += [workspace.joinpath(*relative.split("/")) for relative in MEMORY_DIRS]
+    return _depth_problem(workspace, sources)
+
+
+def _depth_problem(workspace: Path, protected: Iterable[Path]) -> str | None:
+    """Return an error message if a bind-mount source is too deep for this host."""
+    limit = mount_depth_limit(workspace)
+    if limit is None:
+        return None
+    sources = [workspace, *protected]
+    deep = [source for source in sources if host_path_depth(source) > limit]
+    if not deep:
+        return None
+    depth = host_path_depth(workspace)
+    below = max(host_path_depth(source) for source in sources) - depth
+    allowed = limit - below
+    shown = ", ".join(
+        f"{_relative_name(workspace, source)} ({host_path_depth(source)})" for source in deep
+    )
+    inside = (
+        f"; the read-only mounts of the guardrails lie up to {below} more below it, so "
+        f"here it may be at most {allowed} folders deep"
+        if below
+        else ""
+    )
+    return (
+        f"the workspace {workspace.as_posix()} is too deep for Docker Desktop: a process "
+        f"that is not root (the agent runs as uid 1000) gets 'Input/output error' from a "
+        f"bind mount whose host path has more than {limit} names below the drive, and "
+        f"these mounts have more: {shown}. The workspace is {depth} folders below the "
+        f"drive{inside}. Move the project (or clone it, or `git worktree add` it) to a "
+        f"shorter path, such as C:/src/<project>"
+    )
+
+
+def _relative_name(workspace: Path, source: Path) -> str:
+    if source == workspace:
+        return "the workspace"
+    return source.relative_to(workspace).as_posix()
 
 
 def _config_digest(

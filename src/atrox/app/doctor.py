@@ -19,7 +19,12 @@ from atrox.app.session import ServerProber
 from atrox.core import AtroxConfig, ConfigError, LoadedConfig, SandboxError
 from atrox.providers import select_profile
 from atrox.providers.health import ServerProbe, probe_server, start_hint
-from atrox.sandbox import AsyncioProcessRunner, ProcessRunner, compose_status
+from atrox.sandbox import (
+    AsyncioProcessRunner,
+    ProcessRunner,
+    compose_status,
+    mount_depth_problem,
+)
 
 __all__ = [
     "MIN_FREE_BYTES",
@@ -170,6 +175,17 @@ async def _check_sandbox(
                 "sandbox container",
                 CheckStatus.OK,
                 detail if info.running else f"{detail} (started on demand)",
+            )
+        )
+    # Shown only when it fails: on Docker Desktop a deep workspace gives EIO (#99).
+    problem = mount_depth_problem(sandbox, protect_host_paths=config.guardrails.enabled)
+    if problem is not None:
+        results.append(
+            CheckResult(
+                "sandbox mounts",
+                CheckStatus.FAIL,
+                problem,
+                "move the project to a shorter path; the sandbox would refuse to start",
             )
         )
     return results
