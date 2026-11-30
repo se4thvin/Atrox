@@ -30,12 +30,13 @@ retitle the terminal is not something a model (or a file it printed) gets to do.
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime
+from enum import Enum
 from typing import Any, Final
 
 from atrox.cli.console import Style
-from atrox.core import ProtocolError
+from atrox.core import ProtocolError, StateMachine
 from atrox.events import (
     ApprovalRequested,
     CompactionCompleted,
@@ -64,9 +65,12 @@ from atrox.events import (
 __all__ = [
     "DEFAULT_PREVIEW_LINES",
     "DEFAULT_WIDTH",
+    "STREAM_BLOCK_TRANSITIONS",
     "JsonlRenderer",
+    "StreamBlock",
     "TextRenderer",
     "clean_text",
+    "new_stream_block",
     "summarize_arguments",
 ]
 
@@ -138,6 +142,30 @@ class JsonlRenderer:
         """Nothing to complete: every line is whole when it is written."""
 
 
+class StreamBlock(Enum):
+    """Which block of streamed model output the transcript is in the middle of."""
+
+    IDLE = "idle"
+    """No block is open: the next output starts on a fresh line."""
+    TEXT = "text"
+    """The assistant's answer is streaming."""
+    REASONING = "reasoning"
+    """The model's reasoning is streaming (after a dim ``thinking:``)."""
+
+
+STREAM_BLOCK_TRANSITIONS: Final[Mapping[StreamBlock, frozenset[StreamBlock]]] = {
+    StreamBlock.IDLE: frozenset({StreamBlock.TEXT, StreamBlock.REASONING}),
+    StreamBlock.TEXT: frozenset({StreamBlock.IDLE}),
+    StreamBlock.REASONING: frozenset({StreamBlock.IDLE}),
+}
+"""Legal moves of :class:`StreamBlock`: a block is closed before the next one opens."""
+
+
+def new_stream_block() -> StateMachine[StreamBlock]:
+    """A fresh machine for the streamed blocks of one transcript, in ``IDLE``."""
+    return StateMachine(StreamBlock.IDLE, STREAM_BLOCK_TRANSITIONS, name="text_stream")
+
+
 class TextRenderer:
     """Writes a human-readable transcript of a session; see the module docstring."""
 
@@ -167,8 +195,9 @@ class TextRenderer:
         self._preview_lines: Final[int] = preview_lines
         self._show_reasoning: Final[bool] = show_reasoning
         self._width: Final[int] = width
-        # What the stream is in the middle of: None, "text" or "reasoning".
-        self._stream: str | None = None
+        # What the stream is in the middle of (the phase), and whether its output
+        # ended a line (the cursor; True whenever the stream is IDLE).
+        self._stream: Final[StateMachine[StreamBlock]] = new_stream_block()
         self._at_line_start = True
         self._summaries: dict[str, str] = {}
         self._last_started: str | None = None
@@ -182,10 +211,10 @@ class TextRenderer:
         """Render one envelope."""
         event = envelope.event
         if isinstance(event, ModelTextDelta):
-            self._write_stream("text", event.text)
+            self._write_stream(StreamBlock.TEXT, event.text)
         elif isinstance(event, ModelReasoningDelta):
             if self._show_reasoning:
-                self._write_stream("reasoning", event.text)
+                self._write_stream(StreamBlock.REASONING, event.text)
         elif isinstance(event, ToolCallRequested):
             self._summaries[event.tool_call_id] = summarize_arguments(event.arguments, self._width)
         elif isinstance(event, ToolCallStarted):
@@ -320,27 +349,30 @@ class TextRenderer:
 
     # --- writing ----------------------------------------------------------------------
 
-    def _write_stream(self, kind: str, text: str) -> None:
+    def _write_stream(self, kind: StreamBlock, text: str) -> None:
         """Write streamed model output, opening a new block when the kind changes."""
         text = clean_text(text)
         if not text:
             return
-        if self._stream != kind:
+        if self._stream.state is not kind:
             self._end_stream()
             if not text.strip():
                 # Models open with blank lines; do not start a block with them.
                 return
             text = text.lstrip("\n")
-            self._stream = kind
-            if kind == "reasoning":
+            self._stream.transition(kind)
+            if kind is StreamBlock.REASONING:
                 self._out(self._style.dim("thinking: "))
-        self._out(self._style.dim(text) if kind == "reasoning" else text)
+        self._out(self._style.dim(text) if kind is StreamBlock.REASONING else text)
         self._at_line_start = text.endswith("\n")
 
     def _end_stream(self) -> None:
-        if self._stream is not None and not self._at_line_start:
+        """Close the open block (ending its line); harmless when none is open."""
+        if self._stream.state is StreamBlock.IDLE:
+            return
+        if not self._at_line_start:
             self._out("\n")
-        self._stream = None
+        self._stream.transition(StreamBlock.IDLE)
         self._at_line_start = True
 
     def _line(self, text: str) -> None:

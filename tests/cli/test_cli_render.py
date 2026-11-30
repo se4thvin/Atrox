@@ -6,8 +6,16 @@ from datetime import UTC, datetime, timedelta
 from cli_fixtures import Stream
 
 from atrox.cli.console import Console, Style
-from atrox.cli.render import JsonlRenderer, TextRenderer, clean_text, summarize_arguments
+from atrox.cli.render import (
+    STREAM_BLOCK_TRANSITIONS,
+    JsonlRenderer,
+    TextRenderer,
+    clean_text,
+    new_stream_block,
+    summarize_arguments,
+)
 from atrox.core import SessionId, ToolCallId, ToolCallPart, TurnId, Usage
+from atrox.core.testing import assert_transition_table
 from atrox.events import (
     ApprovalRequested,
     CompactionCompleted,
@@ -164,6 +172,25 @@ def test_reasoning_is_shown_only_when_asked_for() -> None:
     shown, _ = render(*events, show_reasoning=True)
     assert hidden == "The answer is 4.\n"
     assert shown == "thinking: Let me think. Done thinking.\nThe answer is 4.\n"
+
+
+def test_stream_block_transitions() -> None:
+    assert_transition_table(new_stream_block, STREAM_BLOCK_TRANSITIONS)
+
+
+def test_each_switch_between_reasoning_and_text_closes_the_open_line() -> None:
+    transcript, notes = render(
+        ModelTextDelta(turn_id=TURN, step=1, text="\n\nFirst"),
+        ModelReasoningDelta(turn_id=TURN, step=1, text="hmm\n"),
+        ModelReasoningDelta(turn_id=TURN, step=1, text="\n"),
+        ModelTextDelta(turn_id=TURN, step=1, text="Second\n"),
+        WarningEvent(code="test.careful", message="careful"),
+        ModelTextDelta(turn_id=TURN, step=1, text="   "),
+        ModelTextDelta(turn_id=TURN, step=1, text="Third"),
+        show_reasoning=True,
+    )
+    assert transcript == "First\nthinking: hmm\n\nSecond\nThird\n"
+    assert notes == ["warning: careful"]
 
 
 def test_a_long_result_is_previewed_and_points_to_the_full_output() -> None:

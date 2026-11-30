@@ -112,10 +112,11 @@ import re
 from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
+from enum import Enum
 from types import MappingProxyType
 from typing import Any, Final, TypeVar
 
-from atrox.core import AtroxError, Clock, GoalId
+from atrox.core import AtroxError, Clock, GoalId, StateMachine
 from atrox.events import GoalEnded, GoalStarted, GoalVerified, Subscription, format_ts
 from atrox.goals.ending import JOB_STOPPING_STATES, stop_goal_jobs
 from atrox.goals.errors import GoalBusyError, GoalError, GoalFileError, WorkspaceBusyError
@@ -146,17 +147,53 @@ from atrox.memory import AgentDir
 
 __all__ = [
     "CANCEL",
+    "CONTROL_REQUEST_TRANSITIONS",
     "PAUSE",
     "WAKE",
+    "ControlRequest",
     "GoalSupervisor",
     "SupervisorSettings",
     "claims_completion",
+    "new_control_request",
 ]
 
 PAUSE: Final[str] = "pause"
 CANCEL: Final[str] = "cancel"
 WAKE: Final[str] = "wake"
 _IDLE: Final[frozenset[GoalState]] = frozenset({GoalState.SLEEPING, GoalState.WAITING_ON_JOB})
+
+
+class ControlRequest(Enum):
+    """The user's request waiting for the supervisor to carry it out.
+
+    One at a time, and a cancel wins: a pause asked for while a cancel waits is
+    dropped (a cancel is never weakened to a pause), a cancel replaces a waiting
+    pause. Carried out, or dropped as moot (the goal ended, or is in the target
+    state already), the request is gone again. The values are the request kinds
+    of ``control.json`` (:data:`PAUSE`, :data:`CANCEL`).
+    """
+
+    NONE = "none"
+    """Nothing is asked for."""
+    PAUSE = "pause"
+    """A pause waits (until the goal can be paused: not while it verifies)."""
+    CANCEL = "cancel"
+    """A cancel waits; it also stops a running verifier."""
+
+
+CONTROL_REQUEST_TRANSITIONS: Final[Mapping[ControlRequest, frozenset[ControlRequest]]] = {
+    ControlRequest.NONE: frozenset({ControlRequest.PAUSE, ControlRequest.CANCEL}),
+    ControlRequest.PAUSE: frozenset({ControlRequest.CANCEL, ControlRequest.NONE}),
+    ControlRequest.CANCEL: frozenset({ControlRequest.NONE}),
+}
+"""Legal moves of :class:`ControlRequest`; a second pause only updates the reason."""
+
+
+def new_control_request() -> StateMachine[ControlRequest]:
+    """A fresh machine for a supervisor's control requests, in ``NONE``."""
+    return StateMachine(ControlRequest.NONE, CONTROL_REQUEST_TRANSITIONS, name="goal_control")
+
+
 _T = TypeVar("_T")
 _ERROR_ENDS: Final[frozenset[str]] = frozenset({"error"})
 _OUTAGE: Final[str] = "outage"
@@ -308,9 +345,14 @@ class GoalSupervisor:
         self._jobs: Final[JobHost | None] = jobs
         self._restarter: Final[Restarter | None] = restarter
         self._housekeeper: Final[Housekeeper | None] = housekeeper
+        # The pause option: whether the jobs survive the next stop (read when the
+        # goal reaches a job-stopping state, then reset).
         self._keep_jobs = False
         self._keeper: GoalKeeper | None = None
-        self._request: tuple[str, str] | None = None
+        # The waiting request (its phase) and why it was asked for (data).
+        self._request: Final[StateMachine[ControlRequest]] = new_control_request()
+        self._request_reason = ""
+        # Wakes `_until_request` when a request arrives.
         self._signal: Final[asyncio.Event] = asyncio.Event()
         self._controls: SessionControls | None = None
 
@@ -341,7 +383,7 @@ class GoalSupervisor:
 
         The goal's background jobs are stopped, unless ``keep_jobs``.
         """
-        if self._request is None or self._request[0] != CANCEL:
+        if self._request.state is not ControlRequest.CANCEL:
             self._keep_jobs = keep_jobs
         self._ask(PAUSE, reason)
 
@@ -362,9 +404,12 @@ class GoalSupervisor:
         return True
 
     def _ask(self, kind: str, reason: str) -> None:
-        if self._request is not None and self._request[0] == CANCEL:
+        if self._request.state is ControlRequest.CANCEL:
             return  # a cancel is not weakened to a pause
-        self._request = (kind, reason)
+        wanted = ControlRequest.CANCEL if kind == CANCEL else ControlRequest.PAUSE
+        if self._request.state is not wanted:
+            self._request.transition(wanted, reason=reason)
+        self._request_reason = reason
         self._signal.set()
         controls = self._controls
         if controls is not None:
@@ -447,8 +492,7 @@ class GoalSupervisor:
             if state is not seen:
                 seen = state
                 await self._jobs_stop(keeper)
-            request = self._request
-            if request is not None and await self._apply_request(keeper, request):
+            if await self._apply_request(keeper):
                 continue
             if state not in RUNNABLE_STATES:
                 return
@@ -488,16 +532,18 @@ class GoalSupervisor:
         if not keep:
             await stop_goal_jobs(keeper, self._registry, self._jobs)
 
-    async def _apply_request(self, keeper: GoalKeeper, request: tuple[str, str]) -> bool:
+    async def _apply_request(self, keeper: GoalKeeper) -> bool:
         """Carry out a waiting request if the goal can take it now; return if it moved."""
-        kind, reason = request
-        target = GoalState.CANCELLED if kind == CANCEL else GoalState.PAUSED
+        kind, reason = self._request.state, self._request_reason
+        if kind is ControlRequest.NONE:
+            return False
+        target = GoalState.CANCELLED if kind is ControlRequest.CANCEL else GoalState.PAUSED
         if keeper.state in ENDED_STATES or keeper.state is target:
-            self._request = None
+            self._request.transition(ControlRequest.NONE, reason="moot")
             return False
         if not keeper.machine.can(target):
             return False  # e.g. a pause while verifying: applied after the verifier
-        self._request = None
+        self._request.transition(ControlRequest.NONE, reason="carried out")
         self._signal.clear()
         if keeper.state is GoalState.WORKING and keeper.record.current_session is not None:
             keeper.record.add_session(SessionEntry(keeper.record.current_session, "interrupted"))
@@ -527,7 +573,7 @@ class GoalSupervisor:
             await keeper.move(GoalState.BLOCKED, reason)
             return
         await self._backoff(keeper)
-        if self._request is not None:
+        if self._request.state is not ControlRequest.NONE:
             return
         await self._tidy(keeper)
         await self._work(keeper, wake=None)
@@ -695,8 +741,8 @@ class GoalSupervisor:
 
         controls = SessionControls(on_started=started, on_usage=used)
         self._controls = controls
-        if self._request is not None:
-            controls.interrupt(self._request[1])
+        if self._request.state is not ControlRequest.NONE:
+            controls.interrupt(self._request_reason)
         task = asyncio.create_task(self._runner.run(request, controls))
         watchdog = asyncio.create_task(
             self._watchdog(controls, request.time_cap_s + self._settings.session_grace_s)
@@ -755,7 +801,7 @@ class GoalSupervisor:
             keeper.warn("goal.session_failed", outcome.error, session=outcome.session_id)
         waited = report.wake.job_id if report.wake is not None else None
         await self._age_out(keeper, keep=waited)
-        if self._request is not None and await self._apply_request(keeper, self._request):
+        if await self._apply_request(keeper):
             return
         if report.blocked is not None:
             record.blocked_reason = report.blocked
@@ -804,7 +850,7 @@ class GoalSupervisor:
                 outcome.session_id or "?", _OUTAGE, tokens=outcome.tokens, steps=outcome.steps
             )
         )
-        if self._request is not None and await self._apply_request(keeper, self._request):
+        if await self._apply_request(keeper):
             return
         await keeper.move(
             GoalState.ACTIVE,
@@ -1030,7 +1076,7 @@ class GoalSupervisor:
         task: asyncio.Future[_T] = asyncio.ensure_future(awaitable)
         try:
             while True:
-                if self._request is not None and self._interrupts(self._request[0]):
+                if self._interrupts(self._request.state):
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await task
@@ -1050,12 +1096,15 @@ class GoalSupervisor:
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
 
-    def _interrupts(self, kind: str) -> bool:
+    def _interrupts(self, kind: ControlRequest) -> bool:
+        """Whether the waiting request ``kind`` cuts the current wait short."""
+        if kind is ControlRequest.NONE:
+            return False
         keeper = self._keeper
         if keeper is None:
             return True
         if keeper.state is GoalState.VERIFYING:
-            return kind == CANCEL
+            return kind is ControlRequest.CANCEL
         return True
 
     async def _check_definition(self, keeper: GoalKeeper) -> None:
