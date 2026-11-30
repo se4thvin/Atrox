@@ -235,6 +235,18 @@ safety layer, the extension ecosystem, the terminal UI, evals and goals.
   "steps unknown") in `atrox goal status`; and the first session after
   `atrox goal new` no longer reports `.git/config` and other files as changed
   since a session that never ran (#119).
+- After Esc, the next message no longer makes the model redo the cancelled
+  request. A `[system note]` before the user's next message says that the previous
+  turn was interrupted and its request is cancelled (also after `--resume`), notes
+  from the terminal such as `/undo`'s go out before the message they preceded, and
+  the "where you are" note no longer repeats the session's first request as `Goal:`
+  next to every new message (#128).
+- "hello" gets a direct answer: the default system prompt tells the model to
+  answer greetings, thanks and questions it can answer without tools, and to treat
+  the last handoff and the other harness notes as background, not requests. A
+  session that made no tool call writes no handoff, so it no longer spends a
+  model request at its end. "hello" went from 1–3 steps and 7–17 s to 1 step and
+  about 3 s (#129).
 
 ### Known issues
 

@@ -1480,6 +1480,7 @@ class Session:
                 log=log,
                 resumed=resumed,
                 goal=stored.goal,
+                interrupted=bool(stored.turns) and stored.turns[-1].reason == "interrupted",
             )
         else:
             header = SessionHeader(

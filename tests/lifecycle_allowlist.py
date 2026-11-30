@@ -91,6 +91,11 @@ ALLOWLIST: Final[Mapping[tuple[str, str, str, str], str]] = MappingProxyType(
             "request_compaction and taken at the next safe point; asking twice asks once, "
             "and the compaction itself is the agent_loop COMPACTING state"
         ),
+        ("atrox.engine.loop", "Agent", "_interrupted", "bool-flag"): (
+            f"{_NOT} a pending note (like the injected messages), set when a turn ends "
+            "interrupted and taken by the next user message or resume_turn; the turn's own "
+            "phase is the agent_loop INTERRUPTED state"
+        ),
         ("atrox.engine.loop", "Agent", "_constrained_retry", "literal-state"): (
             f"{_NOT} constrained-decoding retry mode, downgraded once to off when the "
             "server rejects response_format (a one-way setting)"

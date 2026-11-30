@@ -9,6 +9,7 @@ workspace, and ``bash`` is a small emulation (``cat``, ``ls``; anything else is 
 that it is not available), which is all a model needs to check a file it wrote.
 """
 
+import asyncio
 import os
 import re
 import shlex
@@ -17,10 +18,11 @@ from dataclasses import dataclass
 
 import httpx
 import pytest
-from engine_fixtures import assert_valid_history, fixed_ids
+from engine_fixtures import assert_valid_history, fixed_ids, wait_until
 
 from atrox.context import MemoryOutputSink, OutputPipeline
 from atrox.core import (
+    AssistantMessage,
     ContextConfig,
     EngineConfig,
     ProviderConfig,
@@ -173,3 +175,43 @@ async def test_the_model_creates_a_file_and_finishes(
     # Every tool call the model made was answered.
     asked = sum(len(m.tool_calls) for m in live.agent.history if m.role == "assistant")
     assert asked == sum(isinstance(m, ToolMessage) for m in live.agent.history)
+
+
+async def test_after_an_interrupt_the_model_answers_the_new_message(
+    live: Live, llm_artefacts: LlmArtefacts
+) -> None:
+    """Issue #128: the cancelled request is not done when the user asks something else."""
+    files = live.shell.sandbox.backend.files
+    files["/workspace/notes.txt"] = b"alpha\n"
+    seen: list[Envelope] = []
+
+    def thinking() -> bool:
+        seen.extend(live.seen())
+        return any(env.type in ("model.reasoning_delta", "model.text_delta") for env in seen)
+
+    task = asyncio.create_task(
+        live.agent.run_turn(
+            "Write a detailed 1500-word essay about the history of the Rust language into "
+            "essay.md, then summarise it."
+        )
+    )
+    await wait_until(thinking, timeout_s=120)
+    await asyncio.sleep(3)
+    assert live.agent.interrupt("Esc")
+    assert (await task).reason == "interrupted"
+    before = len(live.agent.history)
+
+    async with llm_artefacts.deadline("the turn"):
+        result = await live.agent.run_turn("What does notes.txt contain? Answer in one line.")
+
+    assert result.completed, f"turn ended with {result.reason}: {result.detail}"
+    assert "alpha" in result.text.lower()
+    assert "/workspace/essay.md" not in files
+    called = [
+        call.name
+        for message in live.agent.history[before:]
+        if isinstance(message, AssistantMessage)
+        for call in message.tool_calls
+    ]
+    assert not {"write", "edit"} & set(called), called
+    assert_valid_history(live.agent.history)

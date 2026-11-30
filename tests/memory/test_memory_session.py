@@ -320,9 +320,10 @@ def test_the_block_shows_goal_next_step_and_the_last_three_actions(tmp_path: Pat
     for number in range(5):
         session.record_action("bash", {"command": f"step {number}"}, ok())
 
+    resumed = session.turn_block(None)
     block = session.turn_block("now also update the docs")
 
-    assert block == (
+    assert resumed == (
         "Goal: Fix the cache tests and keep the API stable\n"
         "Todos: 1/3 completed\n"
         "Next: Fix cache.py\n"
@@ -331,6 +332,8 @@ def test_the_block_shows_goal_next_step_and_the_last_three_actions(tmp_path: Pat
         '- bash command="step 3" -> ok\n'
         '- bash command="step 4" -> ok'
     )
+    # With a user message the goal is left out: the message is the request now (#128).
+    assert block == resumed.split("\n", 1)[1]
 
 
 def test_the_block_stays_within_its_size(tmp_path: Path) -> None:
@@ -339,7 +342,7 @@ def test_the_block_stays_within_its_size(tmp_path: Path) -> None:
     for number in range(3):
         session.record_action("bash", {"command": f"{number}" + "c" * 5000}, ok())
 
-    block = session.turn_block("go on")
+    block = session.turn_block(None)
 
     assert len(block) <= LIMITS.turn_block_chars
     assert estimate_text_tokens(block) <= 320
@@ -351,6 +354,7 @@ def test_the_first_turn_carries_the_previous_sessions_handoff_once(tmp_path: Pat
     async def earlier() -> None:
         previous, _ = make_session(tmp_path, session_id="ses_before")
         previous.turn_block("Fix the cache")
+        previous.record_action("bash", {"command": "make"}, ok())
         await previous.handoff("session_end", Asker(GOOD_UPDATE))
 
     asyncio.run(earlier())
@@ -360,7 +364,7 @@ def test_the_first_turn_carries_the_previous_sessions_handoff_once(tmp_path: Pat
     second = session.turn_block("and then?")
 
     assert first == (
-        "Last handoff (2026-11-28, may be stale):\n"
+        "Last handoff (2026-11-28, may be stale; background, not a request):\n"
         "- Next: Remove the Postgres settings\n"
         "- Gotchas: The cache tests need CACHE_DIR set"
     )
@@ -588,9 +592,25 @@ def test_merging_accumulates_done_and_gotchas_and_replaces_next_and_blockers() -
 # --- the handoff ----------------------------------------------------------------------
 
 
+async def test_a_session_without_actions_hands_over_nothing_at_its_end(tmp_path: Path) -> None:
+    session, _ = make_session(tmp_path)
+    session.turn_block("hello")
+    asker = Asker(GOOD_UPDATE)
+
+    assert await session.handoff("session_end", asker) is None
+
+    assert asker.prompts == []
+    assert not agent_file(tmp_path, "progress.md").exists()
+    # Before a compaction the goal alone is still worth handing over.
+    assert await session.handoff("compaction", asker) is None
+    assert len(asker.prompts) == 1
+    assert agent_file(tmp_path, "progress.md").exists()
+
+
 async def test_a_valid_update_from_the_model_is_written(tmp_path: Path) -> None:
     session, _ = make_session(tmp_path)
     session.turn_block("Fix the cache")
+    session.record_action("bash", {"command": "make"}, ok())
     asker = Asker(GOOD_UPDATE)
 
     problem = await session.handoff("session_end", asker)
@@ -695,6 +715,7 @@ async def test_a_session_in_which_nothing_happened_writes_nothing(tmp_path: Path
 async def test_a_second_handoff_of_a_session_updates_its_entry(tmp_path: Path) -> None:
     session, clock = make_session(tmp_path)
     session.turn_block("Fix the cache")
+    session.record_action("bash", {"command": "make"}, ok())
     asker = Asker(GOOD_UPDATE, "Done:\n- Removed the Postgres settings\nNext:\n- Update the docs\n")
     await session.handoff("compaction", asker)
     clock.advance(600)
@@ -717,6 +738,7 @@ async def test_progress_keeps_the_last_ten_sessions_and_logs_what_it_drops(tmp_p
     for number in range(12):
         session, _ = make_session(tmp_path, session_id=f"ses_{number:02d}")
         session.turn_block(f"task {number}")
+        session.record_action("bash", {"command": "make"}, ok())
         await session.handoff(
             "session_end", Asker(f"Done:\n- did {number}\nNext:\n- do {number + 1}\n")
         )
@@ -735,6 +757,7 @@ async def test_progress_keeps_the_last_ten_sessions_and_logs_what_it_drops(tmp_p
 async def test_a_cancelled_handoff_writes_nothing(tmp_path: Path) -> None:
     session, _ = make_session(tmp_path)
     session.turn_block("Fix the cache")
+    session.record_action("bash", {"command": "make"}, ok())
     started = asyncio.Event()
 
     async def never(prompt: str) -> str:
@@ -855,6 +878,7 @@ async def test_nothing_the_model_wrote_in_a_tainted_session_reaches_the_next_ses
 async def test_taint_stays_on_a_sessions_entry_through_later_merges(tmp_path: Path) -> None:
     session, clock = make_session(tmp_path)
     session.turn_block("Fix the cache")
+    session.record_action("bash", {"command": "make"}, ok())
     await session.handoff("compaction", Asker(GOOD_UPDATE))
     session.mark_tainted("web page")
     clock.advance(60)
@@ -886,6 +910,7 @@ async def test_a_rotated_tainted_entry_is_not_repeated_in_the_log(tmp_path: Path
         tmp_path, session_id="ses_two", limits=MemoryLimits(progress_sessions=1)
     )
     second.turn_block("Next task")
+    second.record_action("bash", {"command": "make"}, ok())
     await second.handoff("session_end", None)
 
     log = read(tmp_path, "log/2026-11-28.md")

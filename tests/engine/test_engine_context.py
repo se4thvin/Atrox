@@ -872,27 +872,27 @@ async def _overflow_after_giving_up() -> Sequence[RecordedCall]:
 RECORDED_SESSIONS: Final[dict[str, tuple[Callable[[], Awaitable[Sequence[RecordedCall]]], str]]] = {
     "long_session": (
         _long_session,
-        "159:91fdc9b357eef4761a77e64abcba7e628862b45b26d8a20cb6f11b5ef12c6c26",
+        "161:8294484b6a77fd8672c76a9a09d2cc99adbc8cff7c772a8be82ca73172985107",
     ),
     "masking_cadence": (
         _masking_cadence,
-        "252:c4e49445a1d450b6cce47e06509fdc1fc4d7855fb94314241ef37b575d8021e3",
+        "252:e60c1c140ef30eed875cccd5319876ad705f2cb8367ec70230b2e1b34fd512f7",
     ),
     "too_long_to_compact": (
         _too_long_to_compact,
-        "4:665f85e69d1c6b698bb9dffbf6554e03fc76b38ea6afea3a9ce699f2504bf1aa",
+        "3:5bca63144a988552c32a1f5220bba24788184e708229277b41ff3e6ddee83664",
     ),
     "bad_summaries": (
         _bad_summaries,
-        "6:6287937c723e1cfa709e01f6cd904e48811c8e5820c4a2ff072db7135690514c",
+        "6:c0e40171753b25d794703593b049c0195623d06c3dd834afa287105706035455",
     ),
     "refused_request": (
         _refused_request,
-        "3:5c38955a4dadd05170aa0418cb4419b04c69b1dda96afaa2c6811bff86b4d0ac",
+        "3:256cffe11c4377e4e2558ac52f0d6362a703d5ea253e9f03b42ca453fd9ad82c",
     ),
     "overflow_after_giving_up": (
         _overflow_after_giving_up,
-        "2:76a2d5b1bf4db4f7928d7c59e8f91fec401baba4833a9807d795ddaf632eb91a",
+        "2:4eb385be6d5885759d8edec52593686f3d3167250668eefd11f7ecf75e048b86",
     ),
 }
 """Each session, and the count and SHA-256 of its request bodies as recorded on main."""

@@ -750,7 +750,9 @@ async def test_interrupt_during_the_model_stream_keeps_the_text_already_shown() 
 
     again = await rig.agent.run_turn("never mind")
     assert again.completed
-    assert [m.role for m in rig.agent.history] == ["user", "assistant", "user", "assistant"]
+    # The new message comes after the note that the request was cancelled (#128).
+    assert [m.role for m in rig.agent.history] == ["user", "assistant", "user", "user", "assistant"]
+    assert rig.agent.history[2].text.startswith(NOTE_PREFIX)
 
 
 async def test_interrupt_before_any_text_leaves_only_the_user_message() -> None:
@@ -807,7 +809,7 @@ async def test_interrupt_during_a_tool_gives_every_call_a_result() -> None:
 
     # The next request is valid: the model sees what was cancelled.
     assert (await rig.agent.run_turn("carry on")).completed
-    assert [m.role for m in rig.requests()[1]][-4:] == ["tool", "tool", "tool", "user"]
+    assert [m.role for m in rig.requests()[1]][-5:] == ["tool", "tool", "tool", "user", "user"]
 
 
 async def test_interrupt_during_parallel_tools_keeps_finished_results() -> None:
@@ -916,9 +918,10 @@ async def test_a_message_injected_while_idle_goes_out_with_the_next_turn() -> No
     rig.agent.inject("Remember: British spelling.")
     await rig.agent.run_turn("write the docs")
 
+    # In the order they were written: the note came first (#128).
     assert [m.text for m in rig.requests()[0][1:] if isinstance(m, UserMessage)] == [
-        "write the docs",
         "Remember: British spelling.",
+        "write the docs",
     ]
 
 

@@ -359,6 +359,10 @@ class MemorySession:
         Args:
             user_text: The user's message that starts the turn, if there is one.
                 The first one of a session becomes its goal unless a goal was given.
+                The ``Goal:`` line is left out of a block that goes with a user
+                message: the message is the request now, and in a chat the
+                session's first request is long done or was cancelled (#128).
+                A resumed turn or a compacted history still gets it.
             after_compaction: The block follows a compaction: it also names the
                 notes written in this session, which the frozen index cannot show.
 
@@ -385,7 +389,9 @@ class MemorySession:
         if inherited is not None and inherited.tainted:
             lines.append(_TAINTED_HANDOFF.format(date=inherited.at[:10]))
         elif inherited is not None:
-            lines.append(f"Last handoff ({inherited.at[:10]}, may be stale):")
+            lines.append(
+                f"Last handoff ({inherited.at[:10]}, may be stale; background, not a request):"
+            )
             update = inherited.update
             for label, items in (
                 ("Next", update.next),
@@ -403,7 +409,7 @@ class MemorySession:
             )
         if not lines:
             return ""
-        if self._goal and not first:
+        if self._goal and user_text is None:
             lines.insert(0, f"Goal: {self._goal}")
         kept: list[str] = []
         used = 0
@@ -455,7 +461,8 @@ class MemorySession:
         (``AtroxError``) or its answer is unusable, the harness writes an entry
         derived from the action log and the todo list instead. In a tainted
         session that entry holds only harness-produced values and is marked
-        ``harness-tainted``. A session in which nothing happened writes nothing.
+        ``harness-tainted``. A session in which nothing happened writes nothing,
+        and neither does one that ends without a single tool call (a chat).
 
         Args:
             reason: ``compaction`` (before the history is compacted) or
@@ -470,7 +477,10 @@ class MemorySession:
             MemoryStoreError: If ``progress.md`` cannot be read or written.
             asyncio.CancelledError: If the caller is cancelled; nothing is written.
         """
-        if not self._actions and not self._goal:
+        if not self._actions and (reason == "session_end" or not self._goal):
+            # A chat ("hello", a question answered from what the model knows)
+            # leaves nothing for the next session to take up, and a handoff that
+            # says so would only make the next session go and check (#129).
             return None
         limits = self._limits
         previous = await asyncio.to_thread(self._own_entry)

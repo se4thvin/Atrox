@@ -4,7 +4,7 @@ import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import pytest
 from engine_fixtures import (
@@ -76,6 +76,10 @@ NOTE_ARGS: dict[str, Any] = {
 
 def call(name: str, **arguments: Any) -> RawToolCall:
     return RawToolCall(name, json.dumps(arguments))
+
+
+WORKED: Final = response(tool_calls=[call("bash", command="make")])
+"""A first step with a tool call: a session without one writes no handoff (#129)."""
 
 
 class Compactor:
@@ -246,8 +250,9 @@ async def test_a_turn_starts_with_the_where_am_i_block_after_the_users_text(tmp_
     assert isinstance(message, UserMessage)
     assert len(message.content) == 2
     assert message.content[0] == TextPart(text="now summarise it")
+    # No "Goal:" line: the user's new message is the request now (#128).
     assert message.content[1].text == "\n\n" + where_note(
-        'Goal: read notes.txt\nLast actions:\n- read path="notes.txt" -> ok'
+        'Last actions:\n- read path="notes.txt" -> ok'
     )
     assert message.content[1].text.startswith("\n\n" + NOTE_PREFIX)
     # It is part of the turn: the model got it, and nothing earlier changed.
@@ -442,7 +447,7 @@ async def test_an_overflowing_context_is_not_asked_for_a_handoff(tmp_path: Path)
 
 
 async def test_end_session_writes_the_handoff_and_closes(tmp_path: Path) -> None:
-    rig, session = memory_rig(tmp_path, [response("Fixed."), response(HANDOFF)])
+    rig, session = memory_rig(tmp_path, [WORKED, response("Fixed."), response(HANDOFF)])
     await rig.agent.run_turn("fix the cache")
     history = rig.agent.history
 
@@ -467,11 +472,11 @@ async def test_end_session_falls_back_when_the_model_is_gone_or_not_asked(tmp_pa
     for name, scripts, ask_model, fragment in (
         (
             "gone",
-            [response("Fixed."), [Fail(ProviderUnavailable("down"))]],
+            [WORKED, response("Fixed."), [Fail(ProviderUnavailable("down"))]],
             True,
             "could not be asked",
         ),
-        ("silent", [response("Fixed.")], False, "the model was not asked"),
+        ("silent", [WORKED, response("Fixed.")], False, "the model was not asked"),
     ):
         rig, _ = memory_rig(tmp_path / name, scripts)
         await rig.agent.run_turn("fix the cache")
@@ -495,6 +500,21 @@ async def test_end_session_without_a_turn_or_without_memory_just_closes(tmp_path
     await plain.agent.end_session("user_exit")
     assert plain.agent.state is LoopState.CLOSED
     assert [event.reason for event in plain.of(SessionEnded)] == ["user_exit"]
+
+
+async def test_a_chat_without_a_tool_call_ends_without_a_handoff(tmp_path: Path) -> None:
+    rig, session = memory_rig(tmp_path, [response("Hi! What shall we work on?")])
+    await rig.agent.run_turn("hello")
+
+    await rig.agent.end_session()
+
+    # No handoff request (#129): it costs seconds, and a "nothing was done" entry
+    # would only make the next session go and check.
+    assert len(rig.provider.calls) == 1
+    assert not (tmp_path / ".agent" / "progress.md").exists()
+    assert session.last_handoff is None
+    assert not warnings(rig, "memory.handoff_fallback")
+    assert rig.agent.state is LoopState.CLOSED
 
 
 # --- failures and interrupts ----------------------------------------------------------
@@ -656,7 +676,11 @@ async def test_a_failed_handoff_is_charged_unless_it_never_left(
 async def test_the_session_end_handoff_is_reported_under_the_last_turn(tmp_path: Path) -> None:
     rig, _ = memory_rig(
         tmp_path,
-        [response("Fixed."), response(HANDOFF, usage=Usage(input_tokens=50, output_tokens=20))],
+        [
+            WORKED,
+            response("Fixed."),
+            response(HANDOFF, usage=Usage(input_tokens=50, output_tokens=20)),
+        ],
     )
     result = await rig.agent.run_turn("fix the cache")
 
@@ -664,7 +688,7 @@ async def test_the_session_end_handoff_is_reported_under_the_last_turn(tmp_path:
 
     request = rig.of(ModelRequestStarted)[-1]
     answer = rig.of(ModelResponseComplete)[-1]
-    assert (request.purpose, request.turn_id, request.step) == ("handoff", result.turn_id, 1)
+    assert (request.purpose, request.turn_id, request.step) == ("handoff", result.turn_id, 2)
     assert (answer.purpose, answer.usage.output_tokens) == ("handoff", 20)
     types = rig.types()
     assert (
@@ -675,14 +699,14 @@ async def test_the_session_end_handoff_is_reported_under_the_last_turn(tmp_path:
 
 
 async def test_a_failed_handoff_request_still_gets_its_closing_event(tmp_path: Path) -> None:
-    rig, _ = memory_rig(tmp_path, [response("Fixed."), [Fail(ProviderUnavailable("down"))]])
+    rig, _ = memory_rig(tmp_path, [WORKED, response("Fixed."), [Fail(ProviderUnavailable("down"))]])
     await rig.agent.run_turn("fix the cache")
 
     await rig.agent.end_session()
 
     answer = rig.of(ModelResponseComplete)[-1]
     assert (answer.purpose, answer.finish_reason, answer.content) == ("handoff", "error", ())
-    assert len(rig.of(ModelRequestStarted)) == len(rig.of(ModelResponseComplete)) == 2
+    assert len(rig.of(ModelRequestStarted)) == len(rig.of(ModelResponseComplete)) == 3
 
 
 # --- the goal in the session store ----------------------------------------------------
@@ -713,7 +737,8 @@ async def test_the_goal_is_kept_in_the_session_file_and_restored_on_resume(
     assert memory.goal == "Fix the cache tests"
     await resumed.agent.run_turn("carry on")
     message = resumed.agent.history[len(stored.messages)]
-    assert "Goal: Fix the cache tests" in message.text
+    # The goal is not repeated next to a new user message (#128).
+    assert "Goal:" not in message.text
     resumed.agent.close()
 
     # A fork inherits the goal through its header.
