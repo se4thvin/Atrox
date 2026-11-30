@@ -52,6 +52,10 @@ class ContextHooks:
         """Say whether the history has reached the compaction threshold."""
         return self._manager.compaction_due(history_tokens, history_budget_tokens)
 
+    def precheck(self, history: tuple[Message, ...], history_budget_tokens: int) -> str | None:
+        """Say why compacting ``history`` cannot help (no model call)."""
+        return self._manager.precheck(history, history_budget_tokens)
+
     async def compact(self, request: CompactionRequest) -> CompactionResult | None:
         """Compact through the manager.
 

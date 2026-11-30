@@ -43,6 +43,7 @@ from atrox.events import (
     CompactionStarted,
     ErrorEvent,
     StateChanged,
+    WarningEvent,
 )
 from atrox.providers.fake import Fail, RawToolCall, ScriptStep, response
 from atrox.tools import default_registry
@@ -75,6 +76,12 @@ class ScriptedCompactor:
         self.due_calls: list[tuple[int, int]] = []
         self.started = asyncio.Event()
         self.release: asyncio.Event | None = None
+        self.refusal: str | None = None
+        self.prechecks = 0
+
+    def precheck(self, history: tuple[Message, ...], history_budget_tokens: int) -> str | None:
+        self.prechecks += 1
+        return self.refusal
 
     def due(self, history_tokens: int, history_budget_tokens: int) -> bool:
         self.due_calls.append((history_tokens, history_budget_tokens))
@@ -175,6 +182,50 @@ async def test_the_compactor_is_asked_at_the_safe_point_before_each_request() ->
         "done",
     ]
     assert compactor.due_calls[0][1] == request.history_budget_tokens
+
+
+async def test_a_compaction_asked_for_runs_once_at_the_next_safe_point_as_manual() -> None:
+    compactor = ScriptedCompactor([CompactionResult(SUMMARY)])
+    rig = rig_with(compactor, [response("One."), response("Two.")])
+    await rig.agent.run_turn("first")
+    assert compactor.requests == []
+
+    assert rig.agent.request_compaction()
+    assert rig.agent.request_compaction()
+    result = await rig.agent.run_turn("second")
+
+    assert result.completed
+    (request,) = compactor.requests
+    assert request.trigger == "manual"
+    assert [e.trigger for e in rig.of(CompactionStarted)] == ["manual"]
+    assert compactor.prechecks == 1
+
+
+async def test_a_compaction_that_cannot_help_is_not_run_and_says_why() -> None:
+    # Issue #118: no handoff, no summary, no failure: a warning that says why.
+    compactor = ScriptedCompactor([])
+    compactor.refusal = "there is nothing to compact yet: the history is about 900 tokens"
+    rig = rig_with(compactor, [response("One."), response("Two.")])
+    await rig.agent.run_turn("first")
+    assert rig.agent.compaction_refusal() == compactor.refusal
+
+    rig.agent.request_compaction()
+    result = await rig.agent.run_turn("second")
+
+    assert result.completed
+    assert compactor.requests == []
+    assert rig.of(CompactionStarted) == []
+    assert rig.of(CompactionFailed) == []
+    (warning,) = [w for w in rig.of(WarningEvent) if w.code == "context.nothing_to_compact"]
+    assert warning.message.endswith(compactor.refusal)
+    assert "compacting" not in loop_states(rig)
+    assert len(rig.provider.calls) == 2
+
+
+def test_without_a_compactor_a_compaction_cannot_be_asked_for() -> None:
+    rig = make_rig([])
+    assert not rig.agent.request_compaction()
+    assert rig.agent.compaction_refusal() is None
 
 
 async def test_a_failed_threshold_compaction_does_not_stop_the_turn() -> None:

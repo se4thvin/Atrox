@@ -30,6 +30,9 @@ Pick the field you need with `jq`:
 atrox -p "run the tests" --format jsonl | jq -c 'select(.type == "turn.ended")'
 ```
 
+A run that waits for the model server (below) can have more than one turn; take the
+last `turn.ended`.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -66,6 +69,17 @@ outages. The turn continues with what is left of its step, token and time budget
 and an outage that follows another starts at twice the last wait. At the cap the run
 exits with code `3`, resumable. See
 [Running for days](running-for-days.md#when-the-model-server-goes-away).
+
+While it waits, the text transcript says so (`-- waiting for the model server ...`)
+and ends with one `-- done:` (or `-- stopped`) line for the whole task. The JSONL
+stream keeps every turn as it happened: the turn the outage ended has its own
+`turn.ended` with reason `provider_unavailable`, and the turn that carries it on
+starts with a `turn.started` whose `continues` names that turn. The result of the
+run is the **last** `turn.ended`, or `session.ended`, not the first:
+
+```bash
+atrox -p "run the tests" --format jsonl | jq -cs 'map(select(.type == "turn.ended")) | last'
+```
 
 ## Permissions without a person
 

@@ -363,10 +363,31 @@ async def test_a_history_without_a_model_turn_is_refused_before_asking_the_model
     assert bench.provider.calls == []
 
 
-async def test_a_rebuild_that_would_not_shrink_the_history_fails() -> None:
+async def test_a_short_history_is_refused_before_asking_the_model() -> None:
+    # Issue #118: a /compact after three short turns spent 31 s on a summary that made
+    # the history longer. What would be removed is smaller than a summary would be.
     bench = make_bench([GOOD])
-    # Two tiny steps: what would be removed is smaller than the summary.
     history = [user("Fix it."), *step(1, output="ok"), *step(2, output="ok")]
+
+    why = bench.manager.precheck(history, BUDGET)
+    assert why is not None
+    assert why.startswith("there is nothing to compact yet: the history is about ")
+    with pytest.raises(CompactionError, match="nothing to compact yet"):
+        await bench.manager.compact(bench.job(history, budget=BUDGET, trigger="manual"))
+
+    assert bench.provider.calls == []
+    assert states(bench)[-1] == ("summarising", "failed")
+
+
+async def test_a_summary_longer_than_expected_still_fails_at_the_rebuild() -> None:
+    decisions = "".join(
+        f"- decision {n}: keep the parser as it is, for the reason numbered {n}.\n"
+        for n in range(60)
+    )
+    long_summary = SUMMARY_TEXT.replace("## Decisions\n", "## Decisions\n" + decisions)
+    bench = make_bench([response(long_summary)])
+    history = session(12, output_lines=10)
+    assert bench.manager.precheck(history, BUDGET) is None
 
     with pytest.raises(CompactionError, match="would not make the history smaller"):
         await bench.manager.compact(bench.job(history, budget=BUDGET))

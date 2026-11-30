@@ -16,7 +16,15 @@ from typing import Any, Final
 
 from engine_fixtures import SESSION, Rig, StaticTool, assert_valid_history, make_rig
 
-from atrox.core import EngineConfig, FakeClock, PermissionsConfig, ToolResult, ToolSpec, UserMessage
+from atrox.core import (
+    EngineConfig,
+    FakeClock,
+    Message,
+    PermissionsConfig,
+    ToolResult,
+    ToolSpec,
+    UserMessage,
+)
 from atrox.engine import (
     MAX_STOP_CONTINUATIONS,
     Agent,
@@ -602,6 +610,9 @@ class _AlwaysDue:
 
     def due(self, history_tokens: int, history_budget_tokens: int) -> bool:
         return True
+
+    def precheck(self, history: tuple[Message, ...], history_budget_tokens: int) -> str | None:
+        return None
 
     async def compact(self, request: CompactionRequest) -> CompactionResult | None:
         self.calls += 1

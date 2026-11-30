@@ -172,6 +172,50 @@ def test_a_headless_run_waits_for_the_model_server_when_asked(tmp_path: Path) ->
     assert ended == ["provider_unavailable", "completed"]
 
 
+def test_a_carried_on_turn_has_one_end_per_turn_and_names_the_turn_it_continues(
+    tmp_path: Path,
+) -> None:
+    # Issue #120: the stream shape a consumer can rely on after a watchdog recovery.
+    cli = outage_cli(
+        tmp_path,
+        ATROX_WATCHDOG__INTERACTIVE_WAIT_S="60",
+        ATROX_WATCHDOG__FIRST_WAIT_S="0.01",
+    )
+    assert cli("-p", "do it", "--format", "jsonl") == 0, cli.err
+    events = cli.events()
+    started = [e for e in events if e["type"] == "turn.started"]
+    ended = [e for e in events if e["type"] == "turn.ended"]
+    # Exactly one turn.ended per turn, in the order the turns started.
+    assert [e["turn_id"] for e in ended] == [e["turn_id"] for e in started]
+    assert len({e["turn_id"] for e in started}) == 2
+    first, carried_on = started
+    assert first["continues"] is None
+    assert carried_on["continues"] == first["turn_id"]
+    # The first end is the outage, the last says how the task ended, and so does
+    # session.ended, the last event.
+    assert [e["reason"] for e in ended] == ["provider_unavailable", "completed"]
+    waited = [i for i, e in enumerate(events) if e.get("code") == "model.waiting"]
+    assert events.index(ended[0]) < waited[0] < events.index(carried_on)
+    assert events[-1]["type"] == "session.ended"
+    assert events[-1]["reason"] == "completed"
+    # The task is sent once.
+    assert len([e for e in events if e["type"] == "message.user"]) <= 1
+
+
+def test_the_text_transcript_says_it_waits_instead_of_stopped(tmp_path: Path) -> None:
+    cli = outage_cli(
+        tmp_path,
+        ATROX_WATCHDOG__INTERACTIVE_WAIT_S="60",
+        ATROX_WATCHDOG__FIRST_WAIT_S="0.01",
+    )
+    assert cli("-p", "do it", "--format", "text") == 0, cli.err
+    lines = cli.out.splitlines()
+    assert "stopped" not in cli.out
+    assert any(line.startswith("-- waiting for the model server") for line in lines)
+    assert [line for line in lines if line.startswith("-- done")] == [lines[-1]]
+    assert lines[-1].startswith("-- done: 2 steps")
+
+
 def test_by_default_a_headless_run_does_not_wait(tmp_path: Path) -> None:
     cli = outage_cli(tmp_path)
     assert cli("-p", "do it", "--format", "jsonl") != 0

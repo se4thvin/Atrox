@@ -75,7 +75,14 @@ class Controls:
     # --- context ------------------------------------------------------------------------
 
     def compact(self, *, busy: bool) -> Reply:
-        """``/compact``: ask for a compaction at the next safe point."""
+        """``/compact``: ask for a compaction at the next safe point.
+
+        Between turns a history too short for a compaction to help is answered
+        at once, without asking the model anything (issue #118); in a turn the
+        engine makes the same check at the safe point.
+        """
+        if not busy and (why := self.session.nothing_to_compact()) is not None:
+            return Reply(why)
         if not self.session.compact_now():
             return Reply("this session has no compaction", NoticeKind.WARNING)
         when = "before the next model request" if busy else "when the next turn starts"

@@ -306,6 +306,8 @@ TurnEndReason = Literal[
 """Why a turn ended: the ``reason`` of ``turn.ended`` and of :class:`TurnResult`."""
 
 _MAX_COMPACTION_FAILURES: Final[int] = 2
+# Warning code: a compaction asked for (`request_compaction`) cannot help and was not run.
+NOTHING_TO_COMPACT: Final[str] = "context.nothing_to_compact"
 # `purpose` of the model request that asks for the progress.md update.
 _HANDOFF: Final[str] = "handoff"
 # A constrained request the server will not take is refused as a bad request.
@@ -674,6 +676,8 @@ class Agent:
         self._injected: Final[deque[str]] = deque()
         self._queued: Final[deque[QueuedMessage]] = deque()
         self._queue_count = 0  # numbers the queued messages' ids
+        # A compaction someone asked for (`request_compaction`), not run yet.
+        self._compaction_asked = False
         # The model request or tool run in progress; what `interrupt` cancels.
         self._active: asyncio.Task[Any] | None = None
         # The turn in progress, if any.
@@ -737,6 +741,39 @@ class Agent:
     def request_messages(self) -> tuple[Message, ...]:
         """Return what the next request would send: the system message, then the history."""
         return self.prefix.request(self._history.messages)
+
+    # --- compaction on request --------------------------------------------------------
+
+    def request_compaction(self) -> bool:
+        """Ask for a compaction at the next safe point (trigger ``"manual"``, ``/compact``).
+
+        In a running turn that is before the next model request; with no turn
+        running, when the next turn starts. Asking twice before it happens asks
+        once. At that point :meth:`Compactor.precheck` decides first whether
+        compacting can help; if not, a ``context.nothing_to_compact`` warning
+        says why and no model request is made.
+
+        Returns:
+            ``False`` if the agent has no compactor, ``True`` otherwise.
+        """
+        if self._deps.compactor is None:
+            return False
+        self._compaction_asked = True
+        return True
+
+    def compaction_refusal(self) -> str | None:
+        """Say why compacting the history as it is now cannot help (no model request).
+
+        For a front end that wants to answer ``/compact`` at once instead of at
+        the next safe point.
+
+        Returns:
+            Why not, or ``None`` if a compaction may help (or there is no compactor).
+        """
+        compactor = self._deps.compactor
+        if compactor is None:
+            return None
+        return compactor.precheck(self._history.messages, self._history_budget())
 
     # --- steering ---------------------------------------------------------------------
 
@@ -969,7 +1006,10 @@ class Agent:
         self._denials.reset()
         self._verify.reset()
         try:
-            self._bus.publish(TurnStarted(turn_id=turn.turn_id))
+            continues = (
+                self._last_turn[0] if first is None and self._last_turn is not None else None
+            )
+            self._bus.publish(TurnStarted(turn_id=turn.turn_id, continues=continues))
             for lost in missing_tool_results(self._history.messages):
                 self._append(lost)
             end = await self._begin(turn, first, starting=starting)
@@ -1592,7 +1632,12 @@ class Agent:
         """
         self._mask_if_due()
         compactor = self._deps.compactor
-        if (
+        if compactor is not None and self._compaction_asked:
+            self._compaction_asked = False
+            stopped = await self._compact_on_request(turn, compactor)
+            if stopped is not None:
+                return stopped
+        elif (
             compactor is not None
             and turn.compaction.state is not TurnCompaction.HELD_BACK
             and compactor.due(self._history_tokens(), self._history_budget())
@@ -1617,6 +1662,25 @@ class Agent:
         if stopped is None and not budget.fits(self._prompt_tokens()):
             return self._overflow_end(" and is still too large after compaction")
         return stopped
+
+    async def _compact_on_request(self, turn: _Turn, compactor: Compactor) -> _End | None:
+        """Run the compaction asked for, unless the compactor says it cannot help."""
+        try:
+            why = compactor.precheck(self._history.messages, self._history_budget())
+        except Exception as exc:
+            # A boundary like the compactor: reported, and the compaction is tried.
+            self._publish_error("context.precheck_failed", exc)
+            why = None
+        if why is not None:
+            self._publish(
+                WarningEvent(
+                    code=NOTHING_TO_COMPACT,
+                    message=f"the compaction asked for was not run: {why}",
+                    details={"tokens": self._history_tokens()},
+                )
+            )
+            return None
+        return await self._compact(turn, compactor, "manual")
 
     def _mask_if_due(self) -> None:
         """At the safe point: let the masker replace old tool results by stubs."""
@@ -1696,7 +1760,9 @@ class Agent:
         """
         if self._hooks is not None and self._hooks.handles(HookEvent.PRE_COMPACT):
             try:
-                held = await self._section(turn, self._hooks.pre_compact("auto"))
+                held = await self._section(
+                    turn, self._hooks.pre_compact("manual" if trigger == "manual" else "auto")
+                )
             except ChildInterrupted:
                 return _interrupted("during a PreCompact hook")
             except DeadlineExceeded:
@@ -1731,7 +1797,7 @@ class Agent:
                 # The history that is about to be summarised is the last chance to
                 # get the handoff from the model. A context that is already too
                 # long cannot take the question: memory writes the entry itself.
-                ask = self._ask_model if trigger == "threshold" else None
+                ask = self._ask_model if trigger != "context_exceeded" else None
                 self._publish(
                     CompactionProgress(
                         phase="preparing", detail="writing the handoff to progress.md"

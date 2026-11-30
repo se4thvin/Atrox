@@ -198,16 +198,22 @@ class Bench:
         reported: int | None,
         cached: int | None = None,
         finish: str = "stop",
+        purpose: str = "turn",
     ) -> None:
-        """Publish what the engine publishes around one model request."""
-        self.bus.publish(
-            ContextBudgetUpdated(
-                window_tokens=self.config.window_tokens,
-                prefix_tokens=0,
-                history_tokens=estimated,
-                history_budget_tokens=estimated,
+        """Publish what the engine publishes around one model request.
+
+        A turn request comes after a ``context.budget_updated``; a side request
+        (``purpose`` ``"handoff"``) is made on top of the history without one.
+        """
+        if purpose == "turn":
+            self.bus.publish(
+                ContextBudgetUpdated(
+                    window_tokens=self.config.window_tokens,
+                    prefix_tokens=0,
+                    history_tokens=estimated,
+                    history_budget_tokens=estimated,
+                )
             )
-        )
         self.bus.publish(
             ModelResponseComplete(
                 turn_id=TURN,
@@ -215,6 +221,7 @@ class Bench:
                 finish_reason=finish,
                 usage=Usage(input_tokens=reported, cached_input_tokens=cached),
                 timings=ModelTimings(total_ms=1),
+                purpose=purpose,
             )
         )
 

@@ -11,7 +11,7 @@ from tui_fixtures import call, make_config, running
 from atrox.app import AppPaths, Contribution, SessionParts, TrustState, TrustStore
 from atrox.app.safetyctl import open_snapshot_store
 from atrox.app.trust import fingerprint, read_project_config
-from atrox.core import SessionId
+from atrox.core import Message, SessionId
 from atrox.engine import CompactionRequest, CompactionResult
 from atrox.providers import TextDelta
 from atrox.providers.fake import Delay, Hold, response
@@ -39,6 +39,9 @@ class _Compactor:
     def due(self, history_tokens: int, history_budget_tokens: int) -> bool:
         return False
 
+    def precheck(self, history: tuple[Message, ...], history_budget_tokens: int) -> str | None:
+        return None
+
     async def compact(self, request: CompactionRequest) -> CompactionResult | None:
         self.requests.append(request)
         return None
@@ -60,6 +63,64 @@ async def test_compact_asks_for_a_compaction_at_the_next_turn(tmp_path: Path) ->
         await ui.send("go on")
         await ui.settle()
         assert len(compactor.requests) == 1
+
+
+class _Refusing(_Compactor):
+    def precheck(self, history: tuple[Message, ...], history_budget_tokens: int) -> str | None:
+        return "there is nothing to compact yet: the history is about 900 tokens"
+
+
+async def test_compact_on_a_short_history_says_so_at_once(tmp_path: Path) -> None:
+    # Issue #118: answered between turns, without a model request and without
+    # waiting for the next turn.
+    compactor = _Refusing()
+
+    async def bring(parts: SessionParts) -> Contribution:
+        return Contribution(compactor=compactor)
+
+    async with running(tmp_path, response("ok"), extensions=[bring]) as ui:
+        await ui.send("/compact")
+        await ui.pilot.pause()
+        texts = notices(ui)
+        assert any(text.startswith("there is nothing to compact yet") for text in texts)
+        assert not any("compaction asked for" in text for text in texts)
+        assert ui.fakes.provider.calls == []
+    assert compactor.requests == []
+
+
+class _Slow(_Compactor):
+    """Takes until released, as a summary request does."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = asyncio.Event()
+
+    async def compact(self, request: CompactionRequest) -> CompactionResult | None:
+        self.requests.append(request)
+        await self.release.wait()
+        return None
+
+
+async def test_a_manual_compaction_shows_its_trigger_and_how_long_it_has_run(
+    tmp_path: Path,
+) -> None:
+    compactor = _Slow()
+
+    async def bring(parts: SessionParts) -> Contribution:
+        return Contribution(compactor=compactor)
+
+    def running_notice() -> str:
+        return next((t for t in notices(ui) if t.startswith("compacting the conversation")), "")
+
+    async with running(tmp_path, response("ok"), extensions=[bring]) as ui:
+        await ui.send("/compact")
+        await ui.send("go on")
+        await ui.wait_for(lambda: "(manual, " in running_notice())
+        # The seconds count up while the model writes the summary.
+        await ui.wait_for(lambda: running_notice().endswith(" s"), limit_s=5.0)
+        compactor.release.set()
+        await ui.settle()
+        assert any(text.startswith("compaction failed") for text in notices(ui))
 
 
 # --- snapshots -----------------------------------------------------------------------
