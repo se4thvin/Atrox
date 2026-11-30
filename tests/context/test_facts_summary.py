@@ -244,7 +244,7 @@ def test_a_damaged_facts_block_gives_fewer_facts_not_an_error() -> None:
 # --- the summary request ------------------------------------------------------------
 
 
-def test_the_first_request_asks_for_a_summary_with_the_seven_sections() -> None:
+def test_the_first_request_asks_for_a_summary_with_the_eight_sections() -> None:
     text = summary_instruction(update=False, max_tokens=1_500, note_prefix="[system note] ")
 
     assert text.startswith("[system note] The context window is almost full")
@@ -261,7 +261,10 @@ def test_the_first_request_asks_for_a_summary_with_the_seven_sections() -> None:
         "Errors & dead ends",
         "Next steps",
         "Key references",
+        "File findings",
     )
+    assert "these 8 headings" in text
+    assert "what the file is for" in text
     assert "about 900 words" in text
     # Deterministic.
     assert text == summary_instruction(update=False, max_tokens=1_500, note_prefix="[system note] ")
@@ -303,6 +306,7 @@ def test_other_heading_styles_and_names_are_recognised() -> None:
         "# Errors and dead ends\n- parsy cannot be installed\n"
         "6) Pending / next steps\n1. fix precedence\n"
         "KEY REFERENCES\n- grammar.py:120\n"
+        "Findings per file:\n- grammar.py: the grammar; precedence at l.120\n"
     )
 
     assert "## Goal\nship the parser fix, tests green" in text
@@ -311,7 +315,8 @@ def test_other_heading_styles_and_names_are_recognised() -> None:
     assert "## Current state\nfailing: 2\nErrors: 2 left in the grammar tests" in text
     assert "## Decisions\n(nothing)" in text
     assert "## Next steps\n1. fix precedence" in text
-    assert text.endswith("## Key references\n- grammar.py:120")
+    assert "## Key references\n- grammar.py:120\n\n" in text
+    assert text.endswith("## File findings\n- grammar.py: the grammar; precedence at l.120")
 
 
 def test_a_missing_section_is_rejected_by_name() -> None:

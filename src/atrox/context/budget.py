@@ -111,6 +111,9 @@ class ContextBudget:
         mask_at: History size at which old tool results are masked (tier 1).
         compact_at: History size at which the history is compacted (tier 2).
         compact_target: Largest history a compaction may leave behind.
+        rebuild_target: Size a compaction fills the rebuilt history to with the
+            most recent turns (``compact_rebuild_target``, at most
+            ``compact_target``).
         mask_min_freed: Fewest tokens a masking batch must free to be worth it:
             the larger of the scaled ``mask_min_freed_tokens`` and
             ``mask_min_freed_fraction`` of the history budget.
@@ -136,6 +139,7 @@ class ContextBudget:
     user_messages_tokens: int
     summary_tokens: int
     prompt_margin: int = _MIN_PROMPT_MARGIN
+    rebuild_target: int = 0
 
     @classmethod
     def from_config(cls, config: ContextConfig, *, prefix_tokens: int) -> "ContextBudget":
@@ -182,6 +186,9 @@ class ContextBudget:
             mask_at=_fraction(history, config.mask_threshold),
             compact_at=_fraction(history, config.compact_threshold),
             compact_target=_fraction(history, config.compact_target),
+            rebuild_target=_fraction(
+                history, min(config.compact_rebuild_target, config.compact_target)
+            ),
             mask_min_freed=max(
                 scaled(config.mask_min_freed_tokens),
                 _fraction(history, config.mask_min_freed_fraction),

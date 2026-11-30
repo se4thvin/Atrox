@@ -75,6 +75,9 @@ tests/test_grammar.py still has 2 failures; last run: pytest -q, exit 1.
 
 ## Key references
 - src/parser/grammar.py:120 (precedence table)
+
+## File findings
+- src/parser/grammar.py: the grammar; the precedence table at l.120 is wrong.
 """
 
 

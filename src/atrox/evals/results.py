@@ -93,7 +93,8 @@ class RunRecord(_Model):
             warnings).
         capped_outputs: Tool results cut by the tier-0 cap.
         spill_reads: Tool calls whose arguments name the spill directory.
-        rereads: ``read`` calls of a file range read before in the run.
+        rereads: Reads of file lines last shown before a masking or compaction
+            (``atrox.evals.horizon``); paging on and checks after a change are not.
         reread_tokens: Estimated tokens of those re-reads' results.
         peak_prompt_tokens: The largest prompt of one request, as the server
             counted it.

@@ -4,7 +4,14 @@ from datetime import UTC, datetime, timedelta
 
 from atrox.context import CACHE_BREAK, PROMPT_SHRANK
 from atrox.core import ToolCallId, TurnId, Usage
-from atrox.evals import FactReport, HorizonTally, bash_read_paths, bash_spill_reads, parse_facts
+from atrox.evals import (
+    FactReport,
+    HorizonTally,
+    bash_read_paths,
+    bash_spill_reads,
+    bash_written_paths,
+    parse_facts,
+)
 from atrox.events import (
     ContextMaskApplied,
     Envelope,
@@ -15,6 +22,7 @@ from atrox.events import (
     WarningEvent,
 )
 from atrox.events.testing import SAMPLE_SESSION_ID, sample_events
+from atrox.providers import estimate_output_tokens
 
 _TURN = TurnId("turn_01JDV5Q8K0000000000000000B")
 _START = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
@@ -190,3 +198,80 @@ def test_spill_reads_capped_outputs_peak_prompt_and_cache_breaks() -> None:
 
 def test_nothing_seen_gives_zeros() -> None:
     assert HorizonTally().fields()["peak_prompt_tokens"] is None
+
+
+# --- #109: the corrected re-read metric ------------------------------------------------------
+
+
+def numbered_page(start: int, end: int) -> str:
+    return "\n".join(f"{number}\tx = {number}" for number in range(start, end + 1))
+
+
+def test_paging_on_to_lines_not_seen_yet_is_not_a_reread() -> None:
+    result = tally(
+        requested("c1", "read", path="ledger/money.py"),
+        completed("c1", "read", numbered_page(1, 105)),
+        mask(),
+        # The rest of the file: new lines, even after a masking.
+        requested("c2", "read", path="/workspace/ledger/money.py", offset=106),
+        completed("c2", "read", numbered_page(106, 141)),
+        # The first page again, after the masking: a re-read.
+        requested("c3", "read", path="ledger/money.py"),
+        completed("c3", "read", numbered_page(1, 105)),
+        # A page that is mostly new: lines 100-105 were seen, 106-200 were not
+        # (106-141 were shown after the masking and are still in the context).
+        requested("c4", "read", path="ledger/money.py", offset=100),
+        completed("c4", "read", numbered_page(100, 200)),
+    )
+
+    assert result.rereads == 1
+    assert result.reread_tokens == estimate_output_tokens(numbered_page(1, 105))
+
+
+def test_lines_shown_since_the_last_rewrite_are_still_in_the_context() -> None:
+    result = tally(
+        requested("c1", "read", path="a.py"),
+        completed("c1", "read", numbered_page(1, 50)),
+        mask(),
+        requested("c2", "read", path="a.py"),
+        completed("c2", "read", numbered_page(1, 50)),
+        requested("c3", "read", path="a.py", offset=10, limit=20),
+        completed("c3", "read", numbered_page(10, 29)),
+    )
+
+    assert result.rereads == 1  # c2 only
+
+
+def test_checking_a_file_after_changing_it_from_the_shell_is_not_a_reread() -> None:
+    result = tally(
+        requested("c1", "read", path="a.py"),
+        completed("c1", "read", numbered_page(1, 30)),
+        requested("c2", "read", path="b.py"),
+        completed("c2", "read", numbered_page(1, 30)),
+        requested("c3", "read", path="c.py"),
+        completed("c3", "read", numbered_page(1, 30)),
+        mask(),
+        requested("c4", "bash", command="sed -i 's/a/b/' a.py && cat -n a.py"),
+        completed("c4", "bash", "b\n"),
+        requested("c5", "bash", command="python3 - <<'EOF'\nopen('b.py', 'w').write('x')\nEOF"),
+        completed("c5", "bash", ""),
+        requested("c6", "read", path="b.py"),
+        completed("c6", "read", numbered_page(1, 1)),
+        # c.py was not changed: reading it again counts.
+        requested("c7", "bash", command="cat c.py"),
+        completed("c7", "bash", "c\n"),
+    )
+
+    assert result.rereads == 1
+
+
+def test_bash_written_paths_knows_the_usual_writes() -> None:
+    assert bash_written_paths("sed -i 's/a/b/' x.py y.py") == {"x.py", "y.py"}
+    assert bash_written_paths("sed -i.bak -e 's/a/b/' /workspace/x.py") == {"x.py"}
+    assert bash_written_paths("echo x > out.txt; echo y >> ./log.txt") == {"out.txt", "log.txt"}
+    assert bash_written_paths("pytest -q > /dev/null 2>&1") == set()
+    assert bash_written_paths("python3 gen.py | tee report.md") == {"report.md"}
+    assert bash_written_paths(
+        "python3 - <<'EOF'\nfrom pathlib import Path\nPath('a/b.py').write_text(s)\nEOF"
+    ) == {"a/b.py"}
+    assert bash_written_paths("cat a.py && grep -n x b.py") == set()

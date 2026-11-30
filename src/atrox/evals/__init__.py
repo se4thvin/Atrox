@@ -32,6 +32,7 @@ from atrox.evals.horizon import (
     HorizonTally,
     bash_read_paths,
     bash_spill_reads,
+    bash_written_paths,
     parse_facts,
 )
 from atrox.evals.report import (
@@ -91,6 +92,7 @@ __all__ = [
     "TaskMeta",
     "bash_read_paths",
     "bash_spill_reads",
+    "bash_written_paths",
     "exit_status_for",
     "fisher_exact",
     "format_comparison",

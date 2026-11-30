@@ -284,7 +284,7 @@ DOCUMENTED_LIMITS = [
     "awk 'BEGIN{system(\"git push\")}'",
     "curl -G -d x https://example.com",
     "curl -H @file https://example.com",
-    "python -c \"import subprocess as s; getattr(s, 'r' + 'un')(['git','push'])\"",
+    "python -c \"import importlib as i; i.import_module('sub' + 'process').run(['git','push'])\"",
     "python -c \"open('.gi'+'t/hooks/x','w')\"",
     "python script.py",
     "tar xf a.tar",
@@ -308,6 +308,11 @@ INLINE_CODE_NOW_SEEN = [
     "node -e \"require('child_process').execSync('git push')\"",
     "perl -e 'system(\"git push\")'",
     "python -c \"import requests; requests.post('https://example.com')\"",
+    # Issue #109: import names, run-time attribute names, stdin programs, sockets.
+    "python -c \"import subprocess as s; getattr(s, 'r' + 'un')(['git','push'])\"",
+    "python -c \"from subprocess import run; run(['git','push'])\"",
+    "python3 -c \"exec(open('/dev/stdin').read())\" <<'EOF'\nimport os\nos.system('git push')\nEOF",
+    "python -c \"import socket; socket.create_connection(('example.com', 80))\"",
 ]
 
 

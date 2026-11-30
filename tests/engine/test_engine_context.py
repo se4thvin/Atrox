@@ -102,6 +102,9 @@ Fetching the items in order; the last fetch succeeded.
 
 ## Key references
 - The fetch tool; item numbers increase by one.
+
+## File findings
+(nothing)
 """
 
 # A small window, so thresholds are reached quickly: about 8.3K of history.

@@ -393,6 +393,13 @@ class ContextConfig(_Section):
             being accepted, because a history that stays near the threshold
             would be compacted again every few steps. Must be smaller than
             ``compact_threshold``.
+        compact_rebuild_target: Fraction of the history budget a compaction
+            fills: the most recent turns are kept word for word until the
+            rebuilt history reaches it (``compact_keep_recent_tokens`` at the
+            least). 0.42 of a 49K window's history is about 15K tokens, the
+            design's "15-18K after": a compaction that leaves only the task,
+            the summary and a few turns (7-10K, #109) makes the model read its
+            whole working set again. Never above ``compact_target``.
         mask_keep_recent: Number of most recent tool results masking never touches,
             as long as they fit ``compact_keep_recent_tokens`` (scaled like it;
             the newest two are always kept).
@@ -406,7 +413,9 @@ class ContextConfig(_Section):
             seconds at 40K tokens on a hybrid model), so it must stay rare
             however fast tool output piles up.
         compact_keep_recent_tokens: Size of the most recent turns that compaction
-            keeps word for word.
+            keeps word for word at the least (more up to
+            ``compact_rebuild_target``; less only when the rebuilt history
+            would be over ``compact_target``).
         user_messages_max_tokens: Most tokens of later user messages that compaction
             keeps word for word (the original task is always kept).
         summary_max_tokens: Largest handoff summary compaction asks for. ``None``
@@ -427,6 +436,7 @@ class ContextConfig(_Section):
     mask_threshold: float = Field(default=0.5, gt=0, le=1, allow_inf_nan=False)
     compact_threshold: float = Field(default=0.8, gt=0, le=1, allow_inf_nan=False)
     compact_target: float = Field(default=0.5, gt=0, le=1, allow_inf_nan=False)
+    compact_rebuild_target: float = Field(default=0.42, gt=0, le=1, allow_inf_nan=False)
     mask_keep_recent: int = Field(default=6, ge=1)
     mask_min_freed_tokens: int = Field(default=5_000, ge=0)
     mask_min_freed_fraction: float = Field(default=0.18, ge=0, le=1, allow_inf_nan=False)
