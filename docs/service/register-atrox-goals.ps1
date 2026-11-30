@@ -14,6 +14,10 @@
   runs as you, only while you are logged on. Paused and blocked goals stay as they
   are: they wait for you. The log is %LOCALAPPDATA%\atrox\goals-service.log.
 
+  The goals' sessions use accept-edits (workspace edits run; pushes, host-executed
+  files and outward tools block the goal for you) unless your config sets a mode;
+  pass -Arguments with '--permission-mode', 'default' (or 'plan') for a stricter one.
+
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File docs\service\register-atrox-goals.ps1
   Start-ScheduledTask -TaskName 'ATROX goals'          # start it now

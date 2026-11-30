@@ -10,12 +10,18 @@ configuration, the way an interactive session is built:
   background jobs are recorded as the goal's own and spared when the session
   ends), the goal's per-session caps on top of ``[engine]`` (steps from
   the goal, tokens and time from what is left of its budgets, never above the
-  configured caps), the goal's sticky taint, and the same permissions, guardrails,
-  trust and sandbox as an interactive session. Without a responder nobody is
+  configured caps), the goal's sticky taint, and the same permission rules,
+  guardrails, trust and sandbox as an interactive session. The **permission mode**
+  is the one exception (:func:`goal_permission_mode`): goals run unattended, so,
+  like a headless run, their sessions use ``accept-edits`` unless the user chose a
+  mode (user config, environment, ``--permission-mode``); the goal file's
+  ``permission_mode`` can only make that stricter. Without a responder nobody is
   there to approve: what needs approval is denied, or approved when
-  ``permissions.unattended`` says so, as in headless runs. A front end that
-  supervises the goal itself (the TUI) hands in its responder, and the requests
-  of the goal's sessions are put before a person there.
+  ``permissions.unattended`` says so, as in headless runs, and a denial blocks the
+  goal for the user when the session ends (the model is told so; the blocked
+  reason names the action). A front end that supervises the goal itself (the TUI)
+  hands in its responder, and the requests of the goal's sessions are put before a
+  person there.
 * :class:`IsolatedVerifier` runs ``verify.sh``: it stops the workspace's sandbox
   container (every agent process ends) and runs the approved script in a fresh
   one-off container from the same image, without the agent's ``~/.local``, with a
@@ -48,9 +54,9 @@ import hashlib
 import os
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from atrox.app.hygiene import AutoHousekeeper
 from atrox.app.parts import Contribution, Extension, SessionParts
@@ -64,16 +70,20 @@ from atrox.core import (
     Clock,
     GoalId,
     IgnoredSetting,
+    LoadedConfig,
     ProjectPermissions,
     ProviderError,
     SandboxError,
     SystemClock,
 )
+from atrox.core.config import SOURCE_DEFAULT
 from atrox.core.fsutil import FileWitness
 from atrox.events import ModelResponseComplete, SubagentEnded, Subscription
 from atrox.goals import (
+    GOAL_PERMISSION_MODES,
     BackendJobHost,
     GoalControl,
+    GoalSpec,
     GoalStore,
     GoalSupervisor,
     JobCheck,
@@ -93,11 +103,15 @@ from atrox.goals.verify import BackendVerifier, from_exec, infrastructure_failur
 from atrox.memory import AgentDir, MemoryStoreError
 from atrox.safety import (
     Actor,
+    ApprovalChoice,
+    ApprovalPrompt,
     ApprovalResponder,
+    ApprovalResponse,
     AuditLog,
     IntegrityManifest,
     SafetyError,
     TaintSource,
+    UnattendedResponder,
     workspace_id_for,
 )
 from atrox.sandbox import (
@@ -124,12 +138,19 @@ __all__ = [
     "SessionRunner",
     "WorkspaceProbe",
     "goal_extension",
+    "goal_permission_mode",
     "goals_root",
+    "mode_chosen",
     "supervisor_settings",
 ]
 
 GOAL_RULE_ID: Final[str] = "goal.supervisor"
 """The audit ``rule_id`` of the supervisor's own decisions."""
+
+GOAL_DEFAULT_MODE: Final[str] = "accept-edits"
+"""The permission mode of a goal's work sessions when the user chose none."""
+_STRICTNESS: Final[Mapping[str, int]] = {"accept-edits": 0, "default": 1, "plan": 2}
+_MAX_BLOCKED: Final[int] = 500
 
 _SKIPPED_DIRS: Final[frozenset[str]] = frozenset(
     {
@@ -163,6 +184,77 @@ _PROXY: Final[str] = "http://egress-proxy:3128"
 _FAILED_ENDS: Final[frozenset[str]] = frozenset({"error", _UNAVAILABLE})
 
 
+def goal_permission_mode(config: AtroxConfig, *, chosen: bool, goal_mode: str | None = None) -> str:
+    """Return the permission mode a goal's work sessions run in.
+
+    Goals run unattended, so, as for ``atrox -p``, the ``default`` mode's question
+    before every file edit would deny every edit: the sessions use ``accept-edits``
+    unless the user chose a mode (``chosen``: the user config, the environment or
+    ``--permission-mode`` set ``permissions.mode``; an explicit ``default`` is
+    respected). A project config never sets the mode (``atrox.core.config``).
+
+    The goal file's ``permission_mode`` (``goal_mode``) lives in the workspace,
+    so it may only make the mode stricter (``accept-edits`` < ``default`` <
+    ``plan``), never relax it; an unknown value counts as ``plan``.
+
+    Args:
+        config: The configuration.
+        chosen: Whether the user set ``permissions.mode`` explicitly.
+        goal_mode: The goal file's ``permission_mode``, if any.
+    """
+    configured = config.permissions.mode
+    # A mode other than the built-in default can only have been chosen.
+    base = configured if chosen or configured != "default" else GOAL_DEFAULT_MODE
+    if goal_mode is None:
+        return base
+    if goal_mode not in GOAL_PERMISSION_MODES:
+        return "plan"
+    return goal_mode if _STRICTNESS[goal_mode] > _STRICTNESS[base] else base
+
+
+def mode_chosen(loaded: LoadedConfig) -> bool:
+    """Whether the user set ``permissions.mode`` (user config, environment, command line)."""
+    return loaded.sources.get("permissions.mode", SOURCE_DEFAULT) != SOURCE_DEFAULT
+
+
+class _UnattendedGoalResponder:
+    """Answers a goal session's approval requests when nobody is there (no TUI).
+
+    The answer is the headless one (:class:`~atrox.safety.UnattendedResponder`:
+    denied, or approved when ``permissions.unattended = "allow"`` and the session is
+    not tainted). Each denial is remembered: the action needed a person, so the
+    goal is blocked for the user when the session ends, and the model is told so.
+    """
+
+    def __init__(self, answer: Literal["deny", "allow"]) -> None:
+        self._inner: Final[UnattendedResponder] = UnattendedResponder(answer)
+        self.denied: Final[list[str]] = []
+
+    async def respond(self, prompt: ApprovalPrompt) -> ApprovalResponse:
+        answer = await self._inner.respond(prompt)
+        if answer.choice is not ApprovalChoice.DENY:
+            return answer
+        self.denied.append(f"{prompt.action.tool} ({prompt.reason}; rule {prompt.rule_id})")
+        feedback = (
+            f"{answer.feedback}. The goal will wait for the user (blocked, with this "
+            "action named) when this session ends: do what you can without it, then "
+            "end your turn"
+        )
+        return replace(answer, feedback=feedback)
+
+    def blocked_reason(self) -> str | None:
+        """What the goal waits for, if a request was denied."""
+        if not self.denied:
+            return None
+        more = len(self.denied) - 1
+        reason = "an action needs your approval and nobody could be asked: " + self.denied[0]
+        if more:
+            reason += f" (and {more} more)"
+        if len(reason) > _MAX_BLOCKED:
+            reason = reason[: _MAX_BLOCKED - 3] + "..."
+        return reason
+
+
 def goal_extension(request: WorkRequest) -> Extension:
     """Return the extension that gives a work session the goal tools and job keeper."""
 
@@ -194,7 +286,10 @@ class SessionRunner:
         extensions: The extensions besides the goal tools; ``None`` is the
             standard set.
         responder: Puts the sessions' approval requests before a person;
-            ``None`` decides them as headless runs do (``permissions.unattended``).
+            ``None`` decides them as headless runs do (``permissions.unattended``)
+            and blocks the goal when one is denied.
+        mode_chosen: Whether the user set ``permissions.mode`` explicitly
+            (:func:`goal_permission_mode`).
     """
 
     config: AtroxConfig
@@ -206,8 +301,9 @@ class SessionRunner:
     wiring: Wiring | None = None
     extensions: Sequence[Extension] | None = None
     responder: ApprovalResponder | None = None
+    mode_chosen: bool = False
 
-    def _session(self, request: WorkRequest) -> Session:
+    def _session(self, request: WorkRequest, responder: ApprovalResponder | None = None) -> Session:
         engine = self.config.engine
         capped = engine.model_copy(
             update={
@@ -216,7 +312,11 @@ class SessionRunner:
                 "max_turn_seconds": max(1.0, min(engine.max_turn_seconds, request.time_cap_s)),
             }
         )
-        config = self.config.model_copy(update={"engine": capped})
+        mode = goal_permission_mode(
+            self.config, chosen=self.mode_chosen, goal_mode=request.permission_mode
+        )
+        permissions = self.config.permissions.model_copy(update={"mode": mode})
+        config = self.config.model_copy(update={"engine": capped, "permissions": permissions})
         base = tuple(self.extensions) if self.extensions is not None else standard_extensions()
         taint = TaintSource.from_json(request.taint) if request.taint else None
         return build_session(
@@ -229,7 +329,7 @@ class SessionRunner:
             project_permissions=self.project_permissions,
             project_trusted=self.project_trusted,
             taint=taint,
-            responder=self.responder,
+            responder=responder if responder is not None else self.responder,
         )
 
     async def run(self, request: WorkRequest, controls: SessionControls) -> WorkOutcome:
@@ -239,8 +339,16 @@ class SessionRunner:
         reports, compaction and the handoff at close) is charged to the goal through
         ``controls.charge`` as it completes. A model server or sandbox that is not
         there is reported as ``infrastructure`` (an outage, not the agent's fault).
+        Without a responder, an approval request that was denied because nobody
+        could be asked becomes the report's ``blocked`` reason (unless the agent
+        claimed completion or blocked the goal itself).
         """
-        session = self._session(request)
+        unattended = (
+            _UnattendedGoalResponder(self.config.permissions.unattended)
+            if self.responder is None
+            else None
+        )
+        session = self._session(request, unattended)
         session_id = ""
         meter: asyncio.Future[None] | None = None
         try:
@@ -261,6 +369,10 @@ class SessionRunner:
                     with contextlib.suppress(asyncio.CancelledError, AtroxError):
                         await turn
             source = session.taint_source
+            report = request.report
+            blocked = unattended.blocked_reason() if unattended is not None else None
+            if blocked is not None and report.blocked is None and report.claim is None:
+                report.blocked = blocked
             return WorkOutcome(
                 session_id=session_id,
                 ended=result.reason,
@@ -680,6 +792,8 @@ class Goals:
             TUI's), told about goal file writes instead of a freshly opened one.
         responder: Puts the work sessions' approval requests before a person
             (the TUI's); ``None`` decides them as headless runs do.
+        mode_chosen: Whether the user set ``permissions.mode`` explicitly; if not,
+            the work sessions use ``accept-edits`` (:func:`goal_permission_mode`).
     """
 
     config: AtroxConfig
@@ -693,6 +807,7 @@ class Goals:
     settings: SupervisorSettings | None = None
     witness: FileWitness | None = None
     responder: ApprovalResponder | None = None
+    mode_chosen: bool = False
     _store: GoalStore | None = field(default=None, init=False)
 
     @classmethod
@@ -702,6 +817,7 @@ class Goals:
         *,
         responder: ApprovalResponder | None = None,
         settings: SupervisorSettings | None = None,
+        mode_chosen: bool = False,
     ) -> "Goals":
         """The goals of ``session``'s workspace, with work sessions built like it.
 
@@ -713,6 +829,7 @@ class Goals:
             session: A started session.
             responder: Puts the work sessions' approval requests before a person.
             settings: The supervisor's pacing.
+            mode_chosen: Whether the user set ``permissions.mode`` explicitly.
         """
         options: SessionOptions = session.options
         return cls(
@@ -727,6 +844,7 @@ class Goals:
             settings=settings,
             witness=session.integrity_witness,
             responder=responder,
+            mode_chosen=mode_chosen,
         )
 
     @property
@@ -770,6 +888,14 @@ class Goals:
         )
         return AuditRecorder(log)
 
+    def permission_mode(self, spec: GoalSpec | None = None) -> str:
+        """The permission mode the work sessions of ``spec``'s goal run in."""
+        return goal_permission_mode(
+            self.config,
+            chosen=self.mode_chosen,
+            goal_mode=spec.permission_mode if spec is not None else None,
+        )
+
     def control(self) -> GoalControl:
         """The user's operations on the goals."""
         return GoalControl(
@@ -792,6 +918,7 @@ class Goals:
             wiring=self.wiring,
             extensions=self.extensions,
             responder=self.responder,
+            mode_chosen=self.mode_chosen,
         )
         settings = self.settings or supervisor_settings(self.config)
         env = self.env if self.env is not None else os.environ

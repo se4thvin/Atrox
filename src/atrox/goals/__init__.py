@@ -68,6 +68,7 @@ from atrox.goals.record import (
 from atrox.goals.spec import (
     DEFAULT_BUDGETS,
     GOAL_FILE,
+    GOAL_PERMISSION_MODES,
     VERIFY_FILE,
     Budgets,
     GoalSpec,
@@ -119,6 +120,7 @@ __all__ = [
     "GOALS_DIR",
     "GOAL_FILE",
     "GOAL_MACHINE_NAME",
+    "GOAL_PERMISSION_MODES",
     "GOAL_TOOL_NAMES",
     "GOAL_TRANSITIONS",
     "MODEL_DOWN",

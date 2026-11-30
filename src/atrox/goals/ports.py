@@ -73,6 +73,8 @@ class WorkRequest:
         jobs: Records the session's background jobs as the goal's own, and says
             which to spare at its end (``atrox.app.parts.JobKeeper``).
         registry: The goal's job registry (``wait_for_job`` checks it).
+        permission_mode: The goal file's ``permission_mode``, if it names one: the
+            runner may only make the session stricter with it.
     """
 
     goal_id: GoalId
@@ -86,6 +88,7 @@ class WorkRequest:
     limits: WakeLimits | None = None
     jobs: GoalJobs | None = None
     registry: JobRegistry | None = None
+    permission_mode: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -9,6 +9,9 @@
 #   systemctl --user reset-failed atrox-goals   # after it gave up (see StartLimit*)
 #
 # Adjust ExecStart to where `atrox` is installed (`command -v atrox`).
+# The goals' sessions use accept-edits (workspace edits run; pushes, host-executed
+# files and outward tools block the goal for you) unless your config sets a mode;
+# append --permission-mode default (or plan) to ExecStart for a stricter one.
 # Paused and blocked goals stay as they are: they wait for you (`atrox goal resume ID`).
 
 [Unit]

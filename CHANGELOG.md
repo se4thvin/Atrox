@@ -200,6 +200,11 @@ safety layer, the extension ecosystem, the terminal UI, evals and goals.
 - On Docker Desktop for Windows, a deep ATROX home path no longer makes the goal
   verifier fail and start session after session (#98).
 - `-p` stops at its wait cap even when the remaining time rounds to a sliver (#106).
+- Goals' work sessions use `accept-edits` unless the user chose a mode, like `-p`,
+  so a goal started by the login service can edit workspace files; a goal file's
+  `permission_mode` can only make it stricter, `atrox goal status` shows the mode,
+  and an unattended request that needs a person blocks the goal, naming the
+  action (#112).
 
 ### Known issues
 

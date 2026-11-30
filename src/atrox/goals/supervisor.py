@@ -729,6 +729,7 @@ class GoalSupervisor:
             limits=self._limits(keeper),
             jobs=GoalJobs(self._registry, self._clock, session=number),
             registry=self._registry,
+            permission_mode=spec.permission_mode,
         )
         outcome = await self._run_session(keeper, request)
         record.user_note = None

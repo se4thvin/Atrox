@@ -83,10 +83,15 @@ depth on Docker Desktop). This is not a failed verification and uses no session.
 Fix the cause, then `atrox goal resume ID`. See
 [Goals](goals.md#when-the-verifier-cannot-run).
 
-**A goal's sessions are denied every edit (run from `atrox goal start`, `resume`
-or the login service)** — nobody answers questions there, and goal commands use your
-`permissions.mode` (`default`: edits ask, so they are denied). Pass
-`--permission-mode accept-edits`, or set it in your config; see
+**A goal is `blocked`: `an action needs your approval and nobody could be asked`**
+— its session, run from `atrox goal start`, `resume` or the login service, wanted
+something that asks (the reason names the tool and the rule), and nobody can answer
+there. Goals edit workspace files without asking (`accept-edits`, unless you set a
+mode), but pushes, host-executed files, outward tools and edits outside the
+workspace need you. Add an `allow` rule or a `[[permissions.relax]]` entry, or
+resume the goal in the TUI to be asked; then `atrox goal resume ID`. If every edit
+is denied, check the `mode` line of `atrox goal status ID`: your config, an
+environment variable or the goal file chose `default` or `plan`; see
 [Running for days](running-for-days.md#permissions-for-goals-nobody-watches).
 
 **`atrox goal resume --all` says `no goal to take up`** — paused, blocked, draft and

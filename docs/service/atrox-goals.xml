@@ -8,7 +8,9 @@
 
     schtasks /Create /TN "ATROX goals" /XML docs\service\atrox-goals.xml
 
-  Paused and blocked goals stay as they are: they wait for you.
+  Paused and blocked goals stay as they are: they wait for you. The goals' sessions
+  use accept-edits unless your config sets permissions.mode: workspace edits run,
+  and pushes, host-executed files and outward tools block the goal for you.
 -->
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>

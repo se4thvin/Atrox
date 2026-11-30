@@ -25,9 +25,10 @@ from typing import Any
 from textual.pilot import Pilot
 
 from atrox.app import InteractiveRequest, Session, build_session
+from atrox.app.goalctl import Goals, mode_chosen
 from atrox.core import AtroxError, ProviderUnavailable, SessionId
 from atrox.goals.watchdog import MODEL_DOWN, NoticeKind, Watchdog, WatchdogNotice
-from atrox.tui.app import AtroxApp
+from atrox.tui.app import AtroxApp, GoalsFactory
 from atrox.tui.responder import TuiResponder
 from atrox.tui.waiting import ui_watchdog
 
@@ -74,11 +75,13 @@ async def run_tui(
             and config.guardrails.enabled
         )
         try:
+            chosen = mode_chosen(request.loaded)
             app = AtroxApp(
                 session,
                 responder=responder,
                 env=request.env,
                 offer_trust=offer,
+                goals=_goals_of(session, chosen=chosen),
             )
             returned = await app.run_async(headless=headless, auto_pilot=auto_pilot)
             code = returned if returned is not None else _EXIT_OK
@@ -102,6 +105,16 @@ async def run_tui(
         if app.switch_to is None:
             return code
         target = app.switch_to
+
+
+def _goals_of(session: Session, *, chosen: bool) -> GoalsFactory:
+    """The goals of the session's workspace; their work sessions are built like it.
+
+    ``chosen`` says whether the user set ``permissions.mode``: if not, goal sessions
+    use ``accept-edits`` (``atrox.app.goalctl.goal_permission_mode``), and what still
+    needs approval is put before you on a card.
+    """
+    return lambda responder: Goals.for_session(session, responder=responder, mode_chosen=chosen)
 
 
 async def _start_session(

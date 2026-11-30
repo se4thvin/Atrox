@@ -13,6 +13,10 @@
   (kept under 1 MB). The task's repeating trigger starts this script again if it is
   killed itself; a second copy finds every goal locked and does nothing.
 
+  The goals' sessions use accept-edits (workspace edits run; pushes, host-executed
+  files and outward tools block the goal for you) unless your config sets a mode;
+  add '--permission-mode', 'default' (or 'plan') to Arguments for a stricter one.
+
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File run-atrox-goals.ps1 -Atrox C:\path\to\atrox.exe
 #>

@@ -294,3 +294,21 @@ def test_pause_can_keep_the_goals_jobs() -> None:
     plain = parse(["goal", "pause", "g"]).goal
     assert plain is not None
     assert not plain.keep_jobs
+
+
+def test_status_shows_the_work_sessions_permission_mode(tmp_path: Path) -> None:
+    cli = claiming_cli(tmp_path)
+    cli("goal", "new", "--objective", "Create done.txt", "--criterion", "it exists", "--no-verify")
+    goal = created_id(cli)
+    # Unattended goals edit like `atrox -p`: accept-edits unless a mode is chosen.
+    assert cli("goal", "status", goal) == 0, cli.err
+    assert re.search(r"mode\s+accept-edits \(unattended", cli.out), cli.out
+    assert cli("goal", "status", goal, "--json") == 0
+    status = json.loads(cli.out)
+    assert status["permission_mode"] == "accept-edits"
+    assert status["guardrails"] is True
+    # An explicit mode is respected, also `default`.
+    assert cli("goal", "status", goal, "--permission-mode", "default", "--json") == 0
+    assert json.loads(cli.out)["permission_mode"] == "default"
+    assert cli("goal", "status", goal, "--permission-mode", "plan") == 0
+    assert re.search(r"mode\s+plan", cli.out), cli.out
