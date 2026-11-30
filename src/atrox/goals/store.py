@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Final
 
 from atrox.core import FileLock, FileLockedError, GoalId, atomic_write_bytes, canonical_json
-from atrox.core.fsutil import FileWitness, truncate_torn_line
+from atrox.core.fsutil import FileWitness, read_replaced_bytes, truncate_torn_line
 from atrox.goals.errors import GoalFileError, GoalNotFoundError
 from atrox.goals.jobs import JOBS_FILE, JobRegistry
 from atrox.goals.record import GoalRecord
@@ -327,7 +327,8 @@ class GoalStore:
         """
         path = self.home(goal_id) / _STATE
         try:
-            data = json.loads(path.read_bytes())
+            # The supervisor may be replacing it from a worker thread right now.
+            data = json.loads(read_replaced_bytes(path))
         except FileNotFoundError:
             raise GoalNotFoundError(f"no goal {goal_id} in this workspace") from None
         except (OSError, ValueError) as exc:

@@ -8,6 +8,7 @@ task on the app's loop measures how long the loop was held at a time.
 import asyncio
 import itertools
 import json
+import os
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -112,5 +113,6 @@ async def test_a_goal_supervised_on_a_slow_disk_leaves_the_ui_responsive(tmp_pat
         # and the supervisor's synchronous `SessionControls` callbacks (the work
         # session's id, and its spend after each model response).
         assert len(probe.calls) >= 50
-        assert len(probe.on_loop) <= 5
+        # One atomic write is one flush on Windows, two elsewhere (the directory).
+        assert len(probe.on_loop) <= (5 if os.name == "nt" else 10)
         assert heart.largest_gap < 1.0

@@ -53,6 +53,7 @@ __all__ = [
     "FileWitness",
     "atomic_write_bytes",
     "atomic_write_text",
+    "read_replaced_bytes",
     "remove_tree",
     "run_blocking",
     "truncate_torn_line",
@@ -163,6 +164,30 @@ def atomic_write_bytes(path: str | os.PathLike[str], data: bytes, *, sync: bool 
         raise
     if sync:
         _fsync_directory(target.parent)
+
+
+def read_replaced_bytes(path: str | os.PathLike[str]) -> bytes:
+    """Read a file that :func:`atomic_write_bytes` may be replacing at this moment.
+
+    On Windows, opening a file while a rename replaces it fails with
+    ``PermissionError`` for a few milliseconds; the read is retried as the rename
+    is (another thread or process writes it). Elsewhere this is a plain read.
+
+    Raises:
+        OSError: If the file cannot be read (``FileNotFoundError`` if it is missing).
+    """
+    target = Path(path)
+    delay = _REPLACE_FIRST_DELAY_S
+    attempts_left = _REPLACE_ATTEMPTS if _IS_WINDOWS else 1
+    while True:
+        try:
+            return target.read_bytes()
+        except PermissionError:
+            attempts_left -= 1
+            if not attempts_left:
+                raise
+            time.sleep(delay)
+            delay *= 2
 
 
 def atomic_write_text(path: str | os.PathLike[str], text: str, *, encoding: str = "utf-8") -> None:

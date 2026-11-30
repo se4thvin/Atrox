@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from atrox.core import atomic_write_bytes, run_blocking
+from atrox.core import atomic_write_bytes, fsutil, run_blocking
 from atrox.core.testing import FsyncProbe
 
 
@@ -98,3 +98,28 @@ def test_an_unsynced_atomic_write_is_atomic_and_flushes_nothing(tmp_path: Path) 
     assert target.read_bytes() == b"new"
     assert probe.calls == ()
     assert [p.name for p in tmp_path.iterdir()] == ["mark"]  # no temporary file left
+
+
+def test_a_file_being_replaced_is_read_again_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "state.json"
+    target.write_bytes(b"{}")
+    attempts: list[int] = []
+    read = Path.read_bytes
+
+    def busy_once(path: Path) -> bytes:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise PermissionError("being replaced")
+        return read(path)
+
+    monkeypatch.setattr(fsutil, "_IS_WINDOWS", True)
+    monkeypatch.setattr(Path, "read_bytes", busy_once)
+    assert fsutil.read_replaced_bytes(target) == b"{}"
+    assert len(attempts) == 2
+
+
+def test_a_missing_file_is_not_read_again(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        fsutil.read_replaced_bytes(tmp_path / "gone")
