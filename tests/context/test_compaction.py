@@ -21,12 +21,15 @@ from context_fixtures import (
 )
 
 from atrox.context import (
+    COMPACTION_GATE_TRANSITIONS,
     COMPACTION_STOPPED,
     COMPACTION_TRANSITIONS,
+    CompactionGate,
     CompactionSettings,
     CompactionState,
     PreCompactionInfo,
     is_stub,
+    new_compaction_gate,
     new_compaction_machine,
     split_handoff,
 )
@@ -700,3 +703,53 @@ async def test_the_kept_turns_shrink_before_the_user_messages_do() -> None:
     failure = await compacted(3_700)  # an 8K task: nothing helps
     assert isinstance(failure, str)
     assert "over the target of 10000" in failure
+
+
+# --- the compaction gate (issue #91) -------------------------------------------------
+
+
+def test_the_compaction_gate_implements_its_table() -> None:
+    assert_transition_table(new_compaction_gate, COMPACTION_GATE_TRANSITIONS)
+    assert new_compaction_gate().name == "compaction_gate"
+    assert new_compaction_gate().state is CompactionGate.OPEN
+    assert new_compaction_gate(stopped=True).state is CompactionGate.STOPPED
+
+
+async def test_the_gate_stops_at_the_limit_and_opens_on_a_success() -> None:
+    bench = make_bench([BAD, BAD, BAD, GOOD])
+    history = session(12)
+    gate = bench.manager.gate
+    moves: list[tuple[CompactionGate, CompactionGate]] = []
+    gate.subscribe(lambda old, new, _reason: moves.append((old, new)))
+
+    for expected in (CompactionGate.OPEN, CompactionGate.STOPPED, CompactionGate.STOPPED):
+        with pytest.raises(CompactionError):
+            await bench.manager.compact(bench.job(history, budget=BUDGET))
+        assert gate.state is expected
+    await bench.manager.compact(bench.job(history, budget=BUDGET, trigger="context_exceeded"))
+
+    assert moves == [
+        (CompactionGate.OPEN, CompactionGate.STOPPED),
+        (CompactionGate.STOPPED, CompactionGate.OPEN),
+    ]
+    # One announcement, at the move to stopped; the third failure is no move.
+    assert [e.code for e in bench.of(ErrorEvent)] == [COMPACTION_STOPPED]
+    # The gate is silent: its moves are not state.changed events.
+    assert all(e.machine != "compaction_gate" for e in bench.of(StateChanged))
+
+
+async def test_a_limit_of_zero_keeps_the_gate_stopped() -> None:
+    bench = make_bench([GOOD], settings=CompactionSettings(max_consecutive_failures=0))
+    history = session(12)
+    assert bench.manager.stopped
+    assert not bench.manager.compaction_due(count(history) * 10, BUDGET)
+
+    await bench.manager.compact(bench.job(history, budget=BUDGET, trigger="context_exceeded"))
+
+    assert bench.manager.gate.state is CompactionGate.STOPPED
+    assert bench.of(ErrorEvent) == []
+
+
+def test_a_negative_failure_limit_is_refused() -> None:
+    with pytest.raises(ValueError, match="max_consecutive_failures"):
+        CompactionSettings(max_consecutive_failures=-1)

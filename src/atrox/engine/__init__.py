@@ -130,10 +130,13 @@ from atrox.engine.states import (
     LOOP_MACHINE_NAME,
     LOOP_TRANSITIONS,
     TOOL_CALL_TRANSITIONS,
+    TURN_COMPACTION_TRANSITIONS,
     LoopState,
     ToolCallState,
+    TurnCompaction,
     new_loop_machine,
     new_tool_call_machine,
+    new_turn_compaction_machine,
 )
 from atrox.engine.taint import SessionTaint
 
@@ -157,6 +160,7 @@ __all__ = [
     "SESSION_FORMAT_VERSION",
     "TIME_LIMIT_TEXT",
     "TOOL_CALL_TRANSITIONS",
+    "TURN_COMPACTION_TRANSITIONS",
     "Agent",
     "AgentDefinition",
     "AgentDeps",
@@ -216,6 +220,7 @@ __all__ = [
     "TaintRelay",
     "ToolCallState",
     "ToolDispatcher",
+    "TurnCompaction",
     "TurnEndReason",
     "TurnLimits",
     "TurnRecord",
@@ -229,6 +234,7 @@ __all__ = [
     "new_explore_machine",
     "new_loop_machine",
     "new_tool_call_machine",
+    "new_turn_compaction_machine",
     "open_tool_calls",
     "permission_mode_name",
     "where_note",

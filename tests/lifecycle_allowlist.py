@@ -6,11 +6,11 @@ value is the one-line justification, starting with the decision:
 * ``not a lifecycle:`` the attribute is data, a memo, a counter, a cursor, a
   resource handle or a one-way latch, not a phase of a multi-step lifecycle;
 * ``converted:`` the lifecycle is a ``StateMachine`` now and the attribute is
-  data carried alongside it;
-* ``deferred:`` the package is under active change in another branch (after the
-  second pass of issue #91: ``atrox.context`` and the engine's prompt-size guard);
-  these are reviewed, and converted where needed, once it lands. The text after
-  the colon is the provisional verdict.
+  data carried alongside it.
+
+Nothing is deferred any more: the last pass of issue #91 reviewed ``atrox.context``
+and the engine's prompt-size guard by hand as well (the compaction gate and a
+turn's compaction retries became machines there).
 
 Adding an entry is a review decision: say why the pattern is not a lifecycle, or
 convert it to ``atrox.core.StateMachine`` instead (``docs/ARCHITECTURE.md`` section 3).
@@ -22,7 +22,7 @@ from typing import Final
 
 __all__ = ["ALLOWLIST", "DECISIONS"]
 
-DECISIONS: Final[tuple[str, ...]] = ("not a lifecycle:", "converted:", "deferred:")
+DECISIONS: Final[tuple[str, ...]] = ("not a lifecycle:", "converted:")
 """The prefixes a justification may start with."""
 
 _NOT: Final[str] = "not a lifecycle:"
@@ -68,7 +68,7 @@ ALLOWLIST: Final[Mapping[tuple[str, str, str, str], str]] = MappingProxyType(
         ("atrox.cli.render", "TextRenderer", "_turn_started", "lifecycle-name"): (
             f"{_NOT} timestamp of the turn start, used for the duration"
         ),
-        # --- engine.loop (attributes outside the prompt-size guard) --------------------
+        # --- engine.loop -----------------------------------------------------------------
         ("atrox.engine.loop", "Agent", "_active", "lifecycle-name"): (
             f"{_NOT} handle of the running turn task; the loop's phase is the "
             "agent_loop StateMachine"
@@ -112,12 +112,25 @@ ALLOWLIST: Final[Mapping[tuple[str, str, str, str], str]] = MappingProxyType(
             f"{_NOT} consumer wake-up, cleared before each wait; the phase is the "
             "SubscriptionState machine"
         ),
-        # --- safety (outside the files under change) -------------------------------------
+        # --- core ------------------------------------------------------------------------
+        ("atrox.core.fsutil", "FileLock", "_handle", "none-sentinel"): (
+            f"{_NOT} the handle of the held OS lock: held is the resource itself, and "
+            "acquire/release behave like a lock's (release is idempotent)"
+        ),
+        ("atrox.core.testing", "FsyncProbe", "_real", "none-sentinel"): (
+            f"{_NOT} test helper: the real os.fsync, saved while the probe is installed "
+            "(a context manager that is not re-entrant)"
+        ),
+        # --- safety ----------------------------------------------------------------------
         ("atrox.safety.policy", "PolicyGate", "_guardrails", "literal-state"): (
             f"{_NOT} a user setting toggled on/off at any time (no order); changes are "
             "published as policy events"
         ),
-        # --- engine (outside the files under change) -------------------------------------
+        # --- engine ----------------------------------------------------------------------
+        ("atrox.engine.sessions", "SessionLog", "_handle", "none-sentinel"): (
+            f"{_NOT} the open session file; dropped once by close/aclose (closed is final, "
+            "a one-way latch)"
+        ),
         ("atrox.engine.reasoning", "ReasoningWatch", "_started", "lifecycle-name"): (
             f"{_NOT} stopwatch start time (data); None only means the clock is not running"
         ),
@@ -163,6 +176,10 @@ ALLOWLIST: Final[Mapping[tuple[str, str, str, str], str]] = MappingProxyType(
         ("atrox.memory.session", "MemorySession", "status", "status-string"): (
             f"{_NOT} the status of a todo item as the model wrote it (data, any order)"
         ),
+        ("atrox.memory.session", "MemorySession", "_inherited", "none-sentinel"): (
+            f"{_NOT} the previous session's handoff entry, shown once in the first "
+            "per-turn block and then dropped (a one-shot value)"
+        ),
         ("atrox.memory.session", "MemorySession", "_quarantined_todos", "none-sentinel"): (
             f"{_NOT} memo of the quarantined todo bytes, compared to detect a rewrite"
         ),
@@ -186,6 +203,10 @@ ALLOWLIST: Final[Mapping[tuple[str, str, str, str], str]] = MappingProxyType(
         ),
         ("atrox.tui.app", "AtroxApp", "_turn", "none-sentinel"): (
             f"{_NOT} handle of the running turn task; the phase is the tui StateMachine"
+        ),
+        ("atrox.tui.app", "AtroxApp", "_goal_panel", "none-sentinel"): (
+            f"{_NOT} handle of the mounted goal panel widget, dropped once when the "
+            "followed goal ends; whether a goal is followed is the GoalWatch"
         ),
         ("atrox.tui.app", "AtroxApp", "_wait", "none-sentinel"): (
             "converted: the wait for the model server held while WAITING; the phase is "

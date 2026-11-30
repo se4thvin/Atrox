@@ -193,6 +193,16 @@ def _assigned(node: ast.AST) -> Iterator[tuple[str, ast.expr]]:
             name = _self_attr(target)
             if name is not None:
                 yield name, node.value
+            elif (
+                isinstance(target, ast.Tuple)
+                and isinstance(node.value, ast.Tuple)
+                and len(target.elts) == len(node.value.elts)
+            ):
+                # `handle, self._handle = self._handle, None`: a swap is a reset too.
+                for element, value in zip(target.elts, node.value.elts, strict=True):
+                    name = _self_attr(element)
+                    if name is not None:
+                        yield name, value
     elif isinstance(node, ast.AnnAssign) and node.value is not None:
         name = _self_attr(node.target)
         if name is not None:

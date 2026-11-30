@@ -45,10 +45,13 @@ from atrox.context.cleaning import (
     render_line,
 )
 from atrox.context.compaction import (
+    COMPACTION_GATE_MACHINE_NAME,
+    COMPACTION_GATE_TRANSITIONS,
     COMPACTION_MACHINE_NAME,
     COMPACTION_STOPPED,
     COMPACTION_TRANSITIONS,
     SUMMARY_REPAIRED,
+    CompactionGate,
     CompactionJob,
     CompactionOutcome,
     CompactionSettings,
@@ -56,6 +59,7 @@ from atrox.context.compaction import (
     ContextManager,
     PreCompactionHook,
     PreCompactionInfo,
+    new_compaction_gate,
     new_compaction_machine,
 )
 from atrox.context.estimate import TokenEstimator, estimate_output_tokens, lexical_token_count
@@ -100,6 +104,8 @@ from atrox.context.summary import (
 
 __all__ = [
     "CACHE_BREAK",
+    "COMPACTION_GATE_MACHINE_NAME",
+    "COMPACTION_GATE_TRANSITIONS",
     "COMPACTION_MACHINE_NAME",
     "COMPACTION_STOPPED",
     "COMPACTION_TRANSITIONS",
@@ -116,6 +122,7 @@ __all__ = [
     "CacheStats",
     "CleanLine",
     "CleanedOutput",
+    "CompactionGate",
     "CompactionJob",
     "CompactionOutcome",
     "CompactionSettings",
@@ -153,6 +160,7 @@ __all__ = [
     "lexical_token_count",
     "looks_binary",
     "mask_tool_results",
+    "new_compaction_gate",
     "new_compaction_machine",
     "opening",
     "output_facts",

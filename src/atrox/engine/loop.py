@@ -214,7 +214,14 @@ from atrox.engine.reasoning import (
     retry_effort,
 )
 from atrox.engine.sessions import SessionHeader, SessionLog, TurnRecord
-from atrox.engine.states import LOOP_MACHINE_NAME, LoopState, ToolCallState, new_loop_machine
+from atrox.engine.states import (
+    LOOP_MACHINE_NAME,
+    LoopState,
+    ToolCallState,
+    TurnCompaction,
+    new_loop_machine,
+    new_turn_compaction_machine,
+)
 from atrox.engine.taint import DurableFilesCheck, SessionTaint
 from atrox.events import (
     CompactionCompleted,
@@ -495,8 +502,10 @@ class _Turn:
     # The interrupt request of this turn, once there is one. It is the latch the
     # loop checks at every safe point, so a request is never lost between sections.
     interrupt: InterruptRequested | None = None
-    # Failed compactions in a row.
+    # Failed compactions in a row (data: it is in the events); what they mean for
+    # the rest of the turn is the `compaction` machine.
     compaction_failures: int = 0
+    compaction: StateMachine[TurnCompaction] = field(default_factory=new_turn_compaction_machine)
     # Times in a row a Stop hook kept the turn going.
     stop_continuations: int = 0
 
@@ -1585,7 +1594,7 @@ class Agent:
         compactor = self._deps.compactor
         if (
             compactor is not None
-            and turn.compaction_failures < _MAX_COMPACTION_FAILURES
+            and turn.compaction.state is not TurnCompaction.HELD_BACK
             and compactor.due(self._history_tokens(), self._history_budget())
         ):
             stopped = await self._compact(turn, compactor, "threshold")
@@ -1659,7 +1668,7 @@ class Agent:
             stopped = await self._compact(turn, compactor, "context_exceeded")
             if stopped is not None:
                 return stopped
-            if turn.compaction_failures == 0:
+            if turn.compaction.state is TurnCompaction.CLEAR:
                 return None
         return self._overflow_end(
             " and could not be compacted"
@@ -1683,7 +1692,7 @@ class Agent:
         Returns:
             The end of the turn if the compaction was interrupted or hit the time
             cap (the history is unchanged); ``None`` otherwise, with the loop back
-            in ``AWAITING_MODEL`` and ``turn.compaction_failures`` saying how it went.
+            in ``AWAITING_MODEL`` and ``turn.compaction`` saying how it went.
         """
         if self._hooks is not None and self._hooks.handles(HookEvent.PRE_COMPACT):
             try:
@@ -1693,7 +1702,7 @@ class Agent:
             except DeadlineExceeded:
                 return self._time_limit()
             if held is not None:
-                turn.compaction_failures += 1
+                _compaction_failed(turn)
                 self._publish(
                     CompactionFailed(
                         reason=f"a PreCompact hook held it back: {held}",
@@ -1744,7 +1753,7 @@ class Agent:
         elif open_tool_calls(tuple(result.messages)):
             failure = "the compacted history has unanswered tool calls"
         if failure is not None or result is None:
-            turn.compaction_failures += 1
+            _compaction_failed(turn)
             self._publish(
                 CompactionFailed(
                     reason=failure or "failed", consecutive_failures=turn.compaction_failures
@@ -1755,7 +1764,7 @@ class Agent:
             self._history.replace(messages)
             if self._log is not None:
                 self._log.append_compaction(messages)
-            turn.compaction_failures = 0
+            _compaction_succeeded(turn)
             self._publish(
                 CompactionCompleted(
                     tokens_before=before,
@@ -2364,6 +2373,24 @@ def _interrupt_pending(turn: _Turn) -> bool:
     after an ``await``: ``Agent.interrupt`` sets the latch from another task.
     """
     return turn.interrupt is not None
+
+
+def _compaction_failed(turn: _Turn) -> None:
+    """Count a failed compaction of ``turn`` and move its retry machine on."""
+    turn.compaction_failures += 1
+    state = turn.compaction.state
+    if turn.compaction_failures >= _MAX_COMPACTION_FAILURES:
+        if state is not TurnCompaction.HELD_BACK:
+            turn.compaction.transition(TurnCompaction.HELD_BACK, reason="too many failures")
+    elif state is TurnCompaction.CLEAR:
+        turn.compaction.transition(TurnCompaction.FAILING, reason="compaction failed")
+
+
+def _compaction_succeeded(turn: _Turn) -> None:
+    """Reset the failure count of ``turn``: its retry machine is ``CLEAR`` again."""
+    turn.compaction_failures = 0
+    if turn.compaction.state is not TurnCompaction.CLEAR:
+        turn.compaction.transition(TurnCompaction.CLEAR, reason="compacted")
 
 
 def _overrun_message(overrun: ReasoningOverrun, effort: ThinkingEffort | None) -> str:
