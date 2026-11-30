@@ -51,6 +51,8 @@ src/atrox/
   - no boolean flags that stand in for a state (`self._running`, `self._compacting` … are not allowed);
   - every machine has a test that walks every legal transition and asserts every illegal one raises.
   Required machines: agent loop (engine), compaction (context), tool call lifecycle (engine), MCP server connection (extensions), goal (goals), sandbox container (sandbox).
+
+  **Machines that emit no `StateChanged` events.** Some machines do not publish their transitions, on purpose. Their transition table and transition test are required all the same. A machine may stay silent when it has no event bus (the integrity manifest's `session_lease`), when it is local to a consumer of events rather than a publisher (the TUI's `tui` machine and its approval and trust cards, the text renderer's `text_stream`), or when its events would land in an event log that is persisted and read back (the goal supervisor's `goal_control` machine: `state.changed` events on the goal's stream would change `<home>/goals/.../events.jsonl`, which `atrox goal watch`, the TUI and the tests read). Adding events to such a machine is a protocol change: update `docs/PROTOCOL.md` and the readers of that log first. The decision for each machine is recorded in the state-machine audit (#91).
 - **Persistent state lives on disk** in documented formats (session JSONL, `.agent/` files, goal files), written atomically (write temp → fsync → rename) so a crash never leaves a half-written file.
 
 ## 4. Concurrency
