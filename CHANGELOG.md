@@ -6,7 +6,9 @@ All notable changes to ATROX are documented here. The format follows
 versions may change configuration keys and the event protocol; such changes are
 listed here.
 
-## [0.1.0] - Unreleased
+## [Unreleased]
+
+## [0.1.0] - 2026-11-30
 
 The first release: the agent loop, the sandbox, context management, memory, the
 safety layer, the extension ecosystem, the terminal UI, evals and goals.
@@ -253,7 +255,15 @@ safety layer, the extension ecosystem, the terminal UI, evals and goals.
 - On Docker Desktop for Windows a workspace more than 14 folders below the drive (16
   with guardrails off) cannot be used with the Docker sandbox; ATROX refuses it
   with a hint to move it (#104).
-- While a goal runs inside the TUI, its synchronous file flushes can freeze the UI
-  for about a second per write on a slow disk (#106).
+- While a goal runs inside the TUI, a few durable writes per goal session (the
+  handoff and token accounting) still flush on the event loop, so a very slow disk
+  can pause the UI briefly (about 0.2 s per goal run when each flush takes 50 ms;
+  #107/#108 moved the rest off the loop).
+- Long-running operation has been tested with a 2-hour fault-injection soak run
+  against a fake model server and with real-model goal runs of a few minutes; no
+  multi-day run against a real model has been recorded yet.
+- Tested on Windows 11 with Docker Desktop and on Linux in CI; the first-run
+  sandbox image build and macOS have not been exercised end to end.
 
+[Unreleased]: https://github.com/se4thvin/Atrox/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/se4thvin/Atrox/releases/tag/v0.1.0
