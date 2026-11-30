@@ -42,6 +42,31 @@ atrox -p "run the tests" --format jsonl | jq -c 'select(.type == "turn.ended")'
 
 Ctrl+C once stops the turn cleanly; twice quits. Either way the session is saved.
 
+## When the model server goes away
+
+If no model server answers when the run starts, `atrox -p` exits with code `2`
+(`no model server answers at ...`). If the server stops answering during a turn, the
+turn ends as `provider_unavailable` with exit code `3`, and the session can be
+continued with `atrox --resume SESSION`.
+
+To wait instead, set `[watchdog] interactive_wait_s` in your own config (or
+`ATROX_WATCHDOG__INTERACTIVE_WAIT_S`). The run then checks the server with back-off
+(`first_wait_s`, doubling up to `max_wait_s`), runs your `restart_command` if you set
+one, and continues the turn once the server answers. Each step is a warning
+(`model.waiting`, `model.restart`, ..., `model.back`, or `model.gave_up`).
+
+```toml
+# ~/.atrox/config.toml
+[watchdog]
+interactive_wait_s = 1800   # wait up to 30 minutes in total per turn
+```
+
+`interactive_wait_s` is the total time spent waiting across all of a turn's
+outages. The turn continues with what is left of its step, token and time budgets,
+and an outage that follows another starts at twice the last wait. At the cap the run
+exits with code `3`, resumable. See
+[Running for days](running-for-days.md#when-the-model-server-goes-away).
+
 ## Permissions without a person
 
 Nobody can answer a question in a headless run, so:

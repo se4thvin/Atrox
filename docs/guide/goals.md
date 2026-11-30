@@ -150,7 +150,8 @@ changes. To change a goal: `atrox goal pause ID`, edit the files, then
 | `--verify-network` | off | give the verifier's container a network |
 
 When the model server or the sandbox is down, the supervisor waits with back-off
-and health checks; that time does not use up sessions. A goal that runs out of a
+and health checks; that time does not use up sessions or tokens, but it does count
+against the wall-clock budget. A goal that runs out of a
 budget **fails**; `atrox goal extend ID --sessions 2 --tokens 1M` adds to it and makes
 the goal active again, then `atrox goal resume ID` carries on.
 
@@ -180,7 +181,30 @@ To take goals up again by themselves after a crash or a reboot, run
 `atrox goal resume --all` at login (a systemd unit and a scheduled task are provided).
 A model server that goes away is waited out with back-off, and optionally restarted
 with a command of your own (`[watchdog]`); `atrox gc` keeps traces and logs within the
-`[hygiene]` limits. See [Running for days](../RELIABILITY.md).
+`[hygiene]` limits. See [Running for days](running-for-days.md).
+
+## When the verifier cannot run
+
+A `verify.sh` that runs and exits non-zero (with any status), or runs past
+`verify_timeout`, is a failed verification: the next session gets the tail of its
+output. A verifier that never got to run is different: Docker could not start its
+container, the workspace could not be read (a `chmod 000`, or a path too deep for
+Docker Desktop), or `docker run` hung. That is an **infrastructure error**. It uses
+no session and does not count as a failed verification. The goal stays `verifying`,
+the supervisor waits (`goal.waiting_for_infrastructure`; each such error in a row
+doubles the first wait) and runs the verifier again. After
+`[watchdog] max_verifier_errors` (5) in a row, the goal is **blocked** with the error:
+
+```text
+the verifier could not start 5 times in a row: <error>. No session can fix that: check
+that the sandbox image exists and the workspace can be read (its permissions, and on
+Docker Desktop its depth), then `atrox goal resume goal_01M8MAXS6VMX5PMYJSWCRNFRZK`
+```
+
+The count survives a restart of the supervisor; a verdict or `atrox goal resume`
+resets it. The approved `verify.sh` is sent to the container on standard input, not
+mounted, so nothing the script starts can rewrite it while it runs, and the script's
+own standard input is empty (`/dev/null`).
 
 ## From the terminal UI
 

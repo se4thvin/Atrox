@@ -53,13 +53,22 @@ GPU, default configuration (`thinking = low`), Docker sandbox, `--parallel 1`:
 | Suite | Result | 95% CI (Wilson) |
 |---|---|---|
 | `protocol` + `coding-small`, `--repeat 3` | 45/45 | 92–100% |
-| `long-horizon`, `--repeat 2` | 8/10 | 49–94% |
+| `long-horizon`, `--repeat 2` (with the context fixes of #86) | 6/10 | 31–83% |
 
 The 45/45 combines two context sizes: 39 runs at a 32,768-token context, and 6 re-runs
 at 49,152 for two tasks that were changed after review. The first two suites pass
-every time at this model size, so they are a regression net, not a score. The
-long-horizon failures were both `ledger-migration`, which ran into the context limit
-after failed compactions; fixes are in progress (#81).
+every time at this model size, so they are a regression net, not a score.
+
+The long-horizon suite was measured at a 49,152-token context. Two runs of
+earlier code passed 8/10 and 6/10, so at n = 10 the pass rate cannot tell the
+versions apart. What changed is how runs
+end. Before #86, compactions failed (11 failed, 10 succeeded), the turn stopped
+compacting in 4 runs and 3 runs ended with `context_overflow`. After it, none of the
+11 compactions failed, 3 summaries were repaired, and no request was refused as too
+long. Per task after #86: `triage-scenarios` 2/2, `weather-pipeline` 2/2,
+`release-chain` 1/2, `service-audit` 1/2, and `ledger-migration` 0/2. Both
+`ledger-migration` runs hit the time limit, re-reading its eight large modules after
+each compaction.
 
 ## Terminal-Bench
 

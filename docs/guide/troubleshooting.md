@@ -46,6 +46,14 @@ use `--permission-mode accept-edits` for edits, or trust the project. Built-in
 always-ask actions (pushes, HTTP writes, MCP tools) need a person, or a
 `[[permissions.relax]]` entry in your config.
 
+**`model server unavailable — retrying in Ns` (TUI), or `-p` ends with
+`provider_unavailable` (exit code 3)** — the server stopped answering mid-turn. The
+TUI waits for it (Ctrl+R checks now, Esc stops waiting, `/continue` later). `-p`
+waits only if `[watchdog] interactive_wait_s` is above 0; otherwise continue with
+`atrox --resume SESSION`. To have ATROX restart the server, set
+`[watchdog] restart_command`. See
+[Running for days](running-for-days.md#when-the-model-server-goes-away).
+
 **Requests time out on long prompts** — prompt processing before the first token is
 covered by `provider.timeouts.read_s` (300 s). On slow hardware, or a server shared
 with other clients, raise it.
@@ -67,6 +75,25 @@ not matter. A verifier that cannot read the workspace is an infrastructure error
 after five in a row (`[watchdog] max_verifier_errors`) the goal is blocked with the
 error. Details: [SECURITY.md](../SECURITY.md), "Docker Desktop's depth limit".
 
+**A goal stays `verifying`, or is blocked with `the verifier could not start N times
+in a row`** — the verifier never got to run its script: Docker is not running, the
+sandbox image is missing, or the workspace cannot be read (its permissions, or its
+depth on Docker Desktop). This is not a failed verification and uses no session.
+`atrox goal watch ID` shows each `goal.waiting_for_infrastructure` with the error.
+Fix the cause, then `atrox goal resume ID`. See
+[Goals](goals.md#when-the-verifier-cannot-run).
+
+**A goal's sessions are denied every edit (run from `atrox goal start`, `resume`
+or the login service)** — nobody answers questions there, and goal commands use your
+`permissions.mode` (`default`: edits ask, so they are denied). Pass
+`--permission-mode accept-edits`, or set it in your config; see
+[Running for days](running-for-days.md#permissions-for-goals-nobody-watches).
+
+**`atrox goal resume --all` says `no goal to take up`** — paused, blocked, draft and
+finished goals are left for you, and goals another process runs are skipped. Use
+`atrox goal list`, then `atrox goal resume ID` (or `atrox goal start ID` for a
+draft).
+
 **`integrity.restored` warnings** — something changed a memory file, `AGENTS.md` or a
 file the host runs without going through an approved path (a `git checkout`, a script,
 a background job), and ATROX undid it. The rejected version is kept:
@@ -76,11 +103,26 @@ a background job), and ATROX undid it. The rejected version is kept:
 second terminal, or a goal's supervisor). Close it, or fork the session
 (`atrox sessions fork ID`).
 
+**`context.summary_repaired`** — the compaction summary lost its last sections
+(usually at the output limit); they were filled in from the previous summary or
+marked as not written, and the compaction worked. If it happens often, raise
+`context.summary_max_tokens` (and, if needed, `context.output_reserve`).
+
 **Compaction failed twice** — the turn stops compacting after two failures in a row
-(`context.compaction_stopped`), and may then run out of context. A larger
+(`context.compaction_stopped`); it still compacts when the context is really full,
+and may then run out of context (`context_overflow`). A larger
 `context.window_tokens` (if the model allows it) or a smaller
 `context.tool_output_cap_tokens` helps; so does splitting the task, or running it as
-a [goal](goals.md), whose sessions each start from a fresh context.
+a [goal](goals.md), whose sessions each start from a fresh context. See
+[Context management](context.md).
+
+**`context.length_exceeded` from the server** — the server counted more tokens than
+ATROX estimated. ATROX compacts and retries; if it keeps happening, raise
+`context.prompt_margin_fraction` or `context.slack_tokens`.
+
+**The disk fills up with traces and logs** — `atrox gc --dry-run` shows what the
+`[hygiene]` limits would remove, `atrox gc` removes it; running goal supervisors do
+it every six hours. See [Running for days](running-for-days.md#disk-and-logs).
 
 ## Where to look
 

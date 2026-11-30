@@ -38,11 +38,21 @@ changes the prompt prefix (which would force a local server to re-read the whole
 context). See [MCP](mcp.md#how-the-model-sees-mcp-tools).
 
 **Will it run out of context on a long task?**
-It can. Tool output is capped and spilled to files, old tool output is masked in
-batches, and near the limit the history is replaced by a structured handoff summary,
-but in the long-horizon evals one task still hit the context limit after two failed
-compactions; that is a known issue being fixed (#81). For work that spans hours, use [goals](goals.md): each session starts from a
-fresh context built from the goal, the handoff and the todo list.
+It can, but rarely ends a turn for that reason now. Tool output is capped and spilled
+to files, old tool output is masked in batches, and near the limit the history is
+replaced by a structured handoff summary with the files changed and already inspected.
+No request is sent that would not fit. In the latest long-horizon run no compaction
+failed and no turn ended for lack of context; the task that still fails
+(`ledger-migration`) runs out of time instead, re-reading large files after each
+compaction. See [Context management](context.md). For work that spans hours, use
+[goals](goals.md): each session starts from a fresh context built from the goal, the
+handoff and the todo list.
+
+**Can I leave it running for days?**
+That is what goals are for. A goal's supervisor waits out a model server that stops
+answering (and can restart it with a command you set), continues after a crash or
+a reboot when `atrox goal resume --all` runs at login, and keeps traces and logs
+within limits. See [Running for days](running-for-days.md).
 
 **Can I use my Claude Code skills, hooks and plugins?**
 Mostly, yes: Agent Skills, `AGENTS.md`/`CLAUDE.md`, the hooks contract,
