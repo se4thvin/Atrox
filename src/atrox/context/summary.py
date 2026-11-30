@@ -5,7 +5,7 @@ conversation, by *appending* a request to the history as it is. The server's
 cached prompt is reused and only the request and the summary are new tokens; a
 separate summarisation prompt would be read from the first token.
 
-The summary has seven fixed sections (:data:`SUMMARY_SECTIONS`). If the history
+The summary has eight fixed sections (:data:`SUMMARY_SECTIONS`). If the history
 already starts with a summary from an earlier compaction, the model is asked to
 **update** it, not to write a new one: facts that survived one compaction are
 not paraphrased again and again until they are wrong.
@@ -50,8 +50,14 @@ SUMMARY_SECTIONS: Final[tuple[str, ...]] = (
     "Errors & dead ends",
     "Next steps",
     "Key references",
+    "File findings",
 )
-"""The headings of a handoff summary, in order."""
+"""The headings of a handoff summary, in order.
+
+"File findings" (#109) is last: the harness lists which files were inspected and
+their outline, but not what in them matters for the task, and without that a
+model reads the files again after every compaction. Being last and optional, it
+is carried over from the previous summary when a reply is cut off before it."""
 
 REQUIRED_SECTIONS: Final[int] = 3
 """How many of the first :data:`SUMMARY_SECTIONS` a summary cannot do without.
@@ -70,6 +76,10 @@ _GUIDANCE: Final[tuple[str, ...]] = (
     "and must not be repeated unchanged.",
     "Ordered list. The first item is the very next action.",
     "Paths of important files and logs, line numbers, URLs, identifiers.",
+    "One line for each file you read that matters for the goal: `path: what the file is "
+    "for; what in it matters for the goal (names, values, rules, with line numbers)`. "
+    "Keep the line of a file you are done with, and say so. These lines are how you "
+    "carry on without reading the files again.",
 )
 # Other headings a model writes for the same sections.
 _ALIASES: Final[tuple[tuple[str, ...], ...]] = (
@@ -87,6 +97,15 @@ _ALIASES: Final[tuple[tuple[str, ...], ...]] = (
     ),
     ("next steps", "pending / next steps", "pending", "next", "next step", "todo"),
     ("key references", "references", "key refs"),
+    (
+        "file findings",
+        "findings",
+        "findings per file",
+        "per-file findings",
+        "file notes",
+        "files & findings",
+        "files and findings",
+    ),
 )
 _BY_ALIAS: Final[dict[str, int]] = {
     alias: index for index, aliases in enumerate(_ALIASES) for alias in aliases
@@ -174,14 +193,15 @@ def summary_instruction(*, update: bool, max_tokens: int, note_prefix: str = "")
         f"{note_prefix}The context window is almost full, so the older messages are about "
         "to be removed. Stop working on the task for this one reply and do not call any "
         f"tool. {task}\n\n"
-        "Use exactly these seven headings, in this order, each on its own line, with the "
-        "content described under it:\n\n"
+        f"Use exactly these {len(SUMMARY_SECTIONS)} headings, in this order, each on its own "
+        "line, with the content described under it:\n\n"
         f"{sections}\n\n"
         "Rules:\n"
         "- Be specific: exact file paths, commands, error messages, versions and names. "
         "No narrative, no pleasantries.\n"
-        "- Do not list every file you touched, the installed packages or the todo list: "
-        "the harness adds those itself.\n"
+        "- Do not copy the lists the harness adds itself (the files changed, the installed "
+        "packages, the todo list). File findings is not such a list: it says what is in "
+        "the files, which only you know.\n"
         f"- At most about {words} words in total. Write `{_EMPTY_BODY}` under a heading "
         "that has no content.\n"
         "- Reply with the summary only."

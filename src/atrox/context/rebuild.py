@@ -72,9 +72,9 @@ _INTRO: Final[str] = (
     "this block is the original task, word for word. This block was written by the "
     "harness and stands for the removed messages: the user's later messages, a summary "
     "of the work so far, and facts the harness tracked. Trust it, do not redo finished "
-    "work, and carry on from the most recent steps, which follow this message. The files "
-    "you already inspected are listed in the facts with what was seen in them: read again "
-    "only the lines you need, not whole files."
+    "work, and carry on from the most recent steps, which follow this message. Work from "
+    "the File findings and the files inspected: read again only the lines you need, and "
+    "finish one file before reading the next."
 )
 _USER_INTRO: Final[str] = "Messages the user sent after the task, oldest first:"
 _TAGS: Final[str] = "handoff|user_messages|message|summary|harness_facts"

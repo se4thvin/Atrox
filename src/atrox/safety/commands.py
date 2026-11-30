@@ -42,11 +42,15 @@ rule id                        what it catches
 outward forms (:mod:`atrox.safety._inline`): a command line given as literals to a
 process API (``subprocess.run(['git', 'push'])``, ``os.system``,
 ``child_process.execSync``, backticks) is classified like a command line of its
-own; a process API whose command is built at run time is not understood and asks;
-an HTTP client call with a mutating method gets ``builtin.http-write`` unless every
-URL the program names is loopback or trusted; mail, SSH/FTP and git-push libraries
-get their rules. Path mentions in program text are matched literally, so a regular
-expression such as ``(.*)`` is not taken for a glob that could name ``.atrox``.
+own (also under the names the program imports the API as); a process API whose
+command is built at run time is not understood and asks; an HTTP client call with
+a mutating method gets ``builtin.http-write`` unless every URL of *that call* is
+loopback or trusted; a raw socket connection gets ``builtin.remote-shell`` unless
+its address is local or trusted; mail, SSH/FTP and git-push libraries get their
+rules. Here-documents an interpreter reads as data are read the same way (a
+program can ``exec`` its standard input). Path mentions in program text are
+matched literally, so a regular expression such as ``(.*)`` is not taken for a
+glob that could name ``.atrox``.
 Likewise a glob character in a quoted shell word is literal (``Invocation.globbing``):
 ``grep -E 'WARNING.*'`` and ``sed 's/ = .*//'`` name no protected file.
 
@@ -822,14 +826,21 @@ def _inline_findings(inv: Invocation, trusted_hosts: tuple[str, ...]) -> list[Fi
 
     A command line handed to a process API is classified like one written in
     the line (and named in the detail); a command built at run time is not
-    understood; an HTTP write asks unless every URL the program names is
-    loopback or trusted (no URL at all asks too).
+    understood; an HTTP write asks unless every URL *that call* names (in its
+    arguments, or in a variable it uses that is only ever set to a URL literal)
+    is loopback or trusted, so a loopback URL elsewhere in the program exempts
+    nothing (no URL at all asks too); a raw socket connection asks unless its
+    address is loopback, trusted or a Unix socket path.
+
+    Here-documents and here-strings that are *data* for the program
+    (``python3 -c "exec(open('/dev/stdin').read())" <<'EOF'``, ``python x.py
+    <<EOF``) are read the same way: a program can run its standard input.
     """
     code = inline_code(inv)
     if code is None:
         return []
     found: list[Finding] = []
-    for text in code.texts:
+    for text in (*code.texts, *code.stdin_data):
         for use in outward_uses(text, code.language):
             if use.kind == "command" and use.command is not None:
                 found.extend(
@@ -851,6 +862,12 @@ def _inline_findings(inv: Invocation, trusted_hosts: tuple[str, ...]) -> list[Fi
                 found.append(Finding(RULE_EMAIL, f"{inv.name} {use.detail}"))
             elif use.kind == "remote":
                 found.append(Finding(RULE_REMOTE_SHELL, f"{inv.name} {use.detail}"))
+            elif use.kind == "socket":
+                if not use.hosts or not all(
+                    _socket_exempt(host, trusted_hosts) for host in use.hosts
+                ):
+                    shown = f" ({', '.join(use.hosts)})" if use.hosts else " (address unknown)"
+                    found.append(Finding(RULE_REMOTE_SHELL, f"{inv.name} {use.detail}{shown}"))
             elif use.kind == "git-push":
                 found.append(Finding(RULE_GIT_REMOTE_WRITE, f"{inv.name} {use.detail}"))
     return found
@@ -1363,6 +1380,17 @@ def host_matches(host: str, patterns: tuple[str, ...]) -> bool:
 
 def _host_exempt(host: str | None, trusted: tuple[str, ...]) -> bool:
     return host is not None and (host_is_loopback(host) or host_matches(host, trusted))
+
+
+def _socket_exempt(address: str, trusted: tuple[str, ...]) -> bool:
+    """Whether a socket address candidate stays on this machine or a trusted host.
+
+    A Unix socket path (``/run/app.sock``, an abstract ``@name``) is local; any
+    other text must be a loopback or trusted host name.
+    """
+    if address.startswith(("/", "@", "\0")):
+        return True
+    return bool(address) and _host_exempt(address, trusted)
 
 
 def _http_finding(tool: str, what: str, targets: list[str]) -> Finding:

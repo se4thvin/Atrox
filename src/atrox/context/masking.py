@@ -340,7 +340,12 @@ def _clip_note(text: str, limit: int) -> str:
 
 
 def _outline(text: str) -> str | None:
-    """The lines a read page shows and its definitions: ``lines 1-120 of 300; outline: ...``."""
+    """The lines a read page shows and its definitions: ``lines 1-120 of 300; outline: ...``.
+
+    The length of the file is always given: from the page's closing line, or,
+    on a page without one, its last line (the page reached the end of the
+    file), so that merged reads can tell when a file was seen whole.
+    """
     entries: list[str] = []
     first: int | None = None
     last: int | None = None
@@ -359,6 +364,8 @@ def _outline(text: str) -> str | None:
         first = number if first is None else first
         last = number
         body = numbered.group("text")
+        if len(entries) >= _MAX_OUTLINE_ENTRIES:
+            continue  # the outline is full; the page's range is still read to its end
         definition = _DEFINITION.match(body)
         if definition is not None:
             # Nested definitions (methods) only while there is room for them.
@@ -369,10 +376,12 @@ def _outline(text: str) -> str | None:
             heading = _HEADING_LINE.match(body)
             if heading is not None:
                 entries.append(f"{heading.group('marks')} {heading.group('name')} l.{number}")
-        if len(entries) >= _MAX_OUTLINE_ENTRIES:
-            break
     if first is None:
         return None
+    if page is None and _FOOTER.search(text) is None:
+        # The read tool closes every page that stops before the end of the file,
+        # so a page without the closing line ends with the file's last line.
+        page = f"lines {first}-{last} of {last}"
     parts = [page if page is not None else f"lines {first}-{last}"]
     if entries:
         parts.append("outline: " + ", ".join(entries))

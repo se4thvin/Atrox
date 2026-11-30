@@ -15,10 +15,20 @@ and in inline code those forms are few and easy to see:
   as a command line and classified like one; a command built at run time (a
   variable, an f-string, a concatenation) cannot be read and is reported as such,
   so the line asks;
+  The APIs are also found under the names a program imports them as
+  (``from subprocess import run``, ``import subprocess as sp``, a destructured
+  ``child_process``); ``getattr`` on a process module names the API at run time;
 * an **HTTP request with a mutating method** through a client library
   (``requests.post``, ``httpx.put``, ``fetch(..., {method: 'POST'})``,
-  ``urlopen(..., data=...)``), with the URLs the code names, so that requests to
-  loopback or trusted hosts stay allowed;
+  ``urlopen(url, data)`` by name or position, ``.request(method, ...)`` with a
+  method only known at run time), one finding per call with the URLs *of that
+  call*: literals in its arguments, and variables it uses that are only ever set
+  to a URL literal (#109: a loopback URL anywhere in the program used to exempt
+  every write). Requests to loopback or trusted hosts stay allowed; a URL whose
+  host is completed at run time counts as none;
+* a **raw socket connection** (``socket.create_connection``, ``.connect``,
+  ``.sendto``, Node ``net``/``tls``, Ruby ``TCPSocket``, Perl ``IO::Socket``,
+  PHP ``fsockopen``), with the string literals of the call as the address;
 * **mail** (``smtplib``, ``nodemailer``, ``Net::SMTP``) and **remote shells or file
   transfer** (``paramiko``, ``ftplib``, ``telnetlib``, ``Net::SSH``);
 * a **git push through a library** (GitPython, pygit2, dulwich, simple-git, nodegit).
@@ -30,8 +40,9 @@ mentions in inline code are matched literally
 ``.*`` no longer reads as "could be ``.atrox``".
 
 Like the rest of the classifier this is a tripwire, not a boundary: code that
-assembles its strings (``'gi' + 't'``), imports a module under another name, or
-uses a library this module has no pattern for gets past it. The sandbox is the
+assembles its strings (``'gi' + 't'``, ``import_module('sub' + 'process')``),
+passes a value through a function or a data structure, or uses a library this
+module has no pattern for gets past it. The sandbox is the
 boundary. Everything here is a pure function of the text.
 """
 
@@ -101,6 +112,11 @@ _PROCESS_CALLS: Final[dict[str, re.Pattern[str]]] = {
         r"|getstatusoutput)|os\s*\.\s*(?:exec[lv]p?e?|spawn[lv]p?e?|posix_spawnp?))\s*\("
         r"|(?<![\w.])(?:Popen|check_output|check_call|getoutput|getstatusoutput)\s*\("
         r"|(?:\b\w+\s*)?\.\s*(?:system|popen)\s*\("
+        r"|\bpty\s*\.\s*spawn\s*\(|\bcreate_subprocess_(?:exec|shell)\s*\("
+        r"|\bsubprocess_(?:exec|shell)\s*\("
+        r"|\b(?:__import__|import_module)\s*\(\s*['\"](?:subprocess|pty|os)['\"]\s*\)"
+        r"\s*\.\s*(?:run|call|check_call|check_output|Popen|getoutput|getstatusoutput|spawn"
+        r"|exec[lv]p?e?|spawn[lv]p?e?)\s*\("
     ),
     "js": re.compile(
         r"(?<![\w.$])(?:execSync|exec|execFileSync|execFile|spawnSync|spawn|fork)\s*\("
@@ -120,6 +136,37 @@ _PROCESS_CALLS: Final[dict[str, re.Pattern[str]]] = {
     "r": re.compile(r"\b(?:system2?|shell)\s*\("),
     "applescript": re.compile(r"\bdo\s+shell\s+script\b"),
 }
+# The process APIs of the modules that have them, for the names a program gives
+# them on import (`import subprocess as sp`, `from subprocess import run as r`).
+_PY_PROCESS_APIS: Final[dict[str, str]] = {
+    "subprocess": r"run|call|check_call|check_output|Popen|getoutput|getstatusoutput",
+    "os": r"system|popen|exec[lv]p?e?|spawn[lv]p?e?|posix_spawnp?",
+    "pty": r"spawn",
+    "commands": r"getoutput|getstatusoutput",
+}
+_PY_IMPORT_AS: Final[re.Pattern[str]] = re.compile(r"\bimport[ \t]+(?P<names>[\w \t.,]+)")
+_PY_FROM_IMPORT: Final[re.Pattern[str]] = re.compile(
+    r"\bfrom\s+(?P<module>subprocess|os|pty|commands)\s+import\s+"
+    r"(?P<names>\([^)]*\)|[^\n;]+)"
+)
+_IDENTIFIER: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_]\w*$")
+# `getattr(os, 'system')`: the API is named at run time (also under an import name).
+_PY_GETATTR: Final[str] = r"\bgetattr\s*\(\s*(?:{modules})\s*,"
+# JavaScript: names child_process is bound to, and the functions destructured from it.
+_JS_CHILD_PROCESS_MODULE: Final[str] = r"""['"](?:node:)?child_process['"]"""
+_JS_MODULE_BINDING: Final[re.Pattern[str]] = re.compile(
+    r"\b(?P<name>[A-Za-z_$][\w$]*)\s*=\s*require\s*\(\s*"
+    + _JS_CHILD_PROCESS_MODULE
+    + r"|\bimport\s+(?:\*\s+as\s+)?(?P<imported>[A-Za-z_$][\w$]*)\s+from\s+"
+    + _JS_CHILD_PROCESS_MODULE
+)
+_JS_DESTRUCTURED: Final[re.Pattern[str]] = re.compile(
+    r"\{(?P<names>[^}]*)\}\s*=\s*require\s*\(\s*"
+    + _JS_CHILD_PROCESS_MODULE
+    + r"|\bimport\s*\{(?P<imported>[^}]*)\}\s*from\s*"
+    + _JS_CHILD_PROCESS_MODULE
+)
+_JS_PROCESS_API: Final[str] = r"exec\w*|spawn\w*|fork"
 # `qx(...)` and `%x(...)`: the command is the text up to the closing delimiter.
 _QUOTE_OPERATOR: Final[re.Pattern[str]] = re.compile(r"(?:qx|%x)\s*(?P<open>[({\[/|!])$")
 _CLOSERS: Final[dict[str, str]] = {"(": ")", "{": "}", "[": "]", "/": "/", "|": "|", "!": "!"}
@@ -136,17 +183,68 @@ _HTTP_LIBRARY: Final[re.Pattern[str]] = re.compile(
     r"\b(?:requests|httpx|aiohttp|urllib3?|http\.client|axios|fetch|got|superagent|node-fetch"
     r"|undici|ky|HTTParty|Faraday|RestClient|Net::HTTP|LWP::UserAgent|HTTP::Tiny|curl_init"
     r"|Guzzle|file_get_contents|urlopen|httplib2|treq)\b"
+    r"|\brequire\s*\(\s*['\"](?:node:)?https?['\"]\s*\)|\bfrom\s+['\"](?:node:)?https?['\"]"
 )
-_HTTP_WRITE: Final[re.Pattern[str]] = re.compile(
-    r"\.\s*(?:post|put|patch|delete|post_form)\s*\("
-    r"|->\s*(?:post|put|patch|delete)\b"
+# Calls that send data, judged on their own arguments (#109): the URLs that decide
+# whether a write is exempt are the ones in the call, not anywhere in the program.
+_HTTP_WRITE_CALL: Final[re.Pattern[str]] = re.compile(
+    r"\.\s*(?P<verb>post|put|patch|delete|post_form)\s*\("
+    r"|\.\s*(?P<request>(?-i:request))\s*\("
+    r"|\b(?P<urlopen>urlopen)\s*\("
+    r"|\b(?P<constructor>(?-i:Request))\s*\(",
+    re.IGNORECASE,
+)
+# Options that make a request write, inside the call they belong to.
+_HTTP_WRITE_OPTION: Final[re.Pattern[str]] = re.compile(
+    r"->\s*(?:post|put|patch|delete)\b"
     r"|\bmethod\s*[=:]>?\s*['\"](?:POST|PUT|PATCH|DELETE)['\"]"
-    r"|\.\s*request\s*\(\s*['\"](?:POST|PUT|PATCH|DELETE)['\"]"
-    r"|\burlopen\s*\([^)\n]*\bdata\s*="
-    r"|\bRequest\s*\([^)\n]*\b(?:data|method)\s*="
+    r"|\bmethod\s*:\s*(?![\s'\"])[A-Za-z_$]"
     r"|\bCURLOPT_(?:POST|POSTFIELDS|CUSTOMREQUEST|UPLOAD)\b",
     re.IGNORECASE,
 )
+_MUTATING_METHOD: Final[re.Pattern[str]] = re.compile(
+    r"\s*[rbuRBU]{0,2}['\"](?:POST|PUT|PATCH|DELETE)['\"]", re.IGNORECASE
+)
+_LITERAL_START: Final[re.Pattern[str]] = re.compile(r"\s*[rbuRBUf]{0,2}['\"`]")
+_KEYWORD_ARGUMENT: Final[re.Pattern[str]] = re.compile(r"\s*\*{0,2}[A-Za-z_]\w*\s*=(?!=)")
+_DATA_ARGUMENT: Final[re.Pattern[str]] = re.compile(r"\b(?:data|method)\s*=(?!=)")
+# Where PHP's curl gets its URL.
+_CURL_URL_CALL: Final[re.Pattern[str]] = re.compile(r"\bcurl_init\s*\(|\bCURLOPT_URL\b")
+# A URL whose host the program completes at run time: `'https://' + host`,
+# `'http://127.0.0.1' + '.evil.test'`, two literals side by side. A URL literal
+# that ends before its path, followed by more text that is not a path.
+_URL_HOST_END: Final[re.Pattern[str]] = re.compile(r"""(?:https?|wss?)://[^\s'"`/<>)\]}?#]*['"`]""")
+_CONTINUED: Final[re.Pattern[str]] = re.compile(
+    r"""\s*(?:\+|\.\s*(?:concat|join)\b|%|\.\s*format\b|[rbufRBUF]{0,2}['"`])"""
+)
+_PATH_CONTINUED: Final[re.Pattern[str]] = re.compile(r"""\s*(?:\+\s*)?[rbufRBUF]{0,2}['"`][/?#]""")
+# How a variable holding a URL without a path may be used without changing its host:
+# as a whole argument, followed by a path literal, or in an f-string before a `/`.
+_WHOLE_USE: Final[re.Pattern[str]] = re.compile(
+    r"""\s*(?:[,)\]]|$)|\s*\+\s*[rbufRBUF]{0,2}['"`][/?#]|\}[/?#'"`]"""
+)
+# Raw network connections, and the calls that open one or send to an address.
+_SOCKET_LIBRARY: Final[re.Pattern[str]] = re.compile(
+    r"\bimport\s+[\w, ]*\bsocket\b|\bfrom\s+socket\s+import\b|\bsocket\s*\.\s*socket\s*\("
+    r"|\brequire\s*\(\s*['\"](?:node:)?(?:net|tls|dgram)['\"]\s*\)"
+    r"|\bfrom\s+['\"](?:node:)?(?:net|tls|dgram)['\"]"
+    r"|\b(?:TCPSocket|UDPSocket)\b|\bSocket\s*\.\s*tcp\b|\bIO::Socket\b"
+    r"|\b(?:fsockopen|pfsockopen|stream_socket_client|socket_connect)\s*\("
+)
+_SOCKET_CONNECT: Final[re.Pattern[str]] = re.compile(
+    r"\.\s*(?:connect|connect_ex|sendto|createConnection)\s*\("
+    r"|\bcreate_connection\s*\("
+    r"|\b(?:TCPSocket|UDPSocket)\s*\.\s*(?:new|open)\s*\(|\bSocket\s*\.\s*tcp\s*\("
+    r"|\bIO::Socket::\w+\s*->\s*new\s*\("
+    r"|\b(?:fsockopen|pfsockopen|stream_socket_client|socket_connect)\s*\("
+)
+_SOCKET_SCHEME: Final[re.Pattern[str]] = re.compile(r"^(?:tcp|udp|ssl|tls|unix)://")
+_PORT: Final[re.Pattern[str]] = re.compile(r":\d*$")
+_STRING_ANY: Final[re.Pattern[str]] = re.compile(_STRING)
+_WORD: Final[re.Pattern[str]] = re.compile(r"(?<![\w.])[A-Za-z_]\w*")
+_ASSIGNMENT: Final[str] = r"(?<![\w.]){name}\s*(?::[^=\n]+)?=(?![=>])\s*(?P<value>[^\n]+)"
+_ASSEMBLED_MARK: Final[str] = "(a URL completed at run time)"
+_CLOSING: Final[dict[str, str]] = {"(": ")", "[": "]", "{": "}"}
 _MAIL: Final[re.Pattern[str]] = re.compile(
     r"\bsmtplib\b|\bnodemailer\b|\bNet::SMTP\b|\bMail::Sendmail\b|\bPHPMailer\b|\bmb_send_mail\b"
 )
@@ -176,7 +274,8 @@ class InlineCode:
             program text (read as code, not as shell words).
         stdin_data: Here-documents and here-strings that are *data* for a
             program given otherwise (``python -c '...' <<EOF``, ``python x.py
-            <<EOF``).
+            <<EOF``). The classifier reads them for outward forms too: the
+            program may run them (``exec(open('/dev/stdin').read())``).
     """
 
     language: str
@@ -192,16 +291,23 @@ class OutwardUse:
     Attributes:
         kind: ``command`` (``command`` holds the command line it runs),
             ``dynamic-command`` (a process API with a command built at run
-            time), ``http-write``, ``mail``, ``remote`` or ``git-push``.
+            time), ``http-write``, ``mail``, ``remote``, ``socket`` (a raw
+            network connection) or ``git-push``.
         detail: A few words for the person asked.
         command: The command line, for ``command``.
-        urls: The URLs the program names, for ``http-write``.
+        urls: For ``http-write``: the URLs the call names, in its arguments or
+            in the variables it uses that are set to a URL literal. A URL
+            completed at run time, or a variable also set otherwise, adds a
+            marker that is no URL, so the write is not exempt.
+        hosts: For ``socket``: the string literals of the call (and of the
+            variables it uses), the candidates for the address it connects to.
     """
 
     kind: str
     detail: str
     command: str | None = None
     urls: tuple[str, ...] = ()
+    hosts: tuple[str, ...] = ()
 
 
 def _language(name: str) -> str | None:
@@ -352,12 +458,88 @@ def _command_at(text: str, at: int) -> str | None:
     return first if len(words) == 1 else shlex.join(words)
 
 
+def _python_module_names(code: str) -> dict[str, str]:
+    """The names this program imported a module with process APIs as: ``{"sp": "subprocess"}``."""
+    names: dict[str, str] = {}
+    for match in _PY_IMPORT_AS.finditer(code):
+        for item in match.group("names").split(","):
+            words = item.split()
+            if len(words) == 3 and words[1] == "as" and words[0] in _PY_PROCESS_APIS:  # noqa: PLR2004 - `module as name`
+                names[words[2]] = words[0]
+    return names
+
+
+def _python_getattr(code: str) -> bool:
+    """Whether the program fetches an attribute of a process module by a run-time name."""
+    modules = "|".join(re.escape(name) for name in (*_PY_PROCESS_APIS, *_python_module_names(code)))
+    return re.search(_PY_GETATTR.format(modules=modules), code) is not None
+
+
+def _python_aliases(code: str) -> list[str]:
+    """Patterns for the process APIs under the names this program imported them as.
+
+    ``import subprocess as sp`` gives ``sp.run(``; ``from subprocess import run``
+    gives a bare ``run(`` (and ``from subprocess import *`` every API bare).
+    """
+    patterns: list[str] = []
+    for local, module in _python_module_names(code).items():
+        apis = _PY_PROCESS_APIS[module]
+        patterns.append(rf"\b{re.escape(local)}\s*\.\s*(?:{apis})\s*\(")
+    for match in _PY_FROM_IMPORT.finditer(code):
+        apis = _PY_PROCESS_APIS[match.group("module")]
+        names = match.group("names").strip("() \t\n")
+        if names == "*":
+            patterns.append(rf"(?<![\w.])(?:{apis})\s*\(")
+            continue
+        for item in names.split(","):
+            words = item.split()
+            if not words or re.fullmatch(apis, words[0]) is None:
+                continue
+            local = words[2] if len(words) == 3 and words[1] == "as" else words[0]  # noqa: PLR2004 - `name as alias`
+            if _IDENTIFIER.match(local):
+                patterns.append(rf"(?<![\w.]){re.escape(local)}\s*\(")
+    return patterns
+
+
+def _js_aliases(code: str) -> list[str]:
+    """Patterns for child_process under the names this program bound it or its functions to."""
+    patterns: list[str] = []
+    for match in _JS_MODULE_BINDING.finditer(code):
+        name = match.group("name") or match.group("imported")
+        patterns.append(rf"(?<![\w$.]){re.escape(name)}\s*\.\s*(?:{_JS_PROCESS_API})\s*\(")
+    for match in _JS_DESTRUCTURED.finditer(code):
+        for item in (match.group("names") or match.group("imported") or "").split(","):
+            parts = re.split(r"\s*:\s*|\s+as\s+", item.strip())
+            if parts and re.fullmatch(_JS_PROCESS_API, parts[0]) and len(parts) <= 2:  # noqa: PLR2004 - `name: alias`
+                local = parts[-1]
+                if re.fullmatch(r"[A-Za-z_$][\w$]*", local):
+                    patterns.append(rf"(?<![\w$.]){re.escape(local)}\s*\(")
+    return patterns
+
+
+def _process_pattern(code: str, language: str) -> re.Pattern[str] | None:
+    """The process calls to look for in this program, its own import names included."""
+    base = _PROCESS_CALLS[language]
+    if language == "js" and not _JS_CHILD_PROCESS.search(code):
+        return None  # `exec(` and `fork(` mean other things without child_process
+    extra = (
+        _python_aliases(code)
+        if language == "python"
+        else _js_aliases(code)
+        if language == "js"
+        else []
+    )
+    if not extra:
+        return base
+    return re.compile("|".join([base.pattern, *extra]))
+
+
 def _process_uses(code: str, language: str) -> list[OutwardUse]:
     """The command lines the program hands to process APIs (and those it builds)."""
     uses: list[OutwardUse] = []
-    pattern: re.Pattern[str] | None = _PROCESS_CALLS[language]
-    if language == "js" and not _JS_CHILD_PROCESS.search(code):
-        pattern = None  # `exec(` and `fork(` mean other things without child_process
+    pattern = _process_pattern(code, language)
+    if language == "python" and _python_getattr(code):
+        uses.append(OutwardUse("dynamic-command", "getattr names a process API at run time"))
     for match in pattern.finditer(code) if pattern is not None else ():
         written = match.group(0).rstrip()
         api = " ".join(written.split()).rstrip("( ")
@@ -383,6 +565,231 @@ def _process_uses(code: str, language: str) -> list[OutwardUse]:
     return uses
 
 
+def _past_string(code: str, at: int) -> int:
+    """The index after the string literal that starts at ``at`` (a quote), or ``at + 1``."""
+    match = _STRING_ANY.match(code, at)
+    return match.end() if match is not None else at + 1
+
+
+def _call_span(code: str, opening: int) -> tuple[int, int]:
+    """The arguments of the call whose ``(`` is at ``opening``: ``(start, end)`` indices.
+
+    Strings are skipped, so a bracket inside one does not count. A call that is
+    never closed runs to the end of the code.
+    """
+    depth = 0
+    index = opening
+    while index < len(code):
+        char = code[index]
+        if char in "'\"`":
+            index = _past_string(code, index)
+            continue
+        if char in _CLOSING:
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+            if depth == 0:
+                return opening + 1, index
+        index += 1
+    return opening + 1, len(code)
+
+
+def _enclosing_call(code: str, at: int) -> tuple[int, int] | None:
+    """The arguments of the innermost call around index ``at``, if it is inside one."""
+    stack: list[int] = []
+    index = 0
+    while index < at:
+        char = code[index]
+        if char in "'\"`":
+            index = _past_string(code, index)
+            continue
+        if char in _CLOSING:
+            stack.append(index)
+        elif char in ")]}" and stack:
+            stack.pop()
+        index += 1
+    calls = [opening for opening in stack if code[opening] == "("]
+    return _call_span(code, calls[-1]) if calls else None
+
+
+def _arguments(span: str) -> list[str]:
+    """The top-level arguments of a call, split at the commas outside brackets and strings."""
+    parts: list[str] = []
+    depth = 0
+    start = index = 0
+    while index < len(span):
+        char = span[index]
+        if char in "'\"`":
+            index = _past_string(span, index)
+            continue
+        if char in _CLOSING:
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif char == "," and depth == 0:
+            parts.append(span[start:index])
+            start = index + 1
+        index += 1
+    parts.append(span[start:])
+    return [part for part in parts if part.strip()]
+
+
+def _positional(arguments: list[str]) -> list[str]:
+    return [argument for argument in arguments if not _KEYWORD_ARGUMENT.match(argument)]
+
+
+def _assigned_values(code: str, name: str) -> list[str]:
+    """The right-hand sides of the program's assignments to ``name`` (one line each)."""
+    pattern = re.compile(_ASSIGNMENT.format(name=re.escape(name)))
+    return [match.group("value") for match in pattern.finditer(code)]
+
+
+def _assembled(text: str) -> bool:
+    """Whether ``text`` has a URL literal whose host more text completes at run time."""
+    for match in _URL_HOST_END.finditer(text):
+        rest = match.end()
+        if _CONTINUED.match(text, rest) and not _PATH_CONTINUED.match(text, rest):
+            return True
+    return False
+
+
+def _span_urls(code: str, span: str) -> tuple[str, ...]:
+    """The URLs a call names: literal in its arguments or set in a variable it uses.
+
+    A variable counts only if every assignment to it holds a URL literal. A
+    variable also set otherwise, a URL completed at run time, or a variable
+    holding a URL without a path that the call extends with something other
+    than a path adds :data:`_ASSEMBLED_MARK` (no URL, so the call is not exempt).
+    """
+    urls = list(_URL.findall(span))
+    assembled = _assembled(span)
+    for name in dict.fromkeys(_WORD.findall(span)):
+        values = _assigned_values(code, name)
+        with_url = [value for value in values if _URL.search(value)]
+        if not with_url:
+            continue
+        if len(with_url) != len(values) or any(_assembled(value) for value in with_url):
+            assembled = True
+        elif any(_URL_HOST_END.search(value) for value in with_url):
+            uses = re.finditer(rf"(?<![\w.]){re.escape(name)}(?!\w)", span)
+            assembled = assembled or any(_WHOLE_USE.match(span, use.end()) is None for use in uses)
+        urls.extend(url for value in with_url for url in _URL.findall(value))
+    if assembled:
+        urls.append(_ASSEMBLED_MARK)
+    return tuple(dict.fromkeys(urls))
+
+
+def _writes(match: re.Match[str], code: str, span: str) -> bool:
+    """Whether an HTTP call found by :data:`_HTTP_WRITE_CALL` sends data."""
+    if match.group("verb"):
+        return True
+    arguments = _arguments(span)
+    first = arguments[0] if arguments else ""
+    if match.group("request"):
+        # `.request('POST', ...)`; a method only known at run time counts too.
+        return _MUTATING_METHOD.match(first) is not None or (
+            bool(first.strip())
+            and _LITERAL_START.match(first) is None
+            and _KEYWORD_ARGUMENT.match(first) is None
+        )
+    if match.group("urlopen"):
+        return _DATA_ARGUMENT.search(span) is not None or len(_positional(arguments)) > 1
+    return (
+        _DATA_ARGUMENT.search(span) is not None
+        or len(_positional(arguments)) > 1
+        or _MUTATING_METHOD.match(first) is not None
+    )
+
+
+def _curl_url_text(code: str) -> str:
+    """The arguments of PHP's ``curl_init(...)`` calls and ``CURLOPT_URL`` settings."""
+    parts: list[str] = []
+    for call in _CURL_URL_CALL.finditer(code):
+        if call.group(0).endswith("("):
+            span: tuple[int, int] | None = _call_span(code, call.end() - 1)
+        else:
+            span = _enclosing_call(code, call.start())
+        if span is not None:
+            parts.append(code[span[0] : span[1]])
+    return "\n".join(parts)
+
+
+def _http_writes(code: str) -> list[OutwardUse]:
+    """One finding per HTTP call that sends data, with the URLs of that call."""
+    spans: dict[int, tuple[int, int]] = {}
+    for match in _HTTP_WRITE_CALL.finditer(code):
+        start, end = _call_span(code, match.end() - 1)
+        if _writes(match, code, code[start:end]):
+            spans.setdefault(start, (start, end))
+    for match in _HTTP_WRITE_OPTION.finditer(code):
+        rest = code[match.end() :]
+        if match.group(0).startswith("->"):
+            opening = match.end() + len(rest) - len(rest.lstrip())
+            if code[opening : opening + 1] == "(":
+                found: tuple[int, int] | None = _call_span(code, opening)
+            else:
+                line_end = code.find("\n", match.end())
+                found = (match.end(), line_end if line_end >= 0 else len(code))
+        else:
+            found = _enclosing_call(code, match.start())
+        span = found if found is not None else (0, len(code))
+        spans.setdefault(span[0], span)
+    uses: list[OutwardUse] = []
+    for start, end in spans.values():
+        text = code[start:end]
+        if "CURLOPT_" in text:  # PHP: the URL is set in another call
+            text += _curl_url_text(code)
+        uses.append(
+            OutwardUse(
+                "http-write",
+                "sends an HTTP request that changes data",
+                urls=_span_urls(code, text),
+            )
+        )
+    return uses
+
+
+def _literal_hosts(text: str) -> list[str]:
+    """The string literals of ``text`` read as addresses: scheme and port dropped."""
+    hosts: list[str] = []
+    for match in _STRING_ANY.finditer(text):
+        literal = match.group(0)
+        quote = 3 if literal[:3] in ('"""', "'''") else 1
+        body = _SOCKET_SCHEME.sub("", literal[quote:-quote].strip())
+        if body.startswith("[") and "]" in body:
+            body = body[1 : body.index("]")]  # `[::1]:80`
+        elif body.count(":") == 1:
+            body = _PORT.sub("", body)
+        hosts.append(body.lower())
+    return hosts
+
+
+def _socket_uses(code: str) -> list[OutwardUse]:
+    """One finding per call that opens a raw connection, with its address candidates."""
+    if _SOCKET_LIBRARY.search(code) is None:
+        return []
+    uses: list[OutwardUse] = []
+    for match in _SOCKET_CONNECT.finditer(code):
+        start, end = _call_span(code, match.end() - 1)
+        span = code[start:end]
+        hosts = _literal_hosts(span)
+        for name in dict.fromkeys(_WORD.findall(span)):
+            values = _assigned_values(code, name)
+            literal = [value for value in values if _LITERAL_START.match(value)]
+            if literal and len(literal) == len(values):
+                hosts.extend(host for value in literal for host in _literal_hosts(value))
+            elif literal:
+                hosts.append(_ASSEMBLED_MARK)
+        uses.append(
+            OutwardUse(
+                "socket",
+                "opens a network connection (socket)",
+                hosts=tuple(dict.fromkeys(hosts)),
+            )
+        )
+    return uses
+
+
 def outward_uses(code: str, language: str) -> tuple[OutwardUse, ...]:
     """Find the usual forms of outward-facing actions in a program text.
 
@@ -396,9 +803,9 @@ def outward_uses(code: str, language: str) -> tuple[OutwardUse, ...]:
         does: this is a tripwire).
     """
     uses = _process_uses(code, language)
-    if _HTTP_LIBRARY.search(code) and _HTTP_WRITE.search(code):
-        urls = tuple(dict.fromkeys(_URL.findall(code)))
-        uses.append(OutwardUse("http-write", "sends an HTTP request that changes data", urls=urls))
+    if _HTTP_LIBRARY.search(code):
+        uses.extend(_http_writes(code))
+    uses.extend(_socket_uses(code))
     if _MAIL.search(code) or (language == "php" and _PHP_MAIL.search(code)):
         uses.append(OutwardUse("mail", "sends mail"))
     if _REMOTE.search(code):

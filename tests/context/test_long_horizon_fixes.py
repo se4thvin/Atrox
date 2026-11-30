@@ -79,10 +79,15 @@ def section(text: str, title: str) -> str:
 
 
 def test_a_summary_that_lost_its_trailing_sections_is_repaired() -> None:
-    cut = without("Errors & dead ends", "Next steps", "Key references")
+    cut = without("Errors & dead ends", "Next steps", "Key references", "File findings")
     summary = parse_summary(cut, max_tokens=1_500, estimate_tokens=estimate_text_tokens)
 
-    assert summary.repaired == ("Errors & dead ends", "Next steps", "Key references")
+    assert summary.repaired == (
+        "Errors & dead ends",
+        "Next steps",
+        "Key references",
+        "File findings",
+    )
     text = summary.text
     assert [line[3:] for line in text.splitlines() if line.startswith("## ")] == list(
         SUMMARY_SECTIONS
@@ -94,7 +99,9 @@ def test_a_summary_that_lost_its_trailing_sections_is_repaired() -> None:
 
 def test_a_repaired_update_takes_the_missing_sections_from_the_previous_summary() -> None:
     previous = parse(SUMMARY_TEXT)
-    cut = without("Next steps", "Key references").replace("2 failures", "1 failure")
+    cut = without("Next steps", "Key references", "File findings").replace(
+        "2 failures", "1 failure"
+    )
 
     text = parse(cut, previous=previous)
 
@@ -104,17 +111,18 @@ def test_a_repaired_update_takes_the_missing_sections_from_the_previous_summary(
         "(carried over from the previous summary: the reply was cut off before this section)"
     )
     assert "grammar.py:120" in section(text, "Key references")
+    assert "precedence table at l.120" in section(text, "File findings")
 
 
 def test_a_reply_at_the_output_limit_marks_its_last_section_as_cut() -> None:
-    cut = SUMMARY_TEXT.rsplit("\n## Key references", 1)[0] + "\n## Key references\n- src/par"
+    cut = SUMMARY_TEXT.rsplit("\n## File findings", 1)[0] + "\n## File findings\n- src/par"
 
     summary = parse_summary(
         cut, max_tokens=1_500, estimate_tokens=estimate_text_tokens, cut_off=True
     )
 
     assert (summary.repaired, summary.cut_off) == ((), True)
-    assert section(summary.text, "Key references") == (
+    assert section(summary.text, "File findings") == (
         "- src/par\n(cut off here by the output limit)"
     )
 
@@ -122,11 +130,13 @@ def test_a_reply_at_the_output_limit_marks_its_last_section_as_cut() -> None:
 @pytest.mark.parametrize(
     ("titles", "message"),
     [
-        (("Current state", "Decisions", "Errors & dead ends", "Next steps", "Key references"),
+        (("Current state", "Decisions", "Errors & dead ends", "Next steps", "Key references",
+          "File findings"),
          "Current state"),
         (("Decisions",), "missing the section Decisions$"),
         (("Done",), "missing the section Done$"),
         (("Decisions", "Key references"), "missing the sections Decisions, Key references"),
+        (("Key references",), "missing the section Key references$"),
     ],
 )  # fmt: skip
 def test_a_missing_required_or_middle_section_still_fails(
@@ -137,7 +147,7 @@ def test_a_missing_required_or_middle_section_still_fails(
 
 
 async def test_a_cut_off_summary_still_compacts_and_says_what_was_filled_in() -> None:
-    cut = without("Next steps", "Key references")
+    cut = without("Next steps", "Key references", "File findings")
     bench = make_bench([response(cut, finish=FinishReason.LENGTH)])
 
     outcome = await bench.manager.compact(bench.job(session(12), budget=BUDGET))
@@ -150,7 +160,7 @@ async def test_a_cut_off_summary_still_compacts_and_says_what_was_filled_in() ->
     assert section(handoff.summary, "Next steps").startswith("(not written")
     (warning,) = [event for event in bench.of(WarningEvent) if event.code == SUMMARY_REPAIRED]
     assert warning.details == {
-        "repaired_sections": ["Next steps", "Key references"],
+        "repaired_sections": ["Next steps", "Key references", "File findings"],
         "cut_off": True,
     }
     assert bench.manager.consecutive_failures == 0
@@ -337,8 +347,8 @@ def test_files_inspected_are_merged_by_path_keeping_the_outline() -> None:
     merged = earlier.merged(newer)
 
     assert merged.files_read == (
-        "a.py | lines 1-10 of 10; outline: def f l.2",
-        "c.py | lines 1-5 of 5",
+        "a.py | lines 1-10 of 10 (whole file); outline: def f l.2",
+        "c.py | lines 1-5 of 5 (whole file)",
     )
     assert merged.files_changed == ("b.py",)
 
@@ -377,7 +387,7 @@ async def test_the_handoff_lists_the_files_inspected_and_says_not_to_reread_them
 
     first = outcome.messages[0]
     assert isinstance(first, UserMessage)
-    assert "read again only the lines you need, not whole files" in first.text
+    assert "read again only the lines you need" in first.text
     assert "- ledger/invoices.py | lines 1-48 of 300; outline: class Invoice l.3" in first.text
 
 

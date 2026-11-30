@@ -135,9 +135,12 @@ async def test_the_summary_is_asked_for_by_appending_to_the_history() -> None:
     assert outcome.tokens_before == count(history)
     assert outcome.tokens_after == count(outcome.messages) < outcome.tokens_before
     assert outcome.removed_messages == len(history) - len(outcome.messages)
-    # The kept turns respect the (scaled) budget.
-    assert count(outcome.messages[1:]) <= bench.manager.budget(BUDGET).keep_recent_tokens
-    assert outcome.tokens_after <= bench.manager.budget(BUDGET).compact_target == BUDGET // 2
+    # The kept turns fill the history up to the rebuild target, beyond the (scaled)
+    # minimum of recent turns, and the whole stays under the compaction target.
+    budget = bench.manager.budget(BUDGET)
+    assert count(outcome.messages[1:]) > budget.keep_recent_tokens
+    assert outcome.tokens_after <= budget.rebuild_target == BUDGET * 42 // 100
+    assert outcome.tokens_after <= budget.compact_target == BUDGET // 2
 
 
 async def test_the_states_are_walked_and_published() -> None:

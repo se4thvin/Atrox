@@ -767,14 +767,20 @@ class ContextManager:
         again a few steps later, and again, each time at the price of a summary
         and a full prompt read, and each time "successfully", so that nothing
         would ever stop it. The rebuilt history therefore has to fit
-        ``compact_target`` (half the history budget by default). If the first
-        try does not, the kept turns are shortened first (half, then only the
-        latest turn), then the later user messages (half their budget). If that
-        is still too much, the compaction fails and counts towards the stop.
+        ``compact_target`` (half the history budget by default).
+
+        Too little is as bad: a history rebuilt to the task, the summary and a
+        few turns makes the model read its working set again. So the first try
+        keeps as many recent turns as bring the history to ``rebuild_target``
+        (``keep_recent_tokens`` at the least). If a try does not fit, the kept
+        turns are shortened (to ``keep_recent_tokens``, half of it, then only
+        the latest turn), then the later user messages (half their budget). If
+        that is still too much, the compaction fails and counts towards the stop.
         """
         limit = budget.compact_target
         after = before
         for keep_recent, user_messages in (
+            (self._fill_tokens(job, budget, summary, facts), budget.user_messages_tokens),
             (budget.keep_recent_tokens, budget.user_messages_tokens),
             (budget.keep_recent_tokens // 2, budget.user_messages_tokens),
             (0, budget.user_messages_tokens),
@@ -800,6 +806,30 @@ class ContextManager:
                 f"{after} after)"
             )
         raise CompactionError(_too_big(self.used_tokens(after), limit))
+
+    def _fill_tokens(
+        self, job: CompactionJob, budget: ContextBudget, summary: str, facts: HarnessFacts
+    ) -> int:
+        """Tokens of recent turns that bring the rebuilt history to ``rebuild_target``.
+
+        The target is a calibrated size, the turns are counted by estimate, so
+        the room is scaled back by the calibration ratio. Never less than
+        ``keep_recent_tokens``.
+        """
+        bare = rebuild_history(
+            job.history,
+            summary=summary,
+            facts=facts,
+            keep_recent_tokens=0,
+            user_messages_tokens=budget.user_messages_tokens,
+            count=self._count,
+            estimate=self._estimate,
+            note_prefix=self._settings.note_prefix,
+            drop_reasoning=self._settings.drop_reasoning,
+        )
+        reported, estimated = self._calibration.ratio
+        room = budget.rebuild_target * estimated // reported - self._count(bare.messages[:1])
+        return max(budget.keep_recent_tokens, room)
 
     def _check_floor(self, job: CompactionJob, budget: ContextBudget, facts: HarnessFacts) -> None:
         """Fail now if even the smallest possible rebuild is over the target.
