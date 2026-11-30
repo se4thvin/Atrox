@@ -6,7 +6,9 @@ holding its run lock (an operating-system lock: exclusive between two objects in
 one process too).
 """
 
+import asyncio
 import json
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -83,6 +85,7 @@ def state_of(ui: Harness, goal_id: GoalId) -> GoalState:
 async def test_a_goal_is_supervised_here_and_the_chat_is_read_only_meanwhile(
     tmp_path: Path,
 ) -> None:
+    T0 = time.monotonic()
     files: list[dict[str, bytes]] = []
     async with running(
         tmp_path,
@@ -99,19 +102,37 @@ async def test_a_goal_is_supervised_here_and_the_chat_is_read_only_meanwhile(
     ) as ui:
         files.append(ui.fakes.sandbox.backend.files)
         goal_id = await new_goal(ui, verifier=True)
+        print('T', round(time.monotonic()-T0,2), 'await ui.send(f"/goal start {goal_id}")', flush=True)
         await ui.send(f"/goal start {goal_id}")
+        print('T', round(time.monotonic()-T0,2), 'await ui.wait_for(lambda: "supervised here" in ui.', flush=True)
         await ui.wait_for(lambda: "supervised here" in ui.screen_text())
         watch = ui.app.goal_watch
         assert watch is not None
         assert watch.state is WatchState.SUPERVISING
         assert stepped_aside(ui)
         # One writer per workspace: the chat does not start a turn while the goal runs.
+        print('T', round(time.monotonic()-T0,2), 'await ui.send("are you there?")', flush=True)
         await ui.send("are you there?")
+        print('T', round(time.monotonic()-T0,2), 'await ui.wait_for(lambda: "the chat is read-only" ', flush=True)
         await ui.wait_for(lambda: "the chat is read-only" in ui.screen_text())
+        print('T', round(time.monotonic()-T0,2), 'await ui.send("/undo")', flush=True)
         await ui.send("/undo")
+        print('T', round(time.monotonic()-T0,2), 'await ui.pilot.pause()', flush=True)
         await ui.pilot.pause()
         assert not ui.app.busy
-        await ui.wait_for(lambda: "is completed; the chat is yours again" in ui.screen_text())
+        print('T', round(time.monotonic()-T0,2), 'await ui.wait_for(lambda: "is completed; the chat ', flush=True)
+        try:
+            await ui.wait_for(lambda: "is completed; the chat is yours again" in ui.screen_text())
+        except AssertionError:
+            print("DIAG-T", round(time.monotonic()-T0,2), flush=True)
+            print("DIAG-EVENTS", goals_of(ui).store.events_path(goal_id).read_text(encoding="utf-8"), flush=True)
+            print("DIAG-RECORD", goals_of(ui).store.load_record(goal_id), flush=True)
+            print("DIAG-SCREEN", ui.screen_text(), flush=True)
+            import faulthandler, sys
+            faulthandler.dump_traceback(sys.stdout)
+            for t in asyncio.all_tasks():
+                t.print_stack(limit=6, file=sys.stdout)
+            raise
         assert state_of(ui, goal_id) is GoalState.COMPLETED
         assert ui.app.goal_watch is None
         record = goals_of(ui).store.load_record(goal_id)
@@ -123,7 +144,9 @@ async def test_a_goal_is_supervised_here_and_the_chat_is_read_only_meanwhile(
         progress = ui.app.session.workspace / ".agent" / "progress.md"
         written = progress.read_bytes()
         assert written
+        print('T', round(time.monotonic()-T0,2), 'await ui.send("thanks")', flush=True)
         await ui.send("thanks")
+        print('T', round(time.monotonic()-T0,2), 'await ui.settle()', flush=True)
         await ui.settle()
         assert progress.read_bytes() == written
         assert "restored" not in ui.screen_text()

@@ -13,7 +13,29 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  diag:
+    name: diag ${{ matrix.python }} ${{ matrix.n }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12"]
+        n: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+      - run: uv sync --locked
+      - name: loop
+        shell: bash
+        run: |
+          for i in $(seq 1 8); do echo "=== RUN $i"; uv run pytest -s -p no:cacheprovider --cov --durations=0 tests/tui/test_tui_goals.py 2>&1 | grep -E "^T |DIAG|^=== |call |passed|failed|Error|File |line |^  |Task|coro" | head -400; done
+
   check:
+    if: false
     name: ${{ matrix.os }} / py${{ matrix.python }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -53,6 +75,7 @@ jobs:
   # workspace, session, verifier, metrics, results, report) with a scripted model
   # and the in-memory sandbox. No model server and no Docker.
   evals-replay:
+    if: false
     name: evals replay
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -82,6 +105,7 @@ jobs:
   # The release workflow builds the same way; this catches a broken package (missing
   # sandbox assets, entry points, README links) before a tag does.
   package:
+    if: false
     name: package
     runs-on: ubuntu-latest
     timeout-minutes: 5
