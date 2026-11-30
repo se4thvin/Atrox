@@ -37,7 +37,7 @@ from atrox.core import (
 )
 from atrox.providers.fake import response
 from atrox.providers.health import ModelInfo
-from atrox.sandbox import ProcessResult, container_name_for
+from atrox.sandbox import ProcessResult, compose, container_name_for
 from atrox.sandbox.fake import ProcessCall, ScriptedProcessRunner
 
 # --- stored sessions ------------------------------------------------------------------
@@ -241,6 +241,22 @@ async def test_doctor_all_good(tmp_path: Path) -> None:
     assert results["model"].detail == "qwen3.8-27b (profile qwen3, loaded, context 65536)"
     assert "absent (started on demand)" in results["sandbox container"].detail
     assert "not needed unless sandbox.gpu is on" in results["gpu"].detail
+
+
+async def test_doctor_fails_a_workspace_too_deep_for_docker_desktop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    depth = len(make_workspace(tmp_path).resolve().parts) - 1
+    # As if the workspace fitted but its guardrail mounts (2 deeper) did not.
+    monkeypatch.setattr(compose, "mount_depth_limit", lambda workspace: depth + 1)
+    results = await _doctor(tmp_path)
+    mounts = results["sandbox mounts"]
+    assert mounts.status is CheckStatus.FAIL
+    assert "too deep for Docker Desktop" in mounts.detail
+    assert ".agent/notes" in mounts.detail
+    assert mounts.fix is not None
+    assert "shorter path" in mounts.fix
+    assert list(results).index("sandbox mounts") == list(results).index("sandbox container") + 1
 
 
 async def test_doctor_reports_what_is_wrong_and_how_to_fix_it(tmp_path: Path) -> None:
