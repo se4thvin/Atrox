@@ -32,7 +32,7 @@ jobs:
       - name: loop
         shell: bash
         run: |
-          for i in $(seq 1 8); do echo "=== RUN $i"; uv run pytest -s -p no:cacheprovider --cov --durations=0 tests/tui/test_tui_goals.py 2>&1 | grep -v -E "^src|^tests.*%|^---|^Name|^TOTAL|^$" | head -600; done
+          uv run pytest -q -s -p no:cacheprovider --cov tests/cli/test_maincircus_p.py 2>&1 | grep -E "PDIAG|passed|failed" | head -300
 
   check:
     if: false
