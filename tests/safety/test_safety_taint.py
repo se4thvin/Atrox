@@ -8,6 +8,7 @@ import pytest
 from atrox.core import FakeClock, IllegalTransition, SessionId
 from atrox.core.errors import AuditError
 from atrox.events import ErrorEvent, EventBus, SessionTainted
+from atrox.goals.tools import GOAL_TOOL_NAMES
 from atrox.safety import (
     Actor,
     AuditLog,
@@ -17,7 +18,7 @@ from atrox.safety import (
     TaintState,
     TaintTracker,
 )
-from atrox.safety.taint import TAINT_TRANSITIONS
+from atrox.safety.taint import DEFAULT_TRUSTED_TOOLS, TAINT_TRANSITIONS
 
 SESSION = SessionId("ses_taint")
 
@@ -52,6 +53,14 @@ def test_the_workspace_tools_and_local_commands_are_trusted(
     tool: str, arguments: dict[str, Any]
 ) -> None:
     assert TaintSources().classify(tool, arguments) is None
+
+
+def test_the_goal_tools_answer_with_harness_text_and_do_not_taint() -> None:
+    """#127: ``sleep`` and ``wait_for_job`` were missing, so waiting tainted a goal."""
+    assert GOAL_TOOL_NAMES <= DEFAULT_TRUSTED_TOOLS
+    sources = TaintSources()
+    assert sources.classify("sleep", {"duration_s": 60, "reason": "later"}) is None
+    assert sources.classify("wait_for_job", {"job_id": "job-1", "reason": "x"}) is None
 
 
 @pytest.mark.parametrize(
