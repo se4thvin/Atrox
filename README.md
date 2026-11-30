@@ -8,25 +8,7 @@ AGENTS.md, hooks and Claude Code / Codex plugins.
 
 ![The ATROX terminal UI](docs/images/tui.svg)
 
-## What it is, honestly
-
-- **Built around one consumer GPU.** The reference setup is a Qwen3.x 27B model at Q4
-  on a 24 GB card with a 49K-token context. The harness is shaped by that: history is
-  append-only so the server's prompt cache stays warm, tool output is capped and
-  spilled to files, old output is masked in batches, and a structured handoff
-  summary replaces the history near the limit. MCP tools are found through
-  `tool_search` so the prompt prefix never changes.
-- **Safety in code, not in the model.** A deterministic permission engine, a hardened
-  sandbox container (open network by default; an allowlist proxy is opt-in), taint
-  tracking for untrusted content, snapshots before every write step with undo, and a
-  hash-chained audit log. One switch turns the guardrails
-  off when you want full autonomy; undo and the audit log stay on.
-- **Goals.** Hand it an objective and a `verify.sh`; a supervisor runs fresh sessions,
-  sleeps through long jobs, and completes the goal only when the verifier passes.
-- **Measured.** The numbers below come from the eval suites in this repository, with
-  their caveats.
-
-### Measured so far
+## Measured so far
 
 Qwen3.8 27B (abliterated, Q4) in LM Studio on one 24 GB GPU, default configuration,
 Docker sandbox:
