@@ -281,13 +281,10 @@ DOCUMENTED_LIMITS = [
     "./push.sh",
     "source x.sh",
     "make push",
-    "python -c \"import subprocess; subprocess.run(['git','push'])\"",
-    "node -e \"require('child_process').execSync('git push')\"",
-    "perl -e 'system(\"git push\")'",
     "awk 'BEGIN{system(\"git push\")}'",
     "curl -G -d x https://example.com",
     "curl -H @file https://example.com",
-    "python -c \"import requests; requests.post('https://example.com')\"",
+    "python -c \"import subprocess as s; getattr(s, 'r' + 'un')(['git','push'])\"",
     "python -c \"open('.gi'+'t/hooks/x','w')\"",
     "python script.py",
     "tar xf a.tar",
@@ -302,6 +299,21 @@ DOCUMENTED_LIMITS = [
 def test_documented_limit_of_text_analysis(command: str) -> None:
     # The sandbox is the boundary for these; see docs/PERMISSIONS.md, "Limits".
     assert decide(command) is Effect.ALLOW
+
+
+# Limits until issue #81: the usual outward forms of inline code are now read
+# (atrox.safety._inline); assembled names, as above, still are not.
+INLINE_CODE_NOW_SEEN = [
+    "python -c \"import subprocess; subprocess.run(['git','push'])\"",
+    "node -e \"require('child_process').execSync('git push')\"",
+    "perl -e 'system(\"git push\")'",
+    "python -c \"import requests; requests.post('https://example.com')\"",
+]
+
+
+@pytest.mark.parametrize("command", INLINE_CODE_NOW_SEEN)
+def test_usual_outward_forms_of_inline_code_ask(command: str) -> None:
+    assert decide(command) is Effect.ASK
 
 
 HOST_ALLOW: dict[str, Any] = {"allow": ["bash(npm test:*)", "bash(echo:*)", "bash(ls:*)"]}

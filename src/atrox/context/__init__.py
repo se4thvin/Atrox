@@ -21,7 +21,12 @@ The names below are the public API of the layer; import them from
 ``atrox.context``.
 """
 
-from atrox.context.budget import REFERENCE_HISTORY_TOKENS, ContextBudget, UsageCalibration
+from atrox.context.budget import (
+    REFERENCE_HISTORY_TOKENS,
+    ContextBudget,
+    UsageCalibration,
+    default_summary_tokens,
+)
 from atrox.context.cache import (
     CACHE_BREAK,
     PROMPT_SHRANK,
@@ -43,6 +48,7 @@ from atrox.context.compaction import (
     COMPACTION_MACHINE_NAME,
     COMPACTION_STOPPED,
     COMPACTION_TRANSITIONS,
+    SUMMARY_REPAIRED,
     CompactionJob,
     CompactionOutcome,
     CompactionSettings,
@@ -84,7 +90,13 @@ from atrox.context.rebuild import (
     tail_start,
 )
 from atrox.context.spill import DEFAULT_SPILL_DIR, FileOutputSink, MemoryOutputSink, OutputSink
-from atrox.context.summary import SUMMARY_SECTIONS, Summary, parse_summary, summary_instruction
+from atrox.context.summary import (
+    REQUIRED_SECTIONS,
+    SUMMARY_SECTIONS,
+    Summary,
+    parse_summary,
+    summary_instruction,
+)
 
 __all__ = [
     "CACHE_BREAK",
@@ -95,6 +107,8 @@ __all__ = [
     "PINNED_METADATA_KEY",
     "PROMPT_SHRANK",
     "REFERENCE_HISTORY_TOKENS",
+    "REQUIRED_SECTIONS",
+    "SUMMARY_REPAIRED",
     "SUMMARY_SECTIONS",
     "CacheFinding",
     "CacheMonitor",
@@ -131,6 +145,7 @@ __all__ = [
     "call_label",
     "clean_lines",
     "decode_output",
+    "default_summary_tokens",
     "estimate_output_tokens",
     "extract_facts",
     "installed_packages",

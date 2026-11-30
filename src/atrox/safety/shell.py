@@ -118,6 +118,7 @@ _ANSI_ESCAPES: Final[Mapping[str, str]] = MappingProxyType(
     }
 )
 _OCTAL_DIGITS: Final[int] = 3
+_GLOB_START: Final[frozenset[str]] = frozenset("*?[")
 
 SHELLS: Final[frozenset[str]] = frozenset({"bash", "sh", "zsh", "dash", "ksh", "ash", "fish"})
 """Programs whose ``-c`` argument, here-document or here-string is shell code."""
@@ -242,6 +243,9 @@ class Invocation:
         argv: The command and its arguments, quotes removed. Expansions are left
             as written (``$HOME``). Empty for a bare redirection or assignment.
         dynamic: For each word of ``argv``, whether its value is not fully known.
+        globbing: For each word of ``argv``, whether a glob character stands
+            unquoted in it, so that the shell would expand it; empty when not
+            known (then every glob character counts).
         assignments: ``NAME=value`` words in front of the command.
         redirects: The command's redirections.
         piped: Whether the command reads the output of the command before it.
@@ -253,6 +257,7 @@ class Invocation:
 
     argv: tuple[str, ...]
     dynamic: tuple[bool, ...] = ()
+    globbing: tuple[bool, ...] = ()
     assignments: tuple[str, ...] = ()
     redirects: tuple[Redirect, ...] = ()
     piped: bool = False
@@ -336,13 +341,16 @@ def analyse(source: str) -> ShellAnalysis:
 class _Token:
     """A word, an operator or a redirection operator."""
 
-    __slots__ = ("assignment", "body", "dynamic", "kind", "quoted", "subs", "text")
+    __slots__ = ("assignment", "body", "dynamic", "globbing", "kind", "quoted", "subs", "text")
 
     def __init__(self, kind: str, text: str) -> None:
         self.kind = kind
         self.text = text
         self.dynamic = False
         self.quoted = False
+        # Whether a glob character (`*`, `?`, `[`) stands unquoted in the word: only
+        # then does the shell expand it (`'s/ = .*//'` is a literal sed script).
+        self.globbing = False
         # Whether the word starts with an unquoted `NAME=`: only then is it an
         # assignment (`A='x y'` is one, `'A=1'` is a command word).
         self.assignment = False
@@ -477,6 +485,8 @@ def _word(source: str, i: int) -> tuple[_Token, int]:  # noqa: PLR0912 - one bra
         elif char == "`":
             i = _backticks(source, i, parts, token)
         else:
+            if char in _GLOB_START:
+                token.globbing = True
             parts.append(char)
             i += 1
     token.text = "".join(parts)
@@ -669,6 +679,7 @@ class _Pending:
         "after_time",
         "assignments",
         "dynamic",
+        "globbing",
         "redirects",
         "skip_name",
         "swallow",
@@ -679,6 +690,7 @@ class _Pending:
         self.assignments: list[str] = []
         self.words: list[str] = []
         self.dynamic: list[bool] = []
+        self.globbing: list[bool] = []
         self.redirects: list[Redirect] = []
         self.swallow = False
         self.skip_name = False
@@ -778,6 +790,7 @@ def _read(  # noqa: PLR0912, PLR0915 - one branch per token kind and word role
                 continue
         current.words.append(token.text)
         current.dynamic.append(token.dynamic)
+        current.globbing.append(token.globbing)
     _flush(current, piped, feeder, depth, derived, out, problems)
 
 
@@ -807,6 +820,7 @@ def _flush(  # noqa: PLR0913, PLR0917 - the parser's whole state
     invocation = Invocation(
         argv=tuple(current.words),
         dynamic=tuple(current.dynamic),
+        globbing=tuple(current.globbing),
         assignments=tuple(current.assignments),
         redirects=tuple(current.redirects),
         piped=piped,
@@ -934,6 +948,7 @@ def _derive(  # noqa: PLR0913, PLR0917 - a slice of an invocation plus the parse
     if not argv or len(out) > MAX_INVOCATIONS:
         return
     flags = inv.dynamic[start:end]
+    globbing = inv.globbing[start:end] if len(inv.globbing) == len(inv.argv) else ()
     if from_stdin:
         # `xargs cmd`: further arguments come from standard input.
         argv = (*argv, STDIN_ARGUMENTS)
@@ -941,6 +956,7 @@ def _derive(  # noqa: PLR0913, PLR0917 - a slice of an invocation plus the parse
     inner = Invocation(
         argv=argv,
         dynamic=flags,
+        globbing=globbing if len(globbing) == len(argv) else (),
         redirects=inv.redirects,
         piped=inv.piped,
         derived=True,

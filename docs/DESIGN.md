@@ -96,15 +96,15 @@ Budget for a 49K window (scaled by profile): frozen prefix (system + tools + AGE
 - Cap at ~2K tokens (head ~600 / tail ~1,200) with a footer: path + how to page it. On non-zero exit, pull error lines from the cut middle.
 - System prompt tells the agent to install quietly (`pip -q`, `apt-get -qq`).
 
-**Tier 1 — at 60% of history, only if it frees ≥ 8K and ≥ 25% of the history budget, at most once per 10 model requests**
-- In one batch, replace tool results older than the last 6 with a one-line stub (`[output of <cmd>: 312 lines, exit 0 → .agent/logs/out/123.log]`). Calls, reasoning and recent errors stay.
+**Tier 1 — at 50% of history, only if it frees ≥ 5K (scaled) and ≥ 18% of the history budget, at most once per 10 model requests**
+- In one batch, replace tool results older than the last 6 (and beyond the last ~6K tokens of results, the newest 2 always kept) with a one-line stub that keeps what was learnt: `[output of bash pytest -q: 312 lines, exit 1; key lines: FAILED tests/test_a.py::test_x | 1 failed, 40 passed → .agent/logs/out/123.log]`, `[output of read src/app.py: 212 lines; lines 1-212 of 212; outline: class App l.14, def main l.190 → …]`. Calls, reasoning and recent errors stay.
 
 **Tier 2 — at 80%, or on a context-exceeded error**
-- Ask for a handoff summary (≤ ~1.5K tokens) by *appending* the request so the cached prefix is reused; if a summary already exists, update it instead of rewriting.
-- Template: Goal · Done · Current state · Decisions · Errors & dead ends · Next steps · Key references.
-- Rebuild context as: frozen prefix + original task + later user messages (≤ 4K) + summary + **harness-generated facts** (files touched, todo state, installed packages — summarisers are bad at these, 02) + last ~6K tokens of turns. Target ~15–18K after.
+- Ask for a handoff summary (≤ ~3K tokens at 49K: from the model profile, else window/16 capped at half the output reserve) by *appending* the request so the cached prefix is reused; if a summary already exists, update it instead of rewriting.
+- Template: Goal · Done · Current state · Decisions · Errors & dead ends · Next steps · Key references. The first three are required; a reply cut off in the later ones is repaired (sections taken over from the previous summary or marked as not written), not rejected.
+- Rebuild context as: frozen prefix + original task + later user messages (≤ 4K) + summary + **harness-generated facts** (files touched, files already inspected with their outline, todo state, installed packages — summarisers are bad at these, 02) + last ~6K tokens of turns. Target ~15–18K after.
 - Before compacting, the harness forces a `progress.md` update (§7).
-- Stop after 2 failed compactions in a row. Never let the server truncate silently.
+- Stop after 2 failed compactions in a row. Never let the server truncate silently: every request (loop, summary, handoff) is checked before it is sent: its estimate scaled by the largest reported/estimated ratio of the last 8 requests, plus a 2% margin, plus its own output limit, must fit the window.
 
 **Cache rules:** no timestamps or changing data in the prefix; deterministic JSON serialisation; tool list fixed per session (deferred tools are appended, never inserted). The tracer logs cached vs processed tokens every turn so cache breaks show up immediately.
 

@@ -1830,6 +1830,13 @@ class Session:
     async def _open_provider(
         self, status: StatusCallback
     ) -> tuple[Provider, ProviderConfig, ContextConfig]:
+        """Build the model client; the context configuration as the model profile completes it."""
+        provider, config, context = await self._probe_provider(status)
+        return provider, config, _profile_context(context, _profile_of(provider))
+
+    async def _probe_provider(
+        self, status: StatusCallback
+    ) -> tuple[Provider, ProviderConfig, ContextConfig]:
         """Probe the model server, resolve the model id and build the client."""
         config = self._config.provider
         context = self._config.context
@@ -2426,6 +2433,19 @@ async def _close_bus(bus: EventBus, tracer_task: "asyncio.Task[None]") -> None:
     # this task must still get through.
     with contextlib.suppress(AtroxError, OSError):
         await tracer_task
+
+
+def _profile_context(context: ContextConfig, profile: ModelProfile | None) -> ContextConfig:
+    """Fill in what the context configuration leaves to the model profile.
+
+    The handoff summary size: ``context.summary_max_tokens`` if set, else the
+    profile's, else left to the context layer (derived from the window).
+    """
+    if context.summary_max_tokens is not None or profile is None:
+        return context
+    if profile.summary_max_tokens is None:
+        return context
+    return context.model_copy(update={"summary_max_tokens": profile.summary_max_tokens})
 
 
 def _profile_of(provider: Provider) -> ModelProfile | None:

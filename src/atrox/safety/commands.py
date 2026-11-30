@@ -37,6 +37,19 @@ rule id                        what it catches
                                confidence (see below)
 ============================== ======================================================
 
+**Inline programs** (``python3 - <<'EOF'``, ``python -c``, ``node -e``, ``perl -e``
+...) run in the container like any other command. Their text is read for the same
+outward forms (:mod:`atrox.safety._inline`): a command line given as literals to a
+process API (``subprocess.run(['git', 'push'])``, ``os.system``,
+``child_process.execSync``, backticks) is classified like a command line of its
+own; a process API whose command is built at run time is not understood and asks;
+an HTTP client call with a mutating method gets ``builtin.http-write`` unless every
+URL the program names is loopback or trusted; mail, SSH/FTP and git-push libraries
+get their rules. Path mentions in program text are matched literally, so a regular
+expression such as ``(.*)`` is not taken for a glob that could name ``.atrox``.
+Likewise a glob character in a quoted shell word is literal (``Invocation.globbing``):
+``grep -E 'WARNING.*'`` and ``sed 's/ = .*//'`` name no protected file.
+
 **Fail towards asking.** A command runs without a question only when every part of
 it that matters was understood. ``builtin.unparseable-shell`` is the finding for
 everything else:
@@ -87,6 +100,7 @@ from types import MappingProxyType
 from typing import Final
 from urllib.parse import urlsplit
 
+from atrox.safety._inline import InlineCode, inline_code, outward_uses
 from atrox.safety.paths import (
     host_executed,
     host_executed_in_text,
@@ -796,10 +810,83 @@ def _classify(inv: Invocation, trusted_hosts: tuple[str, ...], depth: int = 0) -
         found.append(Finding(RULE_EMAIL, f"{name} sends email"))
     else:
         found.extend(_tables(name, args))
+    found.extend(_inline_findings(inv, trusted_hosts))
     found.extend(_path_mentions(inv))
     if depth == 0 and not _is_reader(inv):
         found.extend(_inner_commands(inv, trusted_hosts))
     return found
+
+
+def _inline_findings(inv: Invocation, trusted_hosts: tuple[str, ...]) -> list[Finding]:
+    """Findings for the outward forms in an interpreter's inline program.
+
+    A command line handed to a process API is classified like one written in
+    the line (and named in the detail); a command built at run time is not
+    understood; an HTTP write asks unless every URL the program names is
+    loopback or trusted (no URL at all asks too).
+    """
+    code = inline_code(inv)
+    if code is None:
+        return []
+    found: list[Finding] = []
+    for text in code.texts:
+        for use in outward_uses(text, code.language):
+            if use.kind == "command" and use.command is not None:
+                found.extend(
+                    replace(finding, detail=f"{use.detail}: {finding.detail}")
+                    for finding in classify_command(use.command, trusted_hosts=trusted_hosts)
+                )
+            elif use.kind == "dynamic-command":
+                found.append(_not_understood(f"{inv.name}: {use.detail}"))
+            elif use.kind == "http-write":
+                hosts = [url_host(url) for url in use.urls]
+                if not hosts or not all(
+                    host is not None
+                    and (host_is_loopback(host) or host_matches(host, trusted_hosts))
+                    for host in hosts
+                ):
+                    shown = f" ({', '.join(use.urls)})" if use.urls else ""
+                    found.append(Finding(RULE_HTTP_WRITE, f"{inv.name} {use.detail}{shown}"))
+            elif use.kind == "mail":
+                found.append(Finding(RULE_EMAIL, f"{inv.name} {use.detail}"))
+            elif use.kind == "remote":
+                found.append(Finding(RULE_REMOTE_SHELL, f"{inv.name} {use.detail}"))
+            elif use.kind == "git-push":
+                found.append(Finding(RULE_GIT_REMOTE_WRITE, f"{inv.name} {use.detail}"))
+    return found
+
+
+def _texts_of(inv: Invocation, candidates: tuple[str, ...]) -> list[tuple[str, bool]]:
+    """The texts of ``inv`` that may name paths, each with whether globs count in it.
+
+    Shell words count with their glob characters only where these stand unquoted
+    (the shell expands them; ``sed 's/ = .*//'`` names no file); an
+    interpreter's program text and its here-documents are read literally.
+    ``candidates`` are the words to look at, a subset of the arguments.
+    """
+    # A word written both ways counts as globbing (the stricter reading).
+    globbing: dict[str, bool] = {}
+    if len(inv.globbing) == len(inv.argv):
+        for arg, flag in zip(inv.args, inv.globbing[1:], strict=True):
+            globbing[arg] = globbing.get(arg, False) or flag
+
+    def globs(arg: str) -> bool:
+        return globbing.get(arg, True)
+
+    code: InlineCode | None = inline_code(inv)
+    if code is None:
+        texts = [(form, globs(arg)) for arg in candidates for form in _path_forms(arg)]
+        if is_interpreter(inv.name):
+            texts.extend((r.body, True) for r in inv.redirects if r.body is not None)
+        return texts
+    offset = len(inv.args) - len(candidates)
+    words = [
+        (form, globs(arg))
+        for position, arg in enumerate(candidates, start=offset)
+        if position not in code.positions
+        for form in _path_forms(arg)
+    ]
+    return words + [(text, False) for text in (*code.texts, *code.stdin_data)]
 
 
 def _risky_assignment(word: str) -> str | None:
@@ -861,9 +948,23 @@ def _inner_commands(inv: Invocation, trusted_hosts: tuple[str, ...]) -> list[Fin
             found.extend(
                 finding
                 for finding in _classify(invocation, trusted_hosts, depth=1)
-                if finding.rule_id != RULE_UNPARSEABLE_SHELL
+                if finding.rule_id != RULE_UNPARSEABLE_SHELL and not _glob_guess(finding)
             )
     return found
+
+
+def _glob_guess(finding: Finding) -> bool:
+    """Whether a finding only rests on a glob in text that is guessed to be a command.
+
+    An argument read as a command line is mostly not one (a ``sed`` script, a
+    message); a glob in it (``.*`` of a regular expression) names no file there.
+    A literal protected name in it still counts.
+    """
+    return (
+        finding.rule_id == RULE_HOST_EXECUTED_FILE
+        and all(_GLOB_CHARS.intersection(path) for path in finding.paths)
+        and bool(finding.paths)
+    )
 
 
 def _not_understood(detail: str) -> Finding:
@@ -1713,12 +1814,10 @@ def _path_mentions(inv: Invocation) -> list[Finding]:
     else:
         candidates = args
         verb = "writes" if name in _TEE else "touches"
-    texts = [form for arg in candidates for form in _path_forms(arg)]
-    if is_interpreter(name):
-        # `python - <<EOF ... EOF`: the program text is in the here-document.
-        texts.extend(r.body for r in inv.redirects if r.body is not None)
-    for arg in texts:
-        found = host_executed_in_text(arg, short_names=short_names)
+    # `python - <<EOF ... EOF`: the program text is in the here-document, and it
+    # is read literally (a regular expression is no glob).
+    for arg, globs in _texts_of(inv, tuple(candidates)):
+        found = host_executed_in_text(arg, short_names=short_names, globs=globs)
         if found is not None:
             shown = arg if len(arg) <= 80 else arg[:79] + "…"  # noqa: PLR2004 - display width
             return [Finding(RULE_HOST_EXECUTED_FILE, f"{verb} {shown} ({found})", paths=(arg,))]
@@ -1811,26 +1910,24 @@ def memory_access(analysis: ShellAnalysis) -> MemoryAccess:
         if name in SHELLS or name in WRAPPERS or name in ("eval", "su"):
             # What they run is reported as invocations of its own.
             continue
-        texts = [form for arg in args for form in _path_forms(arg)]
-        if is_interpreter(name):
-            texts.extend(r.body for r in inv.redirects if r.body is not None)
+        texts = _texts_of(inv, args)
         if name in ("cd", "pushd"):
             # What runs there writes with relative paths this reader does not follow.
             writes.extend(
                 f"enters {text}, after which writes to the memory files are not seen"
-                for text in texts
-                if memory_file_in_text(text)
+                for text, globs in texts
+                if memory_file_in_text(text, globs=globs)
             )
         elif _memory_reader(inv):
             directories = name not in _LISTING_COMMANDS
             reads.extend(
                 f"{name} reads {text}"
-                for text in texts
-                if memory_inbox_in_text(text, directories=directories)
+                for text, globs in texts
+                if memory_inbox_in_text(text, directories=directories, globs=globs)
             )
         else:
-            for text in texts:
-                found = memory_file_in_text(text)
+            for text, globs in texts:
+                found = memory_file_in_text(text, globs=globs)
                 if found is not None:
                     writes.append(f"{name} touches {text} ({found})")
     return MemoryAccess(tuple(dict.fromkeys(writes)), tuple(dict.fromkeys(reads)))

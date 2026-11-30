@@ -26,9 +26,11 @@ from atrox.app import (
     build_session,
     resume_seq,
 )
+from atrox.app.session import _profile_context
 from atrox.app.testing import FakeDocker, fake_wiring, fixed_prober
 from atrox.core import (
     ConfigError,
+    ContextConfig,
     FakeClock,
     FileLockedError,
     IgnoredSetting,
@@ -56,7 +58,7 @@ from atrox.events import (
     WarningEvent,
     encode,
 )
-from atrox.providers import QWEN3
+from atrox.providers import GENERIC, QWEN3
 from atrox.providers.fake import Delay, RawToolCall, response
 from atrox.providers.health import ModelInfo, ServerProbe
 from atrox.sandbox import DockerBackend, ExecResult, HostBackend
@@ -745,6 +747,8 @@ async def test_the_loaded_model_is_selected_and_picks_the_profile(tmp_path: Path
         assert session.profile is QWEN3
         # The configured window (49152) does not fit the loaded context.
         assert session.context.window_tokens == 32_768
+        # The summary size comes from the profile when the configuration has none.
+        assert session.context.summary_max_tokens == QWEN3.summary_max_tokens == 3_000
         assert [n.code for n in session.notices] == ["context.window_lowered"]
         assert statuses == ["checking the model server at http://localhost:1234/v1"]
     finally:
@@ -896,3 +900,13 @@ async def _until(predicate: Callable[[], bool], *, tries: int = 2000) -> None:
             return
         await asyncio.sleep(0.005)
     raise AssertionError("condition not reached")
+
+
+def test_the_configured_summary_size_wins_over_the_profile() -> None:
+    configured = ContextConfig(summary_max_tokens=1_200)
+
+    assert _profile_context(configured, QWEN3).summary_max_tokens == 1_200
+    assert _profile_context(ContextConfig(), QWEN3).summary_max_tokens == 3_000
+    # No profile, or one without a size: left to the context layer (derived).
+    assert _profile_context(ContextConfig(), None).summary_max_tokens is None
+    assert _profile_context(ContextConfig(), GENERIC).summary_max_tokens is None

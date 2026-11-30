@@ -243,6 +243,8 @@ def make_bench(
     provider = ScriptedProvider(scripts, clock=clock)
     bus = EventBus(SessionId("ses_context"), clock)
     subscription = bus.subscribe(name="test", maxsize=100_000)
-    config = config if config is not None else ContextConfig()
+    # The benches use small history budgets; the summary size of a 49K window
+    # would not fit them.
+    config = config if config is not None else ContextConfig(summary_max_tokens=1_500)
     manager = ContextManager(provider, bus, clock, config, settings=settings, hook=hook)
     return Bench(manager, provider, bus, clock, config, subscription)

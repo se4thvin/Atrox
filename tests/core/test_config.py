@@ -81,14 +81,16 @@ def test_defaults() -> None:
     assert config.context.output_reserve == 6_000
     assert config.context.tool_output_cap_tokens == 2_000
     assert config.context.pinned_output_cap_tokens == 8_000
-    assert (config.context.mask_threshold, config.context.compact_threshold) == (0.6, 0.8)
+    assert (config.context.mask_threshold, config.context.compact_threshold) == (0.5, 0.8)
     assert config.context.slack_tokens == 3_000
-    assert (config.context.mask_keep_recent, config.context.mask_min_freed_tokens) == (6, 8_000)
-    assert config.context.mask_min_freed_fraction == 0.25
+    assert (config.context.mask_keep_recent, config.context.mask_min_freed_tokens) == (6, 5_000)
+    assert config.context.mask_min_freed_fraction == 0.18
     assert config.context.mask_min_interval_requests == 10
     assert config.context.compact_keep_recent_tokens == 6_000
     assert config.context.user_messages_max_tokens == 4_000
-    assert config.context.summary_max_tokens == 1_500
+    # From the model profile, else derived from the window (atrox.context).
+    assert config.context.summary_max_tokens is None
+    assert config.context.prompt_margin_fraction == 0.02
     assert config.guardrails.mode == "on"
     assert config.guardrails.enabled
     assert config.paths.home == Path.home() / ".atrox"
