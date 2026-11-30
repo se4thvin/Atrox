@@ -82,6 +82,8 @@ _OUTLINE_ITEM: Final[re.Pattern[str]] = re.compile(r"^(?P<label>\S.*?) l\.(?P<li
 _WHOLE_FILE: Final[str] = " (whole file)"
 # Longest note of one merged entry; outline items beyond it are counted, not shown.
 _MAX_SEEN_NOTE_CHARS: Final[int] = 400
+# Longest path shown; a longer one keeps its start and its end.
+_MAX_PATH_CHARS: Final[int] = 200
 _PACKAGES_TITLE: Final[str] = "Packages installed:"
 _TODOS_TITLE: Final[str] = "Todo list (as last set with the todo tool):"
 _OUTPUTS_TITLE: Final[str] = (
@@ -376,7 +378,8 @@ def _latest_files(
         if not path or any(marker in f"/{path}" for marker in _NOT_INSPECTED):
             continue
         seen = _Seen.parse(note) if separator else None
-        entry = f"{path}{separator}{seen.render() if seen is not None else note}"
+        shown = path if len(path) <= _MAX_PATH_CHARS else f"{path[:100]}...{path[-97:]}"
+        entry = f"{shown}{separator}{seen.render() if seen is not None else note}"
         earlier = ordered.pop(path, None)
         ordered[path] = _merge_entries(earlier, entry) if earlier is not None else entry
     kept = tuple(ordered.values())

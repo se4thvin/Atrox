@@ -273,3 +273,15 @@ async def test_the_rebuilt_history_stays_under_the_compact_target(target: float)
     _, handoff = split_handoff(first.text)
     assert handoff is not None
     assert "Work from the File findings" in first.text
+
+
+def test_a_very_long_path_is_shown_by_its_start_and_its_end() -> None:
+    path = "deep/" * 60 + "module.py"
+    history = reads(("r1", path, page(1, 2, 2)))
+
+    (entry,) = extract_facts(history).files_read
+
+    shown = entry.split(" | ", 1)[0]
+    assert len(shown) == 200
+    assert shown.startswith("deep/deep/")
+    assert shown.endswith("/module.py")

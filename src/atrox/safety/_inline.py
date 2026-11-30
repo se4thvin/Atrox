@@ -152,6 +152,17 @@ _PY_FROM_IMPORT: Final[re.Pattern[str]] = re.compile(
 _IDENTIFIER: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_]\w*$")
 # `getattr(os, 'system')`: the API is named at run time (also under an import name).
 _PY_GETATTR: Final[str] = r"\bgetattr\s*\(\s*(?:{modules})\s*,"
+# `sp = subprocess`, `m = importlib.import_module('subprocess')`, `m = __import__('os')`.
+_PY_MODULE_ASSIGNED: Final[re.Pattern[str]] = re.compile(
+    r"^[ \t]*(?P<name>[A-Za-z_]\w*)\s*=\s*(?:(?P<module>subprocess|os|pty|commands)\s*$"
+    r"|(?:__import__|(?:importlib\s*\.\s*)?import_module)\s*\(\s*['\"]"
+    r"(?P<imported>subprocess|os|pty|commands)['\"]\s*\))",
+    re.MULTILINE,
+)
+# `getattr(__import__('subprocess'), 'run')`: a module imported in place.
+_PY_IMPORT_IN_PLACE: Final[str] = (
+    r"(?:__import__|import_module)\s*\(\s*['\"](?:subprocess|os|pty)['\"]\s*\)"
+)
 # JavaScript: names child_process is bound to, and the functions destructured from it.
 _JS_CHILD_PROCESS_MODULE: Final[str] = r"""['"](?:node:)?child_process['"]"""
 _JS_MODULE_BINDING: Final[re.Pattern[str]] = re.compile(
@@ -185,15 +196,20 @@ _HTTP_LIBRARY: Final[re.Pattern[str]] = re.compile(
     r"|Guzzle|file_get_contents|urlopen|httplib2|treq)\b"
     r"|\brequire\s*\(\s*['\"](?:node:)?https?['\"]\s*\)|\bfrom\s+['\"](?:node:)?https?['\"]"
 )
-# Calls that send data, judged on their own arguments (#109): the URLs that decide
-# whether a write is exempt are the ones in the call, not anywhere in the program.
+# Calls that send data, judged on their own URL (#109). The URL that decides whether
+# a write is exempt is the call's URL argument (the first positional one, or `url=`)
+# and only when it is a literal there, or a name bound exactly once, to a literal;
+# anything else is not known, and the call asks.
 _HTTP_WRITE_CALL: Final[re.Pattern[str]] = re.compile(
     r"\.\s*(?P<verb>post|put|patch|delete|post_form)\s*\("
     r"|\.\s*(?P<request>(?-i:request))\s*\("
     r"|\b(?P<urlopen>urlopen)\s*\("
-    r"|\b(?P<constructor>(?-i:Request))\s*\(",
+    r"|\b(?P<constructor>(?-i:Request))\s*\("
+    r"|\.\s*(?P<open>(?-i:open))\s*\(",
     re.IGNORECASE,
 )
+# `.open(url, data)` is an HTTP call only on a urllib opener.
+_URLLIB_OPENER: Final[re.Pattern[str]] = re.compile(r"\bbuild_opener\b|\bOpenerDirector\b")
 # Options that make a request write, inside the call they belong to.
 _HTTP_WRITE_OPTION: Final[re.Pattern[str]] = re.compile(
     r"->\s*(?:post|put|patch|delete)\b"
@@ -203,47 +219,86 @@ _HTTP_WRITE_OPTION: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 _MUTATING_METHOD: Final[re.Pattern[str]] = re.compile(
-    r"\s*[rbuRBU]{0,2}['\"](?:POST|PUT|PATCH|DELETE)['\"]", re.IGNORECASE
+    r"\s*[rbuRBU]{0,2}['\"](?:POST|PUT|PATCH|DELETE)['\"]\s*", re.IGNORECASE
 )
-_LITERAL_START: Final[re.Pattern[str]] = re.compile(r"\s*[rbuRBUf]{0,2}['\"`]")
+_METHOD_KEYWORD: Final[re.Pattern[str]] = re.compile(r"\s*method\s*=(?!=)\s*(?P<value>.*)", re.S)
+_URL_KEYWORD: Final[re.Pattern[str]] = re.compile(r"\s*(?:url|uri)\s*=(?!=)\s*(?P<value>.*)", re.S)
+_LITERAL_START: Final[re.Pattern[str]] = re.compile(r"\s*[rbuRBUfF]{0,2}['\"`]")
 _KEYWORD_ARGUMENT: Final[re.Pattern[str]] = re.compile(r"\s*\*{0,2}[A-Za-z_]\w*\s*=(?!=)")
-_DATA_ARGUMENT: Final[re.Pattern[str]] = re.compile(r"\b(?:data|method)\s*=(?!=)")
+_DATA_KEYWORD: Final[re.Pattern[str]] = re.compile(r"\s*data\s*=(?!=)")
+# A whole argument that is one string literal: its prefix and its text.
+_WHOLE_LITERAL: Final[re.Pattern[str]] = re.compile(
+    r"\s*(?P<prefix>[rbuRBUfF]{0,2})(?P<literal>" + _STRING + r")\s*(?:(?:#|//)[^\n]*)?",
+)
+_SCHEME_URL: Final[re.Pattern[str]] = re.compile(r"(?:https?|wss?)://", re.IGNORECASE)
+_HOST_ONLY_URL: Final[re.Pattern[str]] = re.compile(r"(?:https?|wss?)://[^/?#]*", re.IGNORECASE)
+_PATH_START: Final[re.Pattern[str]] = re.compile(r"[/?#]")
+# `{name}` / `${name}` at the start of a template.
+_TEMPLATE_NAME: Final[re.Pattern[str]] = re.compile(r"\$?\{\s*(?P<name>[A-Za-z_$][\w$]*)\s*\}")
+_NAME: Final[re.Pattern[str]] = re.compile(r"\s*\$?(?P<name>[A-Za-z_][\w]*)\s*")
+_UNKNOWN_URL: Final[str] = "(a URL only known at run time)"
+_UNKNOWN_ADDRESS: Final[str] = "(an address only known at run time)"
+# Other ways a name gets a value, any of which makes it unknown (%s is the name).
+_REBINDINGS: Final[tuple[str, ...]] = (
+    r"(?<![\w$.])%s\s*(?:[-+*/%%&|^@.]|//|\*\*|<<|>>|\?\?|\|\||&&)=",  # augmented
+    r"(?<![\w$.])%s\s*:=",  # walrus
+    r"\bas\s+\$?%s\b",  # with / except / import ... as
+    r"\bfor\b[^\n]*?(?<![\w$.])\$?%s\b[^\n]*?\b(?:in|of)\b",  # loop target
+    r"\b(?:global|nonlocal)\b[^\n]*\b%s\b",
+    r"(?<![\w$.])%s\s*\.\s*(?:append|extend|insert|update|setdefault|push|unshift|splice)\s*\(",
+    r"(?:\bdo|\{)\s*\|[^|\n]*\b%s\b[^|\n]*\|",  # Ruby block parameter
+    r"(?<![\w$.])%s\s*=>",  # JS arrow parameter
+    r"\blambda\b[^:\n]*\b%s\b[^:\n]*:",
+)
+# A line that binds the name: `x =`, `const x =`, `a, x =`, `x[0] =`, `x.y =`, `{x} =`.
+_BINDING_LINE: Final[str] = (
+    r"^[ \t]*[\w$ \t,\[\]{}*.:'\"]*?(?<![\w$.])\$?%s(?![\w$])[\w$ \t,\[\]{}()*.'\":]*?"
+    r"(?<![=!<>:+\-*/%%&|^.])=(?![=>~])"
+)
+_FUNCTION_HEAD: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:def\s+[\w$]+|function\s*[\w$]*|sub\s+\w+)\s*\(|\(\s*(?=[^()]*\)\s*=>)"
+)
 # Where PHP's curl gets its URL.
-_CURL_URL_CALL: Final[re.Pattern[str]] = re.compile(r"\bcurl_init\s*\(|\bCURLOPT_URL\b")
-# A URL whose host the program completes at run time: `'https://' + host`,
-# `'http://127.0.0.1' + '.evil.test'`, two literals side by side. A URL literal
-# that ends before its path, followed by more text that is not a path.
-_URL_HOST_END: Final[re.Pattern[str]] = re.compile(r"""(?:https?|wss?)://[^\s'"`/<>)\]}?#]*['"`]""")
-_CONTINUED: Final[re.Pattern[str]] = re.compile(
-    r"""\s*(?:\+|\.\s*(?:concat|join)\b|%|\.\s*format\b|[rbufRBUF]{0,2}['"`])"""
-)
-_PATH_CONTINUED: Final[re.Pattern[str]] = re.compile(r"""\s*(?:\+\s*)?[rbufRBUF]{0,2}['"`][/?#]""")
-# How a variable holding a URL without a path may be used without changing its host:
-# as a whole argument, followed by a path literal, or in an f-string before a `/`.
-_WHOLE_USE: Final[re.Pattern[str]] = re.compile(
-    r"""\s*(?:[,)\]]|$)|\s*\+\s*[rbufRBUF]{0,2}['"`][/?#]|\}[/?#'"`]"""
-)
-# Raw network connections, and the calls that open one or send to an address.
+_CURL_INIT: Final[re.Pattern[str]] = re.compile(r"\bcurl_init\s*\(")
+_CURL_SETOPT: Final[re.Pattern[str]] = re.compile(r"\bcurl_setopt\s*\(")
+# Raw network connections. A connection is opened by a known constructor or module
+# function, or by `.connect(` on an object the program made with one (a socket),
+# never by any `.connect(` (`sqlite3.connect('app.db')` is no network connection).
 _SOCKET_LIBRARY: Final[re.Pattern[str]] = re.compile(
     r"\bimport\s+[\w, ]*\bsocket\b|\bfrom\s+socket\s+import\b|\bsocket\s*\.\s*socket\s*\("
+    r"|__import__\s*\(\s*['\"]socket['\"]|\bopen_connection\s*\("
     r"|\brequire\s*\(\s*['\"](?:node:)?(?:net|tls|dgram)['\"]\s*\)"
     r"|\bfrom\s+['\"](?:node:)?(?:net|tls|dgram)['\"]"
     r"|\b(?:TCPSocket|UDPSocket)\b|\bSocket\s*\.\s*tcp\b|\bIO::Socket\b"
     r"|\b(?:fsockopen|pfsockopen|stream_socket_client|socket_connect)\s*\("
 )
-_SOCKET_CONNECT: Final[re.Pattern[str]] = re.compile(
-    r"\.\s*(?:connect|connect_ex|sendto|createConnection)\s*\("
-    r"|\bcreate_connection\s*\("
-    r"|\b(?:TCPSocket|UDPSocket)\s*\.\s*(?:new|open)\s*\(|\bSocket\s*\.\s*tcp\s*\("
-    r"|\bIO::Socket::\w+\s*->\s*new\s*\("
-    r"|\b(?:fsockopen|pfsockopen|stream_socket_client|socket_connect)\s*\("
+_PY_SOCKET_MODULE_NAMES: Final[re.Pattern[str]] = re.compile(
+    r"\bimport\s+[\w ,]*?\bsocket\s+as\s+(?P<alias>\w+)"
+    r"|^[ \t]*(?P<bound>\w+)\s*=\s*__import__\s*\(\s*['\"]socket['\"]\s*\)",
+    re.MULTILINE,
+)
+_PY_SOCKET_FROM: Final[re.Pattern[str]] = re.compile(
+    r"\bfrom\s+(?P<module>socket|asyncio)\s+import\s+(?P<names>\([^)]*\)|[^\n;]+)"
+)
+_PY_SOCKET_FUNCTIONS: Final[dict[str, frozenset[str]]] = {
+    "socket": frozenset({"create_connection", "socket"}),
+    "asyncio": frozenset({"open_connection"}),
+}
+_JS_NET_BINDING: Final[re.Pattern[str]] = re.compile(
+    r"\b(?P<name>[A-Za-z_$][\w$]*)\s*=\s*require\s*\(\s*['\"](?:node:)?(?:net|tls)['\"]\s*\)"
+    r"|\bimport\s+(?:\*\s+as\s+)?(?P<imported>[A-Za-z_$][\w$]*)\s+from\s+"
+    r"['\"](?:node:)?(?:net|tls)['\"]"
+)
+_JS_NET_DESTRUCTURED: Final[re.Pattern[str]] = re.compile(
+    r"\{(?P<names>[^}]*)\}\s*=\s*require\s*\(\s*['\"](?:node:)?(?:net|tls)['\"]"
+    r"|\bimport\s*\{(?P<imported>[^}]*)\}\s*from\s*['\"](?:node:)?(?:net|tls)['\"]"
+)
+_HOST_OPTION: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:host|hostname|PeerAddr|PeerHost)['\"]?\s*(?::|=>)\s*"
 )
 _SOCKET_SCHEME: Final[re.Pattern[str]] = re.compile(r"^(?:tcp|udp|ssl|tls|unix)://")
 _PORT: Final[re.Pattern[str]] = re.compile(r":\d*$")
 _STRING_ANY: Final[re.Pattern[str]] = re.compile(_STRING)
-_WORD: Final[re.Pattern[str]] = re.compile(r"(?<![\w.])[A-Za-z_]\w*")
-_ASSIGNMENT: Final[str] = r"(?<![\w.]){name}\s*(?::[^=\n]+)?=(?![=>])\s*(?P<value>[^\n]+)"
-_ASSEMBLED_MARK: Final[str] = "(a URL completed at run time)"
 _CLOSING: Final[dict[str, str]] = {"(": ")", "[": "]", "{": "}"}
 _MAIL: Final[re.Pattern[str]] = re.compile(
     r"\bsmtplib\b|\bnodemailer\b|\bNet::SMTP\b|\bMail::Sendmail\b|\bPHPMailer\b|\bmb_send_mail\b"
@@ -466,12 +521,15 @@ def _python_module_names(code: str) -> dict[str, str]:
             words = item.split()
             if len(words) == 3 and words[1] == "as" and words[0] in _PY_PROCESS_APIS:  # noqa: PLR2004 - `module as name`
                 names[words[2]] = words[0]
+    for match in _PY_MODULE_ASSIGNED.finditer(code):
+        names[match.group("name")] = match.group("module") or match.group("imported")
     return names
 
 
 def _python_getattr(code: str) -> bool:
     """Whether the program fetches an attribute of a process module by a run-time name."""
-    modules = "|".join(re.escape(name) for name in (*_PY_PROCESS_APIS, *_python_module_names(code)))
+    names = (*_PY_PROCESS_APIS, *_python_module_names(code))
+    modules = "|".join([*(re.escape(name) for name in names), _PY_IMPORT_IN_PLACE])
     return re.search(_PY_GETATTR.format(modules=modules), code) is not None
 
 
@@ -638,156 +696,367 @@ def _positional(arguments: list[str]) -> list[str]:
     return [argument for argument in arguments if not _KEYWORD_ARGUMENT.match(argument)]
 
 
-def _assigned_values(code: str, name: str) -> list[str]:
-    """The right-hand sides of the program's assignments to ``name`` (one line each)."""
-    pattern = re.compile(_ASSIGNMENT.format(name=re.escape(name)))
-    return [match.group("value") for match in pattern.finditer(code)]
-
-
-def _assembled(text: str) -> bool:
-    """Whether ``text`` has a URL literal whose host more text completes at run time."""
-    for match in _URL_HOST_END.finditer(text):
-        rest = match.end()
-        if _CONTINUED.match(text, rest) and not _PATH_CONTINUED.match(text, rest):
-            return True
-    return False
-
-
-def _span_urls(code: str, span: str) -> tuple[str, ...]:
-    """The URLs a call names: literal in its arguments or set in a variable it uses.
-
-    A variable counts only if every assignment to it holds a URL literal. A
-    variable also set otherwise, a URL completed at run time, or a variable
-    holding a URL without a path that the call extends with something other
-    than a path adds :data:`_ASSEMBLED_MARK` (no URL, so the call is not exempt).
-    """
-    urls = list(_URL.findall(span))
-    assembled = _assembled(span)
-    for name in dict.fromkeys(_WORD.findall(span)):
-        values = _assigned_values(code, name)
-        with_url = [value for value in values if _URL.search(value)]
-        if not with_url:
+def _split_plus(text: str) -> list[str]:
+    """The operands of a top-level ``+`` (outside brackets and strings)."""
+    parts: list[str] = []
+    depth = 0
+    start = index = 0
+    while index < len(text):
+        char = text[index]
+        if char in "'\"`":
+            index = _past_string(text, index)
             continue
-        if len(with_url) != len(values) or any(_assembled(value) for value in with_url):
-            assembled = True
-        elif any(_URL_HOST_END.search(value) for value in with_url):
-            uses = re.finditer(rf"(?<![\w.]){re.escape(name)}(?!\w)", span)
-            assembled = assembled or any(_WHOLE_USE.match(span, use.end()) is None for use in uses)
-        urls.extend(url for value in with_url for url in _URL.findall(value))
-    if assembled:
-        urls.append(_ASSEMBLED_MARK)
-    return tuple(dict.fromkeys(urls))
+        if char in _CLOSING:
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif char == "+" and depth == 0:
+            parts.append(text[start:index])
+            start = index + 1
+        index += 1
+    parts.append(text[start:])
+    return parts
 
 
-def _writes(match: re.Match[str], code: str, span: str) -> bool:
+def _whole_literal(text: str) -> tuple[str, str] | None:
+    """``(prefix, text)`` of an argument that is a single string literal, else ``None``.
+
+    The prefix is lower case; a JavaScript template literal gets the prefix ``f``.
+    """
+    match = _WHOLE_LITERAL.fullmatch(text)
+    if match is None:
+        return None
+    literal = match.group("literal")
+    quote = 3 if literal[:3] in ('"""', "'''") else 1
+    prefix = match.group("prefix").lower() + ("f" if literal.startswith("`") else "")
+    return prefix, literal[quote:-quote]
+
+
+def _bound_once(code: str, name: str) -> str | None:
+    """The literal ``name`` is bound to, if that is its only binding in the program.
+
+    Fails toward "unknown" (``None``): a second assignment of any form (tuple,
+    subscript, attribute, augmented, ``:=``), a loop or ``as`` target, a
+    parameter, a mutating method call, ``global``/``nonlocal``, or a value that
+    is not one plain (non-template) string literal.
+    """
+    escaped = re.escape(name)
+    lines = re.findall(_BINDING_LINE % escaped, code, re.MULTILINE)
+    if len(lines) != 1:
+        return None
+    if any(re.search(pattern % escaped, code) for pattern in _REBINDINGS):
+        return None
+    for head in _FUNCTION_HEAD.finditer(code):
+        start, end = _call_span(code, head.end() - 1)
+        if re.search(rf"(?<![\w$.])\$?{escaped}(?![\w$])", code[start:end]):
+            return None
+    assignment = re.search(
+        rf"^[ \t]*(?:(?:const|let|var|my|our|local|final)\s+)?\$?{escaped}[ \t]*"
+        rf"(?::[^=\n]+)?=(?![=>~])(?P<value>[^\n]*?);?[ \t]*$",
+        code,
+        re.MULTILINE,
+    )
+    if assignment is None:
+        return None
+    literal = _whole_literal(assignment.group("value"))
+    if literal is None or "f" in literal[0]:
+        return None
+    return _unescape(literal[1])
+
+
+def _bound_url(code: str, name: str) -> str | None:
+    value = _bound_once(code, name)
+    return value if value is not None and _SCHEME_URL.match(value) else None
+
+
+def _url_argument(code: str, argument: str) -> str | None:
+    """The URL an argument in a call's URL position stands for; ``None`` if not known.
+
+    Known: a literal that starts with a scheme; a name bound once to such a
+    literal (:func:`_bound_once`); either one followed by more text when that
+    cannot change the host (the URL has a path, or what follows starts with
+    ``/``, ``?`` or ``#``); a template whose host is literal, or that starts with
+    such a name followed by a path.
+    """
+    parts = _split_plus(argument)
+    head, rest = parts[0], parts[1:]
+    literal = _whole_literal(head)
+    tail = ""
+    if literal is not None:
+        prefix, text = literal
+        url: str | None = _unescape(text)
+        if "f" in prefix:
+            named = _TEMPLATE_NAME.match(text)
+            if named is not None:
+                url, tail = _bound_url(code, named.group("name")), text[named.end() :]
+            else:
+                host = _HOST_ONLY_URL.match(text)
+                url = url if host is not None and "{" not in host.group(0) else None
+    else:
+        plain = _NAME.fullmatch(head)
+        url = _bound_url(code, plain.group("name")) if plain is not None else None
+    if url is None or not _SCHEME_URL.match(url):
+        return None
+    if (rest or tail) and _HOST_ONLY_URL.fullmatch(url):
+        following = _whole_literal(rest[0]) if rest and not tail else ("", tail)
+        if following is None or not _PATH_START.match(following[1]):
+            return None  # what follows may change the host: `'http://127.0.0.1' + x`
+    return url
+
+
+def _call_url(code: str, span: str) -> str | None:
+    """The URL of an HTTP call: its ``url=`` argument, else its first positional one.
+
+    A leading method literal (``.request('POST', url)``) is skipped.
+    """
+    arguments = _arguments(span)
+    for argument in arguments:
+        keyword = _URL_KEYWORD.match(argument)
+        if keyword is not None:
+            return _url_argument(code, keyword.group("value"))
+    positional = _positional(arguments)
+    method = _whole_literal(positional[0]) if positional else None
+    if method is not None and re.fullmatch(r"[A-Za-z]+", method[1]):
+        positional = positional[1:]  # a method literal: `'POST'`
+    return _url_argument(code, positional[0]) if positional else None
+
+
+def _method_writes(arguments: list[str]) -> bool | None:
+    """``True``/``False`` if a ``method=`` argument decides it; ``None`` without one.
+
+    A method only known at run time counts as a write.
+    """
+    for argument in arguments:
+        keyword = _METHOD_KEYWORD.match(argument)
+        if keyword is None:
+            continue
+        value = keyword.group("value")
+        if _MUTATING_METHOD.fullmatch(value) is not None:
+            return True
+        return _whole_literal(value) is None
+    return None
+
+
+def _writes(match: re.Match[str], span: str) -> bool:
     """Whether an HTTP call found by :data:`_HTTP_WRITE_CALL` sends data."""
     if match.group("verb"):
         return True
     arguments = _arguments(span)
-    first = arguments[0] if arguments else ""
+    by_method = _method_writes(arguments)
+    if by_method:
+        return True
+    positional = _positional(arguments)
+    first = positional[0] if positional else ""
+    data = any(_DATA_KEYWORD.match(argument) for argument in arguments)
     if match.group("request"):
         # `.request('POST', ...)`; a method only known at run time counts too.
-        return _MUTATING_METHOD.match(first) is not None or (
-            bool(first.strip())
-            and _LITERAL_START.match(first) is None
-            and _KEYWORD_ARGUMENT.match(first) is None
+        return _MUTATING_METHOD.fullmatch(first) is not None or (
+            bool(first.strip()) and _LITERAL_START.match(first) is None
         )
-    if match.group("urlopen"):
-        return _DATA_ARGUMENT.search(span) is not None or len(_positional(arguments)) > 1
-    return (
-        _DATA_ARGUMENT.search(span) is not None
-        or len(_positional(arguments)) > 1
-        or _MUTATING_METHOD.match(first) is not None
-    )
+    if match.group("urlopen") or match.group("open"):
+        return data or len(positional) > 1
+    return data or len(positional) > 1 or _MUTATING_METHOD.fullmatch(first) is not None
 
 
-def _curl_url_text(code: str) -> str:
-    """The arguments of PHP's ``curl_init(...)`` calls and ``CURLOPT_URL`` settings."""
-    parts: list[str] = []
-    for call in _CURL_URL_CALL.finditer(code):
-        if call.group(0).endswith("("):
-            span: tuple[int, int] | None = _call_span(code, call.end() - 1)
-        else:
-            span = _enclosing_call(code, call.start())
-        if span is not None:
-            parts.append(code[span[0] : span[1]])
-    return "\n".join(parts)
+def _curl_urls(code: str) -> list[str | None]:
+    """The URLs PHP's curl is given: ``curl_init(url)`` and ``CURLOPT_URL`` settings."""
+    urls: list[str | None] = []
+    for call in _CURL_INIT.finditer(code):
+        start, end = _call_span(code, call.end() - 1)
+        positional = _positional(_arguments(code[start:end]))
+        if positional:
+            urls.append(_url_argument(code, positional[0]))
+    for call in _CURL_SETOPT.finditer(code):
+        start, end = _call_span(code, call.end() - 1)
+        arguments = _arguments(code[start:end])
+        if len(arguments) >= 3 and arguments[1].strip() == "CURLOPT_URL":  # noqa: PLR2004 - handle, option, value
+            urls.append(_url_argument(code, arguments[2]))
+    return urls or [None]
 
 
 def _http_writes(code: str) -> list[OutwardUse]:
-    """One finding per HTTP call that sends data, with the URLs of that call."""
-    spans: dict[int, tuple[int, int]] = {}
+    """One finding per HTTP call that sends data, with the URL of that call."""
+    calls: dict[int, list[str | None]] = {}
+    opener = _URLLIB_OPENER.search(code) is not None
     for match in _HTTP_WRITE_CALL.finditer(code):
+        if match.group("open") and not opener:
+            continue
         start, end = _call_span(code, match.end() - 1)
-        if _writes(match, code, code[start:end]):
-            spans.setdefault(start, (start, end))
+        if _writes(match, code[start:end]):
+            calls.setdefault(start, [_call_url(code, code[start:end])])
     for match in _HTTP_WRITE_OPTION.finditer(code):
-        rest = code[match.end() :]
+        if match.group(0).upper().startswith("CURLOPT_"):
+            calls.setdefault(-1, _curl_urls(code))
+            continue
         if match.group(0).startswith("->"):
+            rest = code[match.end() :]
             opening = match.end() + len(rest) - len(rest.lstrip())
-            if code[opening : opening + 1] == "(":
-                found: tuple[int, int] | None = _call_span(code, opening)
-            else:
-                line_end = code.find("\n", match.end())
-                found = (match.end(), line_end if line_end >= 0 else len(code))
+            found = _call_span(code, opening) if code[opening : opening + 1] == "(" else None
         else:
             found = _enclosing_call(code, match.start())
-        span = found if found is not None else (0, len(code))
-        spans.setdefault(span[0], span)
-    uses: list[OutwardUse] = []
-    for start, end in spans.values():
-        text = code[start:end]
-        if "CURLOPT_" in text:  # PHP: the URL is set in another call
-            text += _curl_url_text(code)
-        uses.append(
-            OutwardUse(
-                "http-write",
-                "sends an HTTP request that changes data",
-                urls=_span_urls(code, text),
-            )
+        if found is None:
+            calls.setdefault(match.start(), [None])
+        else:
+            calls.setdefault(found[0], [_call_url(code, code[found[0] : found[1]])])
+    return [
+        OutwardUse(
+            "http-write",
+            "sends an HTTP request that changes data",
+            urls=tuple(dict.fromkeys(url if url is not None else _UNKNOWN_URL for url in urls)),
         )
-    return uses
+        for urls in calls.values()
+    ]
 
 
-def _literal_hosts(text: str) -> list[str]:
-    """The string literals of ``text`` read as addresses: scheme and port dropped."""
-    hosts: list[str] = []
-    for match in _STRING_ANY.finditer(text):
-        literal = match.group(0)
-        quote = 3 if literal[:3] in ('"""', "'''") else 1
-        body = _SOCKET_SCHEME.sub("", literal[quote:-quote].strip())
-        if body.startswith("[") and "]" in body:
-            body = body[1 : body.index("]")]  # `[::1]:80`
-        elif body.count(":") == 1:
-            body = _PORT.sub("", body)
-        hosts.append(body.lower())
-    return hosts
+def _address_text(body: str) -> str:
+    """A socket address literal as a host: scheme and port dropped, lower case."""
+    text = _SOCKET_SCHEME.sub("", body.strip())
+    if text.startswith("[") and "]" in text:
+        text = text[1 : text.index("]")]  # `[::1]:80`
+    elif text.count(":") == 1:
+        text = _PORT.sub("", text)
+    return text.lower()
+
+
+def _address(code: str, argument: str) -> str:
+    """The host an address argument names; :data:`_UNKNOWN_ADDRESS` if it is not known.
+
+    A string literal, a name bound once to one, or the first item of a
+    ``(host, port)`` tuple or list that is one of those.
+    """
+    text = argument.strip()
+    if text[:1] in "([" and text[-1:] in ")]":
+        items = _arguments(text[1:-1])
+        return _address(code, items[0]) if items else _UNKNOWN_ADDRESS
+    literal = _whole_literal(text)
+    if literal is not None:
+        return _UNKNOWN_ADDRESS if "f" in literal[0] else _address_text(_unescape(literal[1]))
+    plain = _NAME.fullmatch(text)
+    if plain is not None:
+        value = _bound_once(code, plain.group("name"))
+        if value is not None:
+            return _address_text(value)
+    return _UNKNOWN_ADDRESS
+
+
+def _option_address(code: str, text: str) -> str:
+    """The host of an options object or a Perl hash: ``{host: 'x'}``, ``PeerAddr => 'x'``."""
+    option = _HOST_OPTION.search(text)
+    if option is None:
+        return _UNKNOWN_ADDRESS
+    value = _arguments(text[option.end() :])
+    return _address(code, value[0].rstrip("}) \n")) if value else _UNKNOWN_ADDRESS
+
+
+def _python_socket_calls(code: str) -> list[tuple[str, str]]:
+    """``(pattern, how)`` for the Python calls that open a connection in this program.
+
+    ``how`` says where the address is: ``first``, ``last`` or ``loop`` (the second
+    argument of ``loop.create_connection(factory, host, port)``).
+    """
+    modules = ["socket", r"__import__\s*\(\s*['\"]socket['\"]\s*\)"]
+    modules += [
+        re.escape(match.group("alias") or match.group("bound"))
+        for match in _PY_SOCKET_MODULE_NAMES.finditer(code)
+    ]
+    module = "(?:" + "|".join(modules) + r")\s*\.\s*"
+    calls = [
+        (rf"(?<![\w.]){module}create_connection\s*\(", "first"),
+        (rf"(?<![\w.]){module}socket\s*\([^()]*\)\s*\.\s*(?:connect|connect_ex)\s*\(", "first"),
+        (r"\basyncio\s*\.\s*open_connection\s*\(", "first"),
+        (r"\.\s*create_connection\s*\(", "loop"),
+    ]
+    constructors = [rf"{module}socket\s*\(", r"\bwrap_socket\s*\("]
+    for found in _PY_SOCKET_FROM.finditer(code):
+        names = found.group("names").strip("() \t\n")
+        wanted = _PY_SOCKET_FUNCTIONS[found.group("module")]
+        for item in names.split(","):
+            words = item.split()
+            if not words or words[0] not in wanted:
+                continue
+            local = words[2] if len(words) == 3 and words[1] == "as" else words[0]  # noqa: PLR2004 - `name as alias`
+            if not _IDENTIFIER.match(local):
+                continue
+            if words[0] == "socket":
+                constructors.append(rf"(?<![\w.]){re.escape(local)}\s*\(")
+            else:
+                calls.append((rf"(?<![\w.]){re.escape(local)}\s*\(", "first"))
+    made = "|".join(constructors)
+    receivers = re.findall(
+        rf"^[ \t]*(\w+)\s*=\s*(?:{made})|\bwith\s+(?:{made})[^\n]*?\bas\s+(\w+)",
+        code,
+        re.MULTILINE,
+    )
+    for name in dict.fromkeys(first or second for first, second in receivers):
+        receiver = re.escape(name)
+        calls.append((rf"(?<![\w.]){receiver}\s*\.\s*(?:connect|connect_ex)\s*\(", "first"))
+        calls.append((rf"(?<![\w.]){receiver}\s*\.\s*sendto\s*\(", "last"))
+    return calls
+
+
+def _js_socket_calls(code: str) -> list[tuple[str, str]]:
+    """``(pattern, how)`` for Node's ``net``/``tls`` connections; ``how`` is ``node``."""
+    names = [
+        match.group("name") or match.group("imported") for match in _JS_NET_BINDING.finditer(code)
+    ]
+    calls = [
+        (rf"(?<![\w$.]){re.escape(name)}\s*\.\s*(?:connect|createConnection)\s*\(", "node")
+        for name in names
+    ]
+    for match in _JS_NET_DESTRUCTURED.finditer(code):
+        for item in (match.group("names") or match.group("imported") or "").split(","):
+            parts = re.split(r"\s*:\s*|\s+as\s+", item.strip())
+            if parts and parts[0] in ("connect", "createConnection") and len(parts) <= 2:  # noqa: PLR2004 - `name: alias`
+                calls.append((rf"(?<![\w$.]){re.escape(parts[-1])}\s*\(", "node"))
+    for name in names:
+        sockets = re.findall(
+            rf"\b([A-Za-z_$][\w$]*)\s*=\s*new\s+{re.escape(name)}\s*\.\s*Socket\s*\(", code
+        )
+        calls += [
+            (rf"(?<![\w$.]){re.escape(socket)}\s*\.\s*connect\s*\(", "node") for socket in sockets
+        ]
+    return calls
+
+
+_OTHER_SOCKET_CALLS: Final[tuple[tuple[str, str], ...]] = (
+    (r"\b(?:TCPSocket|UDPSocket)\s*\.\s*(?:new|open)\s*\(|\bSocket\s*\.\s*tcp\s*\(", "first"),
+    (r"\bIO::Socket::\w+\s*->\s*new\s*\(", "options"),
+    (r"\b(?:fsockopen|pfsockopen|stream_socket_client)\s*\(", "first"),
+    (r"\bsocket_connect\s*\(", "second"),
+)
+
+
+def _socket_address(code: str, span: str, how: str) -> str:
+    """The host a connection call names, by where its kind of call keeps it."""
+    positional = _positional(_arguments(span))
+    if how == "options":
+        return _option_address(code, span)
+    if how == "node":
+        if positional and positional[0].strip().startswith("{"):
+            return _option_address(code, positional[0])
+        return _address(code, positional[1]) if len(positional) > 1 else _UNKNOWN_ADDRESS
+    index = {"first": 0, "second": 1, "loop": 1, "last": len(positional) - 1}[how]
+    if how == "loop" and positional and positional[0].strip()[:1] in "([":
+        index = 0  # `socket.create_connection((host, port))` under another name
+    if 0 <= index < len(positional):
+        return _address(code, positional[index])
+    return _UNKNOWN_ADDRESS
 
 
 def _socket_uses(code: str) -> list[OutwardUse]:
-    """One finding per call that opens a raw connection, with its address candidates."""
+    """One finding per call that opens a raw connection, with the host it names."""
     if _SOCKET_LIBRARY.search(code) is None:
         return []
-    uses: list[OutwardUse] = []
-    for match in _SOCKET_CONNECT.finditer(code):
-        start, end = _call_span(code, match.end() - 1)
-        span = code[start:end]
-        hosts = _literal_hosts(span)
-        for name in dict.fromkeys(_WORD.findall(span)):
-            values = _assigned_values(code, name)
-            literal = [value for value in values if _LITERAL_START.match(value)]
-            if literal and len(literal) == len(values):
-                hosts.extend(host for value in literal for host in _literal_hosts(value))
-            elif literal:
-                hosts.append(_ASSEMBLED_MARK)
-        uses.append(
-            OutwardUse(
-                "socket",
-                "opens a network connection (socket)",
-                hosts=tuple(dict.fromkeys(hosts)),
-            )
-        )
-    return uses
+    calls = [*_python_socket_calls(code), *_js_socket_calls(code), *_OTHER_SOCKET_CALLS]
+    found: dict[int, str] = {}
+    for pattern, how in calls:
+        for match in re.finditer(pattern, code):
+            start, end = _call_span(code, match.end() - 1)
+            found.setdefault(start, _socket_address(code, code[start:end], how))
+    return [
+        OutwardUse("socket", "opens a network connection (socket)", hosts=(host,))
+        for host in found.values()
+    ]
 
 
 def outward_uses(code: str, language: str) -> tuple[OutwardUse, ...]:
