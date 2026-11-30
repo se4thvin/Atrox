@@ -7,9 +7,10 @@ advance) and counts cached tokens like a server with a prompt cache.
 """
 
 import dataclasses
+import hashlib
 import itertools
 import json
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any, Final
 
@@ -47,6 +48,7 @@ from atrox.core import (
     ToolSpec,
     Usage,
     UserMessage,
+    canonical_json,
 )
 from atrox.engine import (
     NOTE_PREFIX,
@@ -68,6 +70,7 @@ from atrox.events import (
     WarningEvent,
 )
 from atrox.providers import (
+    QWEN3,
     Finish,
     FinishReason,
     StreamItem,
@@ -79,6 +82,7 @@ from atrox.providers import (
 )
 from atrox.providers.fake import Fail, RawToolCall, RecordedCall, ScriptStep, response
 from atrox.providers.toolcalls import parse_native_call
+from atrox.providers.wire import build_request
 from atrox.tools import BaseTool, ToolContext, default_registry
 
 SUMMARY: Final[str] = """\
@@ -775,3 +779,129 @@ async def test_a_handoff_request_that_would_not_fit_is_not_sent() -> None:
         await rig.agent._ask_model("Update progress.md.")
 
     assert len(rig.provider.calls) == calls
+
+
+# --- prompt-cache determinism (issue #91) -------------------------------------------
+#
+# The context layer's lifecycles (the compaction gate, the masking cadence, the
+# engine's per-turn compaction retries) became explicit state machines in the last
+# pass of the lifecycle audit. A local server only reuses its cached prompt if every
+# request extends the one before byte for byte, so that refactoring must not change
+# a single byte of what is sent. These sessions go through masking, compaction,
+# failed compactions, compaction given up and the overflow guard; the digests of
+# their request bodies (as the chat-completions client would send them) were
+# recorded on main before the refactoring (12088e1).
+
+
+def _body_digest(calls: Sequence[RecordedCall]) -> str:
+    digest = hashlib.sha256()
+    for call in calls:
+        request = build_request(
+            call.messages, call.tools, model=MODEL, profile=QWEN3, settings=call.settings
+        )
+        digest.update(canonical_json(request).encode("utf-8"))
+        digest.update(b"\n")
+    return f"{len(calls)}:{digest.hexdigest()}"
+
+
+async def _long_session() -> Sequence[RecordedCall]:
+    model = WorkloadModel(150)
+    rig = make_rig([], context=SMALL, extra_tools=[FetchTool()], config=EngineConfig(max_steps=400))
+    rig.deps = dataclasses.replace(rig.deps, provider=model)
+    with_context(rig)
+    await rig.agent.run_turn("Fetch items 1 to 150, one per step, then say that all are fetched.")
+    return model.calls
+
+
+async def _masking_cadence() -> Sequence[RecordedCall]:
+    model = WorkloadModel(250)
+    context = ContextConfig(window_tokens=32_768)
+    rig = make_rig(
+        [], context=context, extra_tools=[FetchTool()], config=EngineConfig(max_steps=400)
+    )
+    rig.deps = dataclasses.replace(rig.deps, provider=model)
+    with_context(rig)
+    await rig.agent.run_turn("Fetch items 1 to 250, one per step.")
+    return model.calls
+
+
+async def _too_long_to_compact() -> Sequence[RecordedCall]:
+    task = "Fetch items 1 to 60, one per step.\n" + "background line of the brief\n" * 600
+    model = WorkloadModel(60)
+    rig = make_rig([], context=SMALL, extra_tools=[FetchTool()], config=EngineConfig(max_steps=200))
+    rig.deps = dataclasses.replace(rig.deps, provider=model)
+    with_context(rig)
+    await rig.agent.run_turn(task)
+    return model.calls
+
+
+async def _bad_summaries() -> Sequence[RecordedCall]:
+    bad = response("Carrying on with the fetches.")
+    work = [response(tool_calls=[fetch(item)]) for item in (41, 42, 43)]
+    rig = make_rig(
+        [bad, work[0], bad, work[1], work[2], response("Done.")],
+        context=SMALL,
+        extra_tools=[FetchTool()],
+    )
+    rig.deps = dataclasses.replace(
+        rig.deps, context=SMALL.model_copy(update={"mask_min_freed_tokens": 10**9})
+    )
+    with_context(rig, history=worked(23))
+    await rig.agent.run_turn("carry on")
+    return rig.provider.calls
+
+
+async def _refused_request() -> Sequence[RecordedCall]:
+    overflow = [Fail(ContextLengthExceeded("prompt too long", status_code=400))]
+    rig = make_rig([overflow, response(SUMMARY), response("Done.")], extra_tools=[FetchTool()])
+    with_context(rig, history=worked(12))
+    await rig.agent.run_turn("carry on")
+    return rig.provider.calls
+
+
+async def _overflow_after_giving_up() -> Sequence[RecordedCall]:
+    rig = make_rig([response(SUMMARY), response("Done.")], context=SMALL, extra_tools=[FetchTool()])
+    rig.deps = dataclasses.replace(
+        rig.deps, context=SMALL.model_copy(update={"mask_min_freed_tokens": 10**9})
+    )
+    with_context(rig, settings=CompactionSettings(max_consecutive_failures=0), history=worked(60))
+    await rig.agent.run_turn("carry on")
+    return rig.provider.calls
+
+
+RECORDED_SESSIONS: Final[dict[str, tuple[Callable[[], Awaitable[Sequence[RecordedCall]]], str]]] = {
+    "long_session": (
+        _long_session,
+        "159:91fdc9b357eef4761a77e64abcba7e628862b45b26d8a20cb6f11b5ef12c6c26",
+    ),
+    "masking_cadence": (
+        _masking_cadence,
+        "252:c4e49445a1d450b6cce47e06509fdc1fc4d7855fb94314241ef37b575d8021e3",
+    ),
+    "too_long_to_compact": (
+        _too_long_to_compact,
+        "4:665f85e69d1c6b698bb9dffbf6554e03fc76b38ea6afea3a9ce699f2504bf1aa",
+    ),
+    "bad_summaries": (
+        _bad_summaries,
+        "6:6287937c723e1cfa709e01f6cd904e48811c8e5820c4a2ff072db7135690514c",
+    ),
+    "refused_request": (
+        _refused_request,
+        "3:5c38955a4dadd05170aa0418cb4419b04c69b1dda96afaa2c6811bff86b4d0ac",
+    ),
+    "overflow_after_giving_up": (
+        _overflow_after_giving_up,
+        "2:76a2d5b1bf4db4f7928d7c59e8f91fec401baba4833a9807d795ddaf632eb91a",
+    ),
+}
+"""Each session, and the count and SHA-256 of its request bodies as recorded on main."""
+
+
+@pytest.mark.parametrize("name", sorted(RECORDED_SESSIONS))
+async def test_the_request_bodies_of_a_recorded_session_are_unchanged(name: str) -> None:
+    run, expected = RECORDED_SESSIONS[name]
+
+    calls = await run()
+
+    assert _body_digest(calls) == expected

@@ -1,6 +1,6 @@
-"""The two state machines of the engine: the agent loop and one tool call.
+"""The state machines of the engine: agent loop, tool call, a turn's compactions.
 
-Both follow ``docs/ARCHITECTURE.md`` section 3: an enum, a literal transition table
+All follow ``docs/ARCHITECTURE.md`` section 3: an enum, a literal transition table
 next to it and a factory. ``tests/engine/test_engine_states.py`` walks every legal
 transition and checks that every other one raises.
 
@@ -22,8 +22,8 @@ Agent loop
   nudges (an empty or cut-off response) stay in this state.
 * ``RUNNING_TOOLS``: the tool calls of the last response are being run.
 * ``AWAITING_APPROVAL``: a tool call waits for a person to allow or deny it.
-* ``COMPACTING``: the history is being compacted. Reserved for the compaction
-  work (issue #13); the engine does not enter it yet.
+* ``COMPACTING``: the history is being compacted (on the threshold, or because
+  the request did not fit the window).
 * ``DONE``: the last turn ended because the model replied without a tool call.
 * ``FAILED``: the last turn was stopped by an error or by the loop guard.
 * ``INTERRUPTED``: the last turn was stopped from outside (the user, a cap, a
@@ -53,6 +53,28 @@ the approval was pending, so it is not run after all. ``COMPLETED`` means the
 tool ran and returned a result that is not an error; ``FAILED`` after ``RUNNING``
 that it ran and failed, timed out or raised. ``CANCELLED`` is an interrupt.
 Whatever the final state, the call gets a result in the history.
+
+Compaction retries of a turn
+----------------------------
+::
+
+    clear ──► failing ──► held_back
+      ▲          │            │
+      └──────────┴────────────┘     (a compaction that succeeds)
+
+``clear`` goes straight to ``held_back`` only with a limit of one failure.
+
+* ``CLEAR``: no compaction of this turn has failed since the last one that
+  succeeded. After a compaction for a request that did not fit, this is what
+  says the request may be sent again.
+* ``FAILING``: the last compactions failed, fewer than the limit in a row.
+* ``HELD_BACK``: the limit was reached: the history is not compacted on the
+  threshold any more this turn. A request that does not fit is still compacted
+  for (the alternative is ending the turn), and a success clears the machine.
+
+Each turn has its own machine. It publishes no ``state.changed`` events: every
+failure is a ``compaction.failed`` event with the count in a row already
+(``docs/ARCHITECTURE.md`` section 3).
 """
 
 from collections.abc import Mapping
@@ -66,10 +88,14 @@ __all__ = [
     "LOOP_TRANSITIONS",
     "TOOL_CALL_MACHINE_NAME",
     "TOOL_CALL_TRANSITIONS",
+    "TURN_COMPACTION_MACHINE_NAME",
+    "TURN_COMPACTION_TRANSITIONS",
     "LoopState",
     "ToolCallState",
+    "TurnCompaction",
     "new_loop_machine",
     "new_tool_call_machine",
+    "new_turn_compaction_machine",
 ]
 
 LOOP_MACHINE_NAME: Final[str] = "agent_loop"
@@ -77,6 +103,9 @@ LOOP_MACHINE_NAME: Final[str] = "agent_loop"
 
 TOOL_CALL_MACHINE_NAME: Final[str] = "tool_call"
 """Name of a tool-call machine in error messages."""
+
+TURN_COMPACTION_MACHINE_NAME: Final[str] = "turn_compaction"
+"""Name of a turn's compaction-retry machine in error messages."""
 
 
 class LoopState(Enum):
@@ -166,6 +195,23 @@ TOOL_CALL_TRANSITIONS: Final[Mapping[ToolCallState, frozenset[ToolCallState]]] =
 """Legal moves of one tool call."""
 
 
+class TurnCompaction(Enum):
+    """How the compactions of the turn in progress went (see the module docstring)."""
+
+    CLEAR = "clear"
+    FAILING = "failing"
+    HELD_BACK = "held_back"
+
+
+TURN_COMPACTION_TRANSITIONS: Final[Mapping[TurnCompaction, frozenset[TurnCompaction]]] = {
+    TurnCompaction.CLEAR: frozenset({TurnCompaction.FAILING, TurnCompaction.HELD_BACK}),
+    TurnCompaction.FAILING: frozenset({TurnCompaction.CLEAR, TurnCompaction.HELD_BACK}),
+    TurnCompaction.HELD_BACK: frozenset({TurnCompaction.CLEAR}),
+}
+"""Legal moves of a turn's compaction retries. A failure in ``FAILING`` that stays
+under the limit, or in ``HELD_BACK``, is no move."""
+
+
 def new_loop_machine() -> StateMachine[LoopState]:
     """Return a new agent-loop machine in ``IDLE``."""
     return StateMachine(LoopState.IDLE, LOOP_TRANSITIONS, name=LOOP_MACHINE_NAME)
@@ -174,3 +220,10 @@ def new_loop_machine() -> StateMachine[LoopState]:
 def new_tool_call_machine() -> StateMachine[ToolCallState]:
     """Return a new tool-call machine in ``REQUESTED``."""
     return StateMachine(ToolCallState.REQUESTED, TOOL_CALL_TRANSITIONS, name=TOOL_CALL_MACHINE_NAME)
+
+
+def new_turn_compaction_machine() -> StateMachine[TurnCompaction]:
+    """Return a new compaction-retry machine for a turn, in ``CLEAR``."""
+    return StateMachine(
+        TurnCompaction.CLEAR, TURN_COMPACTION_TRANSITIONS, name=TURN_COMPACTION_MACHINE_NAME
+    )

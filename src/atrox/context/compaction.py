@@ -43,7 +43,16 @@ cannot be avoided at that point.
 "no" from then on: a model that cannot write a valid summary would otherwise
 spend a minute on every step trying. A compaction asked for because the context
 is really full (trigger ``"context_exceeded"``) is still attempted, as the
-alternative is a dead session; a success resets the count. The harness never
+alternative is a dead session; a success resets the count. Whether compaction on
+the threshold is still tried is the ``compaction_gate`` state machine::
+
+    open ──► stopped    (the max_consecutive_failures-th failure in a row)
+      ▲         │
+      └─────────┘       (a compaction that succeeds)
+
+It publishes no ``state.changed`` events: the move to ``stopped`` is announced by
+the ``context.compaction_stopped`` error, and the count is in every
+``compaction.failed`` event (``docs/ARCHITECTURE.md`` section 3). The harness never
 sends a request that is over the limit and lets the server truncate it: the
 engine ends the turn with ``context_overflow`` instead.
 
@@ -57,7 +66,8 @@ manager's own model call and is not a ``model.*`` request of the turn.
 server, so besides the threshold and the minimum gain there is a minimum
 distance: no masking within ``mask_min_interval_requests`` model requests of
 the last masking or compaction. The distance is counted from the session's events; a resumed
-session starts with none, so its first masking is only held back by the gain.
+session starts with none, so its first masking is only held back by the gain. It is a
+count-down of the requests still to wait, not a phase: masking may happen at zero.
 
 **Events.** The manager reads the session's bus instead of being called for
 every event: ``tool.completed`` (exit codes and spill paths for the mask
@@ -125,10 +135,13 @@ from atrox.providers import (
 )
 
 __all__ = [
+    "COMPACTION_GATE_MACHINE_NAME",
+    "COMPACTION_GATE_TRANSITIONS",
     "COMPACTION_MACHINE_NAME",
     "COMPACTION_STOPPED",
     "COMPACTION_TRANSITIONS",
     "SUMMARY_REPAIRED",
+    "CompactionGate",
     "CompactionJob",
     "CompactionOutcome",
     "CompactionSettings",
@@ -136,6 +149,7 @@ __all__ = [
     "ContextManager",
     "PreCompactionHook",
     "PreCompactionInfo",
+    "new_compaction_gate",
     "new_compaction_machine",
 ]
 
@@ -189,6 +203,34 @@ def new_compaction_machine() -> StateMachine[CompactionState]:
     return StateMachine(CompactionState.IDLE, COMPACTION_TRANSITIONS, name=COMPACTION_MACHINE_NAME)
 
 
+COMPACTION_GATE_MACHINE_NAME: Final[str] = "compaction_gate"
+"""Name of the machine that says whether compaction on the threshold is still tried."""
+
+
+class CompactionGate(Enum):
+    """Whether the manager still compacts when the history reaches the threshold."""
+
+    OPEN = "open"
+    STOPPED = "stopped"
+
+
+COMPACTION_GATE_TRANSITIONS: Final[Mapping[CompactionGate, frozenset[CompactionGate]]] = {
+    CompactionGate.OPEN: frozenset({CompactionGate.STOPPED}),
+    CompactionGate.STOPPED: frozenset({CompactionGate.OPEN}),
+}
+"""``open`` until ``max_consecutive_failures`` compactions in a row failed; a
+compaction that succeeds (asked for because the context was full) opens it again."""
+
+
+def new_compaction_gate(*, stopped: bool = False) -> StateMachine[CompactionGate]:
+    """Return a compaction gate, ``open`` unless ``stopped``."""
+    return StateMachine(
+        CompactionGate.STOPPED if stopped else CompactionGate.OPEN,
+        COMPACTION_GATE_TRANSITIONS,
+        name=COMPACTION_GATE_MACHINE_NAME,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class PreCompactionInfo:
     """What a pre-compaction hook is told.
@@ -233,7 +275,8 @@ class CompactionSettings:
             and user messages starting with it are not carried over as "what
             the user said".
         max_consecutive_failures: Failed compactions in a row after which no
-            more are attempted on the threshold.
+            more are attempted on the threshold; ``0`` never compacts on the
+            threshold.
         drop_reasoning: Whether unsigned reasoning is dropped from the turns
             that are kept.
         keep_recent_errors: The most recent error results masking leaves alone.
@@ -248,6 +291,11 @@ class CompactionSettings:
     keep_recent_errors: int = 3
     hook_timeout_s: float = 60.0
     facts: FactRules = field(default_factory=FactRules)
+
+    def __post_init__(self) -> None:
+        """Refuse a negative failure limit."""
+        if self.max_consecutive_failures < 0:
+            raise ValueError("max_consecutive_failures must not be negative")
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,11 +391,18 @@ class ContextManager:
         self._calibration: Final[UsageCalibration] = UsageCalibration()
         self._cache: Final[CacheMonitor] = CacheMonitor()
         self._subscription: Subscription = bus.subscribe(name="context")
+        # The harness's estimate of the request in flight (from its budget
+        # update), waiting for the server's count in the response.
         self._estimated_prompt: int | None = None
+        # Failed compactions in a row (data: it is in the events); whether
+        # compaction on the threshold is still tried is the gate.
         self._failures = 0
-        # Model requests since the history was last rewritten (masked or
-        # compacted); `None` until the first rewrite of this run of the session.
-        self._requests_since_mask: int | None = None
+        self._gate: Final[StateMachine[CompactionGate]] = new_compaction_gate(
+            stopped=self._settings.max_consecutive_failures == 0
+        )
+        # Model requests still to wait before the next masking: set when the
+        # history is rewritten (masked or compacted), counted down by each response.
+        self._mask_cooldown = 0
 
     # --- what others may look at ------------------------------------------------------
 
@@ -377,6 +432,11 @@ class ContextManager:
         return self._ledger
 
     @property
+    def gate(self) -> StateMachine[CompactionGate]:
+        """The compaction gate (for transition tests)."""
+        return self._gate
+
+    @property
     def consecutive_failures(self) -> int:
         """Failed compactions in a row."""
         return self._failures
@@ -384,7 +444,7 @@ class ContextManager:
     @property
     def stopped(self) -> bool:
         """Whether compaction on the threshold was given up after repeated failures."""
-        return self._failures >= self._settings.max_consecutive_failures
+        return self._gate.state is CompactionGate.STOPPED
 
     def budget(self, history_budget_tokens: int) -> ContextBudget:
         """Return the context budget for a history budget of this size."""
@@ -438,12 +498,11 @@ class ContextManager:
             self._response(event)
         elif isinstance(event, ContextMaskApplied | CompactionCompleted):
             self._cache.history_rewritten()
-            self._requests_since_mask = 0
+            self._mask_cooldown = self._config.mask_min_interval_requests
 
     def _response(self, event: ModelResponseComplete) -> None:
         estimated, self._estimated_prompt = self._estimated_prompt, None
-        if self._requests_since_mask is not None:
-            self._requests_since_mask += 1
+        self._mask_cooldown = max(0, self._mask_cooldown - 1)
         usage = event.usage
         if usage.input_tokens is None and event.finish_reason in _NO_USAGE:
             return
@@ -485,8 +544,7 @@ class ContextManager:
         budget = self.budget(history_budget_tokens)
         if not budget.mask_due(self.used_tokens(history_tokens)):
             return None
-        since = self._requests_since_mask
-        if since is not None and since < self._config.mask_min_interval_requests:
+        if self._mask_cooldown > 0:
             return None
         policy = replace(self._policy, keep_recent_tokens=budget.keep_recent_tokens)
         outcome = mask_tool_results(history, count=self._count, policy=policy, ledger=self._ledger)
@@ -535,11 +593,14 @@ class ContextManager:
             raise
         self._machine.transition(CompactionState.DONE)
         self._failures = 0
+        if self.stopped and self._settings.max_consecutive_failures > 0:
+            self._gate.transition(CompactionGate.OPEN, reason="a compaction succeeded")
         return outcome
 
     def _count_failure(self, exc: Exception) -> None:
         self._failures += 1
-        if self._failures == self._settings.max_consecutive_failures:
+        if not self.stopped and self._failures >= self._settings.max_consecutive_failures:
+            self._gate.transition(CompactionGate.STOPPED, reason=type(exc).__name__)
             self._bus.publish(
                 ErrorEvent(
                     code=COMPACTION_STOPPED,

@@ -100,6 +100,23 @@ def test_scanner_finds_none_sentinels() -> None:
     assert found == {("Conn", "_session", "none-sentinel")}
 
 
+def test_scanner_sees_a_reset_by_swap() -> None:
+    found = _scan(
+        """
+        class Log:
+            def __init__(self):
+                self._handle = None
+            def open(self, handle):
+                self._handle = handle
+            def close(self):
+                handle, self._handle = self._handle, None
+                if self._handle is None:
+                    return handle
+        """
+    )
+    assert found == {("Log", "_handle", "none-sentinel")}
+
+
 def test_scanner_finds_status_strings_and_enum_states() -> None:
     found = _scan(
         """
