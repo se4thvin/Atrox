@@ -12,7 +12,7 @@ Checklist for unattended goals:
    [permissions](#permissions-for-goals-nobody-watches)).
 2. Optionally, give ATROX a command that brings your model server back
    ([restart command](#bring-the-model-server-back-optional)).
-3. Start `atrox goal resume --all --all-workspaces` at login
+3. Start `atrox goal resume --all` at login (it covers every workspace)
    ([resume at login](#resume-goals-at-login)).
 4. Leave the clean-up on, or run `atrox gc` yourself ([disk](#disk-and-logs)).
 

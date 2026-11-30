@@ -51,7 +51,7 @@ handoff and the todo list.
 **Can I leave it running for days?**
 That is what goals are for. A goal's supervisor waits out a model server that stops
 answering (and can restart it with a command you set), continues after a crash or
-a reboot when `atrox goal resume --all --all-workspaces` runs at login, and keeps
+a reboot when `atrox goal resume --all` runs at login, and keeps
 traces and logs
 within limits. See [Running for days](running-for-days.md).
 

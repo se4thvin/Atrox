@@ -141,8 +141,8 @@ setting for a repository you cloned from someone else; for your own project, run
 - **Goals**: long-horizon objectives with budgets, sleep and background jobs, and
   verified completion. [Guide](docs/guide/goals.md)
 - **Multi-day operation**: a model-server watchdog with an optional restart
-  command, `atrox goal resume --all --all-workspaces` at login (systemd and Task
-  Scheduler examples),
+  command, `atrox goal resume --all` at login (every workspace's goals; systemd and
+  Task Scheduler examples),
   and `atrox gc` with disk caps. [Guide](docs/guide/running-for-days.md)
 - **Evals**: `atrox eval` suites with Wilson intervals and significance tests, and a
   Terminal-Bench adapter through Harbor. [Guide](docs/guide/evals.md)
