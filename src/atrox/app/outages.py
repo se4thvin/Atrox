@@ -32,6 +32,15 @@ __all__ = ["UNAVAILABLE", "TurnOutages"]
 UNAVAILABLE: Final[str] = "provider_unavailable"
 """The turn-end reason after which a front end waits for the server."""
 
+CAP_SLACK_S: Final[float] = 0.001
+"""Less than this left of the cap is none: no wait that short is worth a request.
+
+The waits are measured as differences of a monotonic clock, so a cap used up to
+the last wait can come out a rounding error short (about 1e-13 s); without the
+slack that sliver would count as time left, the watchdog would "wait" for it, find
+the server and carry the turn on past its cap.
+"""
+
 
 @dataclass(slots=True)
 class TurnOutages:
@@ -119,8 +128,13 @@ class TurnOutages:
             return await watchdog.recover(
                 problem,
                 wait=wait,
-                remaining=lambda: self.cap_s - self.waited_s - (monotonic() - started),
+                remaining=lambda: self._left_of_cap(monotonic() - started),
                 first_wait_s=self.next_wait_s or None,
             )
         finally:
             self.waited(monotonic() - started, watchdog.settings.max_wait_s)
+
+    def _left_of_cap(self, waiting_s: float) -> float:
+        """Seconds left of the cap after ``waiting_s`` of this outage (0 below the slack)."""
+        left = self.cap_s - self.waited_s - waiting_s
+        return left if left >= CAP_SLACK_S else 0.0

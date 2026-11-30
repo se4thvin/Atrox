@@ -45,3 +45,42 @@ async def test_recover_waits_within_the_cap_and_counts_the_outage() -> None:
     # No time left in the turn's cap: give up at once, the problem stays.
     assert await outages.recover(watchdog, "down", monotonic=clock.monotonic) == "down"
     assert outages.outages == 1
+
+
+class _SkippedSleeps:
+    """A monotonic clock at a fixed point whose sleeps move it on at once.
+
+    Like the CLI tests' clock: the waits are added to a large monotonic reading, so
+    their differences carry rounding errors. This reading is one where a cap used up
+    to the last wait comes out about 1e-13 s short (seen on a Windows CI runner).
+    """
+
+    def __init__(self) -> None:
+        self.offset = 0.0
+
+    def monotonic(self) -> float:
+        return 1023.0907851823227 + self.offset
+
+    async def sleep(self, seconds: float) -> None:
+        self.offset += seconds
+
+
+async def test_a_rounding_error_is_no_time_left_of_the_cap() -> None:
+    clock = _SkippedSleeps()
+    outages = TurnOutages(TurnLimits(1, 1, 1.0), cap_s=1.0)
+    waits: list[float] = []
+
+    def notify(step: WatchdogNotice) -> None:
+        outages.observe(step)
+        if step.kind is NoticeKind.WAITING:
+            waits.append(step.wait_s)
+
+    settings = WatchdogSettings(first_wait_s=0.25, max_wait_s=60.0)
+    watchdog = Watchdog(None, clock, settings=settings, notify=notify)  # type: ignore[arg-type]
+    for _ in range(3):
+        assert await outages.recover(watchdog, "down", monotonic=clock.monotonic) is None
+    assert waits == [0.25, 0.5, 0.25]
+    assert 1.0 - outages.waited_s > 0  # the sliver the clock leaves
+    # The cap is used up: the fourth outage is not waited out (no 1e-13 s wait).
+    assert await outages.recover(watchdog, "down", monotonic=clock.monotonic) == "down"
+    assert waits == [0.25, 0.5, 0.25]
