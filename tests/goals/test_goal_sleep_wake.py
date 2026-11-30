@@ -11,7 +11,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-from goals_fixtures import Rig, drive, make_rig, wait_until
+from goals_fixtures import Rig, drive, make_rig, threads_idle, wait_until
 
 from atrox.core import FakeClock, ToolResult
 from atrox.events import format_ts
@@ -68,6 +68,7 @@ def warnings(rig: Rig) -> list[str]:
 async def advance(clock: FakeClock, seconds: float, step: float = 30.0) -> None:
     """Move the clock, giving the threads (registry, state file) real time."""
     for _ in range(int(seconds / step)):
+        await threads_idle()
         await clock.run_for(step)
         await asyncio.sleep(0.002)
 

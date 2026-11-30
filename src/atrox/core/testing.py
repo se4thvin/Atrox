@@ -4,15 +4,21 @@ Importable from tests of any layer. Failures are raised as ``AssertionError`` wi
 explicit ``raise`` statements, so the helpers keep working under ``python -O``.
 """
 
+import asyncio
+import os
+import threading
+import time
 from collections import deque
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from enum import Enum
-from typing import TypeVar
+from types import TracebackType
+from typing import Any, Final, TypeVar
 
 from atrox.core.errors import IllegalTransition
 from atrox.core.statemachine import StateMachine
 
-__all__ = ["assert_transition_table"]
+__all__ = ["FsyncCall", "FsyncProbe", "assert_transition_table"]
 
 S = TypeVar("S", bound=Enum)
 
@@ -134,3 +140,99 @@ def _assert_illegal(
         raise AssertionError(f"{move}: state changed to {machine.state.name} on a refused move")
     if seen:
         raise AssertionError(f"{move}: observer was notified of a refused move")
+
+
+@dataclass(frozen=True)
+class FsyncCall:
+    """One ``os.fsync`` seen by :class:`FsyncProbe`.
+
+    Attributes:
+        seconds: How long it took (the probe's delay included).
+        on_loop: Whether it ran on a thread that runs an asyncio event loop, i.e.
+            whether it blocked that loop.
+    """
+
+    seconds: float
+    on_loop: bool
+
+
+class FsyncProbe:
+    """Count and time every ``os.fsync`` while active; optionally make each one slow.
+
+    A test hook for the durability work (issue #107): it replaces ``os.fsync``
+    for as long as the ``with`` block runs, records each call (:class:`FsyncCall`),
+    and sleeps ``delay_s`` after the real ``fsync``, in the calling thread, as a
+    slow disk would. An ``fsync`` on the event loop's thread then stalls the loop
+    for ``delay_s``; one in a worker thread does not.
+
+    Example::
+
+        with FsyncProbe(delay_s=0.5) as probe:
+            ...
+        assert probe.on_loop == ()
+    """
+
+    def __init__(self, delay_s: float = 0.0) -> None:
+        """Create the probe; nothing is replaced until it is entered."""
+        self.delay_s: Final[float] = delay_s
+        self._calls: Final[list[FsyncCall]] = []
+        self._lock: Final[threading.Lock] = threading.Lock()
+        self._real: Callable[..., None] | None = None
+
+    @property
+    def calls(self) -> tuple[FsyncCall, ...]:
+        """Every call so far, in order."""
+        with self._lock:
+            return tuple(self._calls)
+
+    @property
+    def on_loop(self) -> tuple[FsyncCall, ...]:
+        """The calls that ran on an event loop's thread."""
+        return tuple(call for call in self.calls if call.on_loop)
+
+    @property
+    def seconds(self) -> float:
+        """The time spent in ``fsync`` in total."""
+        return sum(call.seconds for call in self.calls)
+
+    def _fsync(self, fd: Any) -> None:
+        real = self._real
+        if real is None:  # pragma: no cover - only installed while entered
+            raise AssertionError("the probe is not active")
+        on_loop = _loop_running()
+        started = time.perf_counter()
+        try:
+            real(fd)
+        finally:
+            if self.delay_s > 0:
+                time.sleep(self.delay_s)
+            with self._lock:
+                self._calls.append(FsyncCall(time.perf_counter() - started, on_loop))
+
+    def __enter__(self) -> "FsyncProbe":
+        """Replace ``os.fsync`` by the probe."""
+        if self._real is not None:
+            raise AssertionError("the probe is active already")
+        self._real = os.fsync
+        os.fsync = self._fsync
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Put the real ``os.fsync`` back."""
+        real, self._real = self._real, None
+        if real is not None:
+            os.fsync = real
+
+
+def _loop_running() -> bool:
+    """Whether the calling thread is running an asyncio event loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True

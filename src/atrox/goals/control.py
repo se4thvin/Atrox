@@ -20,7 +20,7 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Final
 
-from atrox.core import Clock, GoalId, IllegalTransition
+from atrox.core import Clock, GoalId, IllegalTransition, run_blocking
 from atrox.events import format_ts
 from atrox.goals.ending import stop_goal_jobs
 from atrox.goals.errors import GoalBusyError, GoalError, GoalFileError, GoalNotFoundError
@@ -110,12 +110,8 @@ class GoalControl:
             raise GoalError(f"{spec.goal_id} exists already")
         if spec.has_verifier != (script is not None):
             raise GoalFileError("verify.sh must be given exactly when the goal uses a verifier")
-        self._store.write_workspace(spec, script, status=GoalState.DRAFT.value)
-        digest = self._store.approve(spec, script)
-        record = GoalRecord(goal_id=spec.goal_id, approved_digest=digest)
-        record.updated_at = format_ts(self._clock.now())
-        self._store.save_record(record)
-        self._store.remember_workspace()
+        record = await run_blocking(self._write_new, spec, script)
+        digest = record.approved_digest
         keeper = GoalKeeper(self._store, record, spec, clock=self._clock, audit=self._audit)
         await keeper.audit(
             "goal.created",
@@ -123,6 +119,16 @@ class GoalControl:
             by_user=True,
         )
         keeper.close()
+        return record
+
+    def _write_new(self, spec: GoalSpec, script: bytes | None) -> GoalRecord:
+        """Write a new goal's files, durably (blocking; :meth:`create` runs it in a thread)."""
+        self._store.write_workspace(spec, script, status=GoalState.DRAFT.value)
+        digest = self._store.approve(spec, script)
+        record = GoalRecord(goal_id=spec.goal_id, approved_digest=digest)
+        record.updated_at = format_ts(self._clock.now())
+        self._store.save_record(record)
+        self._store.remember_workspace()
         return record
 
     async def approve(self, goal_id: GoalId) -> tuple[GoalRecord, bool]:
@@ -158,12 +164,12 @@ class GoalControl:
             if added and record.deadline is not None:
                 # The deadline follows a changed wall-clock budget (it may shrink).
                 record.deadline = format_ts(parse_ts(record.deadline) + timedelta(seconds=added))
-            self._store.approve(spec.with_status(None), script)
+            await run_blocking(self._store.approve, spec.with_status(None), script)
             keeper.spec = spec.with_status(None)
             keeper.record.approved_digest = digest
             keeper.record.tamper_reported = None
-            keeper.save()
-            self._store.write_status(keeper.spec, keeper.state.value)
+            await keeper.persist()
+            await run_blocking(self._store.write_status, keeper.spec, keeper.state.value)
             await keeper.audit("goal.approved", {"from": old, "to": digest}, by_user=True)
             keeper.warn("goal.approved", "the changed goal definition was approved")
             return keeper.record, True
@@ -200,7 +206,8 @@ class GoalControl:
                 raise GoalError(
                     f"{goal_id} is {keeper.state.value}, not a draft: use `atrox goal resume`"
                 )
-            if self._store.workspace_digest(goal_id) != keeper.record.approved_digest:
+            digest = await run_blocking(self._store.workspace_digest, goal_id)
+            if digest != keeper.record.approved_digest:
                 raise GoalError(
                     f"the files of {goal_id} changed since they were approved: review them "
                     "with `atrox goal approve`"
@@ -287,7 +294,7 @@ class GoalControl:
             if keeper.state not in _IDLE or wake is None:
                 raise GoalError(f"{goal_id} is {keeper.state.value}, not sleeping or waiting")
             keeper.record.wake = replace(wake, forced=reason)
-            keeper.save()
+            await keeper.persist()
             await keeper.audit("goal.wake_requested", {"reason": reason}, by_user=True)
             return Outcome(
                 goal_id,
@@ -328,7 +335,7 @@ class GoalControl:
                     keeper.record.claim = None
                 await keeper.move(GoalState.ACTIVE, "resumed by the user", by_user=True)
                 return Outcome(goal_id, keeper.state, False, "resumed")
-            keeper.save()
+            await keeper.persist()
             return Outcome(goal_id, state, False, f"carrying on ({state.value})")
 
     async def confirm(self, goal_id: GoalId) -> Outcome:
@@ -402,7 +409,7 @@ class GoalControl:
                     "check it and approve the goal again (`atrox goal approve`) first"
                 )
             spec = replace(keeper.spec, budgets=budgets)
-            digest = self._store.approve(spec, script)
+            digest = await run_blocking(self._store.approve, spec, script)
             keeper.spec = spec
             record.approved_digest = digest
             record.deadline = format_ts(deadline)
@@ -450,5 +457,6 @@ class GoalControl:
                 raise GoalError(f"{goal_id}: {exc}") from exc
         finally:
             if keeper is not None:
+                await keeper.flush()
                 keeper.close()
             lock.release()

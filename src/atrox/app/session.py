@@ -194,6 +194,7 @@ from atrox.core import (
     StateMachine,
     SystemClock,
     ToolSpec,
+    run_blocking,
 )
 from atrox.core.fsutil import FileWitness
 from atrox.engine import (
@@ -245,6 +246,7 @@ from atrox.safety import (
     QuarantineListing,
     SafetyError,
     SandboxPathResolver,
+    StartReport,
     TaintSource,
     TaintSources,
     TaintTracker,
@@ -1346,7 +1348,7 @@ class Session:
 
         # The protected files are checked against their manifest before any
         # extension reads them into the prompt (memory index, AGENTS.md, skills).
-        manifest = self._check_durable_files(stack, config, session_id)
+        manifest = await self._check_durable_files(stack, config, session_id)
 
         # 4. and 5. The sandbox container and, meanwhile, the extensions.
         parts = SessionParts(
@@ -1511,7 +1513,7 @@ class Session:
                 profile=profile.name if profile is not None else None,
                 workspace=str(workspace),
             )
-            log = store.create(header)
+            log = await run_blocking(store.create, header)
             stack.callback(log.close)
             resumed = False
             agent = Agent(deps, header, log=log)
@@ -1673,31 +1675,22 @@ class Session:
         )
         return durable
 
-    def _check_durable_files(
+    async def _check_durable_files(
         self, stack: AsyncExitStack, config: AtroxConfig, session_id: SessionId
     ) -> IntegrityManifest:
         """Open the workspace's integrity manifest and verify the files against it.
 
         What changed since the last session is reported as notices (published with
-        the first turn); see ``atrox.safety.integrity.check_at_start``.
+        the first turn); see ``atrox.safety.integrity.check_at_start``. The scan
+        and the manifest's saves run in a worker thread; the start awaits them, so
+        nothing is loaded before the files are checked.
 
         Raises:
             SafetyError: If the stored manifest is damaged.
         """
-        manifest = IntegrityManifest(
-            self.paths.integrity / workspace_id_for(self.workspace),
-            self.workspace,
-            limits=scan_limits(config),
-        )
-        manifest.open_session(session_id)
+        manifest, report = await run_blocking(self._open_manifest, config, session_id)
         # A start that fails later still ends the session record (no jobs then).
-        stack.callback(manifest.close_session, jobs_running=False)
-        report = check_at_start(
-            manifest,
-            guardrails=config.guardrails.enabled,
-            audit=self._audit_log(),
-            session_id=session_id,
-        )
+        stack.push_async_callback(run_blocking, manifest.close_session, jobs_running=False)
         if report.host_changed:
             # One line, whatever happened to them; the notices below say what.
             self._note(
@@ -1730,6 +1723,28 @@ class Session:
                 paths=list(report.failed),
             )
         return manifest
+
+    def _open_manifest(
+        self, config: AtroxConfig, session_id: SessionId
+    ) -> tuple[IntegrityManifest, StartReport]:
+        """Open the manifest, record the session in it and check the files (blocking)."""
+        manifest = IntegrityManifest(
+            self.paths.integrity / workspace_id_for(self.workspace),
+            self.workspace,
+            limits=scan_limits(config),
+        )
+        manifest.open_session(session_id)
+        try:
+            report = check_at_start(
+                manifest,
+                guardrails=config.guardrails.enabled,
+                audit=self._audit_log(),
+                session_id=session_id,
+            )
+        except BaseException:
+            manifest.close_session(jobs_running=False)
+            raise
+        return manifest, report
 
     def _audit_log(self) -> AuditLog:
         return AuditLog(
@@ -2392,7 +2407,7 @@ async def _end_durable_files(  # noqa: PLR0913, PLR0917 - the collaborators of t
         )
     except (AtroxError, OSError, TimeoutError):
         running = True
-    manifest.close_session(jobs_running=running)
+    await run_blocking(manifest.close_session, jobs_running=running)
 
 
 async def _still_running(

@@ -236,9 +236,10 @@ async def test_the_owner_note_names_a_live_supervisor_only(tmp_path: Path) -> No
     store = rig.store
     supervisor = rig.supervisor(rig.runner(ScriptedSession(seconds=100), CLAIM))
     task = asyncio.ensure_future(supervisor.run())
+    # The note is written (in a worker thread) right after the lock is taken.
     for _ in range(200):
         await asyncio.sleep(0.005)
-        if store.running(rig.goal_id):
+        if store.running(rig.goal_id) and (store.owner(rig.goal_id) or {}).get("pid"):
             break
     owner = store.owner(rig.goal_id)
     assert owner is not None

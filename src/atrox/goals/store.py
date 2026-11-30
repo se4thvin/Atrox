@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Final
 
 from atrox.core import FileLock, FileLockedError, GoalId, atomic_write_bytes, canonical_json
-from atrox.core.fsutil import FileWitness, truncate_torn_line
+from atrox.core.fsutil import FileWitness, read_replaced_bytes, truncate_torn_line
 from atrox.goals.errors import GoalFileError, GoalNotFoundError
 from atrox.goals.jobs import JOBS_FILE, JobRegistry
 from atrox.goals.record import GoalRecord
@@ -173,8 +173,14 @@ class GoalStore:
         return FileLock(self.root / _WORKSPACE_LOCK)
 
     def mark_active(self, goal_id: GoalId) -> None:
-        """Record which goal holds the workspace lock (its holder calls this)."""
-        atomic_write_bytes(self.root / _ACTIVE, goal_id.encode("ascii", errors="replace"))
+        """Record which goal holds the workspace lock (its holder calls this).
+
+        Not flushed to disk: it is read only while the lock is held, and a power
+        cut releases the lock too.
+        """
+        atomic_write_bytes(
+            self.root / _ACTIVE, goal_id.encode("ascii", errors="replace"), sync=False
+        )
 
     def active_goal(self) -> GoalId | None:
         """The goal a supervisor runs in this workspace right now, if any.
@@ -205,9 +211,14 @@ class GoalStore:
         return False
 
     def write_owner(self, goal_id: GoalId, since: str) -> None:
-        """Say who holds the run lock (call only while holding it)."""
+        """Say who holds the run lock (call only while holding it).
+
+        Not flushed to disk, as :meth:`mark_active`: it means nothing once the lock is gone.
+        """
         document = {"pid": os.getpid(), "host": socket.gethostname(), "since": since}
-        atomic_write_bytes(self.home(goal_id) / _OWNER, canonical_json(document).encode("utf-8"))
+        atomic_write_bytes(
+            self.home(goal_id) / _OWNER, canonical_json(document).encode("utf-8"), sync=False
+        )
 
     def clear_owner(self, goal_id: GoalId) -> None:
         """Remove ``run.owner`` (the holder is about to release the lock)."""
@@ -316,7 +327,8 @@ class GoalStore:
         """
         path = self.home(goal_id) / _STATE
         try:
-            data = json.loads(path.read_bytes())
+            # The supervisor may be replacing it from a worker thread right now.
+            data = json.loads(read_replaced_bytes(path))
         except FileNotFoundError:
             raise GoalNotFoundError(f"no goal {goal_id} in this workspace") from None
         except (OSError, ValueError) as exc:
@@ -328,9 +340,20 @@ class GoalStore:
 
     def save_record(self, record: GoalRecord) -> None:
         """Write the state file atomically (``revision`` is bumped)."""
+        self.write_record(record.goal_id, self.encode_record(record))
+
+    def encode_record(self, record: GoalRecord) -> bytes:
+        """Bump ``revision`` and return the state file's bytes (for :meth:`write_record`).
+
+        Taken on the caller's thread, so a write in a worker thread saves the record
+        as it was at this moment, whatever changes it meanwhile.
+        """
         record.revision += 1
-        data = canonical_json(record.to_json()).encode("utf-8") + b"\n"
-        atomic_write_bytes(self.home(record.goal_id) / _STATE, data)
+        return canonical_json(record.to_json()).encode("utf-8") + b"\n"
+
+    def write_record(self, goal_id: GoalId, data: bytes) -> None:
+        """Write state file bytes from :meth:`encode_record`, atomically and durably."""
+        atomic_write_bytes(self.home(goal_id) / _STATE, data)
 
     # --- definitions ------------------------------------------------------------------
 
@@ -438,11 +461,16 @@ class GoalStore:
 
     # --- events, control, verifier logs -----------------------------------------------
 
-    def append_event(self, goal_id: GoalId, line: str) -> None:
+    def append_event(self, goal_id: GoalId, line: str, *, sync: bool = True) -> None:
         """Append one JSONL line to the goal's event stream (a torn tail is cut first).
 
         Only the holder of the goal's run lock (or ``GoalControl`` while nobody
         holds it) appends, so the rotation here never races another writer.
+
+        The line reaches the operating system before this returns: a reader in
+        another process sees it, and a crash of this process keeps it. With
+        ``sync=False`` the flush to disk is left to a later :meth:`sync_events`
+        (group commit: the keeper flushes once per transition and on close).
         """
         path = self.events_path(goal_id)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -452,6 +480,16 @@ class GoalStore:
         with open(path, "ab") as handle:
             handle.write(line.encode("utf-8") + b"\n")
             handle.flush()
+            if sync:
+                os.fsync(handle.fileno())
+
+    def sync_events(self, goal_id: GoalId) -> None:
+        """Flush the goal's event stream to disk (blocking ``fsync``); a missing one is fine."""
+        try:
+            handle = open(self.events_path(goal_id), "rb+")  # noqa: SIM115 - closed below
+        except FileNotFoundError:
+            return
+        with handle:
             os.fsync(handle.fileno())
 
     def read_events(self, goal_id: GoalId, offset: int = 0) -> tuple[list[str], int]:

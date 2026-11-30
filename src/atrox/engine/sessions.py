@@ -68,9 +68,13 @@ into a new file with a new id, recording where it came from. The original is not
 touched. Because the prefix and the copied messages are byte-identical, a fork
 reuses the model server's prompt cache up to the fork point.
 
-These classes block on file I/O for a few lines at a time, and for one ``fsync``
-per turn. The engine calls them inline: the turn-end ``fsync`` also has to happen
-on the cancellation path, where nothing can be awaited.
+These classes block on file I/O for a few lines at a time; that part the engine
+calls inline. The ``fsync`` at a turn's end and on close can take a second on a
+slow disk, so the engine awaits :meth:`SessionLog.commit` and
+:meth:`SessionLog.aclose` instead, which flush the lines to the operating system
+on the caller's thread and leave only the ``fsync`` to a worker thread
+(``atrox.core.run_blocking``; a cancellation waits for it). The next turn starts
+only after its predecessor's record is on disk.
 
 A write that fails (disk full) is undone: the file is cut back to the end of
 the last complete line and the error is raised, so the file stays loadable.
@@ -98,6 +102,7 @@ from atrox.core import (
     TurnId,
     atomic_write_bytes,
     canonical_json,
+    run_blocking,
     truncate_torn_line,
 )
 from atrox.engine.prompt import PromptPrefix
@@ -356,6 +361,42 @@ class SessionLog:
         if handle is not None:
             handle.flush()
             os.fsync(handle.fileno())
+
+    async def commit(self) -> None:
+        """As :meth:`sync`, with the ``fsync`` in a worker thread (awaited). No-op when closed.
+
+        The appended lines are handed to the operating system here, so nothing
+        writes the file object from two threads.
+        """
+        handle = self._handle
+        if handle is not None:
+            handle.flush()
+            await run_blocking(os.fsync, handle.fileno())
+
+    async def aclose(self) -> None:
+        """As :meth:`close`, with the ``fsync`` and the close in a worker thread (awaited)."""
+        handle, self._handle = self._handle, None
+        if handle is None:
+            return
+        try:
+            handle.flush()
+        except BaseException:
+            try:
+                with contextlib.suppress(OSError):
+                    handle.close()
+            finally:
+                self._lock.release()
+            raise
+        await run_blocking(self._finish_close, handle)
+
+    def _finish_close(self, handle: BinaryIO) -> None:
+        try:
+            os.fsync(handle.fileno())
+        finally:
+            try:
+                handle.close()
+            finally:
+                self._lock.release()
 
     def close(self) -> None:
         """Force the file to disk, close it and release the lock. Idempotent."""
