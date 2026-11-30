@@ -165,6 +165,11 @@ class FsyncProbe:
     slow disk would. An ``fsync`` on the event loop's thread then stalls the loop
     for ``delay_s``; one in a worker thread does not.
 
+    ``during``, if given, is called in the calling thread after that sleep, while
+    the ``fsync`` is still in progress for its caller: a test can wait there for
+    proof that the event loop kept running (a heartbeat's next ticks) instead of
+    judging a stall by the wall clock.
+
     Example::
 
         with FsyncProbe(delay_s=0.5) as probe:
@@ -172,9 +177,10 @@ class FsyncProbe:
         assert probe.on_loop == ()
     """
 
-    def __init__(self, delay_s: float = 0.0) -> None:
+    def __init__(self, delay_s: float = 0.0, *, during: Callable[[], None] | None = None) -> None:
         """Create the probe; nothing is replaced until it is entered."""
         self.delay_s: Final[float] = delay_s
+        self._during: Final[Callable[[], None] | None] = during
         self._calls: Final[list[FsyncCall]] = []
         self._lock: Final[threading.Lock] = threading.Lock()
         self._real: Callable[..., None] | None = None
@@ -206,6 +212,8 @@ class FsyncProbe:
         finally:
             if self.delay_s > 0:
                 time.sleep(self.delay_s)
+            if self._during is not None:
+                self._during()
             with self._lock:
                 self._calls.append(FsyncCall(time.perf_counter() - started, on_loop))
 
